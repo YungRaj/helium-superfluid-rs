@@ -1,0 +1,272 @@
+//! Pure-Rust RunPod NVIDIA GPU Baking Orchestrator for Helium Superfluid.
+//! Compile & run:
+//!   rustc -O scripts/run_pod_bake.rs -o target/run_pod_bake
+//!   ./target/run_pod_bake --preset small --steps 600 --vocab-size 4096 --max-cost 0.80
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const GRAPHQL_URL: &str = "https://api.runpod.io/graphql";
+
+fn load_api_key(repo_root: &Path) -> Result<String, String> {
+    if let Ok(key) = env::var("RUNPOD_API_KEY") {
+        let t = key.trim();
+        if !t.is_empty() {
+            return Ok(t.to_string());
+        }
+    }
+    for p in [
+        repo_root.join(".runpod_api_key"),
+        repo_root.parent().unwrap_or(repo_root).join("hydrogen-rust/.runpod_api_key"),
+    ] {
+        if p.is_file() {
+            let t = fs::read_to_string(&p).map_err(|e| e.to_string())?.trim().to_string();
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+    }
+    Err("Missing RUNPOD_API_KEY or .runpod_api_key".into())
+}
+
+fn load_ssh_key() -> Result<(String, String), String> {
+    let home = env::var("HOME").unwrap_or_else(|_| "/root".into());
+    for name in ["id_ed25519", "id_rsa"] {
+        let priv_p = PathBuf::from(&home).join(".ssh").join(name);
+        let pub_p = PathBuf::from(&home).join(".ssh").join(format!("{name}.pub"));
+        if priv_p.is_file() && pub_p.is_file() {
+            let pub_k = fs::read_to_string(&pub_p).map_err(|e| e.to_string())?.trim().to_string();
+            return Ok((priv_p.display().to_string(), pub_k));
+        }
+    }
+    Err("No ~/.ssh/id_ed25519(.pub) or id_rsa(.pub) found".into())
+}
+
+fn gql(api_key: &str, body_json: &str) -> Result<String, String> {
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "-X",
+            "POST",
+            GRAPHQL_URL,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            &format!("Authorization: Bearer {api_key}"),
+            "-d",
+            body_json,
+        ])
+        .output()
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("RunPod HTTP error: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let resp = String::from_utf8_lossy(&out.stdout).into_owned();
+    if resp.contains("\"errors\"") && !resp.contains("\"errors\":[]") {
+        return Err(format!("RunPod GraphQL error: {resp}"));
+    }
+    Ok(resp)
+}
+
+fn extract_json_str(s: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let pos = s.find(&pat)? + pat.len();
+    let end = s[pos..].find('"')?;
+    Some(s[pos..pos + end].to_string())
+}
+
+fn extract_json_num(s: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\":");
+    let pos = s.find(&pat)? + pat.len();
+    let rest = s[pos..].trim_start();
+    let end = rest.find([',', '}', ']']).unwrap_or(rest.len());
+    rest[..end].trim().parse().ok()
+}
+
+fn terminate_pod(api_key: &str, pod_id: &str) {
+    println!("[helium-runpod] Terminating pod {pod_id}...");
+    let q = format!("{{\"query\":\"mutation {{ podTerminate(input: {{podId: \\\"{pod_id}\\\"}}) }}\"}}");
+    if gql(api_key, &q).is_err() {
+        let sq = format!("{{\"query\":\"mutation {{ podStop(input: {{podId: \\\"{pod_id}\\\"}}) {{ id }} }}\"}}");
+        let _ = gql(api_key, &sq);
+    } else {
+        println!("[helium-runpod] Pod {pod_id} terminated.");
+    }
+}
+
+fn deploy_pod(api_key: &str, max_cost: f64, pub_key: &str) -> Result<String, String> {
+    let q = "{\"query\":\"query { gpuTypes { id secureCloud lowestPrice(input: {gpuCount: 1, secureCloud: true, supportPublicIp: true}) { uninterruptablePrice stockStatus } } }\"}";
+    let resp = gql(api_key, q)?;
+
+    let mut candidates: Vec<(f64, String)> = Vec::new();
+    for chunk in resp.split("{\"id\":\"") {
+        if let Some(end_id) = chunk.find('"') {
+            let gid = &chunk[..end_id];
+            if !gid.starts_with("NVIDIA") || !chunk.contains("\"secureCloud\":true") {
+                continue;
+            }
+            if let Some(price) = extract_json_num(chunk, "uninterruptablePrice") {
+                if price <= max_cost
+                    && (chunk.contains("\"High\"") || chunk.contains("\"Medium\"") || chunk.contains("\"Low\""))
+                {
+                    candidates.push((price, gid.to_string()));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if candidates.is_empty() {
+        return Err(format!("No NVIDIA GPU available under ${max_cost:.2}/hr"));
+    }
+
+    let escaped_pub = pub_key.replace('"', "\\\"");
+    for (price, gid) in candidates.into_iter().take(6) {
+        for cloud in ["SECURE", "ALL"] {
+            println!("[helium-runpod] Deploying {gid} ({cloud}, ~${price:.2}/hr <= ${max_cost:.2}/hr)...");
+            let body = format!(
+                "{{\"query\":\"mutation($input: PodFindAndDeployOnDemandInput!) {{ podFindAndDeployOnDemand(input: $input) {{ id desiredStatus }} }}\",\"variables\":{{\"input\":{{\"cloudType\":\"{cloud}\",\"supportPublicIp\":true,\"gpuCount\":1,\"volumeInGb\":0,\"containerDiskInGb\":40,\"minVcpuCount\":4,\"minMemoryInGb\":16,\"gpuTypeId\":\"{gid}\",\"name\":\"helium_superfluid_bake\",\"imageName\":\"runpod/pytorch:1.4.0-cu1281-torch280-ubuntu2404\",\"ports\":\"22/tcp\",\"volumeMountPath\":\"/workspace\",\"env\":[{{\"key\":\"PUBLIC_KEY\",\"value\":\"{escaped_pub}\"}}]}}}}}}"
+            );
+            match gql(api_key, &body) {
+                Ok(r) => {
+                    if let Some(id) = extract_json_str(&r, "id") {
+                        return Ok(id);
+                    }
+                }
+                Err(e) => eprintln!("[helium-runpod] {gid} ({cloud}) failed: {e}"),
+            }
+        }
+    }
+    Err("Failed to deploy any RunPod GPU".into())
+}
+
+fn wait_for_ssh(api_key: &str, pod_id: &str, priv_key: &str) -> Result<(String, u16), String> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let q = format!(
+        "{{\"query\":\"query {{ pod(input: {{podId: \\\"{pod_id}\\\"}}) {{ desiredStatus runtime {{ ports {{ ip isIpPublic privatePort publicPort }} }} }} }}\"}}"
+    );
+    while Instant::now() < deadline {
+        let resp = gql(api_key, &q)?;
+        if !resp.contains("\"desiredStatus\":\"RUNNING\"") {
+            return Err(format!("Pod {pod_id} exited unexpectedly"));
+        }
+        for seg in resp.split('{') {
+            if seg.contains("\"privatePort\":22") && seg.contains("\"isIpPublic\":true") {
+                if let (Some(ip), Some(port)) = (extract_json_str(seg, "ip"), extract_json_num(seg, "publicPort")) {
+                    let p = port as u16;
+                    let ok = Command::new("ssh")
+                        .args([
+                            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                            "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
+                            "-p", &p.to_string(), "-i", priv_key, &format!("root@{ip}"), "echo READY",
+                        ])
+                        .output()
+                        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("READY"))
+                        .unwrap_or(false);
+                    if ok {
+                        return Ok((ip, p));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    Err("Timed out waiting for SSH".into())
+}
+
+fn ssh_run(ip: &str, port: u16, priv_key: &str, cmd: &str) -> Result<(), String> {
+    let st = Command::new("ssh")
+        .args([
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-p", &port.to_string(), "-i", priv_key, &format!("root@{ip}"), cmd,
+        ])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !st.success() {
+        return Err(format!("Remote command failed with exit {}", st));
+    }
+    Ok(())
+}
+
+fn get_arg(args: &[String], flag: &str, default: &str) -> String {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone()).unwrap_or_else(|| default.to_string())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let preset = get_arg(&args, "--preset", "small");
+    let steps = get_arg(&args, "--steps", "600");
+    let vocab_size = get_arg(&args, "--vocab-size", "4096");
+    let max_cost: f64 = get_arg(&args, "--max-cost", "0.80").parse().unwrap_or(0.80);
+
+    let repo_root = env::current_dir().expect("cwd");
+    let api_key = load_api_key(&repo_root).expect("RunPod API key");
+    let (priv_key, pub_key) = load_ssh_key().expect("SSH key");
+
+    let pod_id = deploy_pod(&api_key, max_cost, &pub_key).expect("deploy_pod");
+    let res = (|| -> Result<(), String> {
+        let (ip, port) = wait_for_ssh(&api_key, &pod_id, &priv_key)?;
+        println!("[helium-runpod] SSH ready at root@{ip}:{port}");
+        ssh_run(&ip, port, &priv_key, "mkdir -p /workspace/helium")?;
+
+        let tar = Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
+            .args(["-C", &repo_root.display().to_string(), "--exclude=target", "--exclude=artifacts", "--exclude=models", "--exclude=.git", "-czf", "-", "."])
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let ssh_untar = Command::new("ssh")
+            .args([
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-p", &port.to_string(), "-i", &priv_key, &format!("root@{ip}"),
+                "tar --no-same-owner -C /workspace/helium -xzf -",
+            ])
+            .stdin(tar.stdout.unwrap())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !ssh_untar.success() {
+            return Err("Failed to upload workspace".into());
+        }
+
+        let remote_cmd = format!(
+            "set -euo pipefail; export PATH=\"/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH\"; \
+            if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly; export PATH=\"$HOME/.cargo/bin:$PATH\"; fi; \
+            if ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq g++; fi; \
+            if ! command -v nvcc >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq nvidia-cuda-toolkit; fi; \
+            cd /workspace/helium && cargo build --release --no-default-features --features cuda && \
+            mkdir -p /workspace/corpus artifacts && cp -r crates /workspace/corpus/helium && \
+            git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
+            git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
+            ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
+            ./target/release/helium prepare --data /workspace/corpus --tok artifacts/helium_gpu.hsftok --out artifacts/tokens.bin && \
+            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size 4 --seq-len 256 --grad-checkpoint --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base.hsf"
+        );
+        ssh_run(&ip, port, &priv_key, &remote_cmd)?;
+
+        let out_dir = repo_root.join("artifacts");
+        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        for fname in [format!("helium_{preset}_base.hsf"), "helium_gpu.hsftok".to_string()] {
+            let st = Command::new("scp")
+                .args([
+                    "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                    "-P", &port.to_string(), "-i", &priv_key,
+                    &format!("root@{ip}:/workspace/helium/artifacts/{fname}"),
+                    &out_dir.join(&fname).display().to_string(),
+                ])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !st.success() {
+                return Err(format!("scp failed for {fname}"));
+            }
+        }
+        Ok(())
+    })();
+
+    terminate_pod(&api_key, &pod_id);
+    if let Err(e) = res {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}

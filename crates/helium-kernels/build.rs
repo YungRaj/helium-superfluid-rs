@@ -1,0 +1,172 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let cpp_dir = manifest_dir.join("cpp");
+    let src = cpp_dir.join("helium_kernels.cpp");
+    let hdr = cpp_dir.join("helium_kernels.h");
+    let metal_src = cpp_dir.join("helium_metal.mm");
+    let cuda_src = cpp_dir.join("helium_cuda.cu");
+    let tpu_src = cpp_dir.join("helium_tpu.cpp");
+
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", hdr.display());
+    println!("cargo:rerun-if-changed={}", metal_src.display());
+    println!("cargo:rerun-if-changed={}", cuda_src.display());
+    println!("cargo:rerun-if-changed={}", tpu_src.display());
+
+    let compiler = env::var("CXX").unwrap_or_else(|_| {
+        for cand in [
+            "/opt/homebrew/opt/llvm/bin/clang++",
+            "clang++",
+            "g++",
+            "c++",
+        ] {
+            if Command::new(cand).arg("--version").output().is_ok() {
+                return cand.to_string();
+            }
+        }
+        "c++".to_string()
+    });
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let use_accelerate = env::var("CARGO_FEATURE_ACCELERATE").is_ok() && target_os == "macos";
+    let use_metal = env::var("CARGO_FEATURE_METAL").is_ok() && target_os == "macos";
+    let use_cuda = env::var("CARGO_FEATURE_CUDA").is_ok();
+    let use_tpu = env::var("CARGO_FEATURE_TPU").is_ok();
+
+    let mut objs = Vec::new();
+
+    // 1. Core C++20 kernels
+    let obj_core = out_dir.join("helium_kernels.o");
+    let mut cmd = Command::new(&compiler);
+    cmd.arg("-std=c++20")
+        .arg("-O3")
+        .arg("-fPIC")
+        .arg("-fno-math-errno")
+        .arg("-I")
+        .arg(&cpp_dir)
+        .arg("-c")
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_core);
+
+    if target_arch == "aarch64" {
+        cmd.arg("-mcpu=native");
+    } else if target_arch == "x86_64" {
+        cmd.arg("-march=native");
+    }
+    if use_accelerate {
+        cmd.arg("-DHELIUM_USE_ACCELERATE=1").arg("-DACCELERATE_NEW_LAPACK");
+    }
+    if use_metal {
+        cmd.arg("-DHELIUM_USE_METAL=1");
+    }
+    if use_cuda {
+        cmd.arg("-DHELIUM_USE_CUDA=1");
+    }
+    if use_tpu {
+        cmd.arg("-DHELIUM_USE_TPU=1");
+    }
+    assert!(cmd.status().expect("Failed to invoke C++ compiler").success(), "C++ compilation failed");
+    objs.push(obj_core);
+
+    // 2. Apple Metal backend (macOS)
+    if use_metal {
+        let obj_metal = out_dir.join("helium_metal.o");
+        let mut mcmd = Command::new(&compiler);
+        mcmd.arg("-std=c++20")
+            .arg("-O3")
+            .arg("-fPIC")
+            .arg("-x")
+            .arg("objective-c++")
+            .arg("-I")
+            .arg(&cpp_dir)
+            .arg("-c")
+            .arg(&metal_src)
+            .arg("-o")
+            .arg(&obj_metal);
+        assert!(mcmd.status().expect("Failed to compile helium_metal.mm").success());
+        objs.push(obj_metal);
+    }
+
+    // 3. Google TPU PJRT backend
+    if use_tpu {
+        let obj_tpu = out_dir.join("helium_tpu.o");
+        let mut tcmd = Command::new(&compiler);
+        tcmd.arg("-std=c++20")
+            .arg("-O3")
+            .arg("-fPIC")
+            .arg("-I")
+            .arg(&cpp_dir)
+            .arg("-c")
+            .arg(&tpu_src)
+            .arg("-o")
+            .arg(&obj_tpu);
+        assert!(tcmd.status().expect("Failed to compile helium_tpu.cpp").success());
+        objs.push(obj_tpu);
+    }
+
+    // 4. Nvidia CUDA backend
+    if use_cuda {
+        let obj_cuda = out_dir.join("helium_cuda.o");
+        let nvcc = env::var("NVCC").unwrap_or_else(|_| {
+            if PathBuf::from("/usr/local/cuda/bin/nvcc").exists() {
+                "/usr/local/cuda/bin/nvcc".to_string()
+            } else {
+                "nvcc".to_string()
+            }
+        });
+        let mut ccmd = Command::new(&nvcc);
+        ccmd.arg("-O3")
+            .arg("-std=c++17")
+            .arg("-Xcompiler")
+            .arg("-fPIC")
+            .arg("-I")
+            .arg(&cpp_dir)
+            .arg("-c")
+            .arg(&cuda_src)
+            .arg("-o")
+            .arg(&obj_cuda);
+        assert!(ccmd.status().expect("Failed to invoke nvcc").success());
+        objs.push(obj_cuda);
+    }
+
+    let lib = out_dir.join("libhelium_kernels.a");
+    let mut ar = Command::new("ar");
+    ar.arg("rcs").arg(&lib);
+    for o in &objs {
+        ar.arg(o);
+    }
+    assert!(ar.status().expect("Failed to invoke ar").success(), "ar failed");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=helium_kernels");
+
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=c++");
+        if use_accelerate {
+            println!("cargo:rustc-link-lib=framework=Accelerate");
+        }
+        if use_metal {
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+        }
+    } else {
+        println!("cargo:rustc-link-lib=stdc++");
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=dl");
+    }
+
+    if use_cuda {
+        if PathBuf::from("/usr/local/cuda/lib64").exists() {
+            println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");
+        }
+        println!("cargo:rustc-link-lib=cudart");
+        println!("cargo:rustc-link-lib=cublas");
+    }
+}

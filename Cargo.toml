@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/helium-kernels",
+    "crates/helium-tokenizer",
+    "crates/helium-core",
+    "crates/helium-train",
+    "crates/helium-agent",
+    "crates/helium-serve",
+    "crates/helium-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Ilhan Raja"]
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

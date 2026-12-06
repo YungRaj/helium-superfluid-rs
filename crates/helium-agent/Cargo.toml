@@ -1,0 +1,8 @@
+[package]
+name = "helium-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+helium-core = { path = "../helium-core" }
+helium-tokenizer = { path = "../helium-tokenizer" }

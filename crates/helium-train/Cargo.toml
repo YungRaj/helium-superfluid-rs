@@ -1,0 +1,9 @@
+[package]
+name = "helium-train"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+helium-kernels = { path = "../helium-kernels" }
+helium-core = { path = "../helium-core" }
+helium-tokenizer = { path = "../helium-tokenizer" }

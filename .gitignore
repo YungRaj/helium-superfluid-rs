@@ -1,0 +1,10 @@
+/target/
+/artifacts/
+/models/
+.DS_Store
+.runpod_api_key
+*.hsf
+*.hsftok
+*.bin
+*.safetensors
+*.gguf

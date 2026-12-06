@@ -1,0 +1,119 @@
+//! SOTA token sampling: Temperature, Top-K, Top-P (nucleus), Min-P, and Repetition Penalty.
+
+use crate::tensor::Rng;
+
+#[derive(Clone, Debug)]
+pub struct SamplerConfig {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.05,
+            repetition_penalty: 1.05,
+        }
+    }
+}
+
+pub fn sample_token(
+    logits: &[f32],
+    history: &[i32],
+    cfg: &SamplerConfig,
+    rng: &mut Rng,
+) -> i32 {
+    if cfg.temperature <= 0.0 {
+        let mut best_idx = 0;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        return best_idx as i32;
+    }
+
+    let mut scaled: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, v))
+        .collect();
+
+    // Repetition penalty on recent window
+    if (cfg.repetition_penalty - 1.0).abs() > 1e-4 && !history.is_empty() {
+        let window = history.len().saturating_sub(128);
+        for &tok in &history[window..] {
+            if let Some(item) = scaled.get_mut(tok as usize) {
+                if item.1 > 0.0 {
+                    item.1 /= cfg.repetition_penalty;
+                } else {
+                    item.1 *= cfg.repetition_penalty;
+                }
+            }
+        }
+    }
+
+    // Apply temperature
+    let inv_temp = 1.0 / cfg.temperature;
+    for item in &mut scaled {
+        item.1 *= inv_temp;
+    }
+
+    // Sort descending by logit
+    scaled.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    if cfg.top_k > 0 && cfg.top_k < scaled.len() {
+        scaled.truncate(cfg.top_k);
+    }
+
+    let max_logit = scaled[0].1;
+    let mut probs: Vec<(usize, f32)> = Vec::with_capacity(scaled.len());
+    let mut sum = 0.0f32;
+    for &(idx, l) in &scaled {
+        let p = (l - max_logit).exp();
+        sum += p;
+        probs.push((idx, p));
+    }
+    for p in &mut probs {
+        p.1 /= sum;
+    }
+
+    // Min-P filter
+    if cfg.min_p > 0.0 {
+        let threshold = probs[0].1 * cfg.min_p;
+        probs.retain(|&(_, p)| p >= threshold);
+    }
+
+    // Top-P (nucleus) filter
+    if cfg.top_p < 1.0 && !probs.is_empty() {
+        let mut cum = 0.0f32;
+        let mut cutoff = probs.len();
+        for (i, &(_, p)) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= cfg.top_p {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        probs.truncate(cutoff);
+    }
+
+    let final_sum: f32 = probs.iter().map(|&(_, p)| p).sum();
+    let r = rng.next_f32() * final_sum;
+    let mut acc = 0.0f32;
+    for &(idx, p) in &probs {
+        acc += p;
+        if acc >= r {
+            return idx as i32;
+        }
+    }
+    probs[0].0 as i32
+}

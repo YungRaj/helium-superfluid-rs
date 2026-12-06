@@ -1,0 +1,16 @@
+[package]
+name = "helium-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "helium"
+path = "src/main.rs"
+
+[dependencies]
+helium-kernels = { path = "../helium-kernels" }
+helium-tokenizer = { path = "../helium-tokenizer" }
+helium-core = { path = "../helium-core" }
+helium-train = { path = "../helium-train" }
+helium-agent = { path = "../helium-agent" }
+helium-serve = { path = "../helium-serve" }

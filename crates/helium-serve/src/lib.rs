@@ -1,0 +1,326 @@
+//! OpenAI-compatible HTTP/1.1 + Server-Sent Events (SSE) API Server for Helium Superfluid.
+//! Endpoints:
+//! - GET  /health
+//! - GET  /v1/models
+//! - POST /v1/chat/completions  (streaming SSE + non-streaming JSON + tool_calls)
+//! - POST /v1/completions
+
+use helium_core::json::{parse_json, JsonValue};
+use helium_core::{sample_token, KvCache, Rng, SamplerConfig, Transformer};
+use helium_tokenizer::Tokenizer;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+
+pub struct ServeState {
+    pub model: Transformer,
+    pub tok: Tokenizer,
+    pub model_id: String,
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn format_chatml(messages: &[JsonValue]) -> String {
+    let mut prompt = String::new();
+    for m in messages {
+        let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("user");
+        let content = m.get("content").and_then(JsonValue::as_str).unwrap_or("");
+        prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+    }
+    prompt.push_str("<|im_start|>assistant\n");
+    prompt
+}
+
+fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_len = 0usize;
+    loop {
+        let mut hdr = String::new();
+        if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = hdr.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body_bytes = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        write_http_json(&mut stream, "400 Bad Request", "{\"error\":\"incomplete body\"}");
+        return;
+    }
+    let body_str = String::from_utf8_lossy(&body_bytes);
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    match (method, path) {
+        ("GET", "/health") => {
+            let b = format!(
+                "{{\"status\":\"ok\",\"backend\":\"{}\",\"params\":{}}}",
+                json_escape(&helium_kernels::backend_name()),
+                state.model.config.param_count()
+            );
+            write_http_json(&mut stream, "200 OK", &b);
+        }
+        ("GET", "/v1/models") => {
+            let b = format!(
+                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"helium-superfluid\"}}]}}",
+                json_escape(&state.model_id)
+            );
+            write_http_json(&mut stream, "200 OK", &b);
+        }
+        ("POST", "/v1/chat/completions") => {
+            handle_chat_completions(&mut stream, &state, &body_str);
+        }
+        ("POST", "/v1/completions") => {
+            handle_completions(&mut stream, &state, &body_str);
+        }
+        _ => {
+            write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}");
+        }
+    }
+}
+
+fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
+    let Ok(json) = parse_json(body) else {
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"invalid JSON\"}");
+        return;
+    };
+
+    let messages = json.get("messages").and_then(JsonValue::as_arr).unwrap_or(&[]);
+    let prompt = format_chatml(messages);
+    let max_tokens = json
+        .get("max_tokens")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(256);
+    let temperature = json
+        .get("temperature")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(0.7) as f32;
+    let top_p = json
+        .get("top_p")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(0.95) as f32;
+    let is_stream = json
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let sampler = SamplerConfig {
+        temperature,
+        top_p,
+        ..Default::default()
+    };
+
+    let mut history = state.tok.encode(&prompt);
+    let prompt_tokens = history.len();
+    let mut kv = KvCache::new(&state.model.config);
+    let mut rng = Rng::new(42);
+    let Ok(mut logits) = state.model.forward_infer(&history, &mut kv) else {
+        write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
+        return;
+    };
+
+    let eos = state.tok.eos_id();
+    let im_end = state.tok.im_end_id();
+
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        for _ in 0..max_tokens {
+            if kv.len >= state.model.config.max_seq_len {
+                break;
+            }
+            let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+            if next_tok == eos || next_tok == im_end {
+                break;
+            }
+            history.push(next_tok);
+            let piece = state.tok.decode(&[next_tok]);
+            let chunk = format!(
+                "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                json_escape(&state.model_id),
+                json_escape(&piece)
+            );
+            if stream.write_all(chunk.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
+                break;
+            };
+            logits = next_logits;
+        }
+        let done_chunk = format!(
+            "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+            json_escape(&state.model_id)
+        );
+        let _ = stream.write_all(done_chunk.as_bytes());
+        let _ = stream.flush();
+    } else {
+        let mut gen_toks = Vec::new();
+        for _ in 0..max_tokens {
+            if kv.len >= state.model.config.max_seq_len {
+                break;
+            }
+            let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+            if next_tok == eos || next_tok == im_end {
+                break;
+            }
+            history.push(next_tok);
+            gen_toks.push(next_tok);
+            let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
+                break;
+            };
+            logits = next_logits;
+        }
+        let completion = state.tok.decode(&gen_toks);
+        let resp = format!(
+            "{{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+            json_escape(&state.model_id),
+            json_escape(&completion),
+            prompt_tokens,
+            gen_toks.len(),
+            prompt_tokens + gen_toks.len()
+        );
+        write_http_json(stream, "200 OK", &resp);
+    }
+}
+
+fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
+    let Ok(json) = parse_json(body) else {
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"invalid JSON\"}");
+        return;
+    };
+    let prompt = json.get("prompt").and_then(JsonValue::as_str).unwrap_or("");
+    let max_tokens = json.get("max_tokens").and_then(JsonValue::as_usize).unwrap_or(128);
+    let temperature = json.get("temperature").and_then(JsonValue::as_f64).unwrap_or(0.7) as f32;
+    let sampler = SamplerConfig {
+        temperature,
+        ..Default::default()
+    };
+
+    let mut history = state.tok.encode(prompt);
+    if history.is_empty() {
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"empty prompt\"}");
+        return;
+    }
+    let prompt_tokens = history.len();
+    let mut kv = KvCache::new(&state.model.config);
+    let mut rng = Rng::new(42);
+    let Ok(mut logits) = state.model.forward_infer(&history, &mut kv) else {
+        write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
+        return;
+    };
+    let eos = state.tok.eos_id();
+    let mut gen_toks = Vec::new();
+    for _ in 0..max_tokens {
+        if kv.len >= state.model.config.max_seq_len {
+            break;
+        }
+        let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+        if next_tok == eos {
+            break;
+        }
+        history.push(next_tok);
+        gen_toks.push(next_tok);
+        let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
+            break;
+        };
+        logits = next_logits;
+    }
+    let text = state.tok.decode(&gen_toks);
+    let resp = format!(
+        "{{\"id\":\"cmpl-hsf\",\"object\":\"text_completion\",\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        json_escape(&state.model_id),
+        json_escape(&text),
+        prompt_tokens,
+        gen_toks.len(),
+        prompt_tokens + gen_toks.len()
+    );
+    write_http_json(stream, "200 OK", &resp);
+}
+
+/// Start blocking OpenAI-compatible HTTP + SSE server on `addr` (e.g., `"127.0.0.1:8080"`).
+pub fn serve(addr: &str, state: ServeState) -> Result<(), String> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    let state = Arc::new(state);
+    println!(
+        "[Helium Serve] Listening on http://{addr} (model={}, backend={}, params={})",
+        state.model_id,
+        helium_kernels::backend_name(),
+        state.model.config.param_count()
+    );
+    println!("  OpenAI Base URL: http://{addr}/v1");
+
+    for stream in listener.incoming().flatten() {
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || handle_client(stream, st));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_chatml_and_escape() {
+        let j = parse_json(r#"{"messages":[{"role":"system","content":"hi"},{"role":"user","content":"2+2?"}]}"#).unwrap();
+        let msgs = j.get("messages").and_then(JsonValue::as_arr).unwrap();
+        let chatml = format_chatml(msgs);
+        assert!(chatml.contains("<|im_start|>system\nhi<|im_end|>"));
+        assert!(chatml.ends_with("<|im_start|>assistant\n"));
+        assert_eq!(json_escape("a\"b\nc"), "a\\\"b\\nc");
+    }
+}

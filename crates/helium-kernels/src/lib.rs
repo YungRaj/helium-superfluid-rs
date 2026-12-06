@@ -1,0 +1,732 @@
+//! Safe and unsafe Rust FFI bindings to Helium Superfluid's C++20 compute kernels.
+
+unsafe extern "C" {
+    pub fn hsf_set_num_threads(n: i32);
+    pub fn hsf_get_num_threads() -> i32;
+    pub fn hsf_set_backend(backend: i32);
+    pub fn hsf_get_backend() -> i32;
+    pub fn hsf_backend_name() -> *const std::os::raw::c_char;
+    pub fn hsf_metal_available() -> i32;
+    pub fn hsf_cuda_available() -> i32;
+    pub fn hsf_tpu_available() -> i32;
+
+    pub fn hsf_bf16_to_f32(src: *const u16, dst: *mut f32, n: i32);
+    pub fn hsf_f32_to_bf16(src: *const f32, dst: *mut u16, n: i32);
+    pub fn hsf_f16_to_f32(src: *const u16, dst: *mut f32, n: i32);
+    pub fn hsf_quantize_q8_0(src: *const f32, q: *mut i8, scales: *mut f32, n: i32, block_size: i32);
+    pub fn hsf_sgemm_q8_0(
+        m: i32,
+        n: i32,
+        k: i32,
+        a: *const f32,
+        b_q: *const i8,
+        b_scales: *const f32,
+        block_size: i32,
+        c: *mut f32,
+    );
+
+    pub fn hsf_sgemm(
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+
+    pub fn hsf_rmsnorm_fwd(
+        x: *const f32,
+        weight: *const f32,
+        out: *mut f32,
+        inv_rms: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    );
+
+    pub fn hsf_rmsnorm_bwd(
+        dout: *const f32,
+        x: *const f32,
+        weight: *const f32,
+        inv_rms: *const f32,
+        dx: *mut f32,
+        dweight: *mut f32,
+        rows: i32,
+        dim: i32,
+    );
+
+    pub fn hsf_rope_fwd(
+        q: *mut f32,
+        k: *mut f32,
+        batch: i32,
+        seq_len: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        theta: f32,
+    );
+
+    pub fn hsf_rope_bwd(
+        dq: *mut f32,
+        dk: *mut f32,
+        batch: i32,
+        seq_len: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        theta: f32,
+    );
+
+    pub fn hsf_swiglu_fwd(gate: *const f32, up: *const f32, out: *mut f32, n: i32);
+
+    pub fn hsf_swiglu_bwd(
+        dout: *const f32,
+        gate: *const f32,
+        up: *const f32,
+        dgate: *mut f32,
+        dup: *mut f32,
+        n: i32,
+    );
+
+    pub fn hsf_causal_gqa_fwd(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        lse: *mut f32,
+        batch: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        scale: f32,
+    );
+
+    pub fn hsf_causal_gqa_bwd(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *const f32,
+        lse: *const f32,
+        dout: *const f32,
+        dq: *mut f32,
+        dk: *mut f32,
+        dv: *mut f32,
+        batch: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        scale: f32,
+    );
+
+    pub fn hsf_cross_entropy_fwd_bwd(
+        logits: *const f32,
+        targets: *const i32,
+        dlogits: *mut f32,
+        loss_out: *mut f32,
+        valid_count_out: *mut i32,
+        rows: i32,
+        vocab_size: i32,
+        ignore_index: i32,
+    );
+
+    pub fn hsf_adamw_step(
+        param: *mut f32,
+        grad: *const f32,
+        m: *mut f32,
+        v: *mut f32,
+        n: i32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        bc1: f32,
+        bc2: f32,
+        grad_scale: f32,
+    );
+
+    pub fn hsf_vec_add(a: *const f32, b: *const f32, out: *mut f32, n: i32);
+    pub fn hsf_vec_axpy(alpha: f32, x: *const f32, y: *mut f32, n: i32);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum DeviceBackend {
+    Cpu = 0,
+    Metal = 1,
+    Cuda = 2,
+    Tpu = 3,
+}
+
+pub fn set_backend(backend: DeviceBackend) {
+    unsafe { hsf_set_backend(backend as i32) };
+}
+
+pub fn get_backend() -> DeviceBackend {
+    match unsafe { hsf_get_backend() } {
+        1 => DeviceBackend::Metal,
+        2 => DeviceBackend::Cuda,
+        3 => DeviceBackend::Tpu,
+        _ => DeviceBackend::Cpu,
+    }
+}
+
+pub fn backend_name() -> String {
+    unsafe {
+        let ptr = hsf_backend_name();
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+pub fn auto_select_backend() -> DeviceBackend {
+    if unsafe { hsf_cuda_available() } > 0 {
+        set_backend(DeviceBackend::Cuda);
+        DeviceBackend::Cuda
+    } else if unsafe { hsf_tpu_available() } > 0 {
+        set_backend(DeviceBackend::Tpu);
+        DeviceBackend::Tpu
+    } else if unsafe { hsf_metal_available() } > 0 {
+        set_backend(DeviceBackend::Metal);
+        DeviceBackend::Metal
+    } else {
+        set_backend(DeviceBackend::Cpu);
+        DeviceBackend::Cpu
+    }
+}
+
+pub fn bf16_to_f32(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    unsafe { hsf_bf16_to_f32(src.as_ptr(), dst.as_mut_ptr(), src.len() as i32) };
+}
+
+pub fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    unsafe { hsf_f16_to_f32(src.as_ptr(), dst.as_mut_ptr(), src.len() as i32) };
+}
+
+pub fn quantize_q8_0(src: &[f32], block_size: usize) -> (Vec<i8>, Vec<f32>) {
+    let n = src.len();
+    let num_blocks = (n + block_size - 1) / block_size;
+    let mut q = vec![0i8; n];
+    let mut scales = vec![0.0f32; num_blocks];
+    unsafe {
+        hsf_quantize_q8_0(
+            src.as_ptr(),
+            q.as_mut_ptr(),
+            scales.as_mut_ptr(),
+            n as i32,
+            block_size as i32,
+        );
+    }
+    (q, scales)
+}
+
+pub fn sgemm_q8_0(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b_q: &[i8],
+    b_scales: &[f32],
+    block_size: usize,
+    c: &mut [f32],
+) {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b_q.len(), n * k);
+    assert_eq!(c.len(), m * n);
+    unsafe {
+        hsf_sgemm_q8_0(
+            m as i32,
+            n as i32,
+            k as i32,
+            a.as_ptr(),
+            b_q.as_ptr(),
+            b_scales.as_ptr(),
+            block_size as i32,
+            c.as_mut_ptr(),
+        );
+    }
+}
+
+pub fn set_num_threads(n: usize) {
+    unsafe { hsf_set_num_threads(n as i32) };
+}
+
+pub fn get_num_threads() -> usize {
+    unsafe { hsf_get_num_threads() as usize }
+}
+
+/// Row-major SGEMM: C = alpha * op(A) * op(B) + beta * C
+pub fn sgemm(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    b: &[f32],
+    beta: f32,
+    c: &mut [f32],
+) {
+    let lda = if trans_a { m } else { k };
+    let ldb = if trans_b { k } else { n };
+    let ldc = n;
+    assert!(a.len() >= if trans_a { k * m } else { m * k });
+    assert!(b.len() >= if trans_b { n * k } else { k * n });
+    assert!(c.len() >= m * n);
+    unsafe {
+        hsf_sgemm(
+            trans_a as i32,
+            trans_b as i32,
+            m as i32,
+            n as i32,
+            k as i32,
+            alpha,
+            a.as_ptr(),
+            lda as i32,
+            b.as_ptr(),
+            ldb as i32,
+            beta,
+            c.as_mut_ptr(),
+            ldc as i32,
+        );
+    }
+}
+
+pub fn rmsnorm_fwd(
+    x: &[f32],
+    weight: &[f32],
+    out: &mut [f32],
+    inv_rms: Option<&mut [f32]>,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(out.len(), rows * dim);
+    let inv_ptr = match inv_rms {
+        Some(buf) => {
+            assert_eq!(buf.len(), rows);
+            buf.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_rmsnorm_fwd(
+            x.as_ptr(),
+            weight.as_ptr(),
+            out.as_mut_ptr(),
+            inv_ptr,
+            rows as i32,
+            dim as i32,
+            eps,
+        );
+    }
+}
+
+pub fn rmsnorm_bwd(
+    dout: &[f32],
+    x: &[f32],
+    weight: &[f32],
+    inv_rms: &[f32],
+    dx: &mut [f32],
+    dweight: &mut [f32],
+    rows: usize,
+    dim: usize,
+) {
+    assert_eq!(dout.len(), rows * dim);
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(inv_rms.len(), rows);
+    assert_eq!(dx.len(), rows * dim);
+    assert_eq!(dweight.len(), dim);
+    unsafe {
+        hsf_rmsnorm_bwd(
+            dout.as_ptr(),
+            x.as_ptr(),
+            weight.as_ptr(),
+            inv_rms.as_ptr(),
+            dx.as_mut_ptr(),
+            dweight.as_mut_ptr(),
+            rows as i32,
+            dim as i32,
+        );
+    }
+}
+
+pub fn rope_fwd(
+    q: &mut [f32],
+    k: Option<&mut [f32]>,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    theta: f32,
+) {
+    assert_eq!(q.len(), batch * seq_len * n_heads * head_dim);
+    let k_ptr = match k {
+        Some(kb) => {
+            assert_eq!(kb.len(), batch * seq_len * n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_rope_fwd(
+            q.as_mut_ptr(),
+            k_ptr,
+            batch as i32,
+            seq_len as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            theta,
+        );
+    }
+}
+
+pub fn rope_bwd(
+    dq: &mut [f32],
+    dk: Option<&mut [f32]>,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    theta: f32,
+) {
+    assert_eq!(dq.len(), batch * seq_len * n_heads * head_dim);
+    let dk_ptr = match dk {
+        Some(kb) => {
+            assert_eq!(kb.len(), batch * seq_len * n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_rope_bwd(
+            dq.as_mut_ptr(),
+            dk_ptr,
+            batch as i32,
+            seq_len as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            theta,
+        );
+    }
+}
+
+pub fn swiglu_fwd(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len();
+    assert_eq!(up.len(), n);
+    assert_eq!(out.len(), n);
+    unsafe { hsf_swiglu_fwd(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n as i32) };
+}
+
+pub fn swiglu_bwd(
+    dout: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    dgate: &mut [f32],
+    dup: &mut [f32],
+) {
+    let n = dout.len();
+    assert_eq!(gate.len(), n);
+    assert_eq!(up.len(), n);
+    assert_eq!(dgate.len(), n);
+    assert_eq!(dup.len(), n);
+    unsafe {
+        hsf_swiglu_bwd(
+            dout.as_ptr(),
+            gate.as_ptr(),
+            up.as_ptr(),
+            dgate.as_mut_ptr(),
+            dup.as_mut_ptr(),
+            n as i32,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn causal_gqa_fwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    lse: Option<&mut [f32]>,
+    batch: usize,
+    seq_q: usize,
+    seq_kv: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    scale: f32,
+) {
+    let lse_ptr = match lse {
+        Some(buf) => {
+            assert_eq!(buf.len(), batch * n_heads * seq_q);
+            buf.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_causal_gqa_fwd(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_mut_ptr(),
+            lse_ptr,
+            batch as i32,
+            seq_q as i32,
+            seq_kv as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            scale,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn causal_gqa_bwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &[f32],
+    lse: &[f32],
+    dout: &[f32],
+    dq: &mut [f32],
+    dk: &mut [f32],
+    dv: &mut [f32],
+    batch: usize,
+    seq_q: usize,
+    seq_kv: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    scale: f32,
+) {
+    unsafe {
+        hsf_causal_gqa_bwd(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_ptr(),
+            lse.as_ptr(),
+            dout.as_ptr(),
+            dq.as_mut_ptr(),
+            dk.as_mut_ptr(),
+            dv.as_mut_ptr(),
+            batch as i32,
+            seq_q as i32,
+            seq_kv as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            scale,
+        );
+    }
+}
+
+pub fn cross_entropy_fwd_bwd(
+    logits: &[f32],
+    targets: &[i32],
+    mut dlogits: Option<&mut [f32]>,
+    rows: usize,
+    vocab_size: usize,
+    ignore_index: i32,
+) -> (f32, usize) {
+    assert_eq!(logits.len(), rows * vocab_size);
+    assert_eq!(targets.len(), rows);
+    let dptr = match dlogits.as_deref_mut() {
+        Some(buf) => {
+            assert_eq!(buf.len(), rows * vocab_size);
+            buf.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let mut loss = 0.0f32;
+    let mut valid_count = 0i32;
+    unsafe {
+        hsf_cross_entropy_fwd_bwd(
+            logits.as_ptr(),
+            targets.as_ptr(),
+            dptr,
+            &mut loss,
+            &mut valid_count,
+            rows as i32,
+            vocab_size as i32,
+            ignore_index,
+        );
+    }
+    (loss, valid_count as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn adamw_step(
+    param: &mut [f32],
+    grad: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    bc1: f32,
+    bc2: f32,
+    grad_scale: f32,
+) {
+    let n = param.len();
+    assert_eq!(grad.len(), n);
+    assert_eq!(m.len(), n);
+    assert_eq!(v.len(), n);
+    unsafe {
+        hsf_adamw_step(
+            param.as_mut_ptr(),
+            grad.as_ptr(),
+            m.as_mut_ptr(),
+            v.as_mut_ptr(),
+            n as i32,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            bc1,
+            bc2,
+            grad_scale,
+        );
+    }
+}
+
+pub fn vec_add(a: &[f32], b: &[f32], out: &mut [f32]) {
+    let n = a.len();
+    assert_eq!(b.len(), n);
+    assert_eq!(out.len(), n);
+    unsafe { hsf_vec_add(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n as i32) };
+}
+
+pub fn vec_axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len();
+    assert_eq!(y.len(), n);
+    unsafe { hsf_vec_axpy(alpha, x.as_ptr(), y.as_mut_ptr(), n as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sgemm() {
+        let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]; // 2x3
+        let b = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0]; // 3x2
+        let mut c = [0.0f32; 4]; // 2x2
+        sgemm(false, false, 2, 2, 3, 1.0, &a, &b, 0.0, &mut c);
+        assert!((c[0] - 58.0).abs() < 1e-4);
+        assert!((c[1] - 64.0).abs() < 1e-4);
+        assert!((c[2] - 139.0).abs() < 1e-4);
+        assert!((c[3] - 154.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_rope_roundtrip() {
+        let orig_q = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let mut q = orig_q.clone();
+        rope_fwd(&mut q, None, 1, 2, 1, 1, 4, 3, 10000.0);
+        assert!((q[0] - orig_q[0]).abs() > 1e-3);
+        rope_bwd(&mut q, None, 1, 2, 1, 1, 4, 3, 10000.0);
+        for (a, b) in q.iter().zip(orig_q.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_rmsnorm_grad_check() {
+        let x = vec![0.5f32, -1.2, 0.8, 1.5, -0.3, 0.9, 2.1, -0.7];
+        let w = vec![1.1f32, 0.9, 1.2, 0.8];
+        let dout = vec![0.3f32, -0.5, 0.7, 0.2, 0.1, 0.4, -0.6, 0.8];
+        let mut out = vec![0.0f32; 8];
+        let mut inv_rms = vec![0.0f32; 2];
+        rmsnorm_fwd(&x, &w, &mut out, Some(&mut inv_rms), 2, 4, 1e-5);
+
+        let mut dx = vec![0.0f32; 8];
+        let mut dw = vec![0.0f32; 4];
+        rmsnorm_bwd(&dout, &x, &w, &inv_rms, &mut dx, &mut dw, 2, 4);
+
+        let eps = 1e-3f32;
+        for i in 0..8 {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[i] += eps;
+            xm[i] -= eps;
+            let mut op = vec![0.0f32; 8];
+            let mut om = vec![0.0f32; 8];
+            rmsnorm_fwd(&xp, &w, &mut op, None, 2, 4, 1e-5);
+            rmsnorm_fwd(&xm, &w, &mut om, None, 2, 4, 1e-5);
+            let num: f32 = op.iter().zip(om.iter()).zip(dout.iter())
+                .map(|((p, m), d)| (p - m) * d / (2.0 * eps))
+                .sum();
+            assert!((dx[i] - num).abs() < 1e-2, "dx[{i}]={} vs {num}", dx[i]);
+        }
+    }
+
+    #[test]
+    fn test_q8_and_bf16_and_metal() {
+        // bf16: 1.0f32 is 0x3f80_0000 -> bf16 0x3f80
+        let bf = [0x3f80u16, 0xc000u16]; // 1.0, -2.0
+        let mut f = [0.0f32; 2];
+        bf16_to_f32(&bf, &mut f);
+        assert!((f[0] - 1.0).abs() < 1e-6);
+        assert!((f[1] + 2.0).abs() < 1e-6);
+
+        // Q8_0 quantized matmul vs float sgemm
+        let a: Vec<f32> = (0..64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect(); // 2x32
+        let b: Vec<f32> = (0..96).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect(); // 3x32
+        let (bq, bsc) = quantize_q8_0(&b, 32);
+        let mut c_ref = [0.0f32; 6];
+        let mut c_q8 = [0.0f32; 6];
+        sgemm(false, true, 2, 3, 32, 1.0, &a, &b, 0.0, &mut c_ref);
+        sgemm_q8_0(2, 3, 32, &a, &bq, &bsc, 32, &mut c_q8);
+        for (r, q) in c_ref.iter().zip(c_q8.iter()) {
+            assert!((r - q).abs() < 0.05, "ref={r} vs q8={q}");
+        }
+
+        // Metal GPU check if on Apple Silicon
+        let prev = get_backend();
+        set_backend(DeviceBackend::Metal);
+        let a_big = vec![1.0f32; 64 * 64];
+        let b_big = vec![2.0f32; 64 * 64];
+        let mut c_big = vec![0.0f32; 64 * 64];
+        sgemm(false, false, 64, 64, 64, 1.0, &a_big, &b_big, 0.0, &mut c_big);
+        assert!((c_big[0] - 128.0).abs() < 1e-3);
+        set_backend(prev);
+    }
+}

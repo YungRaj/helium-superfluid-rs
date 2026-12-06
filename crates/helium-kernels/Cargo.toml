@@ -1,0 +1,11 @@
+[package]
+name = "helium-kernels"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["accelerate", "metal"]
+accelerate = []
+metal = []
+cuda = []
+tpu = []

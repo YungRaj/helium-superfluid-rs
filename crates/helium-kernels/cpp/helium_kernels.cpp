@@ -1,0 +1,896 @@
+#include "helium_kernels.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#if defined(HELIUM_USE_ACCELERATE)
+#include <Accelerate/Accelerate.h>
+#endif
+
+#if defined(HELIUM_USE_METAL)
+extern "C" {
+int32_t hsf_metal_available(void);
+int32_t hsf_metal_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
+}
+#endif
+
+#if defined(HELIUM_USE_CUDA)
+extern "C" {
+int32_t hsf_cuda_available(void);
+int32_t hsf_cuda_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
+}
+#endif
+
+#if defined(HELIUM_USE_TPU)
+extern "C" {
+int32_t hsf_tpu_available(void);
+}
+#endif
+
+namespace {
+
+class ThreadPool {
+public:
+    ThreadPool() {
+        unsigned int hw = std::thread::hardware_concurrency();
+        int n = hw > 1 ? static_cast<int>(hw) : 4;
+        resize(n);
+    }
+
+    ~ThreadPool() {
+        stop_workers();
+    }
+
+    void resize(int n) {
+        if (n < 1) n = 1;
+        if (n == num_threads_) return;
+        stop_workers();
+        num_threads_ = n;
+        stop_ = false;
+        // n - 1 worker threads; calling thread also executes a chunk
+        for (int i = 0; i < n - 1; ++i) {
+            workers_.emplace_back([this, i]() { worker_loop(i + 1); });
+        }
+    }
+
+    int size() const { return num_threads_; }
+
+    template <typename Fn>
+    void parallel_for(int32_t total, Fn&& fn) {
+        if (total <= 0) return;
+        if (num_threads_ <= 1 || total < 64) {
+            fn(0, total);
+            return;
+        }
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        int active = std::min(num_threads_, static_cast<int>(total));
+        std::atomic<int> remaining{active};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_ = [&](int tid) {
+                if (tid < active) {
+                    int32_t chunk = (total + active - 1) / active;
+                    int32_t start = tid * chunk;
+                    int32_t end = std::min(total, start + chunk);
+                    if (start < end) {
+                        fn(start, end);
+                    }
+                    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        std::lock_guard<std::mutex> dlk(done_mu_);
+                        done_cv_.notify_one();
+                    }
+                }
+            };
+            generation_++;
+        }
+        cv_.notify_all();
+
+        // Main thread runs tid = 0
+        task_fn_(0);
+
+        {
+            std::unique_lock<std::mutex> dlk(done_mu_);
+            done_cv_.wait(dlk, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_ = nullptr;
+        }
+    }
+
+private:
+    void worker_loop(int tid) {
+        uint64_t my_gen = 0;
+        while (true) {
+            std::function<void(int)> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || generation_ != my_gen; });
+                if (stop_) return;
+                my_gen = generation_;
+                fn = task_fn_;
+            }
+            fn(tid);
+        }
+    }
+
+    void stop_workers() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+        workers_.clear();
+    }
+
+    int num_threads_ = 0;
+    std::vector<std::thread> workers_;
+    std::mutex exec_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    bool stop_ = false;
+    uint64_t generation_ = 0;
+    std::function<void(int)> task_fn_;
+};
+
+ThreadPool& global_pool() {
+    static ThreadPool pool;
+    return pool;
+}
+
+inline float dot_f32(const float* a, const float* b, int32_t n) {
+#if defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    acc0 = vaddq_f32(acc0, acc1);
+    float sum = vaddvq_f32(acc0);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int32_t i = 0; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+inline void axpy_f32(float alpha, const float* x, float* y, int32_t n) {
+#if defined(__aarch64__)
+    float32x4_t va = vdupq_n_f32(alpha);
+    int32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t vy = vld1q_f32(y + i);
+        float32x4_t vx = vld1q_f32(x + i);
+        vst1q_f32(y + i, vfmaq_f32(vy, va, vx));
+    }
+    for (; i < n; ++i) y[i] += alpha * x[i];
+#else
+    for (int32_t i = 0; i < n; ++i) y[i] += alpha * x[i];
+#endif
+}
+
+// Pure C++20 cache-blocked + NEON fallback SGEMM
+void fallback_sgemm(
+    int32_t trans_a,
+    int32_t trans_b,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float alpha,
+    const float* A,
+    int32_t lda,
+    const float* B,
+    int32_t ldb,
+    float beta,
+    float* C,
+    int32_t ldc
+) {
+    if (M <= 0 || N <= 0) return;
+
+    global_pool().parallel_for(M, [&](int32_t m_start, int32_t m_end) {
+        for (int32_t i = m_start; i < m_end; ++i) {
+            float* c_row = C + i * ldc;
+            if (beta == 0.0f) {
+                std::memset(c_row, 0, sizeof(float) * static_cast<size_t>(N));
+            } else if (beta != 1.0f) {
+                for (int32_t j = 0; j < N; ++j) c_row[j] *= beta;
+            }
+
+            if (K <= 0 || alpha == 0.0f) continue;
+
+            if (!trans_a && !trans_b) {
+                for (int32_t k = 0; k < K; ++k) {
+                    float a_ik = alpha * A[i * lda + k];
+                    axpy_f32(a_ik, B + k * ldb, c_row, N);
+                }
+            } else if (!trans_a && trans_b) {
+                const float* a_row = A + i * lda;
+                for (int32_t j = 0; j < N; ++j) {
+                    c_row[j] += alpha * dot_f32(a_row, B + j * ldb, K);
+                }
+            } else if (trans_a && !trans_b) {
+                for (int32_t k = 0; k < K; ++k) {
+                    float a_ki = alpha * A[k * lda + i];
+                    axpy_f32(a_ki, B + k * ldb, c_row, N);
+                }
+            } else {
+                for (int32_t j = 0; j < N; ++j) {
+                    float sum = 0.0f;
+                    const float* b_row = B + j * ldb;
+                    for (int32_t k = 0; k < K; ++k) {
+                        sum += A[k * lda + i] * b_row[k];
+                    }
+                    c_row[j] += alpha * sum;
+                }
+            }
+        }
+    });
+}
+
+static std::atomic<int32_t> g_backend{0}; // 0=CPU, 1=Metal, 2=CUDA, 3=TPU
+
+} // namespace
+
+extern "C" {
+
+#if !defined(HELIUM_USE_METAL)
+int32_t hsf_metal_available(void) { return 0; }
+#endif
+#if !defined(HELIUM_USE_CUDA)
+int32_t hsf_cuda_available(void) { return 0; }
+#endif
+#if !defined(HELIUM_USE_TPU)
+int32_t hsf_tpu_available(void) { return 0; }
+#endif
+
+void hsf_set_backend(int32_t backend) {
+    g_backend.store(backend, std::memory_order_relaxed);
+}
+
+int32_t hsf_get_backend(void) {
+    return g_backend.load(std::memory_order_relaxed);
+}
+
+const char* hsf_backend_name(void) {
+    switch (g_backend.load(std::memory_order_relaxed)) {
+        case 1: return hsf_metal_available() ? "Apple Metal GPU" : "CPU (Metal unavailable)";
+        case 2: return hsf_cuda_available() ? "Nvidia CUDA + cuBLAS" : "CPU (CUDA unavailable)";
+        case 3: return hsf_tpu_available() ? "Google TPU (PJRT)" : "CPU (TPU unavailable)";
+        default:
+#if defined(HELIUM_USE_ACCELERATE)
+            return "CPU (Apple Accelerate + NEON)";
+#else
+            return "CPU (C++20 + SIMD)";
+#endif
+    }
+}
+
+void hsf_set_num_threads(int32_t n) {
+    global_pool().resize(n);
+}
+
+int32_t hsf_get_num_threads(void) {
+    return global_pool().size();
+}
+
+void hsf_sgemm(
+    int32_t trans_a,
+    int32_t trans_b,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float alpha,
+    const float* A,
+    int32_t lda,
+    const float* B,
+    int32_t ldb,
+    float beta,
+    float* C,
+    int32_t ldc
+) {
+    int32_t b = g_backend.load(std::memory_order_relaxed);
+#if defined(HELIUM_USE_CUDA)
+    if (b == 2 && hsf_cuda_available() && static_cast<int64_t>(M) * N * K >= 65536) {
+        if (hsf_cuda_sgemm(trans_a, trans_b, M, N, K, alpha, A, B, beta, C)) return;
+    }
+#endif
+#if defined(HELIUM_USE_METAL)
+    if (b == 1 && hsf_metal_available() && static_cast<int64_t>(M) * N * K >= 262144) {
+        if (hsf_metal_sgemm(trans_a, trans_b, M, N, K, alpha, A, B, beta, C)) return;
+    }
+#endif
+    (void)b;
+#if defined(HELIUM_USE_ACCELERATE)
+    CBLAS_TRANSPOSE ta = trans_a ? CblasTrans : CblasNoTrans;
+    CBLAS_TRANSPOSE tb = trans_b ? CblasTrans : CblasNoTrans;
+    cblas_sgemm(CblasRowMajor, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#else
+    fallback_sgemm(trans_a, trans_b, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#endif
+}
+
+void hsf_bf16_to_f32(const uint16_t* src, float* dst, int32_t n) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+            float f;
+            std::memcpy(&f, &bits, sizeof(float));
+            dst[i] = f;
+        }
+    });
+}
+
+void hsf_f32_to_bf16(const float* src, uint16_t* dst, int32_t n) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &src[i], sizeof(float));
+            uint32_t rounding = ((bits >> 16) & 1u) + 0x7fffu;
+            dst[i] = static_cast<uint16_t>((bits + rounding) >> 16);
+        }
+    });
+}
+
+void hsf_f16_to_f32(const uint16_t* src, float* dst, int32_t n) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            uint16_t h = src[i];
+            uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+            uint32_t exp = (h >> 10) & 0x1fu;
+            uint32_t mant = h & 0x3ffu;
+            uint32_t f32_bits;
+            if (exp == 0) {
+                if (mant == 0) {
+                    f32_bits = sign;
+                } else {
+                    exp = 127 - 14;
+                    while ((mant & 0x400u) == 0) {
+                        mant <<= 1;
+                        exp--;
+                    }
+                    mant &= 0x3ffu;
+                    f32_bits = sign | (exp << 23) | (mant << 13);
+                }
+            } else if (exp == 31) {
+                f32_bits = sign | 0x7f800000u | (mant << 13);
+            } else {
+                f32_bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+            }
+            float f;
+            std::memcpy(&f, &f32_bits, sizeof(float));
+            dst[i] = f;
+        }
+    });
+}
+
+void hsf_quantize_q8_0(const float* src, int8_t* q, float* scales, int32_t n, int32_t block_size) {
+    int32_t num_blocks = (n + block_size - 1) / block_size;
+    global_pool().parallel_for(num_blocks, [&](int32_t b0, int32_t b1) {
+        for (int32_t b = b0; b < b1; ++b) {
+            int32_t start = b * block_size;
+            int32_t end = std::min(n, start + block_size);
+            float amax = 0.0f;
+            for (int32_t i = start; i < end; ++i) {
+                amax = std::max(amax, std::fabs(src[i]));
+            }
+            float scale = amax / 127.0f;
+            scales[b] = scale;
+            float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+            for (int32_t i = start; i < end; ++i) {
+                int32_t v = static_cast<int32_t>(std::round(src[i] * inv));
+                q[i] = static_cast<int8_t>(std::clamp(v, -127, 127));
+            }
+        }
+    });
+}
+
+void hsf_sgemm_q8_0(
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    const float* A,
+    const int8_t* B_q,
+    const float* B_scales,
+    int32_t block_size,
+    float* C
+) {
+    int32_t blocks_per_row = (K + block_size - 1) / block_size;
+    global_pool().parallel_for(M * N, [&](int32_t idx0, int32_t idx1) {
+        for (int32_t idx = idx0; idx < idx1; ++idx) {
+            int32_t m = idx / N;
+            int32_t n = idx % N;
+            const float* a_row = A + m * K;
+            const int8_t* b_row = B_q + n * K;
+            const float* b_sc = B_scales + n * blocks_per_row;
+            float acc = 0.0f;
+            for (int32_t blk = 0; blk < blocks_per_row; ++blk) {
+                int32_t k0 = blk * block_size;
+                int32_t k1 = std::min(K, k0 + block_size);
+                float sub = 0.0f;
+                for (int32_t k = k0; k < k1; ++k) {
+                    sub += a_row[k] * static_cast<float>(b_row[k]);
+                }
+                acc += sub * b_sc[blk];
+            }
+            C[m * N + n] = acc;
+        }
+    });
+}
+
+void hsf_rmsnorm_fwd(
+    const float* x,
+    const float* weight,
+    float* out,
+    float* inv_rms,
+    int32_t rows,
+    int32_t dim,
+    float eps
+) {
+    global_pool().parallel_for(rows, [&](int32_t r0, int32_t r1) {
+        for (int32_t r = r0; r < r1; ++r) {
+            const float* xr = x + r * dim;
+            float* orow = out + r * dim;
+            float ss = dot_f32(xr, xr, dim);
+            float inv = 1.0f / std::sqrt(ss / static_cast<float>(dim) + eps);
+            if (inv_rms) inv_rms[r] = inv;
+#if defined(__aarch64__)
+            float32x4_t vinv = vdupq_n_f32(inv);
+            int32_t d = 0;
+            for (; d + 4 <= dim; d += 4) {
+                float32x4_t vx = vld1q_f32(xr + d);
+                float32x4_t vw = vld1q_f32(weight + d);
+                vst1q_f32(orow + d, vmulq_f32(vmulq_f32(vx, vinv), vw));
+            }
+            for (; d < dim; ++d) {
+                orow[d] = xr[d] * inv * weight[d];
+            }
+#else
+            for (int32_t d = 0; d < dim; ++d) {
+                orow[d] = xr[d] * inv * weight[d];
+            }
+#endif
+        }
+    });
+}
+
+void hsf_rmsnorm_bwd(
+    const float* dout,
+    const float* x,
+    const float* weight,
+    const float* inv_rms,
+    float* dx,
+    float* dweight,
+    int32_t rows,
+    int32_t dim
+) {
+    // Accumulate dweight safely across threads using per-worker buffers
+    std::mutex dw_mu;
+    int32_t nthreads = global_pool().size();
+    (void)nthreads;
+
+    global_pool().parallel_for(rows, [&](int32_t r0, int32_t r1) {
+        std::vector<float> local_dw(static_cast<size_t>(dim), 0.0f);
+        for (int32_t r = r0; r < r1; ++r) {
+            const float* xr = x + r * dim;
+            const float* dy = dout + r * dim;
+            float* dxr = dx + r * dim;
+            float inv = inv_rms[r];
+            float inv3 = inv * inv * inv;
+
+            float sum_dy_w_x = 0.0f;
+            for (int32_t d = 0; d < dim; ++d) {
+                float norm_x = xr[d] * inv;
+                local_dw[d] += dy[d] * norm_x;
+                sum_dy_w_x += dy[d] * weight[d] * xr[d];
+            }
+            float coeff = sum_dy_w_x * inv3 / static_cast<float>(dim);
+            for (int32_t d = 0; d < dim; ++d) {
+                dxr[d] += dy[d] * weight[d] * inv - xr[d] * coeff;
+            }
+        }
+        std::lock_guard<std::mutex> lk(dw_mu);
+        for (int32_t d = 0; d < dim; ++d) {
+            dweight[d] += local_dw[d];
+        }
+    });
+}
+
+void hsf_rope_fwd(
+    float* q,
+    float* k,
+    int32_t batch,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float theta
+) {
+    int32_t half = head_dim / 2;
+    int32_t total = batch * seq_len;
+    global_pool().parallel_for(total, [&](int32_t t0, int32_t t1) {
+        for (int32_t idx = t0; idx < t1; ++idx) {
+            int32_t s = idx % seq_len;
+            float pos = static_cast<float>(pos_offset + s);
+
+            for (int32_t h = 0; h < n_heads; ++h) {
+                float* qh = q + (idx * n_heads + h) * head_dim;
+                for (int32_t i = 0; i < half; ++i) {
+                    float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                    float angle = pos * freq;
+                    float c = std::cos(angle);
+                    float sn = std::sin(angle);
+                    float x0 = qh[i];
+                    float x1 = qh[i + half];
+                    qh[i] = x0 * c - x1 * sn;
+                    qh[i + half] = x0 * sn + x1 * c;
+                }
+            }
+            if (k) {
+                for (int32_t h = 0; h < n_kv_heads; ++h) {
+                    float* kh = k + (idx * n_kv_heads + h) * head_dim;
+                    for (int32_t i = 0; i < half; ++i) {
+                        float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                        float angle = pos * freq;
+                        float c = std::cos(angle);
+                        float sn = std::sin(angle);
+                        float x0 = kh[i];
+                        float x1 = kh[i + half];
+                        kh[i] = x0 * c - x1 * sn;
+                        kh[i + half] = x0 * sn + x1 * c;
+                    }
+                }
+            }
+        }
+    });
+}
+
+void hsf_rope_bwd(
+    float* dq,
+    float* dk,
+    int32_t batch,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float theta
+) {
+    int32_t half = head_dim / 2;
+    int32_t total = batch * seq_len;
+    global_pool().parallel_for(total, [&](int32_t t0, int32_t t1) {
+        for (int32_t idx = t0; idx < t1; ++idx) {
+            int32_t s = idx % seq_len;
+            float pos = static_cast<float>(pos_offset + s);
+
+            for (int32_t h = 0; h < n_heads; ++h) {
+                float* qh = dq + (idx * n_heads + h) * head_dim;
+                for (int32_t i = 0; i < half; ++i) {
+                    float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                    float angle = pos * freq;
+                    float c = std::cos(angle);
+                    float sn = std::sin(angle);
+                    float y0 = qh[i];
+                    float y1 = qh[i + half];
+                    // Inverse rotation: transpose of [[c, -s], [s, c]]
+                    qh[i] = y0 * c + y1 * sn;
+                    qh[i + half] = -y0 * sn + y1 * c;
+                }
+            }
+            if (dk) {
+                for (int32_t h = 0; h < n_kv_heads; ++h) {
+                    float* kh = dk + (idx * n_kv_heads + h) * head_dim;
+                    for (int32_t i = 0; i < half; ++i) {
+                        float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                        float angle = pos * freq;
+                        float c = std::cos(angle);
+                        float sn = std::sin(angle);
+                        float y0 = kh[i];
+                        float y1 = kh[i + half];
+                        kh[i] = y0 * c + y1 * sn;
+                        kh[i + half] = -y0 * sn + y1 * c;
+                    }
+                }
+            }
+        }
+    });
+}
+
+void hsf_swiglu_fwd(const float* gate, const float* up, float* out, int32_t n) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            float g = gate[i];
+            float sig = 1.0f / (1.0f + std::exp(-g));
+            out[i] = (g * sig) * up[i];
+        }
+    });
+}
+
+void hsf_swiglu_bwd(
+    const float* dout,
+    const float* gate,
+    const float* up,
+    float* dgate,
+    float* dup,
+    int32_t n
+) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            float g = gate[i];
+            float u = up[i];
+            float dy = dout[i];
+            float sig = 1.0f / (1.0f + std::exp(-g));
+            float silu = g * sig;
+            float dsilu = sig * (1.0f + g * (1.0f - sig));
+            dup[i] = dy * silu;
+            dgate[i] = dy * u * dsilu;
+        }
+    });
+}
+
+void hsf_causal_gqa_fwd(
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    float* lse,
+    int32_t batch,
+    int32_t seq_q,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float scale
+) {
+    int32_t group_size = n_heads / n_kv_heads;
+    int32_t total_qh = batch * seq_q * n_heads;
+
+    global_pool().parallel_for(total_qh, [&](int32_t idx0, int32_t idx1) {
+        std::vector<float> acc(static_cast<size_t>(head_dim), 0.0f);
+        for (int32_t idx = idx0; idx < idx1; ++idx) {
+            int32_t h = idx % n_heads;
+            int32_t tmp = idx / n_heads;
+            int32_t sq = tmp % seq_q;
+            int32_t b = tmp / seq_q;
+            int32_t kvh = h / group_size;
+
+            int32_t max_kv = std::min(seq_kv - 1, pos_offset + sq);
+            const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
+            float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
+
+            float m = -1e30f;
+            float l = 0.0f;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+
+            for (int32_t skv = 0; skv <= max_kv; ++skv) {
+                const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                float score = dot_f32(q_ptr, k_ptr, head_dim) * scale;
+
+                float new_m = std::max(m, score);
+                float exp_old = std::exp(m - new_m);
+                float exp_cur = std::exp(score - new_m);
+                l = l * exp_old + exp_cur;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    acc[d] = acc[d] * exp_old + exp_cur * v_ptr[d];
+                }
+                m = new_m;
+            }
+
+            float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            for (int32_t d = 0; d < head_dim; ++d) {
+                o_ptr[d] = acc[d] * inv_l;
+            }
+            if (lse) {
+                lse[(b * n_heads + h) * seq_q + sq] = m + std::log(std::max(l, 1e-30f));
+            }
+        }
+    });
+}
+
+void hsf_causal_gqa_bwd(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* out,
+    const float* lse,
+    const float* dout,
+    float* dq,
+    float* dk,
+    float* dv,
+    int32_t batch,
+    int32_t seq_q,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float scale
+) {
+    int32_t group_size = n_heads / n_kv_heads;
+    int32_t total_bh = batch * n_kv_heads;
+
+    // Parallelize over (batch, kv_head) so dk/dv writes are completely race-free!
+    global_pool().parallel_for(total_bh, [&](int32_t bh0, int32_t bh1) {
+        std::vector<float> d_vec(static_cast<size_t>(seq_q), 0.0f);
+        for (int32_t bh = bh0; bh < bh1; ++bh) {
+            int32_t b = bh / n_kv_heads;
+            int32_t kvh = bh % n_kv_heads;
+
+            for (int32_t g = 0; g < group_size; ++g) {
+                int32_t h = kvh * group_size + g;
+                // Precompute D_i = sum_d(out_i[d] * dout_i[d])
+                for (int32_t sq = 0; sq < seq_q; ++sq) {
+                    const float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
+                    const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
+                    d_vec[sq] = dot_f32(o_ptr, do_ptr, head_dim);
+                }
+
+                for (int32_t sq = 0; sq < seq_q; ++sq) {
+                    int32_t max_kv = std::min(seq_kv - 1, pos_offset + sq);
+                    const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
+                    const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
+                    float* dq_ptr = dq + ((b * seq_q + sq) * n_heads + h) * head_dim;
+                    float lse_i = lse[(b * n_heads + h) * seq_q + sq];
+                    float D_i = d_vec[sq];
+
+                    for (int32_t skv = 0; skv <= max_kv; ++skv) {
+                        const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                        const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                        float* dk_ptr = dk + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                        float* dv_ptr = dv + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+
+                        float score = dot_f32(q_ptr, k_ptr, head_dim) * scale;
+                        float p = std::exp(score - lse_i);
+                        float dp = dot_f32(do_ptr, v_ptr, head_dim);
+                        float ds = p * (dp - D_i) * scale;
+
+                        axpy_f32(p, do_ptr, dv_ptr, head_dim);
+                        axpy_f32(ds, k_ptr, dq_ptr, head_dim);
+                        axpy_f32(ds, q_ptr, dk_ptr, head_dim);
+                    }
+                }
+            }
+        }
+    });
+}
+
+void hsf_cross_entropy_fwd_bwd(
+    const float* logits,
+    const int32_t* targets,
+    float* dlogits,
+    float* loss_out,
+    int32_t* valid_count_out,
+    int32_t rows,
+    int32_t vocab_size,
+    int32_t ignore_index
+) {
+    int32_t valid_count = 0;
+    for (int32_t r = 0; r < rows; ++r) {
+        if (targets[r] != ignore_index && targets[r] >= 0 && targets[r] < vocab_size) {
+            valid_count++;
+        }
+    }
+    if (valid_count_out) *valid_count_out = valid_count;
+    if (valid_count == 0) {
+        if (loss_out) *loss_out = 0.0f;
+        if (dlogits) {
+            std::memset(dlogits, 0, sizeof(float) * static_cast<size_t>(rows) * static_cast<size_t>(vocab_size));
+        }
+        return;
+    }
+
+    std::atomic<double> total_loss{0.0};
+    float inv_valid = 1.0f / static_cast<float>(valid_count);
+
+    global_pool().parallel_for(rows, [&](int32_t r0, int32_t r1) {
+        double local_loss = 0.0;
+        for (int32_t r = r0; r < r1; ++r) {
+            int32_t t = targets[r];
+            const float* row = logits + static_cast<size_t>(r) * vocab_size;
+            float* drow = dlogits ? (dlogits + static_cast<size_t>(r) * vocab_size) : nullptr;
+
+            if (t == ignore_index || t < 0 || t >= vocab_size) {
+                if (drow) {
+                    std::memset(drow, 0, sizeof(float) * static_cast<size_t>(vocab_size));
+                }
+                continue;
+            }
+
+            float max_val = -1e30f;
+            for (int32_t v = 0; v < vocab_size; ++v) {
+                if (row[v] > max_val) max_val = row[v];
+            }
+
+            double sum_exp = 0.0;
+            for (int32_t v = 0; v < vocab_size; ++v) {
+                sum_exp += std::exp(static_cast<double>(row[v] - max_val));
+            }
+            double log_sum_exp = static_cast<double>(max_val) + std::log(sum_exp);
+            local_loss += log_sum_exp - static_cast<double>(row[t]);
+
+            if (drow) {
+                for (int32_t v = 0; v < vocab_size; ++v) {
+                    float prob = static_cast<float>(std::exp(static_cast<double>(row[v]) - log_sum_exp));
+                    drow[v] = (prob - (v == t ? 1.0f : 0.0f)) * inv_valid;
+                }
+            }
+        }
+        double expected = total_loss.load(std::memory_order_relaxed);
+        while (!total_loss.compare_exchange_weak(expected, expected + local_loss, std::memory_order_relaxed)) {}
+    });
+
+    if (loss_out) {
+        *loss_out = static_cast<float>(total_loss.load() / static_cast<double>(valid_count));
+    }
+}
+
+void hsf_adamw_step(
+    float* param,
+    const float* grad,
+    float* m,
+    float* v,
+    int32_t n,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float weight_decay,
+    float bc1,
+    float bc2,
+    float grad_scale
+) {
+    float one_minus_b1 = 1.0f - beta1;
+    float one_minus_b2 = 1.0f - beta2;
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            float g = grad[i] * grad_scale;
+            float mi = beta1 * m[i] + one_minus_b1 * g;
+            float vi = beta2 * v[i] + one_minus_b2 * g * g;
+            m[i] = mi;
+            v[i] = vi;
+            float m_hat = mi / bc1;
+            float v_hat = vi / bc2;
+            float p = param[i];
+            p -= lr * (m_hat / (std::sqrt(v_hat) + eps) + weight_decay * p);
+            param[i] = p;
+        }
+    });
+}
+
+void hsf_vec_add(const float* a, const float* b, float* out, int32_t n) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        for (int32_t i = i0; i < i1; ++i) {
+            out[i] = a[i] + b[i];
+        }
+    });
+}
+
+void hsf_vec_axpy(float alpha, const float* x, float* y, int32_t n) {
+    global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
+        axpy_f32(alpha, x + i0, y + i0, i1 - i0);
+    });
+}
+
+} // extern "C"

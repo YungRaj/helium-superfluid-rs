@@ -1,0 +1,9 @@
+[package]
+name = "helium-serve"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+helium-core = { path = "../helium-core" }
+helium-kernels = { path = "../helium-kernels" }
+helium-tokenizer = { path = "../helium-tokenizer" }

@@ -1,0 +1,194 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void hsf_set_num_threads(int32_t n);
+int32_t hsf_get_num_threads(void);
+
+// Backend: 0 = CPU, 1 = Metal, 2 = CUDA, 3 = TPU
+void hsf_set_backend(int32_t backend);
+int32_t hsf_get_backend(void);
+const char* hsf_backend_name(void);
+int32_t hsf_metal_available(void);
+int32_t hsf_cuda_available(void);
+int32_t hsf_tpu_available(void);
+
+// Mixed-precision & Q8_0 quantization
+void hsf_bf16_to_f32(const uint16_t* src, float* dst, int32_t n);
+void hsf_f32_to_bf16(const float* src, uint16_t* dst, int32_t n);
+void hsf_f16_to_f32(const uint16_t* src, float* dst, int32_t n);
+void hsf_quantize_q8_0(const float* src, int8_t* q, float* scales, int32_t n, int32_t block_size);
+void hsf_sgemm_q8_0(
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    const float* A,
+    const int8_t* B_q,
+    const float* B_scales,
+    int32_t block_size,
+    float* C
+);
+
+// C = alpha * op(A) * op(B) + beta * C (row-major)
+// trans_a, trans_b: 0 = NoTrans, 1 = Trans
+void hsf_sgemm(
+    int32_t trans_a,
+    int32_t trans_b,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float alpha,
+    const float* A,
+    int32_t lda,
+    const float* B,
+    int32_t ldb,
+    float beta,
+    float* C,
+    int32_t ldc
+);
+
+// RMSNorm forward: out[r, d] = (x[r, d] * inv_rms[r]) * weight[d]
+void hsf_rmsnorm_fwd(
+    const float* x,
+    const float* weight,
+    float* out,
+    float* inv_rms,
+    int32_t rows,
+    int32_t dim,
+    float eps
+);
+
+// RMSNorm backward: accumulates into dx and dweight (caller zeroes or initializes dx/dweight as needed)
+void hsf_rmsnorm_bwd(
+    const float* dout,
+    const float* x,
+    const float* weight,
+    const float* inv_rms,
+    float* dx,
+    float* dweight,
+    int32_t rows,
+    int32_t dim
+);
+
+// Rotary Position Embeddings (in-place)
+// q: [batch * seq_len, n_heads, head_dim]
+// k: [batch * seq_len, n_kv_heads, head_dim]
+void hsf_rope_fwd(
+    float* q,
+    float* k,
+    int32_t batch,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float theta
+);
+
+void hsf_rope_bwd(
+    float* dq,
+    float* dk,
+    int32_t batch,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float theta
+);
+
+// SwiGLU: out = silu(gate) * up
+void hsf_swiglu_fwd(const float* gate, const float* up, float* out, int32_t n);
+void hsf_swiglu_bwd(
+    const float* dout,
+    const float* gate,
+    const float* up,
+    float* dgate,
+    float* dup,
+    int32_t n
+);
+
+// FlashAttention-style Causal GQA forward (online softmax)
+// q: [batch, seq_q, n_heads, head_dim]
+// k, v: [batch, seq_kv, n_kv_heads, head_dim]
+// out: [batch, seq_q, n_heads, head_dim]
+// lse: [batch, n_heads, seq_q] (may be NULL during inference)
+void hsf_causal_gqa_fwd(
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    float* lse,
+    int32_t batch,
+    int32_t seq_q,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float scale
+);
+
+// Causal GQA backward (recomputes attention weights from lse)
+// dq, dk, dv must be zero-initialized by caller
+void hsf_causal_gqa_bwd(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* out,
+    const float* lse,
+    const float* dout,
+    float* dq,
+    float* dk,
+    float* dv,
+    int32_t batch,
+    int32_t seq_q,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float scale
+);
+
+// Fused Cross-Entropy Loss + Backward
+// logits: [rows, vocab_size], targets: [rows], dlogits: [rows, vocab_size] (can be NULL for eval)
+void hsf_cross_entropy_fwd_bwd(
+    const float* logits,
+    const int32_t* targets,
+    float* dlogits,
+    float* loss_out,
+    int32_t* valid_count_out,
+    int32_t rows,
+    int32_t vocab_size,
+    int32_t ignore_index
+);
+
+// AdamW optimizer step
+void hsf_adamw_step(
+    float* param,
+    const float* grad,
+    float* m,
+    float* v,
+    int32_t n,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float weight_decay,
+    float bc1,
+    float bc2,
+    float grad_scale
+);
+
+// Vector utilities
+void hsf_vec_add(const float* a, const float* b, float* out, int32_t n);
+void hsf_vec_axpy(float alpha, const float* x, float* y, int32_t n);
+
+#ifdef __cplusplus
+}
+#endif

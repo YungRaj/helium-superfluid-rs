@@ -1,0 +1,171 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+static const char* kMetalSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct GemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint transA;
+    uint transB;
+    float alpha;
+    float beta;
+};
+
+kernel void sgemm_tiled(
+    device const float* A [[buffer(0)]],
+    device const float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    constexpr uint TILE = 16;
+    threadgroup float As[TILE][TILE];
+    threadgroup float Bs[TILE][TILE];
+
+    uint row = gid.y;
+    uint col = gid.x;
+    float acc = 0.0f;
+
+    uint numTiles = (p.K + TILE - 1) / TILE;
+    for (uint t = 0; t < numTiles; ++t) {
+        uint kA = t * TILE + tid.x;
+        uint kB = t * TILE + tid.y;
+
+        if (row < p.M && kA < p.K) {
+            As[tid.y][tid.x] = p.transA ? A[kA * p.M + row] : A[row * p.K + kA];
+        } else {
+            As[tid.y][tid.x] = 0.0f;
+        }
+
+        if (kB < p.K && col < p.N) {
+            Bs[tid.y][tid.x] = p.transB ? B[col * p.K + kB] : B[kB * p.N + col];
+        } else {
+            Bs[tid.y][tid.x] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < TILE; ++k) {
+            acc = fma(As[tid.y][k], Bs[k][tid.x], acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < p.M && col < p.N) {
+        uint idx = row * p.N + col;
+        C[idx] = p.alpha * acc + (p.beta == 0.0f ? 0.0f : p.beta * C[idx]);
+    }
+}
+)";
+
+struct MetalContext {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> gemm_pso = nil;
+    std::mutex mu;
+    bool ok = false;
+
+    MetalContext() {
+        @autoreleasepool {
+            device = MTLCreateSystemDefaultDevice();
+            if (!device) return;
+            queue = [device newCommandQueue];
+            if (!queue) return;
+
+            NSError* err = nil;
+            NSString* src = [NSString stringWithUTF8String:kMetalSource];
+            id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+            if (!lib) return;
+
+            id<MTLFunction> fn = [lib newFunctionWithName:@"sgemm_tiled"];
+            if (!fn) return;
+
+            gemm_pso = [device newComputePipelineStateWithFunction:fn error:&err];
+            if (gemm_pso) ok = true;
+        }
+    }
+};
+
+MetalContext& metal_ctx() {
+    static MetalContext ctx;
+    return ctx;
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t hsf_metal_available(void) {
+    return metal_ctx().ok ? 1 : 0;
+}
+
+int32_t hsf_metal_sgemm(
+    int32_t trans_a,
+    int32_t trans_b,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float alpha,
+    const float* A,
+    const float* B,
+    float beta,
+    float* C
+) {
+    auto& ctx = metal_ctx();
+    if (!ctx.ok || M <= 0 || N <= 0 || K <= 0) return 0;
+
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    @autoreleasepool {
+        size_t sizeA = static_cast<size_t>(M) * K * sizeof(float);
+        size_t sizeB = static_cast<size_t>(K) * N * sizeof(float);
+        size_t sizeC = static_cast<size_t>(M) * N * sizeof(float);
+
+        id<MTLBuffer> bufA = [ctx.device newBufferWithBytes:A length:sizeA options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufB = [ctx.device newBufferWithBytes:B length:sizeB options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufC = (beta == 0.0f)
+            ? [ctx.device newBufferWithLength:sizeC options:MTLResourceStorageModeShared]
+            : [ctx.device newBufferWithBytes:C length:sizeC options:MTLResourceStorageModeShared];
+
+        struct {
+            uint32_t M, N, K, transA, transB;
+            float alpha, beta;
+        } params = {
+            static_cast<uint32_t>(M),
+            static_cast<uint32_t>(N),
+            static_cast<uint32_t>(K),
+            static_cast<uint32_t>(trans_a ? 1 : 0),
+            static_cast<uint32_t>(trans_b ? 1 : 0),
+            alpha,
+            beta
+        };
+
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ctx.gemm_pso];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:bufB offset:0 atIndex:1];
+        [enc setBuffer:bufC offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize grid = MTLSizeMake(((N + 15) / 16) * 16, ((M + 15) / 16) * 16, 1);
+        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        std::memcpy(C, [bufC contents], sizeC);
+    }
+    return 1;
+}
+
+} // extern "C"

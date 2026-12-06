@@ -1,0 +1,110 @@
+//! Low-Rank Adaptation (LoRA) for memory-efficient fine-tuning of large models.
+
+use crate::model::Transformer;
+use crate::tensor::{Rng, Tensor};
+
+#[derive(Clone, Debug)]
+pub struct LoraConfig {
+    pub rank: usize,
+    pub alpha: f32,
+}
+
+impl Default for LoraConfig {
+    fn default() -> Self {
+        Self {
+            rank: 16,
+            alpha: 32.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoraPair {
+    pub a: Tensor, // [rank, in_dim]
+    pub b: Tensor, // [out_dim, rank]
+}
+
+impl LoraPair {
+    pub fn new(out_dim: usize, in_dim: usize, rank: usize, rng: &mut Rng) -> Self {
+        let std = 1.0 / (rank as f32).sqrt();
+        Self {
+            a: Tensor::randn(&[rank, in_dim], std, rng),
+            b: Tensor::zeros(&[out_dim, rank]),
+        }
+    }
+
+    /// Add `scale * (x @ A^T @ B^T)` into `out` (`[rows, out_dim]`), where `x` is `[rows, in_dim]`.
+    pub fn forward_add(&self, x: &[f32], rows: usize, scale: f32, out: &mut [f32]) {
+        let rank = self.a.shape[0];
+        let in_dim = self.a.shape[1];
+        let out_dim = self.b.shape[0];
+        let mut h = vec![0.0f32; rows * rank];
+        helium_kernels::sgemm(false, true, rows, rank, in_dim, 1.0, x, &self.a.data, 0.0, &mut h);
+        helium_kernels::sgemm(false, true, rows, out_dim, rank, scale, &h, &self.b.data, 1.0, out);
+    }
+
+    /// Merge `scale * (B @ A)` permanently into base weight `[out_dim, in_dim]`.
+    pub fn merge_into(&self, weight: &mut [f32], scale: f32) {
+        let rank = self.a.shape[0];
+        let in_dim = self.a.shape[1];
+        let out_dim = self.b.shape[0];
+        helium_kernels::sgemm(false, false, out_dim, in_dim, rank, scale, &self.b.data, &self.a.data, 1.0, weight);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoraLayer {
+    pub wq: LoraPair,
+    pub wv: LoraPair,
+    pub wo: LoraPair,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoraAdapter {
+    pub config: LoraConfig,
+    pub layers: Vec<LoraLayer>,
+}
+
+impl LoraAdapter {
+    pub fn new(model: &Transformer, config: LoraConfig, seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let cfg = &model.config;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let layers = (0..cfg.n_layers)
+            .map(|_| LoraLayer {
+                wq: LoraPair::new(q_dim, cfg.dim, config.rank, &mut rng),
+                wv: LoraPair::new(kv_dim, cfg.dim, config.rank, &mut rng),
+                wo: LoraPair::new(cfg.dim, q_dim, config.rank, &mut rng),
+            })
+            .collect();
+        Self { config, layers }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.config.alpha / (self.config.rank as f32)
+    }
+
+    pub fn merge_into(&self, model: &mut Transformer) {
+        let s = self.scale();
+        for (l, lora) in model.layers.iter_mut().zip(self.layers.iter()) {
+            lora.wq.merge_into(&mut l.wq.data, s);
+            lora.wv.merge_into(&mut l.wv.data, s);
+            lora.wo.merge_into(&mut l.wo.data, s);
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| {
+                l.wq.a.numel()
+                    + l.wq.b.numel()
+                    + l.wv.a.numel()
+                    + l.wv.b.numel()
+                    + l.wo.a.numel()
+                    + l.wo.b.numel()
+            })
+            .sum()
+    }
+}

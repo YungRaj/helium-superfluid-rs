@@ -1,0 +1,833 @@
+//! Pretraining & Agentic Supervised Fine-Tuning (SFT) pipeline for Helium Superfluid.
+
+use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
+use helium_core::lora::{LoraAdapter, LoraConfig};
+use helium_core::{AdamW, AdamWConfig, ModelConfig, Rng, Transformer};
+use helium_tokenizer::{
+    BpeTokenizer, BOS_ID, EOS_ID, IM_END_ID, IM_START_ID, TOOL_RESULT_END_ID, TOOL_RESULT_START_ID,
+};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const IGNORE_INDEX: i32 = -100;
+
+#[derive(Clone, Debug)]
+pub struct TrainConfig {
+    pub batch_size: usize,
+    pub seq_len: usize,
+    pub grad_accum_steps: usize,
+    pub steps: usize,
+    pub lr: f32,
+    pub min_lr: f32,
+    pub warmup_steps: usize,2
+    pub weight_decay: f32,
+    pub grad_clip: f32,
+    pub log_every: usize,
+    pub eval_every: usize,
+    pub save_every: usize,
+    pub checkpoint_out: PathBuf,
+    pub resume_from: Option<PathBuf>,
+    pub grad_checkpoint: bool,
+    pub seed: u64,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        Self {
+            batch_size: 4,
+            seq_len: 128,
+            grad_accum_steps: 1,
+            steps: 200,
+            lr: 6e-4,
+            min_lr: 6e-5,
+            warmup_steps: 20,
+            weight_decay: 0.1,
+            grad_clip: 1.0,
+            log_every: 10,
+            eval_every: 50,
+            save_every: 100,
+            checkpoint_out: PathBuf::from("checkpoints/helium_latest.hsf"),
+            resume_from: None,
+            grad_checkpoint: false,
+            seed: 42,
+        }
+    }
+}
+
+/// Memory-mapped binary token dataset (`i32` little-endian tokens) for multi-GB pretraining.
+pub struct MmapTokenDataset {
+    ptr: *const i32,
+    byte_len: usize,
+    pub len: usize,
+}
+
+unsafe impl Send for MmapTokenDataset {}
+unsafe impl Sync for MmapTokenDataset {}
+
+impl MmapTokenDataset {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        use std::os::unix::io::AsRawFd;
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let byte_len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+        if byte_len < 8 {
+            return Err("Token bin file too small".into());
+        }
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            return Err("mmap failed".into());
+        }
+        Ok(Self {
+            ptr: ptr as *const i32,
+            byte_len,
+            len: byte_len / std::mem::size_of::<i32>(),
+        })
+    }
+
+    pub fn tokens(&self) -> &[i32] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        let toks = self.tokens();
+        let mut inputs = Vec::with_capacity(batch_size * seq_len);
+        let mut targets = Vec::with_capacity(batch_size * seq_len);
+        let max_start = toks.len().saturating_sub(seq_len + 1);
+        for _ in 0..batch_size {
+            let start = if max_start == 0 { 0 } else { (rng.next_u64() as usize) % max_start };
+            for i in 0..seq_len {
+                let idx = (start + i).min(toks.len().saturating_sub(2));
+                inputs.push(toks[idx]);
+                targets.push(toks[idx + 1]);
+            }
+        }
+        (inputs, targets)
+    }
+}
+
+impl Drop for MmapTokenDataset {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        unsafe {
+            munmap(self.ptr as *mut std::ffi::c_void, self.byte_len);
+        }
+    }
+}
+
+/// Recursively collect text/code files from a path (file or directory).
+pub fn collect_corpus_text(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let mut buf = String::new();
+    collect_recursive(path, &mut buf, max_bytes)?;
+    if buf.is_empty() {
+        return Err(format!("No readable text/code found at {}", path.display()));
+    }
+    Ok(buf)
+}
+
+fn is_text_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_lowercase().as_str(),
+        "rs" | "cpp" | "cc" | "c" | "h" | "hpp" | "py" | "js" | "ts" | "tsx"
+            | "go" | "java" | "md" | "txt" | "toml" | "json" | "yaml" | "yml" | "sh"
+    )
+}
+
+fn collect_recursive(path: &Path, buf: &mut String, max_bytes: usize) -> Result<(), String> {
+    if buf.len() >= max_bytes {
+        return Ok(());
+    }
+    if path.is_file() {
+        if let Ok(content) = fs::read_to_string(path) {
+            buf.push_str(&content);
+            buf.push('\n');
+        }
+        return Ok(());
+    }
+    if path.is_dir() {
+        let entries = fs::read_dir(path).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if p.is_dir() {
+                collect_recursive(&p, buf, max_bytes)?;
+            } else if is_text_ext(&p) {
+                if let Ok(content) = fs::read_to_string(&p) {
+                    buf.push_str(&format!("// file: {}\n", p.display()));
+                    buf.push_str(&content);
+                    buf.push_str("\n<|eos|>\n");
+                }
+            }
+            if buf.len() >= max_bytes {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flat token dataset for causal LM pretraining.
+pub struct TokenDataset {
+    pub tokens: Vec<i32>,
+}
+
+impl TokenDataset {
+    pub fn from_text(text: &str, tok: &BpeTokenizer) -> Self {
+        let mut tokens = vec![BOS_ID];
+        tokens.extend(tok.encode(text));
+        tokens.push(EOS_ID);
+        Self { tokens }
+    }
+
+    pub fn save_bin(&self, path: &Path) -> Result<(), String> {
+        let f = File::create(path).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::new(f);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.tokens.as_ptr() as *const u8,
+                self.tokens.len() * std::mem::size_of::<i32>(),
+            )
+        };
+        w.write_all(bytes).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_bin(path: &Path) -> Result<Self, String> {
+        let mut f = File::open(path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let len = bytes.len() / std::mem::size_of::<i32>();
+        let mut tokens = vec![0i32; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                tokens.as_mut_ptr() as *mut u8,
+                len * std::mem::size_of::<i32>(),
+            );
+        }
+        Ok(Self { tokens })
+    }
+
+    pub fn sample_batch(
+        &self,
+        batch_size: usize,
+        seq_len: usize,
+        rng: &mut Rng,
+    ) -> (Vec<i32>, Vec<i32>) {
+        let mut inputs = Vec::with_capacity(batch_size * seq_len);
+        let mut targets = Vec::with_capacity(batch_size * seq_len);
+        let max_start = self.tokens.len().saturating_sub(seq_len + 1);
+        for _ in 0..batch_size {
+            let start = if max_start == 0 {
+                0
+            } else {
+                (rng.next_u64() as usize) % max_start
+            };
+            for i in 0..seq_len {
+                let idx = (start + i).min(self.tokens.len().saturating_sub(2));
+                inputs.push(self.tokens[idx]);
+                targets.push(self.tokens[idx + 1]);
+            }
+        }
+        (inputs, targets)
+    }
+}
+
+/// Agentic SFT example with loss masking:
+/// Only assistant tokens (excluding `<|tool_result|>...<|/tool_result|>`) contribute to loss.
+#[derive(Clone, Debug)]
+pub struct SftExample {
+    pub tokens: Vec<i32>,
+    pub targets: Vec<i32>,
+}
+
+pub struct SftDataset {
+    pub examples: Vec<SftExample>,
+}
+
+impl SftDataset {
+    /// Parse a file of trajectories separated by `\n---\n` or one ChatML trajectory per line (JSONL `{"text": "..."}` or raw).
+    pub fn from_chatml_records(records: &[String], tok: &BpeTokenizer, max_seq_len: usize) -> Self {
+        let mut examples = Vec::new();
+        let assistant_prefix = tok.encode("assistant\n");
+
+        for rec in records {
+            let ids = tok.encode(rec);
+            if ids.len() < 4 {
+                continue;
+            }
+            let len = ids.len().min(max_seq_len + 1);
+            let seq = &ids[..len];
+            let mut inputs = Vec::with_capacity(seq.len() - 1);
+            let mut targets = Vec::with_capacity(seq.len() - 1);
+
+            // Build mask: true when inside an assistant turn and NOT inside <|tool_result|>
+            let mut train_mask = vec![false; seq.len()];
+            let mut in_assistant = false;
+            let mut in_tool_result = false;
+            let mut i = 0;
+            while i < seq.len() {
+                if seq[i] == IM_START_ID {
+                    if i + 1 + assistant_prefix.len() <= seq.len()
+                        && seq[i + 1..i + 1 + assistant_prefix.len()] == assistant_prefix[..]
+                    {
+                        in_assistant = true;
+                        i += 1 + assistant_prefix.len();
+                        continue;
+                    } else {
+                        in_assistant = false;
+                    }
+                } else if seq[i] == IM_END_ID {
+                    if in_assistant {
+                        train_mask[i] = true; // train to emit <|im_end|>
+                    }
+                    in_assistant = false;
+                } else if seq[i] == TOOL_RESULT_START_ID {
+                    in_tool_result = true;
+                } else if seq[i] == TOOL_RESULT_END_ID {
+                    in_tool_result = false;
+                } else if in_assistant && !in_tool_result {
+                    train_mask[i] = true;
+                }
+                i += 1;
+            }
+
+            for t in 0..seq.len() - 1 {
+                inputs.push(seq[t]);
+                if train_mask[t + 1] {
+                    targets.push(seq[t + 1]);
+                } else {
+                    targets.push(IGNORE_INDEX);
+                }
+            }
+
+            if targets.iter().any(|&t| t != IGNORE_INDEX) {
+                examples.push(SftExample {
+                    tokens: inputs,
+                    targets,
+                });
+            }
+        }
+        Self { examples }
+    }
+
+    pub fn from_file(path: &Path, tok: &BpeTokenizer, max_seq_len: usize) -> Result<Self, String> {
+        let f = File::open(path).map_err(|e| e.to_string())?;
+        let r = BufReader::new(f);
+        let mut records = Vec::new();
+        let mut cur = String::new();
+        for line in r.lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            if line.trim() == "---" {
+                if !cur.trim().is_empty() {
+                    records.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push_str(&line);
+                cur.push('\n');
+            }
+        }
+        if !cur.trim().is_empty() {
+            records.push(cur);
+        }
+        Ok(Self::from_chatml_records(&records, tok, max_seq_len))
+    }
+
+    pub fn sample_batch(
+        &self,
+        batch_size: usize,
+        seq_len: usize,
+        rng: &mut Rng,
+    ) -> (Vec<i32>, Vec<i32>) {
+        let mut inputs = vec![0i32; batch_size * seq_len];
+        let mut targets = vec![IGNORE_INDEX; batch_size * seq_len];
+        for b in 0..batch_size {
+            let ex = &self.examples[(rng.next_u64() as usize) % self.examples.len()];
+            let copy_len = ex.tokens.len().min(seq_len);
+            let off = b * seq_len;
+            inputs[off..off + copy_len].copy_from_slice(&ex.tokens[..copy_len]);
+            targets[off..off + copy_len].copy_from_slice(&ex.targets[..copy_len]);
+        }
+        (inputs, targets)
+    }
+}
+
+pub trait BatchSource {
+    fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>);
+}
+
+impl BatchSource for MmapTokenDataset {
+    fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        MmapTokenDataset::sample_batch(self, batch_size, seq_len, rng)
+    }
+}
+
+impl BatchSource for TokenDataset {
+    fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        TokenDataset::sample_batch(self, batch_size, seq_len, rng)
+    }
+}
+
+pub fn train_pretrain<D: BatchSource>(
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    dataset: &D,
+) -> Result<Transformer, String> {
+    let mut opt_cfg = AdamWConfig {
+        lr: train_cfg.lr,
+        min_lr: train_cfg.min_lr,
+        weight_decay: train_cfg.weight_decay,
+        grad_clip: train_cfg.grad_clip,
+        warmup_steps: train_cfg.warmup_steps,
+        total_steps: train_cfg.steps,
+        ..Default::default()
+    };
+
+    let (mut model, mut opt) = if let Some(ref resume) = train_cfg.resume_from {
+        let (m, _) = load_checkpoint(resume, None)?;
+        let mut o = AdamW::new(&m, opt_cfg.clone());
+        let (m2, step) = load_checkpoint(resume, Some(&mut o))?;
+        o.step = step;
+        opt_cfg.total_steps = train_cfg.steps.max(step + 1);
+        o.config = opt_cfg;
+        (m2, o)
+    } else {
+        let m = Transformer::new(model_cfg, train_cfg.seed)?;
+        let o = AdamW::new(&m, opt_cfg);
+        (m, o)
+    };
+
+    let mut grads = model.alloc_grads();
+    let mut rng = Rng::new(train_cfg.seed ^ 0x5555_aaaa);
+    let tokens_per_step = train_cfg.batch_size * train_cfg.seq_len * train_cfg.grad_accum_steps;
+
+    println!(
+        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={}",
+        model.config.param_count(),
+        train_cfg.steps,
+        tokens_per_step,
+        train_cfg.seq_len
+    );
+
+    let start_step = opt.step;
+    for step in (start_step + 1)..=train_cfg.steps {
+        let t0 = Instant::now();
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let mut total_loss = 0.0f32;
+        for _ in 0..train_cfg.grad_accum_steps {
+            let (inputs, targets) =
+                dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+            let (loss, _) = if train_cfg.grad_checkpoint {
+                model.forward_backward_checkpointed(
+                    &inputs,
+                    &targets,
+                    train_cfg.batch_size,
+                    train_cfg.seq_len,
+                    IGNORE_INDEX,
+                    &mut grads,
+                )
+            } else {
+                model.forward_backward(
+                    &inputs,
+                    &targets,
+                    train_cfg.batch_size,
+                    train_cfg.seq_len,
+                    IGNORE_INDEX,
+                    &mut grads,
+                )
+            };
+            total_loss += loss / train_cfg.grad_accum_steps as f32;
+        }
+        if train_cfg.grad_accum_steps > 1 {
+            let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+            for g in &mut grads {
+                for v in &mut g.data {
+                    *v *= inv;
+                }
+            }
+        }
+
+        let (grad_norm, lr) = opt.step(&mut model, &grads);
+        let dt = t0.elapsed().as_secs_f32().max(1e-6);
+        let tok_s = tokens_per_step as f32 / dt;
+
+        if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps {
+            println!(
+                "step {:>5}/{} | loss {:.4} | ppl {:>7.2} | gnorm {:.3} | lr {:.2e} | {:.0} tok/s",
+                step,
+                train_cfg.steps,
+                total_loss,
+                total_loss.exp().min(99999.9),
+                grad_norm,
+                lr,
+                tok_s
+            );
+        }
+
+        if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
+            let (vi, vt) = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+            let (vloss, _) = model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX);
+            println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vloss.exp().min(99999.9));
+        }
+
+        if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
+            save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+            println!("  -> saved checkpoint to {}", train_cfg.checkpoint_out.display());
+        }
+    }
+
+    save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+    Ok(model)
+}
+
+pub fn train_sft(
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    dataset: &SftDataset,
+) -> Result<Transformer, String> {
+    if dataset.examples.is_empty() {
+        return Err("SFT dataset has 0 valid examples".into());
+    }
+    let opt_cfg = AdamWConfig {
+        lr: train_cfg.lr,
+        min_lr: train_cfg.min_lr,
+        weight_decay: train_cfg.weight_decay,
+        grad_clip: train_cfg.grad_clip,
+        warmup_steps: train_cfg.warmup_steps,
+        total_steps: train_cfg.steps,
+        ..Default::default()
+    };
+
+    let (mut model, mut opt) = if let Some(ref resume) = train_cfg.resume_from {
+        let (m, _) = load_checkpoint(resume, None)?;
+        let o = AdamW::new(&m, opt_cfg);
+        (m, o)
+    } else {
+        let m = Transformer::new(model_cfg, train_cfg.seed)?;
+        let o = AdamW::new(&m, opt_cfg);
+        (m, o)
+    };
+
+    let mut grads = model.alloc_grads();
+    let mut rng = Rng::new(train_cfg.seed ^ 0x1234_5678);
+
+    println!(
+        "[Helium Agentic SFT] params={} | examples={} | steps={}",
+        model.config.param_count(),
+        dataset.examples.len(),
+        train_cfg.steps
+    );
+
+    for step in 1..=train_cfg.steps {
+        let t0 = Instant::now();
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let mut total_loss = 0.0f32;
+        for _ in 0..train_cfg.grad_accum_steps {
+            let (inputs, targets) =
+                dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+            let (loss, _) = if train_cfg.grad_checkpoint {
+                model.forward_backward_checkpointed(
+                    &inputs,
+                    &targets,
+                    train_cfg.batch_size,
+                    train_cfg.seq_len,
+                    IGNORE_INDEX,
+                    &mut grads,
+                )
+            } else {
+                model.forward_backward(
+                    &inputs,
+                    &targets,
+                    train_cfg.batch_size,
+                    train_cfg.seq_len,
+                    IGNORE_INDEX,
+                    &mut grads,
+                )
+            };
+            total_loss += loss / train_cfg.grad_accum_steps as f32;
+        }
+        let (grad_norm, lr) = opt.step(&mut model, &grads);
+        let dt = t0.elapsed().as_secs_f32().max(1e-6);
+
+        if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps {
+            println!(
+                "sft step {:>5}/{} | loss {:.4} | gnorm {:.3} | lr {:.2e} | {:.1} ms/step",
+                step,
+                train_cfg.steps,
+                total_loss,
+                grad_norm,
+                lr,
+                dt * 1000.0
+            );
+        }
+
+        if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
+            let (vi, vt) = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+            let (vloss, _) = model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX);
+            println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vloss.exp().min(99999.9));
+        }
+
+        if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
+            save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+        }
+    }
+
+    save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+    Ok(model)
+}
+
+/// Group Relative Policy Optimization (GRPO) for verifiable coding RL.
+/// Each prompt generates `group_size` rollouts, scored by `reward_fn(prompt, completion) -> f32`.
+pub fn train_grpo<F>(
+    mut model: Transformer,
+    tok: &helium_tokenizer::Tokenizer,
+    prompts: &[String],
+    group_size: usize,
+    max_new_tokens: usize,
+    steps: usize,
+    lr: f32,
+    checkpoint_out: &Path,
+    mut reward_fn: F,
+) -> Result<Transformer, String>
+where
+    F: FnMut(&str, &str) -> f32,
+{
+    use helium_core::{sample_token, KvCache, SamplerConfig};
+
+    let opt_cfg = AdamWConfig {
+        lr,
+        min_lr: lr * 0.1,
+        warmup_steps: 5,
+        total_steps: steps.max(10),
+        ..Default::default()
+    };
+    let mut opt = AdamW::new(&model, opt_cfg);
+    let mut grads = model.alloc_grads();
+    let mut rng = Rng::new(777);
+    let sampler = SamplerConfig::default();
+
+    for step in 1..=steps {
+        let prompt = &prompts[(step - 1) % prompts.len()];
+        let prompt_ids = tok.encode(prompt);
+        let mut rollouts: Vec<(Vec<i32>, f32)> = Vec::with_capacity(group_size);
+
+        for _ in 0..group_size {
+            let mut kv = KvCache::new(&model.config);
+            let mut history = prompt_ids.clone();
+            let mut logits = model.forward_infer(&history, &mut kv)?;
+            let mut gen_toks = Vec::new();
+            for _ in 0..max_new_tokens {
+                if kv.len >= model.config.max_seq_len {
+                    break;
+                }
+                let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+                if next_tok == tok.eos_id() || next_tok == tok.im_end_id() {
+                    break;
+                }
+                history.push(next_tok);
+                gen_toks.push(next_tok);
+                logits = model.forward_infer(&[next_tok], &mut kv)?;
+            }
+            let completion = tok.decode(&gen_toks);
+            let r = reward_fn(prompt, &completion);
+            rollouts.push((history, r));
+        }
+
+        let mean_r: f32 = rollouts.iter().map(|x| x.1).sum::<f32>() / group_size.max(1) as f32;
+        let var_r: f32 = rollouts
+            .iter()
+            .map(|x| (x.1 - mean_r) * (x.1 - mean_r))
+            .sum::<f32>()
+            / group_size.max(1) as f32;
+        let std_r = var_r.sqrt().max(1e-4);
+
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let mut step_grads = model.alloc_grads();
+        for (seq, r) in &rollouts {
+            let adv = (r - mean_r) / std_r;
+            if adv.abs() < 1e-5 || seq.len() <= prompt_ids.len() + 1 {
+                continue;
+            }
+            let len = seq.len() - 1;
+            let inputs = &seq[..len];
+            let mut targets = vec![IGNORE_INDEX; len];
+            for t in (prompt_ids.len() - 1)..len {
+                targets[t] = seq[t + 1];
+            }
+            for g in &mut step_grads {
+                g.zero_grad();
+            }
+            let _ = model.forward_backward(inputs, &targets, 1, len, IGNORE_INDEX, &mut step_grads);
+            let scale = adv / group_size.max(1) as f32;
+            for (dst, src) in grads.iter_mut().zip(step_grads.iter()) {
+                helium_kernels::vec_axpy(scale, &src.data, &mut dst.data);
+            }
+        }
+
+        let (gnorm, cur_lr) = opt.step(&mut model, &grads);
+        println!(
+            "grpo step {:>4}/{} | mean_reward {:.3} | gnorm {:.3} | lr {:.2e}",
+            step, steps, mean_r, gnorm, cur_lr
+        );
+    }
+
+    save_checkpoint(checkpoint_out, &model, Some(&opt))?;
+    Ok(model)
+}
+
+/// LoRA fine-tuning: freezes base model weights, computes exact low-rank gradients
+/// `dB = s * dW @ A^T` and `dA = s * B^T @ dW` on `wq, wv, wo`, updates A/B with AdamW,
+/// and merges the adapted LoRA weights into the returned model.
+pub fn train_lora(
+    mut model: Transformer,
+    lora_cfg: LoraConfig,
+    train_cfg: TrainConfig,
+    dataset: &SftDataset,
+) -> Result<Transformer, String> {
+    if dataset.examples.is_empty() {
+        return Err("LoRA SFT dataset has 0 valid examples".into());
+    }
+    let mut lora = LoraAdapter::new(&model, lora_cfg, train_cfg.seed);
+    let scale = lora.scale();
+    let n_layers = model.config.n_layers;
+    let per_layer_params = 9 + if model.config.qk_norm { 2 } else { 0 };
+
+    // Snapshot frozen base weights for wq, wv, wo
+    let base_w: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = model
+        .layers
+        .iter()
+        .map(|l| (l.wq.data.clone(), l.wv.data.clone(), l.wo.data.clone()))
+        .collect();
+
+    // AdamW moments for (A, B) of wq, wv, wo per layer
+    let mut m_bufs: Vec<[Vec<f32>; 6]> = lora
+        .layers
+        .iter()
+        .map(|l| {
+            [
+                vec![0.0; l.wq.a.numel()],
+                vec![0.0; l.wq.b.numel()],
+                vec![0.0; l.wv.a.numel()],
+                vec![0.0; l.wv.b.numel()],
+                vec![0.0; l.wo.a.numel()],
+                vec![0.0; l.wo.b.numel()],
+            ]
+        })
+        .collect();
+    let mut v_bufs = m_bufs.clone();
+
+    let mut grads = model.alloc_grads();
+    let mut rng = Rng::new(train_cfg.seed ^ 0x9999_1111);
+
+    println!(
+        "[Helium LoRA] base_params={} | lora_trainable={} | rank={} | steps={}",
+        model.config.param_count(),
+        lora.param_count(),
+        lora.config.rank,
+        train_cfg.steps
+    );
+
+    for step in 1..=train_cfg.steps {
+        // Materialize W_eff = W_base + scale * B @ A for forward/backward
+        for i in 0..n_layers {
+            model.layers[i].wq.data.copy_from_slice(&base_w[i].0);
+            model.layers[i].wv.data.copy_from_slice(&base_w[i].1);
+            model.layers[i].wo.data.copy_from_slice(&base_w[i].2);
+            lora.layers[i].wq.merge_into(&mut model.layers[i].wq.data, scale);
+            lora.layers[i].wv.merge_into(&mut model.layers[i].wv.data, scale);
+            lora.layers[i].wo.merge_into(&mut model.layers[i].wo.data, scale);
+        }
+
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let (inputs, targets) = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+        let (loss, _) = if train_cfg.grad_checkpoint {
+            model.forward_backward_checkpointed(&inputs, &targets, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX, &mut grads)
+        } else {
+            model.forward_backward(&inputs, &targets, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX, &mut grads)
+        };
+
+        let lr = train_cfg.lr;
+        let bc1 = 1.0 - 0.9f32.powi(step as i32);
+        let bc2 = 1.0 - 0.999f32.powi(step as i32);
+
+        for i in 0..n_layers {
+            let base = 1 + i * per_layer_params;
+            let layer_lora = &mut lora.layers[i];
+            let pairs = [
+                (base + 1, &mut layer_lora.wq, 0usize),
+                (base + 3, &mut layer_lora.wv, 2usize),
+                (base + 4, &mut layer_lora.wo, 4usize),
+            ];
+            for (g_idx, pair, mv_off) in pairs {
+                let out_dim = pair.b.shape[0];
+                let rank = pair.a.shape[0];
+                let in_dim = pair.a.shape[1];
+                let dw = &grads[g_idx].data;
+
+                // dB = scale * dW @ A^T  ([out_dim, in_dim] @ [in_dim, rank])
+                let mut db = vec![0.0f32; out_dim * rank];
+                helium_kernels::sgemm(false, true, out_dim, rank, in_dim, scale, dw, &pair.a.data, 0.0, &mut db);
+
+                // dA = scale * B^T @ dW  ([rank, out_dim] @ [out_dim, in_dim])
+                let mut da = vec![0.0f32; rank * in_dim];
+                helium_kernels::sgemm(true, false, rank, in_dim, out_dim, scale, &pair.b.data, dw, 0.0, &mut da);
+
+                helium_kernels::adamw_step(&mut pair.a.data, &da, &mut m_bufs[i][mv_off], &mut v_bufs[i][mv_off], lr, 0.9, 0.999, 1e-8, 0.0, bc1, bc2, 1.0);
+                helium_kernels::adamw_step(&mut pair.b.data, &db, &mut m_bufs[i][mv_off + 1], &mut v_bufs[i][mv_off + 1], lr, 0.9, 0.999, 1e-8, 0.0, bc1, bc2, 1.0);
+            }
+        }
+
+        if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps {
+            println!("lora step {:>4}/{} | loss {:.4}", step, train_cfg.steps, loss);
+        }
+    }
+
+    // Finalize merged weights
+    for i in 0..n_layers {
+        model.layers[i].wq.data.copy_from_slice(&base_w[i].0);
+        model.layers[i].wv.data.copy_from_slice(&base_w[i].1);
+        model.layers[i].wo.data.copy_from_slice(&base_w[i].2);
+    }
+    lora.merge_into(&mut model);
+    save_checkpoint(&train_cfg.checkpoint_out, &model, None)?;
+    Ok(model)
+}

@@ -111,6 +111,7 @@ fn main() {
         "generate" => cmd_generate(&args[2..]),
         "agent" => cmd_agent(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
+        "eval" => cmd_eval(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -335,19 +336,25 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
     let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
     let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
+    let temp: f32 = get_arg(args, "--temp")
+        .unwrap_or_else(|| "0.3".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
 
     let tok = Tokenizer::load_auto(&tok_path)?;
     let (model, step) = load_model_from_args(args)?;
     println!(
-        "[Helium Agent] backend={} | step={} | workspace={}",
+        "[Helium Agent] backend={} | step={} | temp={} | workspace={}",
         backend_name(),
         step,
+        temp,
         workspace.display()
     );
-    let cfg = AgentConfig {
+    let mut cfg = AgentConfig {
         workspace,
         ..Default::default()
     };
+    cfg.sampler.temperature = temp;
     run_agent(&model, &tok, &prompt, &cfg)?;
     Ok(())
 }
@@ -355,6 +362,10 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
 fn cmd_chat(args: &[String]) -> Result<(), String> {
     let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
+    let temp: f32 = get_arg(args, "--temp")
+        .unwrap_or_else(|| "0.3".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
 
     let tok = Tokenizer::load_auto(&tok_path)?;
     let (model, step) = load_model_from_args(args)?;
@@ -365,11 +376,36 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
         model.config.param_count(),
         workspace.display()
     );
-    let cfg = AgentConfig {
+    let mut cfg = AgentConfig {
         workspace,
         ..Default::default()
     };
+    cfg.sampler.temperature = temp;
     run_repl(&model, &tok, &cfg)?;
+    Ok(())
+}
+
+fn cmd_eval(args: &[String]) -> Result<(), String> {
+    let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data")?);
+    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
+    let seq_len: usize = get_arg(args, "--seq-len").unwrap_or_else(|| "256".into()).parse().map_err(|e| format!("{e}"))?;
+    let batch: usize = get_arg(args, "--batch-size").unwrap_or_else(|| "4".into()).parse().map_err(|e| format!("{e}"))?;
+
+    let tok = Tokenizer::load_auto(&tok_path)?;
+    let (model, step) = load_model_from_args(args)?;
+    let text = collect_corpus_text(&data_path, 8 * 1024 * 1024)?;
+    let ds = TokenDataset { tokens: tok.encode(&text) };
+    let mut rng = helium_core::Rng::new(42);
+    let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
+    let (loss, valid) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
+    println!(
+        "[Helium Eval] step={} | params={} | tokens={} | loss={:.4} | ppl={:.2}",
+        step,
+        model.config.param_count(),
+        valid,
+        loss,
+        loss.exp().min(99999.9)
+    );
     Ok(())
 }
 

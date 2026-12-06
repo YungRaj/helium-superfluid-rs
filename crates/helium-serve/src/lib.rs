@@ -225,14 +225,34 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             logits = next_logits;
         }
         let completion = state.tok.decode(&gen_toks);
-        let resp = format!(
-            "{{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-            json_escape(&state.model_id),
-            json_escape(&completion),
-            prompt_tokens,
-            gen_toks.len(),
-            prompt_tokens + gen_toks.len()
-        );
+        let resp = if let (Some(s), Some(e)) = (
+            completion.find("<|tool_call|>"),
+            completion.find("<|/tool_call|>"),
+        ) {
+            let body = completion[s + "<|tool_call|>".len()..e].trim();
+            let fn_name = parse_json(body)
+                .ok()
+                .and_then(|v| v.get("name").and_then(JsonValue::as_str).map(|x| x.to_string()))
+                .unwrap_or_else(|| "unknown".to_string());
+            format!(
+                "{{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"call_hsf_0\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                json_escape(&state.model_id),
+                json_escape(&fn_name),
+                json_escape(body),
+                prompt_tokens,
+                gen_toks.len(),
+                prompt_tokens + gen_toks.len()
+            )
+        } else {
+            format!(
+                "{{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                json_escape(&state.model_id),
+                json_escape(&completion),
+                prompt_tokens,
+                gen_toks.len(),
+                prompt_tokens + gen_toks.len()
+            )
+        };
         write_http_json(stream, "200 OK", &resp);
     }
 }

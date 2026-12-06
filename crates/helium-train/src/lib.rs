@@ -21,7 +21,7 @@ pub struct TrainConfig {
     pub steps: usize,
     pub lr: f32,
     pub min_lr: f32,
-    pub warmup_steps: usize,2
+    pub warmup_steps: usize,
     pub weight_decay: f32,
     pub grad_clip: f32,
     pub log_every: usize,

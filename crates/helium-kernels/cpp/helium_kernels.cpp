@@ -29,6 +29,12 @@ int32_t hsf_metal_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, cons
 extern "C" {
 int32_t hsf_cuda_available(void);
 int32_t hsf_cuda_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
+int32_t hsf_cuda_rmsnorm_fwd(const float*, const float*, float*, float*, int32_t, int32_t, float);
+int32_t hsf_cuda_rmsnorm_bwd(const float*, const float*, const float*, const float*, float*, float*, int32_t, int32_t);
+int32_t hsf_cuda_swiglu_fwd(const float*, const float*, float*, int32_t);
+int32_t hsf_cuda_swiglu_bwd(const float*, const float*, const float*, float*, float*, int32_t);
+int32_t hsf_cuda_causal_gqa_fwd(const float*, const float*, const float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
+int32_t hsf_cuda_adamw_step(float*, const float*, float*, float*, int32_t, float, float, float, float, float, float, float, float);
 }
 #endif
 
@@ -446,6 +452,11 @@ void hsf_rmsnorm_fwd(
     int32_t dim,
     float eps
 ) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && rows * dim >= 65536) {
+        if (hsf_cuda_rmsnorm_fwd(x, weight, out, inv_rms, rows, dim, eps)) return;
+    }
+#endif
     global_pool().parallel_for(rows, [&](int32_t r0, int32_t r1) {
         for (int32_t r = r0; r < r1; ++r) {
             const float* xr = x + r * dim;
@@ -617,6 +628,11 @@ void hsf_rope_bwd(
 }
 
 void hsf_swiglu_fwd(const float* gate, const float* up, float* out, int32_t n) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && n >= 65536) {
+        if (hsf_cuda_swiglu_fwd(gate, up, out, n)) return;
+    }
+#endif
     global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {
         for (int32_t i = i0; i < i1; ++i) {
             float g = gate[i];
@@ -861,6 +877,11 @@ void hsf_adamw_step(
     float bc2,
     float grad_scale
 ) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && n >= 262144) {
+        if (hsf_cuda_adamw_step(param, grad, m, v, n, lr, beta1, beta2, eps, weight_decay, bc1, bc2, grad_scale)) return;
+    }
+#endif
     float one_minus_b1 = 1.0f - beta1;
     float one_minus_b2 = 1.0f - beta2;
     global_pool().parallel_for(n, [&](int32_t i0, int32_t i1) {

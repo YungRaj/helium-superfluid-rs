@@ -6,13 +6,22 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
+
+struct CachedWeight {
+    float* d_ptr = nullptr;
+    size_t count = 0;
+};
 
 struct CudaWorkspace {
     cublasHandle_t cublas = nullptr;
     void* bufs[10] = {nullptr};
     size_t caps[10] = {0};
+    std::unordered_map<const float*, CachedWeight> weight_cache;
+    size_t cached_bytes = 0;
+    static constexpr size_t MAX_CACHE_BYTES = 12ULL * 1024ULL * 1024ULL * 1024ULL; // 12 GB cap
     std::mutex mu;
 
     void init_cublas() {
@@ -254,6 +263,16 @@ int32_t hsf_cuda_available(void) {
     return count > 0 ? count : 0;
 }
 
+void hsf_cuda_invalidate_weights(void) {
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+    for (auto& kv : ws.weight_cache) {
+        if (kv.second.d_ptr) cudaFree(kv.second.d_ptr);
+    }
+    ws.weight_cache.clear();
+    ws.cached_bytes = 0;
+}
+
 int32_t hsf_cuda_sgemm(
     int32_t trans_a, int32_t trans_b,
     int32_t M, int32_t N, int32_t K,
@@ -269,12 +288,30 @@ int32_t hsf_cuda_sgemm(
     size_t nB = static_cast<size_t>(K) * N;
     size_t nC = static_cast<size_t>(M) * N;
     float* dA = ws.get<float>(0, nA);
-    float* dB = ws.get<float>(1, nB);
     float* dC = ws.get<float>(2, nC);
-    if (!dA || !dB || !dC) return 0;
+    if (!dA || !dC) return 0;
+
+    float* dB = nullptr;
+    // Cache read-only weight matrix B in VRAM across forward/backward until hsf_cuda_invalidate_weights()
+    auto it = ws.weight_cache.find(B);
+    if (it != ws.weight_cache.end() && it->second.count == nB) {
+        dB = it->second.d_ptr;
+    } else if (ws.cached_bytes + nB * sizeof(float) <= CudaWorkspace::MAX_CACHE_BYTES && nB >= 65536) {
+        if (cudaMalloc(&dB, nB * sizeof(float)) == cudaSuccess) {
+            cudaMemcpy(dB, B, nB * sizeof(float), cudaMemcpyHostToDevice);
+            ws.weight_cache[B] = CachedWeight{dB, nB};
+            ws.cached_bytes += nB * sizeof(float);
+        } else {
+            dB = nullptr;
+        }
+    }
+    if (!dB) {
+        dB = ws.get<float>(1, nB);
+        if (!dB) return 0;
+        cudaMemcpy(dB, B, nB * sizeof(float), cudaMemcpyHostToDevice);
+    }
 
     cudaMemcpy(dA, A, nA * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dB, B, nB * sizeof(float), cudaMemcpyHostToDevice);
     if (beta != 0.0f) cudaMemcpy(dC, C, nC * sizeof(float), cudaMemcpyHostToDevice);
 
     cublasOperation_t opB = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;

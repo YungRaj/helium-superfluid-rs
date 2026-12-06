@@ -109,6 +109,7 @@ impl AdamW {
             );
         }
 
+        helium_kernels::invalidate_weights();
         (grad_norm, lr)
     }
 }

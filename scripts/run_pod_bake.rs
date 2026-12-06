@@ -97,8 +97,8 @@ fn terminate_pod(api_key: &str, pod_id: &str) {
     }
 }
 
-fn deploy_pod(api_key: &str, max_cost: f64, pub_key: &str) -> Result<String, String> {
-    let q = "{\"query\":\"query { gpuTypes { id secureCloud lowestPrice(input: {gpuCount: 1, secureCloud: true, supportPublicIp: true}) { uninterruptablePrice stockStatus } } }\"}";
+fn deploy_pod(api_key: &str, max_cost: f64, min_vram_gb: f64, min_mem_gb: usize, pub_key: &str) -> Result<String, String> {
+    let q = "{\"query\":\"query { gpuTypes { id memoryInGb secureCloud lowestPrice(input: {gpuCount: 1, secureCloud: true, supportPublicIp: true}) { uninterruptablePrice stockStatus } } }\"}";
     let resp = gql(api_key, q)?;
 
     let mut candidates: Vec<(f64, String)> = Vec::new();
@@ -106,6 +106,10 @@ fn deploy_pod(api_key: &str, max_cost: f64, pub_key: &str) -> Result<String, Str
         if let Some(end_id) = chunk.find('"') {
             let gid = &chunk[..end_id];
             if !gid.starts_with("NVIDIA") || !chunk.contains("\"secureCloud\":true") {
+                continue;
+            }
+            let vram = extract_json_num(chunk, "memoryInGb").unwrap_or(0.0);
+            if vram < min_vram_gb {
                 continue;
             }
             if let Some(price) = extract_json_num(chunk, "uninterruptablePrice") {
@@ -119,7 +123,7 @@ fn deploy_pod(api_key: &str, max_cost: f64, pub_key: &str) -> Result<String, Str
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     if candidates.is_empty() {
-        return Err(format!("No NVIDIA GPU available under ${max_cost:.2}/hr"));
+        return Err(format!("No NVIDIA GPU >= {min_vram_gb}GB VRAM available under ${max_cost:.2}/hr"));
     }
 
     let escaped_pub = pub_key.replace('"', "\\\"");
@@ -127,7 +131,7 @@ fn deploy_pod(api_key: &str, max_cost: f64, pub_key: &str) -> Result<String, Str
         for cloud in ["SECURE", "ALL"] {
             println!("[helium-runpod] Deploying {gid} ({cloud}, ~${price:.2}/hr <= ${max_cost:.2}/hr)...");
             let body = format!(
-                "{{\"query\":\"mutation($input: PodFindAndDeployOnDemandInput!) {{ podFindAndDeployOnDemand(input: $input) {{ id desiredStatus }} }}\",\"variables\":{{\"input\":{{\"cloudType\":\"{cloud}\",\"supportPublicIp\":true,\"gpuCount\":1,\"volumeInGb\":0,\"containerDiskInGb\":40,\"minVcpuCount\":4,\"minMemoryInGb\":16,\"gpuTypeId\":\"{gid}\",\"name\":\"helium_superfluid_bake\",\"imageName\":\"runpod/pytorch:1.4.0-cu1281-torch280-ubuntu2404\",\"ports\":\"22/tcp\",\"volumeMountPath\":\"/workspace\",\"env\":[{{\"key\":\"PUBLIC_KEY\",\"value\":\"{escaped_pub}\"}}]}}}}}}"
+                "{{\"query\":\"mutation($input: PodFindAndDeployOnDemandInput!) {{ podFindAndDeployOnDemand(input: $input) {{ id desiredStatus }} }}\",\"variables\":{{\"input\":{{\"cloudType\":\"{cloud}\",\"supportPublicIp\":true,\"gpuCount\":1,\"volumeInGb\":0,\"containerDiskInGb\":60,\"minVcpuCount\":8,\"minMemoryInGb\":{min_mem_gb},\"gpuTypeId\":\"{gid}\",\"name\":\"helium_superfluid_bake\",\"imageName\":\"runpod/pytorch:1.4.0-cu1281-torch280-ubuntu2404\",\"ports\":\"22/tcp\",\"volumeMountPath\":\"/workspace\",\"env\":[{{\"key\":\"PUBLIC_KEY\",\"value\":\"{escaped_pub}\"}}]}}}}}}"
             );
             match gql(api_key, &body) {
                 Ok(r) => {
@@ -198,14 +202,18 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let preset = get_arg(&args, "--preset", "small");
     let steps = get_arg(&args, "--steps", "600");
-    let vocab_size = get_arg(&args, "--vocab-size", "4096");
-    let max_cost: f64 = get_arg(&args, "--max-cost", "0.80").parse().unwrap_or(0.80);
+    let vocab_size = get_arg(&args, "--vocab-size", "8192");
+    let batch_size = get_arg(&args, "--batch-size", if preset == "coder-1b" { "2" } else { "4" });
+    let seq_len = get_arg(&args, "--seq-len", "256");
+    let max_cost: f64 = get_arg(&args, "--max-cost", "1.20").parse().unwrap_or(1.20);
+    let min_vram: f64 = get_arg(&args, "--min-vram", if preset == "coder-1b" { "24" } else { "8" }).parse().unwrap_or(24.0);
+    let min_mem: usize = get_arg(&args, "--min-mem", if preset == "coder-1b" { "48" } else { "16" }).parse().unwrap_or(48);
 
     let repo_root = env::current_dir().expect("cwd");
     let api_key = load_api_key(&repo_root).expect("RunPod API key");
     let (priv_key, pub_key) = load_ssh_key().expect("SSH key");
 
-    let pod_id = deploy_pod(&api_key, max_cost, &pub_key).expect("deploy_pod");
+    let pod_id = deploy_pod(&api_key, max_cost, min_vram, min_mem, &pub_key).expect("deploy_pod");
     let res = (|| -> Result<(), String> {
         let (ip, port) = wait_for_ssh(&api_key, &pod_id, &priv_key)?;
         println!("[helium-runpod] SSH ready at root@{ip}:{port}");
@@ -239,9 +247,11 @@ fn main() {
             mkdir -p /workspace/corpus artifacts && cp -r crates /workspace/corpus/helium && \
             git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
             git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
+            git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
+            git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
             ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
             ./target/release/helium prepare --data /workspace/corpus --tok artifacts/helium_gpu.hsftok --out artifacts/tokens.bin && \
-            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size 4 --seq-len 256 --grad-checkpoint --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base.hsf"
+            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len} --grad-checkpoint --steps {steps} --log-every 25 --out artifacts/helium_{preset}_base.hsf"
         );
         ssh_run(&ip, port, &priv_key, &remote_cmd)?;
 

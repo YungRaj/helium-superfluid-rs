@@ -13,6 +13,7 @@ int32_t hsf_get_num_threads(void);
 void hsf_set_backend(int32_t backend);
 int32_t hsf_get_backend(void);
 const char* hsf_backend_name(void);
+void hsf_invalidate_weights(void);
 int32_t hsf_metal_available(void);
 int32_t hsf_cuda_available(void);
 int32_t hsf_tpu_available(void);

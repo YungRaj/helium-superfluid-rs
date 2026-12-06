@@ -28,6 +28,7 @@ int32_t hsf_metal_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, cons
 #if defined(HELIUM_USE_CUDA)
 extern "C" {
 int32_t hsf_cuda_available(void);
+void hsf_cuda_invalidate_weights(void);
 int32_t hsf_cuda_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
 int32_t hsf_cuda_rmsnorm_fwd(const float*, const float*, float*, float*, int32_t, int32_t, float);
 int32_t hsf_cuda_rmsnorm_bwd(const float*, const float*, const float*, const float*, float*, float*, int32_t, int32_t);
@@ -271,6 +272,14 @@ int32_t hsf_tpu_available(void) { return 0; }
 
 void hsf_set_backend(int32_t backend) {
     g_backend.store(backend, std::memory_order_relaxed);
+}
+
+void hsf_invalidate_weights(void) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available()) {
+        hsf_cuda_invalidate_weights();
+    }
+#endif
 }
 
 int32_t hsf_get_backend(void) {

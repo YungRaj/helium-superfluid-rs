@@ -6,6 +6,7 @@ unsafe extern "C" {
     pub fn hsf_set_backend(backend: i32);
     pub fn hsf_get_backend() -> i32;
     pub fn hsf_backend_name() -> *const std::os::raw::c_char;
+    pub fn hsf_invalidate_weights();
     pub fn hsf_metal_available() -> i32;
     pub fn hsf_cuda_available() -> i32;
     pub fn hsf_tpu_available() -> i32;
@@ -175,6 +176,10 @@ pub enum DeviceBackend {
 
 pub fn set_backend(backend: DeviceBackend) {
     unsafe { hsf_set_backend(backend as i32) };
+}
+
+pub fn invalidate_weights() {
+    unsafe { hsf_invalidate_weights() };
 }
 
 pub fn get_backend() -> DeviceBackend {

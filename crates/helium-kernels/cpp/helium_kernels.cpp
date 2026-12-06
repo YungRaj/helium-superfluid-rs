@@ -128,7 +128,7 @@ private:
                 my_gen = generation_;
                 fn = task_fn_;
             }
-            fn(tid);
+            if (fn) fn(tid);
         }
     }
 

@@ -255,9 +255,12 @@ fn main() {
             if ! command -v nvcc >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq nvidia-cuda-toolkit; fi; \
             cd /workspace/helium && cargo build --release --no-default-features --features cuda && \
             mkdir -p /workspace/corpus artifacts && cp -r crates /workspace/corpus/helium && \
+            rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && cp artifacts/rich_sft.txt /workspace/corpus/rich_sft.txt && \
+            curl -sL https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt -o /workspace/corpus/tinystories_valid.txt || true && \
             git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
             git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
             git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
+            git clone --depth 1 https://github.com/rust-lang/nomicon.git /workspace/corpus/nomicon || true && \
             git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
             ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
             ./target/release/helium prepare --data /workspace/corpus --tok artifacts/helium_gpu.hsftok --out artifacts/tokens.bin && \

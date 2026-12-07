@@ -33,9 +33,12 @@ void hsf_cuda_invalidate_weights(void);
 int32_t hsf_cuda_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
 int32_t hsf_cuda_rmsnorm_fwd(const float*, const float*, float*, float*, int32_t, int32_t, float);
 int32_t hsf_cuda_rmsnorm_bwd(const float*, const float*, const float*, const float*, float*, float*, int32_t, int32_t);
+int32_t hsf_cuda_rope(float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, int32_t);
 int32_t hsf_cuda_swiglu_fwd(const float*, const float*, float*, int32_t);
 int32_t hsf_cuda_swiglu_bwd(const float*, const float*, const float*, float*, float*, int32_t);
 int32_t hsf_cuda_causal_gqa_fwd(const float*, const float*, const float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
+int32_t hsf_cuda_causal_gqa_bwd(const float*, const float*, const float*, const float*, const float*, const float*, float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
+int32_t hsf_cuda_cross_entropy_fwd_bwd(const float*, const int32_t*, float*, float*, int32_t*, int32_t, int32_t, int32_t);
 int32_t hsf_cuda_adamw_step(float*, const float*, float*, float*, int32_t, float, float, float, float, float, float, float, float);
 }
 #endif
@@ -492,6 +495,11 @@ void hsf_rmsnorm_bwd(
     int32_t rows,
     int32_t dim
 ) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && rows * dim >= 65536) {
+        if (hsf_cuda_rmsnorm_bwd(dout, x, weight, inv_rms, dx, dweight, rows, dim)) return;
+    }
+#endif
     // Accumulate dweight safely across threads using per-worker buffers
     std::mutex dw_mu;
     int32_t nthreads = global_pool().size();
@@ -677,6 +685,11 @@ void hsf_causal_gqa_fwd(
     int32_t pos_offset,
     float scale
 ) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && batch * seq_q * n_heads >= 1024) {
+        if (hsf_cuda_causal_gqa_fwd(q, k, v, out, lse, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale)) return;
+    }
+#endif
     int32_t group_size = n_heads / n_kv_heads;
     int32_t total_qh = batch * seq_q * n_heads;
 
@@ -800,6 +813,11 @@ void hsf_cross_entropy_fwd_bwd(
     int32_t vocab_size,
     int32_t ignore_index
 ) {
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && rows * vocab_size >= 262144) {
+        if (hsf_cuda_cross_entropy_fwd_bwd(logits, targets, dlogits, loss_out, valid_count_out, rows, vocab_size, ignore_index)) return;
+    }
+#endif
     int32_t valid_count = 0;
     for (int32_t r = 0; r < rows; ++r) {
         if (targets[r] != ignore_index && targets[r] >= 0 && targets[r] < vocab_size) {

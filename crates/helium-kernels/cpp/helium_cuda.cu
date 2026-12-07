@@ -234,6 +234,86 @@ __global__ void causal_gqa_fwd_kernel(
     if (lse) lse[(b * n_heads + h) * seq_q + sq] = m + logf(fmaxf(l, 1e-30f));
 }
 
+__global__ void causal_gqa_bwd_kernel(
+    const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
+    float* dq, float* dk, float* dv,
+    int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
+) {
+    int bh = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bh >= batch * n_kv_heads) return;
+    int b = bh / n_kv_heads;
+    int kvh = bh % n_kv_heads;
+    int group_size = n_heads / n_kv_heads;
+
+    for (int g = 0; g < group_size; ++g) {
+        int h = kvh * group_size + g;
+        for (int sq = 0; sq < seq_q; ++sq) {
+            const float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
+            const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
+            float D_i = 0.0f;
+            for (int d = 0; d < head_dim; ++d) D_i += o_ptr[d] * do_ptr[d];
+
+            int max_kv = min(seq_kv - 1, pos_offset + sq);
+            const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
+            float* dq_ptr = dq + ((b * seq_q + sq) * n_heads + h) * head_dim;
+            float lse_i = lse[(b * n_heads + h) * seq_q + sq];
+
+            for (int skv = 0; skv <= max_kv; ++skv) {
+                const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                float* dk_ptr = dk + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+                float* dv_ptr = dv + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+
+                float score = 0.0f;
+                for (int d = 0; d < head_dim; ++d) score += q_ptr[d] * k_ptr[d];
+                score *= scale;
+                float p = expf(score - lse_i);
+                float dp = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dp += do_ptr[d] * v_ptr[d];
+                float ds = p * (dp - D_i) * scale;
+
+                for (int d = 0; d < head_dim; ++d) {
+                    dv_ptr[d] += p * do_ptr[d];
+                    dq_ptr[d] += ds * k_ptr[d];
+                    dk_ptr[d] += ds * q_ptr[d];
+                }
+            }
+        }
+    }
+}
+
+__global__ void cross_entropy_kernel(
+    const float* logits, const int32_t* targets, float* dlogits, float* row_losses,
+    int rows, int vocab_size, int ignore_index, float inv_valid
+) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    int t = targets[r];
+    const float* row = logits + static_cast<size_t>(r) * vocab_size;
+    float* drow = dlogits ? (dlogits + static_cast<size_t>(r) * vocab_size) : nullptr;
+    if (t == ignore_index || t < 0 || t >= vocab_size) {
+        row_losses[r] = 0.0f;
+        if (drow) {
+            for (int v = 0; v < vocab_size; ++v) drow[v] = 0.0f;
+        }
+        return;
+    }
+    float max_val = -1e30f;
+    for (int v = 0; v < vocab_size; ++v) {
+        if (row[v] > max_val) max_val = row[v];
+    }
+    float sum_exp = 0.0f;
+    for (int v = 0; v < vocab_size; ++v) sum_exp += expf(row[v] - max_val);
+    float lse = max_val + logf(sum_exp);
+    row_losses[r] = lse - row[t];
+    if (drow) {
+        for (int v = 0; v < vocab_size; ++v) {
+            float p = expf(row[v] - lse);
+            drow[v] = (p - (v == t ? 1.0f : 0.0f)) * inv_valid;
+        }
+    }
+}
+
 __global__ void adamw_kernel(
     float* param, const float* grad, float* m, float* v,
     int n, float lr, float b1, float b2, float eps, float wd,
@@ -465,6 +545,110 @@ int32_t hsf_cuda_adamw_step(
     cudaMemcpy(param, dp, n * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(m, dm, n * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(v, dv, n * sizeof(float), cudaMemcpyDeviceToHost);
+    return 1;
+}
+
+int32_t hsf_cuda_rope(
+    float* q, float* k, int32_t batch, int32_t seq_len, int32_t n_heads, int32_t n_kv_heads,
+    int32_t head_dim, int32_t pos_offset, float theta, int32_t inverse
+) {
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+    int32_t total = batch * seq_len;
+    size_t nq = static_cast<size_t>(total) * n_heads * head_dim;
+    size_t nk = static_cast<size_t>(total) * n_kv_heads * head_dim;
+    float* dq = ws.get<float>(0, nq);
+    float* dk = k ? ws.get<float>(1, nk) : nullptr;
+    if (!dq) return 0;
+
+    cudaMemcpy(dq, q, nq * sizeof(float), cudaMemcpyHostToDevice);
+    if (k && dk) cudaMemcpy(dk, k, nk * sizeof(float), cudaMemcpyHostToDevice);
+    dim3 block(32, 4);
+    rope_kernel<<<total, block>>>(dq, dk, total, seq_len, n_heads, n_kv_heads, head_dim, pos_offset, theta, inverse);
+    cudaMemcpy(q, dq, nq * sizeof(float), cudaMemcpyDeviceToHost);
+    if (k && dk) cudaMemcpy(k, dk, nk * sizeof(float), cudaMemcpyDeviceToHost);
+    return 1;
+}
+
+int32_t hsf_cuda_causal_gqa_bwd(
+    const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
+    float* dq, float* dk, float* dv,
+    int32_t batch, int32_t seq_q, int32_t seq_kv, int32_t n_heads, int32_t n_kv_heads,
+    int32_t head_dim, int32_t pos_offset, float scale
+) {
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+    size_t nq = static_cast<size_t>(batch) * seq_q * n_heads * head_dim;
+    size_t nkv = static_cast<size_t>(batch) * seq_kv * n_kv_heads * head_dim;
+    size_t nlse = static_cast<size_t>(batch) * n_heads * seq_q;
+    float* d_q = ws.get<float>(0, nq);
+    float* d_k = ws.get<float>(1, nkv);
+    float* d_v = ws.get<float>(2, nkv);
+    float* d_o = ws.get<float>(3, nq);
+    float* d_l = ws.get<float>(4, nlse);
+    float* d_do = ws.get<float>(5, nq);
+    float* d_dq = ws.get<float>(6, nq);
+    float* d_dk = ws.get<float>(7, nkv);
+    float* d_dv = ws.get<float>(8, nkv);
+    if (!d_q || !d_k || !d_v || !d_o || !d_l || !d_do || !d_dq || !d_dk || !d_dv) return 0;
+
+    cudaMemcpy(d_q, q, nq * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k, k, nkv * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v, v, nkv * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_o, out, nq * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_l, lse, nlse * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_do, dout, nq * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dq, dq, nq * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dk, dk, nkv * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dv, dv, nkv * sizeof(float), cudaMemcpyHostToDevice);
+
+    int total_bh = batch * n_kv_heads;
+    int blocks = (total_bh + 63) / 64;
+    causal_gqa_bwd_kernel<<<blocks, 64>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+
+    cudaMemcpy(dq, d_dq, nq * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(dk, d_dk, nkv * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(dv, d_dv, nkv * sizeof(float), cudaMemcpyDeviceToHost);
+    return 1;
+}
+
+int32_t hsf_cuda_cross_entropy_fwd_bwd(
+    const float* logits, const int32_t* targets, float* dlogits, float* loss_out, int32_t* valid_count_out,
+    int32_t rows, int32_t vocab_size, int32_t ignore_index
+) {
+    int32_t valid_count = 0;
+    for (int32_t r = 0; r < rows; ++r) {
+        if (targets[r] != ignore_index && targets[r] >= 0 && targets[r] < vocab_size) valid_count++;
+    }
+    if (valid_count_out) *valid_count_out = valid_count;
+    if (valid_count == 0) {
+        if (loss_out) *loss_out = 0.0f;
+        if (dlogits) std::memset(dlogits, 0, sizeof(float) * static_cast<size_t>(rows) * vocab_size);
+        return 1;
+    }
+
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+    size_t nl = static_cast<size_t>(rows) * vocab_size;
+    float* d_logits = ws.get<float>(0, nl);
+    int32_t* d_targets = ws.get<int32_t>(1, rows);
+    float* d_dlogits = dlogits ? ws.get<float>(2, nl) : nullptr;
+    float* d_rl = ws.get<float>(3, rows);
+    if (!d_logits || !d_targets || !d_rl) return 0;
+
+    cudaMemcpy(d_logits, logits, nl * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
+    float inv_valid = 1.0f / static_cast<float>(valid_count);
+    int blocks = (rows + 127) / 128;
+    cross_entropy_kernel<<<blocks, 128>>>(d_logits, d_targets, d_dlogits, d_rl, rows, vocab_size, ignore_index, inv_valid);
+
+    float* h_rl = new float[rows];
+    cudaMemcpy(h_rl, d_rl, rows * sizeof(float), cudaMemcpyDeviceToHost);
+    double sum_loss = 0.0;
+    for (int32_t r = 0; r < rows; ++r) sum_loss += h_rl[r];
+    delete[] h_rl;
+    if (loss_out) *loss_out = static_cast<float>(sum_loss / static_cast<double>(valid_count));
+    if (dlogits && d_dlogits) cudaMemcpy(dlogits, d_dlogits, nl * sizeof(float), cudaMemcpyDeviceToHost);
     return 1;
 }
 

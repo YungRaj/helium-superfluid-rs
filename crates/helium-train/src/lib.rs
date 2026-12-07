@@ -581,6 +581,14 @@ pub fn train_sft(
             };
             total_loss += loss / train_cfg.grad_accum_steps as f32;
         }
+        if train_cfg.grad_accum_steps > 1 {
+            let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+            for g in &mut grads {
+                for v in &mut g.data {
+                    *v *= inv;
+                }
+            }
+        }
         let (grad_norm, lr) = opt.step(&mut model, &grads);
         let dt = t0.elapsed().as_secs_f32().max(1e-6);
 

@@ -251,7 +251,7 @@ fn main() {
             git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
             ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
             ./target/release/helium prepare --data /workspace/corpus --tok artifacts/helium_gpu.hsftok --out artifacts/tokens.bin && \
-            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len} --grad-checkpoint --steps {steps} --log-every 25 --out artifacts/helium_{preset}_base.hsf"
+            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len} --grad-checkpoint --steps {steps} --log-every 1 --out artifacts/helium_{preset}_base.hsf"
         );
         ssh_run(&ip, port, &priv_key, &remote_cmd)?;
 

@@ -13,6 +13,7 @@ namespace {
 struct CachedWeight {
     float* d_ptr = nullptr;
     size_t count = 0;
+    bool dirty = false;
 };
 
 struct CudaWorkspace {
@@ -267,10 +268,8 @@ void hsf_cuda_invalidate_weights(void) {
     auto& ws = cuda_ws();
     std::lock_guard<std::mutex> lk(ws.mu);
     for (auto& kv : ws.weight_cache) {
-        if (kv.second.d_ptr) cudaFree(kv.second.d_ptr);
+        kv.second.dirty = true;
     }
-    ws.weight_cache.clear();
-    ws.cached_bytes = 0;
 }
 
 int32_t hsf_cuda_sgemm(
@@ -296,10 +295,14 @@ int32_t hsf_cuda_sgemm(
     auto it = ws.weight_cache.find(B);
     if (it != ws.weight_cache.end() && it->second.count == nB) {
         dB = it->second.d_ptr;
+        if (it->second.dirty) {
+            cudaMemcpy(dB, B, nB * sizeof(float), cudaMemcpyHostToDevice);
+            it->second.dirty = false;
+        }
     } else if (ws.cached_bytes + nB * sizeof(float) <= CudaWorkspace::MAX_CACHE_BYTES && nB >= 65536) {
         if (cudaMalloc(&dB, nB * sizeof(float)) == cudaSuccess) {
             cudaMemcpy(dB, B, nB * sizeof(float), cudaMemcpyHostToDevice);
-            ws.weight_cache[B] = CachedWeight{dB, nB};
+            ws.weight_cache[B] = CachedWeight{dB, nB, false};
             ws.cached_bytes += nB * sizeof(float);
         } else {
             dB = nullptr;

@@ -202,6 +202,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let preset = get_arg(&args, "--preset", "small");
     let steps = get_arg(&args, "--steps", "600");
+    let sft_steps: usize = get_arg(&args, "--sft-steps", "0").parse().unwrap_or(0);
     let vocab_size = get_arg(&args, "--vocab-size", "8192");
     let batch_size = get_arg(&args, "--batch-size", if preset == "coder-1b" { "2" } else { "4" });
     let seq_len = get_arg(&args, "--seq-len", "256");
@@ -238,6 +239,15 @@ fn main() {
             return Err("Failed to upload workspace".into());
         }
 
+        let sft_cmd = if sft_steps > 0 {
+            format!(
+                " && rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && \
+                ./target/release/helium sft --backend cuda --data artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --resume artifacts/helium_{preset}_base.hsf --preset {preset} --batch-size 2 --seq-len 384 --grad-checkpoint --steps {sft_steps} --lr 4e-4 --log-every 25 --out artifacts/helium_{preset}_agent.hsf"
+            )
+        } else {
+            String::new()
+        };
+
         let remote_cmd = format!(
             "set -euo pipefail; export PATH=\"/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH\"; \
             if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly; export PATH=\"$HOME/.cargo/bin:$PATH\"; fi; \
@@ -251,13 +261,17 @@ fn main() {
             git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
             ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
             ./target/release/helium prepare --data /workspace/corpus --tok artifacts/helium_gpu.hsftok --out artifacts/tokens.bin && \
-            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len} --grad-checkpoint --steps {steps} --log-every 1 --out artifacts/helium_{preset}_base.hsf"
+            ./target/release/helium train --backend cuda --bin artifacts/tokens.bin --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len} --grad-checkpoint --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base.hsf{sft_cmd}"
         );
         ssh_run(&ip, port, &priv_key, &remote_cmd)?;
 
         let out_dir = repo_root.join("artifacts");
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-        for fname in [format!("helium_{preset}_base.hsf"), "helium_gpu.hsftok".to_string()] {
+        let mut downloads = vec![format!("helium_{preset}_base.hsf"), "helium_gpu.hsftok".to_string()];
+        if sft_steps > 0 {
+            downloads.push(format!("helium_{preset}_agent.hsf"));
+        }
+        for fname in downloads {
             let st = Command::new("scp")
                 .args([
                     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",

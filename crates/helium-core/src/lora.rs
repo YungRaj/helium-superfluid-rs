@@ -107,4 +107,31 @@ impl LoraAdapter {
             })
             .sum()
     }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::{BufWriter, Write};
+        if let Some(p) = path.parent() {
+            if !p.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(p);
+            }
+        }
+        let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::new(f);
+        w.write_all(b"HSFLORA1").map_err(|e| e.to_string())?;
+        w.write_all(&(self.config.rank as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&self.config.alpha.to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&(self.layers.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        for l in &self.layers {
+            for t in [&l.wq.a, &l.wq.b, &l.wv.a, &l.wv.b, &l.wo.a, &l.wo.b] {
+                w.write_all(&(t.shape[0] as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                w.write_all(&(t.shape[1] as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(t.data.as_ptr() as *const u8, t.data.len() * 4)
+                };
+                w.write_all(bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }

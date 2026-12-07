@@ -100,14 +100,45 @@ impl ModelConfig {
         }
     }
 
+    /// Mixture-of-Experts small config (8 experts, top-2 active per token)
+    pub fn moe_small(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            dim: 512,
+            hidden_dim: 1024,
+            n_layers: 8,
+            n_heads: 8,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 4096,
+            rope_theta: 100_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 8,
+            n_experts_per_tok: 2,
+        }
+    }
+
+    /// NTK-aware RoPE base scaling for extending context length at inference/fine-tuning.
+    pub fn effective_rope_theta(&self, context_scale: f32) -> f32 {
+        if context_scale <= 1.0 || self.head_dim <= 2 {
+            self.rope_theta
+        } else {
+            let exp = self.head_dim as f32 / (self.head_dim as f32 - 2.0);
+            self.rope_theta * context_scale.powf(exp)
+        }
+    }
+
     pub fn from_preset(name: &str, vocab_size: usize) -> Result<Self, String> {
         match name.to_lowercase().as_str() {
             "nano" => Ok(Self::nano(vocab_size)),
             "small" => Ok(Self::small(vocab_size)),
+            "moe-small" => Ok(Self::moe_small(vocab_size)),
             "medium" => Ok(Self::medium(vocab_size)),
             "coder-1b" | "1b" => Ok(Self::coder_1b(vocab_size)),
             _ => Err(format!(
-                "Unknown preset '{name}'. Available: nano, small, medium, coder-1b"
+                "Unknown preset '{name}'. Available: nano, small, moe-small, medium, coder-1b"
             )),
         }
     }

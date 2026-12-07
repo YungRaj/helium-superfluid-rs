@@ -16,6 +16,7 @@ pub struct AgentConfig {
     pub sampler: SamplerConfig,
     pub seed: u64,
     pub workspace: PathBuf,
+    pub skills_dir: Option<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -26,8 +27,37 @@ impl Default for AgentConfig {
             sampler: SamplerConfig::default(),
             seed: 42,
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            skills_dir: None,
         }
     }
+}
+
+/// Load custom `SKILL.md` / `*.md` skill instructions from a directory.
+pub fn load_skills(skills_dir: Option<&Path>) -> String {
+    let Some(dir) = skills_dir else {
+        return String::new();
+    };
+    if !dir.is_dir() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let target = if p.is_dir() { p.join("SKILL.md") } else { p };
+            if target.extension().and_then(|e| e.to_str()) == Some("md") && target.is_file() {
+                if let Ok(txt) = fs::read_to_string(&target) {
+                    let snippet: String = txt.lines().take(40).collect::<Vec<_>>().join("\n");
+                    out.push_str("\n[Skill: ");
+                    out.push_str(&target.display().to_string());
+                    out.push_str("]\n");
+                    out.push_str(&snippet);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Stream text generation from a prompt.
@@ -332,9 +362,11 @@ pub fn run_agent(
     user_prompt: &str,
     cfg: &AgentConfig,
 ) -> Result<String, String> {
-    let initial = format!(
-        "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{{\"name\":\"list_dir\",\"path\":\".\"}}<|/tool_call|>\nExample read_file: <|tool_call|>{{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}}<|/tool_call|>\nWait for <|tool_result|> before answering.<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
+    let skills_ctx = load_skills(cfg.skills_dir.as_deref());
+    let sys_prompt = format!(
+        "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{{\"name\":\"list_dir\",\"path\":\".\"}}<|/tool_call|>\nExample read_file: <|tool_call|>{{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}}<|/tool_call|>\nWait for <|tool_result|> before answering.{skills_ctx}<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
     );
+    let initial = sys_prompt.clone();
 
     let mut history = tok.encode(&initial);
     let mut kv = KvCache::new(&model.config);
@@ -390,11 +422,19 @@ pub fn run_agent(
                 full_assistant_output.push_str(&obs);
 
                 let obs_ids = tok.encode(&obs);
-                if kv.len + obs_ids.len() >= model.config.max_seq_len {
-                    break;
+                if kv.len + obs_ids.len() >= model.config.max_seq_len.saturating_sub(32) {
+                    // Context compaction: reset KV cache to initial prompt + latest observation
+                    kv.clear();
+                    history = tok.encode(&sys_prompt);
+                    history.extend_from_slice(&obs_ids);
+                    if history.len() >= model.config.max_seq_len {
+                        break;
+                    }
+                    logits = model.forward_infer(&history, &mut kv)?;
+                } else {
+                    history.extend_from_slice(&obs_ids);
+                    logits = model.forward_infer(&obs_ids, &mut kv)?;
                 }
-                history.extend_from_slice(&obs_ids);
-                logits = model.forward_infer(&obs_ids, &mut kv)?;
                 continue;
             }
         }
@@ -449,4 +489,27 @@ pub fn run_repl(model: &Transformer, tok: &Tokenizer, cfg: &AgentConfig) -> Resu
         let _ = run_agent(model, tok, input, cfg)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_skills_and_tool_parse() {
+        let dir = std::env::temp_dir().join("helium_test_skills_dir");
+        let sub = dir.join("rust-build");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("SKILL.md"), "Always run cargo check before committing.").unwrap();
+
+        let loaded = load_skills(Some(&dir));
+        assert!(loaded.contains("rust-build"));
+        assert!(loaded.contains("cargo check"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let raw = r#"Let me check. <|tool_call|>{"name":"read_file","path":"Cargo.toml"}<|/tool_call|>"#;
+        let call = parse_tool_call(raw).expect("expected tool call").expect("expected inner tool call");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.path.as_deref(), Some("Cargo.toml"));
+    }
 }

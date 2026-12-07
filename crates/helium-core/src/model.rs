@@ -7,6 +7,7 @@
 //! - KV-Cache autoregressive inference
 
 use crate::config::ModelConfig;
+use crate::moe::MoeLayer;
 use crate::tensor::{Rng, Tensor};
 
 #[derive(Clone, Debug)]
@@ -25,6 +26,7 @@ pub struct BlockWeights {
     pub w_gate: Tensor,           // [hidden_dim, dim]
     pub w_up: Tensor,             // [hidden_dim, dim]
     pub w_down: Tensor,           // [dim, hidden_dim]
+    pub moe: Option<MoeLayer>,    // Optional Sparse MoE experts
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +124,17 @@ impl Transformer {
                 w_gate: Tensor::randn(&[config.hidden_dim, config.dim], std_base, &mut rng),
                 w_up: Tensor::randn(&[config.hidden_dim, config.dim], std_base, &mut rng),
                 w_down: Tensor::randn(&[config.dim, config.hidden_dim], std_base * resid_scale, &mut rng),
+                moe: if config.n_experts > 1 {
+                    Some(MoeLayer::new(
+                        config.dim,
+                        config.hidden_dim,
+                        config.n_experts,
+                        config.n_experts_per_tok,
+                        &mut rng,
+                    ))
+                } else {
+                    None
+                },
             });
         }
 
@@ -318,13 +331,18 @@ impl Transformer {
             helium_kernels::sgemm(false, true, seq_q, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
             helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
 
-            // FFN
+            // FFN (Dense SwiGLU or Sparse MoE)
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
-            helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
-            helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
-            helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
-            helium_kernels::sgemm(false, true, seq_q, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(moe) = &l.moe {
+                let (moe_out, _) = moe.forward(&norm_buf, seq_q, dim, cfg.hidden_dim);
+                helium_kernels::vec_axpy(1.0, &moe_out, &mut x);
+            } else {
+                helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
+                helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
+                helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
+                helium_kernels::sgemm(false, true, seq_q, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
         }
 
         kv_cache.len = seq_kv;
@@ -396,11 +414,16 @@ impl Transformer {
             helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
 
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm.data, &mut norm_buf, None, rows, dim, cfg.rms_norm_eps);
-            helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
-            helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
-            helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
-            helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(moe) = &l.moe {
+                let (moe_out, _) = moe.forward(&norm_buf, rows, dim, cfg.hidden_dim);
+                helium_kernels::vec_axpy(1.0, &moe_out, &mut x);
+            } else {
+                helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
+                helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
+                helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
+                helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
         }
 
         helium_kernels::rmsnorm_fwd(&x, &self.norm.data, &mut norm_buf, None, rows, dim, cfg.rms_norm_eps);

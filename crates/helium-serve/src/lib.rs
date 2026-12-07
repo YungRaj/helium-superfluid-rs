@@ -35,7 +35,32 @@ fn json_escape(s: &str) -> String {
 }
 
 pub fn format_chatml(messages: &[JsonValue]) -> String {
+    format_chatml_with_tools(messages, None)
+}
+
+pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValue]>) -> String {
     let mut prompt = String::new();
+    if let Some(tlist) = tools {
+        if !tlist.is_empty() {
+            let mut names = Vec::new();
+            for t in tlist {
+                if let Some(name) = t
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| t.get("name").and_then(JsonValue::as_str))
+                {
+                    names.push(name);
+                }
+            }
+            if !names.is_empty() {
+                prompt.push_str(&format!(
+                    "<|im_start|>system\nAvailable tools: {}. Emit tool calls inside <|tool_call|>{{\"name\":\"...\",\"arguments\":{{...}}}}<|/tool_call|>.\n<|im_end|>\n",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
     for m in messages {
         let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("user");
         let content = m.get("content").and_then(JsonValue::as_str).unwrap_or("");
@@ -136,7 +161,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     };
 
     let messages = json.get("messages").and_then(JsonValue::as_arr).unwrap_or(&[]);
-    let prompt = format_chatml(messages);
+    let tools = json.get("tools").and_then(JsonValue::as_arr);
+    let prompt = format_chatml_with_tools(messages, tools);
     let max_tokens = json
         .get("max_tokens")
         .and_then(JsonValue::as_usize)
@@ -342,5 +368,20 @@ mod tests {
         assert!(chatml.contains("<|im_start|>system\nhi<|im_end|>"));
         assert!(chatml.ends_with("<|im_start|>assistant\n"));
         assert_eq!(json_escape("a\"b\nc"), "a\\\"b\\nc");
+    }
+
+    #[test]
+    fn test_format_chatml_with_tools() {
+        let j = parse_json(
+            r#"{"messages":[{"role":"user","content":"list files"}],"tools":[{"type":"function","function":{"name":"list_dir","description":"list directory","parameters":{"type":"object"}}}]}"#,
+        )
+        .unwrap();
+        let msgs = j.get("messages").and_then(JsonValue::as_arr).unwrap();
+        let tools = j.get("tools").and_then(JsonValue::as_arr);
+        let chatml = format_chatml_with_tools(msgs, tools);
+        assert!(chatml.contains("<|im_start|>system\n"));
+        assert!(chatml.contains("list_dir"));
+        assert!(chatml.contains("<|tool_call|>"));
+        assert!(chatml.ends_with("<|im_start|>assistant\n"));
     }
 }

@@ -389,17 +389,86 @@ impl SftDataset {
 
 pub trait BatchSource {
     fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>);
+    fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        self.sample_batch(batch_size, seq_len, rng)
+    }
+}
+
+fn sample_slice_range(toks: &[i32], start_lo: usize, start_hi: usize, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+    let mut inputs = Vec::with_capacity(batch_size * seq_len);
+    let mut targets = Vec::with_capacity(batch_size * seq_len);
+    let max_start = start_hi.saturating_sub(seq_len + 1).max(start_lo + 1);
+    let span = max_start.saturating_sub(start_lo).max(1);
+    for _ in 0..batch_size {
+        let start = start_lo + ((rng.next_u64() as usize) % span);
+        for i in 0..seq_len {
+            let idx = (start + i).min(toks.len().saturating_sub(2));
+            inputs.push(toks[idx]);
+            targets.push(toks[idx + 1]);
+        }
+    }
+    (inputs, targets)
 }
 
 impl BatchSource for MmapTokenDataset {
     fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
-        MmapTokenDataset::sample_batch(self, batch_size, seq_len, rng)
+        let toks = self.tokens();
+        let train_end = (toks.len() * 19 / 20).max(seq_len + 2).min(toks.len());
+        sample_slice_range(toks, 0, train_end, batch_size, seq_len, rng)
+    }
+    fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        let toks = self.tokens();
+        let val_start = (toks.len() * 19 / 20).min(toks.len().saturating_sub(seq_len + 2));
+        sample_slice_range(toks, val_start, toks.len(), batch_size, seq_len, rng)
     }
 }
 
 impl BatchSource for TokenDataset {
     fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
-        TokenDataset::sample_batch(self, batch_size, seq_len, rng)
+        let train_end = (self.tokens.len() * 19 / 20).max(seq_len + 2).min(self.tokens.len());
+        sample_slice_range(&self.tokens, 0, train_end, batch_size, seq_len, rng)
+    }
+    fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        let val_start = (self.tokens.len() * 19 / 20).min(self.tokens.len().saturating_sub(seq_len + 2));
+        sample_slice_range(&self.tokens, val_start, self.tokens.len(), batch_size, seq_len, rng)
+    }
+}
+
+/// Multi-shard memory-mapped dataset for terabyte-scale pretraining corpora.
+pub struct ShardedMmapDataset {
+    pub shards: Vec<MmapTokenDataset>,
+}
+
+impl ShardedMmapDataset {
+    pub fn open_dir(dir: &Path) -> Result<Self, String> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+                paths.push(p);
+            }
+        }
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("No .bin shards found in {}", dir.display()));
+        }
+        let mut shards = Vec::with_capacity(paths.len());
+        for p in paths {
+            shards.push(MmapTokenDataset::open(&p)?);
+        }
+        Ok(Self { shards })
+    }
+}
+
+impl BatchSource for ShardedMmapDataset {
+    fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        let train_shards = (self.shards.len().saturating_sub(1)).max(1);
+        let s = (rng.next_u64() as usize) % train_shards;
+        self.shards[s].sample_batch(batch_size, seq_len, rng)
+    }
+    fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+        let last = self.shards.len() - 1;
+        self.shards[last].sample_val_batch(batch_size, seq_len, rng)
     }
 }
 
@@ -445,6 +514,10 @@ pub fn train_pretrain<D: BatchSource>(
     );
 
     let start_step = opt.step;
+    let mut best_val_loss = f32::INFINITY;
+    let metrics_path = train_cfg.checkpoint_out.with_extension("metrics.jsonl");
+    let best_path = train_cfg.checkpoint_out.with_extension("best.hsf");
+
     for step in (start_step + 1)..=train_cfg.steps {
         let t0 = Instant::now();
         for g in &mut grads {
@@ -502,9 +575,17 @@ pub fn train_pretrain<D: BatchSource>(
         }
 
         if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
-            let (vi, vt) = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+            let (vi, vt) = dataset.sample_val_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
             let (vloss, _) = model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX);
-            println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vloss.exp().min(99999.9));
+            let vppl = vloss.exp().min(99999.9);
+            println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vppl);
+            if let Ok(mut mf) = std::fs::OpenOptions::new().create(true).append(true).open(&metrics_path) {
+                let _ = writeln!(mf, "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1}}}");
+            }
+            if vloss < best_val_loss {
+                best_val_loss = vloss;
+                let _ = save_checkpoint(&best_path, &model, Some(&opt));
+            }
         }
 
         if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
@@ -611,7 +692,8 @@ pub fn train_sft(
         if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
             let (vi, vt) = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
             let (vloss, _) = model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX);
-            println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vloss.exp().min(99999.9));
+            let vppl = vloss.exp().min(99999.9);
+            println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vppl);
         }
 
         if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
@@ -856,6 +938,76 @@ pub fn train_lora(
     }
     lora.merge_into(&mut model);
     save_checkpoint(&train_cfg.checkpoint_out, &model, None)?;
+    Ok(model)
+}
+
+/// Direct Preference Optimization (SimPO-style margin alignment) over `(prompt, chosen, rejected)` triples.
+pub fn train_dpo(
+    mut model: Transformer,
+    tok: &helium_tokenizer::Tokenizer,
+    pairs: &[(String, String, String)],
+    beta: f32,
+    steps: usize,
+    lr: f32,
+    checkpoint_out: &Path,
+) -> Result<Transformer, String> {
+    if pairs.is_empty() {
+        return Err("DPO dataset is empty".into());
+    }
+    let opt_cfg = AdamWConfig {
+        lr,
+        min_lr: lr * 0.1,
+        warmup_steps: 5,
+        total_steps: steps.max(10),
+        ..Default::default()
+    };
+    let mut opt = AdamW::new(&model, opt_cfg);
+    let mut grads = model.alloc_grads();
+    let mut step_grads = model.alloc_grads();
+
+    for step in 1..=steps {
+        let (prompt, chosen, rejected) = &pairs[(step - 1) % pairs.len()];
+        let p_ids = tok.encode(prompt);
+        let mut c_ids = p_ids.clone();
+        c_ids.extend(tok.encode(chosen));
+        let mut r_ids = p_ids.clone();
+        r_ids.extend(tok.encode(rejected));
+
+        let c_len = (c_ids.len() - 1).min(model.config.max_seq_len);
+        let r_len = (r_ids.len() - 1).min(model.config.max_seq_len);
+        let mut c_tgt = vec![IGNORE_INDEX; c_len];
+        for t in (p_ids.len().saturating_sub(1))..c_len {
+            c_tgt[t] = c_ids[t + 1];
+        }
+        let mut r_tgt = vec![IGNORE_INDEX; r_len];
+        for t in (p_ids.len().saturating_sub(1))..r_len {
+            r_tgt[t] = r_ids[t + 1];
+        }
+
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let (loss_c, _) = model.forward_backward_checkpointed(&c_ids[..c_len], &c_tgt, 1, c_len, IGNORE_INDEX, &mut grads);
+        for g in &mut step_grads {
+            g.zero_grad();
+        }
+        let (loss_r, _) = model.forward_backward_checkpointed(&r_ids[..r_len], &r_tgt, 1, r_len, IGNORE_INDEX, &mut step_grads);
+
+        // SimPO margin gradient: sigmoid(beta * (loss_c - loss_r)) * (grad_c - grad_r)
+        let margin = beta * (loss_c - loss_r);
+        let weight = 1.0 / (1.0 + (-margin).exp());
+        for (dc, dr) in grads.iter_mut().zip(step_grads.iter()) {
+            for i in 0..dc.data.len() {
+                dc.data[i] = weight * (dc.data[i] - 0.5 * dr.data[i]);
+            }
+        }
+        let (gnorm, cur_lr) = opt.step(&mut model, &grads);
+        if step % 5 == 0 || step == 1 || step == steps {
+            println!("dpo step {:>4}/{} | loss_c {:.4} | loss_r {:.4} | gnorm {:.3} | lr {:.2e}", step, steps, loss_c, loss_r, gnorm, cur_lr);
+        }
+    }
+
+    save_checkpoint(checkpoint_out, &model, Some(&opt))?;
     Ok(model)
 }
 

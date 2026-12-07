@@ -8,7 +8,7 @@ use helium_serve::{serve, ServeState};
 use helium_tokenizer::{BpeTokenizer, Tokenizer};
 use helium_train::{
     collect_corpus_text, train_grpo, train_lora, train_pretrain, train_sft, MmapTokenDataset,
-    SftDataset, TokenDataset, TrainConfig,
+    SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
 };
 use std::env;
 use std::fs;
@@ -207,9 +207,16 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let train_cfg = parse_train_cfg(args, "checkpoints/helium_pretrain.hsf")?;
 
     let model = if let Some(bin_path) = get_arg(args, "--bin") {
-        let ds = MmapTokenDataset::open(&PathBuf::from(bin_path))?;
-        println!("Backend: {} | Mmap dataset: {} tokens", backend_name(), ds.len);
-        train_pretrain(model_cfg, train_cfg.clone(), &ds)?
+        let p = PathBuf::from(bin_path);
+        if p.is_dir() {
+            let ds = ShardedMmapDataset::open_dir(&p)?;
+            println!("Backend: {} | Sharded mmap dataset: {} shards", backend_name(), ds.shards.len());
+            train_pretrain(model_cfg, train_cfg.clone(), &ds)?
+        } else {
+            let ds = MmapTokenDataset::open(&p)?;
+            println!("Backend: {} | Mmap dataset: {} tokens", backend_name(), ds.len);
+            train_pretrain(model_cfg, train_cfg.clone(), &ds)?
+        }
     } else {
         let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data or --bin")?);
         let text = collect_corpus_text(&data_path, 64 * 1024 * 1024)?;
@@ -406,8 +413,10 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
         temp,
         workspace.display()
     );
+    let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
     let mut cfg = AgentConfig {
         workspace,
+        skills_dir,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
@@ -432,8 +441,10 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
         model.config.param_count(),
         workspace.display()
     );
+    let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
     let mut cfg = AgentConfig {
         workspace,
+        skills_dir,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;

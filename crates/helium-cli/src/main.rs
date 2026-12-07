@@ -107,6 +107,7 @@ fn main() {
         "sft" => cmd_sft(&args[2..]),
         "lora" => cmd_lora(&args[2..]),
         "grpo" => cmd_grpo(&args[2..]),
+        "grpo-agent" => cmd_grpo_agent(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
         "agent" => cmd_agent(&args[2..]),
@@ -285,6 +286,57 @@ fn cmd_grpo(args: &[String]) -> Result<(), String> {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok { 1.0 } else { 0.0 }
+    })?;
+    Ok(())
+}
+
+fn cmd_grpo_agent(args: &[String]) -> Result<(), String> {
+    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
+    let steps: usize = get_arg(args, "--steps").unwrap_or_else(|| "16".into()).parse().map_err(|e| format!("{e}"))?;
+    let lr: f32 = get_arg(args, "--lr").unwrap_or_else(|| "2e-5".into()).parse().map_err(|e| format!("{e}"))?;
+    let out = PathBuf::from(get_arg(args, "--out").unwrap_or_else(|| "checkpoints/helium_grpo_agent.hsf".into()));
+
+    let (model, _) = load_model_from_args(args)?;
+    let tok = Tokenizer::load_auto(&tok_path)?;
+
+    let sys = "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{\"name\":\"list_dir\",\"path\":\".\"}<|/tool_call|>\nExample read_file: <|tool_call|>{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}<|/tool_call|>\nWait for <|tool_result|> before answering.<|im_end|>\n";
+    let tasks = [
+        ("List the files in crates.", "list_dir"),
+        ("Open crates/helium-core/src/lib.rs and tell me what it defines.", "read_file"),
+        ("Search for pub struct Transformer in crates/helium-core.", "grep_search"),
+        ("Check the Rust compiler version.", "run_command"),
+        ("Run the workspace tests.", "run_command"),
+        ("What is Helium Superfluid?", "direct"),
+        ("Explain what a Transformer does.", "direct"),
+    ];
+    let prompts: Vec<String> = tasks
+        .iter()
+        .map(|(q, _)| format!("{sys}<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"))
+        .collect();
+
+    let _ = train_grpo(model, &tok, &prompts, 4, 64, steps, lr, &out, |prompt, completion| {
+        let expected = tasks
+            .iter()
+            .find(|(q, _)| prompt.contains(q))
+            .map(|(_, t)| *t)
+            .unwrap_or("direct");
+        let mut reward = 0.0f32;
+        if completion.contains("<|thought|>") && completion.contains("<|/thought|>") {
+            reward += 0.3;
+        }
+        if expected == "direct" {
+            if !completion.contains("<|tool_call|>") && completion.len() > 20 {
+                reward += 0.7;
+            }
+        } else if let (Some(s), Some(e)) = (completion.find("<|tool_call|>"), completion.find("<|/tool_call|>")) {
+            let body = &completion[s + "<|tool_call|>".len()..e];
+            if body.contains(&format!("\"name\":\"{expected}\"")) {
+                reward += 0.7;
+            } else if body.contains("\"name\"") {
+                reward += 0.2;
+            }
+        }
+        reward
     })?;
     Ok(())
 }

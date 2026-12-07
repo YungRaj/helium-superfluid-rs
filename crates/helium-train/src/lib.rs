@@ -706,7 +706,7 @@ where
             for g in &mut step_grads {
                 g.zero_grad();
             }
-            let _ = model.forward_backward(inputs, &targets, 1, len, IGNORE_INDEX, &mut step_grads);
+            let _ = model.forward_backward_checkpointed(inputs, &targets, 1, len, IGNORE_INDEX, &mut step_grads);
             let scale = adv / group_size.max(1) as f32;
             for (dst, src) in grads.iter_mut().zip(step_grads.iter()) {
                 helium_kernels::vec_axpy(scale, &src.data, &mut dst.data);

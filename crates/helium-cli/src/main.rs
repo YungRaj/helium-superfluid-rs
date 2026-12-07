@@ -277,7 +277,7 @@ fn cmd_grpo(args: &[String]) -> Result<(), String> {
         return Err("No prompts found".into());
     }
 
-    let _ = train_grpo(model, &tok, &prompts, 4, 64, steps, lr, &out, |_p, completion| {
+    let _ = train_grpo(model, &tok, &prompts, 4, 64, steps, lr, None, &out, |_p, completion| {
         let ok = Command::new("sh")
             .arg("-c")
             .arg(&verify_cmd)
@@ -314,7 +314,11 @@ fn cmd_grpo_agent(args: &[String]) -> Result<(), String> {
         .map(|(q, _)| format!("{sys}<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"))
         .collect();
 
-    let _ = train_grpo(model, &tok, &prompts, 4, 64, steps, lr, &out, |prompt, completion| {
+    let anchor_ds = get_arg(args, "--sft-anchor")
+        .and_then(|p| BpeTokenizer::load(&tok_path).ok().and_then(|bt| SftDataset::from_file(&PathBuf::from(p), &bt, 384).ok()));
+    let anchor_ref = anchor_ds.as_ref().map(|ds| (ds, 0.35f32));
+
+    let _ = train_grpo(model, &tok, &prompts, 4, 64, steps, lr, anchor_ref, &out, |prompt, completion| {
         let expected = tasks
             .iter()
             .find(|(q, _)| prompt.contains(q))

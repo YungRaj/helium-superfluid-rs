@@ -625,6 +625,7 @@ pub fn train_sft(
 
 /// Group Relative Policy Optimization (GRPO) for verifiable coding RL.
 /// Each prompt generates `group_size` rollouts, scored by `reward_fn(prompt, completion) -> f32`.
+/// Optional `anchor_sft` mixes an SFT anchor gradient (`anchor_weight`) to prevent language collapse.
 pub fn train_grpo<F>(
     mut model: Transformer,
     tok: &helium_tokenizer::Tokenizer,
@@ -633,6 +634,7 @@ pub fn train_grpo<F>(
     max_new_tokens: usize,
     steps: usize,
     lr: f32,
+    anchor_sft: Option<(&SftDataset, f32)>,
     checkpoint_out: &Path,
     mut reward_fn: F,
 ) -> Result<Transformer, String>
@@ -710,6 +712,19 @@ where
             let scale = adv / group_size.max(1) as f32;
             for (dst, src) in grads.iter_mut().zip(step_grads.iter()) {
                 helium_kernels::vec_axpy(scale, &src.data, &mut dst.data);
+            }
+        }
+
+        if let Some((sft_ds, anchor_w)) = anchor_sft {
+            if !sft_ds.examples.is_empty() && anchor_w > 0.0 {
+                let (ai, at) = sft_ds.sample_batch(1, model.config.max_seq_len.min(384), &mut rng);
+                for g in &mut step_grads {
+                    g.zero_grad();
+                }
+                let _ = model.forward_backward_checkpointed(&ai, &at, 1, ai.len(), IGNORE_INDEX, &mut step_grads);
+                for (dst, src) in grads.iter_mut().zip(step_grads.iter()) {
+                    helium_kernels::vec_axpy(anchor_w, &src.data, &mut dst.data);
+                }
             }
         }
 

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <latch>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -51,7 +52,7 @@ class ThreadPool {
 public:
     ThreadPool() {
         unsigned int hw = std::thread::hardware_concurrency();
-        int n = hw > 1 ? static_cast<int>(hw) : 4;
+        int n = hw > 1 ? std::min(static_cast<int>(hw), 16) : 4;
         resize(n);
     }
 
@@ -65,7 +66,6 @@ public:
         stop_workers();
         num_threads_ = n;
         stop_ = false;
-        // n - 1 worker threads; calling thread also executes a chunk
         for (int i = 0; i < n - 1; ++i) {
             workers_.emplace_back([this, i]() { worker_loop(i + 1); });
         }
@@ -82,38 +82,29 @@ public:
         }
         std::lock_guard<std::mutex> exec_lk(exec_mu_);
         int active = std::min(num_threads_, static_cast<int>(total));
-        std::atomic<int> remaining{active};
+        std::latch done_latch(active);
+
+        auto run_chunk = [&](int tid) {
+            if (tid < active) {
+                int32_t chunk = (total + active - 1) / active;
+                int32_t start = tid * chunk;
+                int32_t end = std::min(total, start + chunk);
+                if (start < end) {
+                    fn(start, end);
+                }
+                done_latch.count_down();
+            }
+        };
+
         {
             std::lock_guard<std::mutex> lk(mu_);
-            task_fn_ = [&](int tid) {
-                if (tid < active) {
-                    int32_t chunk = (total + active - 1) / active;
-                    int32_t start = tid * chunk;
-                    int32_t end = std::min(total, start + chunk);
-                    if (start < end) {
-                        fn(start, end);
-                    }
-                    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        std::lock_guard<std::mutex> dlk(done_mu_);
-                        done_cv_.notify_one();
-                    }
-                }
-            };
+            task_fn_ = run_chunk;
             generation_++;
         }
         cv_.notify_all();
 
-        // Main thread runs tid = 0
-        task_fn_(0);
-
-        {
-            std::unique_lock<std::mutex> dlk(done_mu_);
-            done_cv_.wait(dlk, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
-        }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            task_fn_ = nullptr;
-        }
+        run_chunk(0);
+        done_latch.wait();
     }
 
 private:
@@ -149,8 +140,6 @@ private:
     std::mutex exec_mu_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::mutex done_mu_;
-    std::condition_variable done_cv_;
     bool stop_ = false;
     uint64_t generation_ = 0;
     std::function<void(int)> task_fn_;

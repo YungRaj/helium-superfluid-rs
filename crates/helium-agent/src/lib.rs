@@ -212,7 +212,18 @@ fn execute_tool(workspace: &Path, call: &ToolCall) -> String {
                 return "error: missing 'path'".into();
             };
             match resolve_safe_path(workspace, rel).and_then(|p| fs::read_to_string(p).map_err(|e| e.to_string())) {
-                Ok(text) => text,
+                Ok(text) => {
+                    let lines: Vec<&str> = text.lines().collect();
+                    if lines.len() > 20 {
+                        format!(
+                            "{}\n... ({} more lines)",
+                            lines[..20].join("\n"),
+                            lines.len() - 20
+                        )
+                    } else {
+                        text
+                    }
+                }
                 Err(e) => format!("error: {e}"),
             }
         }

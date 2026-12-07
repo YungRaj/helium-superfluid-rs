@@ -299,6 +299,7 @@ impl SftDataset {
             let mut i = 0;
             while i < seq.len() {
                 if seq[i] == IM_START_ID {
+                    in_tool_result = false;
                     if i + 1 + assistant_prefix.len() <= seq.len()
                         && seq[i + 1..i + 1 + assistant_prefix.len()] == assistant_prefix[..]
                     {
@@ -313,8 +314,11 @@ impl SftDataset {
                         train_mask[i] = true; // train to emit <|im_end|>
                     }
                     in_assistant = false;
+                    in_tool_result = false;
                 } else if seq[i] == TOOL_RESULT_START_ID {
-                    in_tool_result = true;
+                    if in_assistant {
+                        in_tool_result = true;
+                    }
                 } else if seq[i] == TOOL_RESULT_END_ID {
                     in_tool_result = false;
                 } else if in_assistant && !in_tool_result {
@@ -838,4 +842,24 @@ pub fn train_lora(
     lora.merge_into(&mut model);
     save_checkpoint(&train_cfg.checkpoint_out, &model, None)?;
     Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helium_tokenizer::{THOUGHT_START_ID, TOOL_CALL_START_ID};
+
+    #[test]
+    fn test_sft_dataset_masking_and_file() {
+        let tok = BpeTokenizer::byte_level();
+        let rec = "<|im_start|>system\nWait for <|tool_result|> before answering.<|im_end|>\n<|im_start|>user\nList files.<|im_end|>\n<|im_start|>assistant\n<|thought|>Listing.<|/thought|>\n<|tool_call|>{\"name\":\"list_dir\",\"path\":\".\"}<|/tool_call|>\n<|tool_result|>\nCargo.toml\n<|/tool_result|>\nFound Cargo.toml.<|im_end|>";
+        let ds = SftDataset::from_chatml_records(&[rec.to_string()], &tok, 512);
+        assert_eq!(ds.examples.len(), 1);
+        let unmasked: Vec<i32> = ds.examples[0].targets.iter().copied().filter(|&t| t != IGNORE_INDEX).collect();
+        let decoded = tok.decode(&unmasked);
+        assert!(unmasked.contains(&THOUGHT_START_ID), "Missing THOUGHT_START_ID: {decoded}");
+        assert!(unmasked.contains(&TOOL_CALL_START_ID), "Missing TOOL_CALL_START_ID: {decoded}");
+        assert!(!decoded.contains("Cargo.toml\n<|/tool_result|>"), "Tool result leaked into loss");
+        assert!(decoded.contains("Found Cargo.toml."));
+    }
 }

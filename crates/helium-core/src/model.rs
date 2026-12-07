@@ -174,6 +174,14 @@ impl Transformer {
             out.push(&mut l.w_gate);
             out.push(&mut l.w_up);
             out.push(&mut l.w_down);
+            if let Some(moe) = &mut l.moe {
+                out.push(&mut moe.router);
+                for exp in &mut moe.experts {
+                    out.push(&mut exp.w_gate);
+                    out.push(&mut exp.w_up);
+                    out.push(&mut exp.w_down);
+                }
+            }
         }
         out.push(&mut self.norm);
         if let Some(head) = &mut self.lm_head {
@@ -201,6 +209,14 @@ impl Transformer {
             out.push(&l.w_gate);
             out.push(&l.w_up);
             out.push(&l.w_down);
+            if let Some(moe) = &l.moe {
+                out.push(&moe.router);
+                for exp in &moe.experts {
+                    out.push(&exp.w_gate);
+                    out.push(&exp.w_up);
+                    out.push(&exp.w_down);
+                }
+            }
         }
         out.push(&self.norm);
         if let Some(head) = &self.lm_head {

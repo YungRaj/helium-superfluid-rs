@@ -13,8 +13,35 @@ pub mod tensor;
 pub use config::ModelConfig;
 pub use model::{KvCache, Transformer};
 pub use optim::{AdamW, AdamWConfig};
+pub use quantized::QuantizedTransformer;
 pub use sampler::{sample_token, SamplerConfig};
 pub use tensor::{Rng, Tensor};
+
+/// Common inference interface for FP32 `Transformer` and `Q8_0` `QuantizedTransformer`.
+pub trait InferModel {
+    fn config(&self) -> &ModelConfig;
+    fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String>;
+}
+
+impl InferModel for Transformer {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
+        Transformer::forward_infer(self, tokens, kv_cache)
+    }
+}
+
+impl InferModel for QuantizedTransformer {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
+        QuantizedTransformer::forward_infer(self, tokens, kv_cache)
+    }
+}
 
 #[cfg(test)]
 mod tests {

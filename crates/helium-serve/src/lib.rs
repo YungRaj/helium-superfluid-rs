@@ -6,14 +6,44 @@
 //! - POST /v1/completions
 
 use helium_core::json::{parse_json, JsonValue};
-use helium_core::{sample_token, KvCache, Rng, SamplerConfig, Transformer};
+use helium_core::{
+    sample_token, KvCache, ModelConfig, QuantizedTransformer, Rng, SamplerConfig, Transformer,
+};
 use helium_tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+pub enum ServeModel {
+    Fp32(Transformer),
+    Q8(QuantizedTransformer),
+}
+
+impl ServeModel {
+    pub fn config(&self) -> &ModelConfig {
+        match self {
+            Self::Fp32(m) => &m.config,
+            Self::Q8(m) => &m.config,
+        }
+    }
+
+    pub fn forward_infer(&self, tokens: &[i32], kv: &mut KvCache) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Fp32(m) => m.forward_infer(tokens, kv),
+            Self::Q8(m) => m.forward_infer(tokens, kv),
+        }
+    }
+
+    pub fn quant_label(&self) -> &'static str {
+        match self {
+            Self::Fp32(_) => "fp32",
+            Self::Q8(_) => "q8_0",
+        }
+    }
+}
+
 pub struct ServeState {
-    pub model: Transformer,
+    pub model: ServeModel,
     pub tok: Tokenizer,
     pub model_id: String,
 }
@@ -32,6 +62,47 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+fn extract_json_str_fallback(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = body.find(&needle)?;
+    let rest = body[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+pub fn extract_serve_tool_call(completion: &str) -> Option<(String, String)> {
+    let s = completion.find("<|tool_call|>")?;
+    let after = &completion[s + "<|tool_call|>".len()..];
+    let body = if let Some(e) = after.find("<|/tool_call|>") {
+        after[..e].trim()
+    } else if after.trim_end().ends_with('}') {
+        after.trim()
+    } else {
+        return None;
+    };
+    let fn_name = parse_json(body)
+        .ok()
+        .and_then(|v| v.get("name").and_then(JsonValue::as_str).map(|x| x.to_string()))
+        .or_else(|| extract_json_str_fallback(body, "name"))
+        .unwrap_or_else(|| "unknown".to_string());
+    Some((fn_name, body.to_string()))
 }
 
 pub fn format_chatml(messages: &[JsonValue]) -> String {
@@ -131,7 +202,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
             let b = format!(
                 "{{\"status\":\"ok\",\"backend\":\"{}\",\"params\":{}}}",
                 json_escape(&helium_kernels::backend_name()),
-                state.model.config.param_count()
+                state.model.config().param_count()
             );
             write_http_json(&mut stream, "200 OK", &b);
         }
@@ -188,7 +259,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
 
     let mut history = state.tok.encode(&prompt);
     let prompt_tokens = history.len();
-    let mut kv = KvCache::new(&state.model.config);
+    let mut kv = KvCache::new(state.model.config());
     let mut rng = Rng::new(42);
     let Ok(mut logits) = state.model.forward_infer(&history, &mut kv) else {
         write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
@@ -204,7 +275,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             return;
         }
         for _ in 0..max_tokens {
-            if kv.len >= state.model.config.max_seq_len {
+            if kv.len >= state.model.config().max_seq_len {
                 break;
             }
             let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
@@ -236,7 +307,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     } else {
         let mut gen_toks = Vec::new();
         for _ in 0..max_tokens {
-            if kv.len >= state.model.config.max_seq_len {
+            if kv.len >= state.model.config().max_seq_len {
                 break;
             }
             let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
@@ -251,20 +322,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             logits = next_logits;
         }
         let completion = state.tok.decode(&gen_toks);
-        let resp = if let (Some(s), Some(e)) = (
-            completion.find("<|tool_call|>"),
-            completion.find("<|/tool_call|>"),
-        ) {
-            let body = completion[s + "<|tool_call|>".len()..e].trim();
-            let fn_name = parse_json(body)
-                .ok()
-                .and_then(|v| v.get("name").and_then(JsonValue::as_str).map(|x| x.to_string()))
-                .unwrap_or_else(|| "unknown".to_string());
+        let resp = if let Some((fn_name, body)) = extract_serve_tool_call(&completion) {
             format!(
                 "{{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"call_hsf_0\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 json_escape(&state.model_id),
                 json_escape(&fn_name),
-                json_escape(body),
+                json_escape(&body),
                 prompt_tokens,
                 gen_toks.len(),
                 prompt_tokens + gen_toks.len()
@@ -302,7 +365,7 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
         return;
     }
     let prompt_tokens = history.len();
-    let mut kv = KvCache::new(&state.model.config);
+    let mut kv = KvCache::new(state.model.config());
     let mut rng = Rng::new(42);
     let Ok(mut logits) = state.model.forward_infer(&history, &mut kv) else {
         write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
@@ -311,7 +374,7 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
     let eos = state.tok.eos_id();
     let mut gen_toks = Vec::new();
     for _ in 0..max_tokens {
-        if kv.len >= state.model.config.max_seq_len {
+        if kv.len >= state.model.config().max_seq_len {
             break;
         }
         let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
@@ -342,10 +405,11 @@ pub fn serve(addr: &str, state: ServeState) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
     let state = Arc::new(state);
     println!(
-        "[Helium Serve] Listening on http://{addr} (model={}, backend={}, params={})",
+        "[Helium Serve] Listening on http://{addr} (model={}, quant={}, backend={}, params={})",
         state.model_id,
+        state.model.quant_label(),
         helium_kernels::backend_name(),
-        state.model.config.param_count()
+        state.model.config().param_count()
     );
     println!("  OpenAI Base URL: http://{addr}/v1");
 
@@ -383,5 +447,26 @@ mod tests {
         assert!(chatml.contains("list_dir"));
         assert!(chatml.contains("<|tool_call|>"));
         assert!(chatml.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn test_extract_tool_call_flat_nested_and_fallback() {
+        let (n1, _) = extract_serve_tool_call(
+            r#"<|tool_call|>{"name":"read_file","arguments":{"path":"Cargo.toml"}}<|/tool_call|>"#,
+        )
+        .unwrap();
+        assert_eq!(n1, "read_file");
+
+        let (n2, _) = extract_serve_tool_call(
+            r#"<|tool_call|>{"name":"list_dir","path":"crates"}<|/tool_call|>"#,
+        )
+        .unwrap();
+        assert_eq!(n2, "list_dir");
+
+        let (n3, _) = extract_serve_tool_call(
+            r#"<|tool_call|>{"name":"grep_search","path":"crates"noise}<|/tool_call|>"#,
+        )
+        .unwrap();
+        assert_eq!(n3, "grep_search");
     }
 }

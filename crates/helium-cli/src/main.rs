@@ -7,8 +7,8 @@ use helium_kernels::{auto_select_backend, backend_name, set_backend, DeviceBacke
 use helium_serve::{serve, ServeState};
 use helium_tokenizer::{BpeTokenizer, Tokenizer};
 use helium_train::{
-    collect_corpus_text, train_grpo, train_lora, train_pretrain, train_sft, MmapTokenDataset,
-    SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
+    collect_corpus_text, train_dpo, train_grpo, train_lora, train_pretrain, train_sft,
+    MmapTokenDataset, SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
 };
 use std::env;
 use std::fs;
@@ -27,6 +27,7 @@ USAGE:
   helium sft      --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
   helium lora     (--ckpt <base.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --data <sft.txt> --tok <tok> --out <adapted.hsf>
   helium grpo     (--ckpt <base.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --prompts <p.txt> --tok <tok> --verify <cmd> --out <rl.hsf>
+  helium dpo      (--ckpt <base.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --data <pairs.jsonl> --tok <tok> --out <dpo.hsf>
   helium serve    (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> [--port 8080] [--model-id helium-superfluid]
   helium generate (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> --prompt <text>
   helium agent    (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> --prompt <text>
@@ -46,6 +47,7 @@ OPTIONS:
   --resume <ckpt.hsf>                     Resume weights/optimizer from checkpoint
   --max-tokens <N>                        Max new tokens for generation (default: 256)
   --temp <T>                              Sampling temperature (default: 0.7)
+  --quantize <fp32|q8>                    Inference weight precision (default: fp32)
   --threads <N>                           Override C++ kernel thread pool size
 "#
     );
@@ -108,6 +110,7 @@ fn main() {
         "lora" => cmd_lora(&args[2..]),
         "grpo" => cmd_grpo(&args[2..]),
         "grpo-agent" => cmd_grpo_agent(&args[2..]),
+        "dpo" => cmd_dpo(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
         "agent" => cmd_agent(&args[2..]),
@@ -352,6 +355,63 @@ fn cmd_grpo_agent(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_dpo(args: &[String]) -> Result<(), String> {
+    let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data (JSONL or TSV pairs)")?);
+    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
+    let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out")?);
+    let steps: usize = get_arg(args, "--steps")
+        .unwrap_or_else(|| "100".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let lr: f32 = get_arg(args, "--lr")
+        .unwrap_or_else(|| "1e-5".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let beta: f32 = get_arg(args, "--beta")
+        .unwrap_or_else(|| "0.1".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+
+    let tok = Tokenizer::load_auto(&tok_path)?;
+    let (model, _) = load_model_from_args(args)?;
+    let raw = fs::read_to_string(&data_path).map_err(|e| format!("Failed to read {}: {e}", data_path.display()))?;
+    let mut pairs = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(j) = helium_core::json::parse_json(trimmed) {
+                let p = j.get("prompt").and_then(helium_core::json::JsonValue::as_str);
+                let c = j.get("chosen").and_then(helium_core::json::JsonValue::as_str);
+                let r = j.get("rejected").and_then(helium_core::json::JsonValue::as_str);
+                if let (Some(p), Some(c), Some(r)) = (p, c, r) {
+                    pairs.push((p.to_string(), c.to_string(), r.to_string()));
+                }
+            }
+        } else {
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            if parts.len() >= 3 {
+                pairs.push((parts[0].to_string(), parts[1].to_string(), parts[2].to_string()));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Err("No valid (prompt, chosen, rejected) pairs found in --data".into());
+    }
+    println!(
+        "[Helium DPO] pairs={} | steps={} | beta={} | lr={:.2e} -> {}",
+        pairs.len(),
+        steps,
+        beta,
+        lr,
+        out_path.display()
+    );
+    let _ = train_dpo(model, &tok, &pairs, beta, steps, lr, &out_path)?;
+    Ok(())
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let port: u16 = get_arg(args, "--port")
@@ -359,11 +419,26 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
     let model_id = get_arg(args, "--model-id").unwrap_or_else(|| "helium-superfluid".into());
+    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
 
     let tok = Tokenizer::load_auto(&tok_path)?;
     let (model, _) = load_model_from_args(args)?;
+    let serve_model = if use_q8 {
+        let q = helium_core::QuantizedTransformer::from_transformer(&model);
+        drop(model);
+        helium_serve::ServeModel::Q8(q)
+    } else {
+        helium_serve::ServeModel::Fp32(model)
+    };
     let addr = format!("127.0.0.1:{port}");
-    serve(&addr, ServeState { model, tok, model_id })
+    serve(
+        &addr,
+        ServeState {
+            model: serve_model,
+            tok,
+            model_id,
+        },
+    )
 }
 
 fn cmd_generate(args: &[String]) -> Result<(), String> {
@@ -377,21 +452,38 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.7".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
+    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
 
     let tok = Tokenizer::load_auto(&tok_path)?;
     let (model, step) = load_model_from_args(args)?;
-    println!(
-        "[Helium Generate] backend={} | step={} | params={}",
-        backend_name(),
-        step,
-        model.config.param_count()
-    );
-    print!("{prompt}");
     let sampler = SamplerConfig {
         temperature: temp,
         ..Default::default()
     };
-    generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+    if use_q8 {
+        let q = helium_core::QuantizedTransformer::from_transformer(&model);
+        let params = model.config.param_count();
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        drop(model);
+        println!(
+            "[Helium Generate] backend={} | quant=q8_0 ({:.1} MB) | step={} | params={}",
+            backend_name(),
+            mem_mb,
+            step,
+            params
+        );
+        print!("{prompt}");
+        generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+    } else {
+        println!(
+            "[Helium Generate] backend={} | quant=fp32 | step={} | params={}",
+            backend_name(),
+            step,
+            model.config.param_count()
+        );
+        print!("{prompt}");
+        generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+    }
     Ok(())
 }
 
@@ -403,24 +495,40 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.3".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
+    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
 
     let tok = Tokenizer::load_auto(&tok_path)?;
     let (model, step) = load_model_from_args(args)?;
-    println!(
-        "[Helium Agent] backend={} | step={} | temp={} | workspace={}",
-        backend_name(),
-        step,
-        temp,
-        workspace.display()
-    );
     let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
     let mut cfg = AgentConfig {
-        workspace,
+        workspace: workspace.clone(),
         skills_dir,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
-    run_agent(&model, &tok, &prompt, &cfg)?;
+    if use_q8 {
+        let q = helium_core::QuantizedTransformer::from_transformer(&model);
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        drop(model);
+        println!(
+            "[Helium Agent] backend={} | quant=q8_0 ({:.1} MB) | step={} | temp={} | workspace={}",
+            backend_name(),
+            mem_mb,
+            step,
+            temp,
+            workspace.display()
+        );
+        run_agent(&q, &tok, &prompt, &cfg)?;
+    } else {
+        println!(
+            "[Helium Agent] backend={} | quant=fp32 | step={} | temp={} | workspace={}",
+            backend_name(),
+            step,
+            temp,
+            workspace.display()
+        );
+        run_agent(&model, &tok, &prompt, &cfg)?;
+    }
     Ok(())
 }
 

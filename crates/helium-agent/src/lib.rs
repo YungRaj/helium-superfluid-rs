@@ -2,7 +2,7 @@
 //! Supports `.hsftok` and HuggingFace `tokenizer.json`, streaming KV-cache generation,
 //! `<|thought|>` reasoning, `<|tool_call|>` validation/retry, and a full sandboxed tool suite.
 
-use helium_core::{sample_token, KvCache, Rng, SamplerConfig, Transformer};
+use helium_core::{sample_token, InferModel, KvCache, Rng, SamplerConfig};
 use helium_tokenizer::Tokenizer;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -61,8 +61,8 @@ pub fn load_skills(skills_dir: Option<&Path>) -> String {
 }
 
 /// Stream text generation from a prompt.
-pub fn generate_text(
-    model: &Transformer,
+pub fn generate_text<M: InferModel>(
+    model: &M,
     tok: &Tokenizer,
     prompt: &str,
     max_new_tokens: usize,
@@ -74,7 +74,8 @@ pub fn generate_text(
     if history.is_empty() {
         return Err("Empty prompt".into());
     }
-    let mut kv = KvCache::new(&model.config);
+    let cfg = model.config();
+    let mut kv = KvCache::new(cfg);
     let mut rng = Rng::new(seed);
     let mut logits = model.forward_infer(&history, &mut kv)?;
     let mut generated = Vec::new();
@@ -82,7 +83,7 @@ pub fn generate_text(
     let im_end = tok.im_end_id();
 
     for _ in 0..max_new_tokens {
-        if kv.len >= model.config.max_seq_len {
+        if kv.len >= cfg.max_seq_len {
             break;
         }
         let next_tok = sample_token(&logits, &history, sampler, &mut rng);
@@ -356,12 +357,13 @@ fn execute_tool(workspace: &Path, call: &ToolCall) -> String {
 }
 
 /// Run an autonomous multi-turn ReAct agent loop for a user request.
-pub fn run_agent(
-    model: &Transformer,
+pub fn run_agent<M: InferModel>(
+    model: &M,
     tok: &Tokenizer,
     user_prompt: &str,
     cfg: &AgentConfig,
 ) -> Result<String, String> {
+    let mcfg = model.config();
     let skills_ctx = load_skills(cfg.skills_dir.as_deref());
     let sys_prompt = format!(
         "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{{\"name\":\"list_dir\",\"path\":\".\"}}<|/tool_call|>\nExample read_file: <|tool_call|>{{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}}<|/tool_call|>\nWait for <|tool_result|> before answering.{skills_ctx}<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
@@ -369,7 +371,7 @@ pub fn run_agent(
     let initial = sys_prompt.clone();
 
     let mut history = tok.encode(&initial);
-    let mut kv = KvCache::new(&model.config);
+    let mut kv = KvCache::new(mcfg);
     let mut rng = Rng::new(cfg.seed);
     let mut logits = model.forward_infer(&history, &mut kv)?;
     let mut full_assistant_output = String::new();
@@ -381,7 +383,7 @@ pub fn run_agent(
         let mut hit_end = false;
 
         for _ in 0..cfg.max_new_tokens {
-            if kv.len >= model.config.max_seq_len {
+            if kv.len >= mcfg.max_seq_len {
                 hit_end = true;
                 break;
             }
@@ -422,12 +424,12 @@ pub fn run_agent(
                 full_assistant_output.push_str(&obs);
 
                 let obs_ids = tok.encode(&obs);
-                if kv.len + obs_ids.len() >= model.config.max_seq_len.saturating_sub(32) {
+                if kv.len + obs_ids.len() >= mcfg.max_seq_len.saturating_sub(32) {
                     // Context compaction: reset KV cache to initial prompt + latest observation
                     kv.clear();
                     history = tok.encode(&sys_prompt);
                     history.extend_from_slice(&obs_ids);
-                    if history.len() >= model.config.max_seq_len {
+                    if history.len() >= mcfg.max_seq_len {
                         break;
                     }
                     logits = model.forward_infer(&history, &mut kv)?;
@@ -448,7 +450,7 @@ pub fn run_agent(
 }
 
 /// Interactive multi-turn coding REPL (`helium chat`).
-pub fn run_repl(model: &Transformer, tok: &Tokenizer, cfg: &AgentConfig) -> Result<(), String> {
+pub fn run_repl<M: InferModel>(model: &M, tok: &Tokenizer, cfg: &AgentConfig) -> Result<(), String> {
     println!("Helium Superfluid Interactive Coding REPL");
     println!("Commands: /clear | /status | /exit\n");
 
@@ -475,8 +477,8 @@ pub fn run_repl(model: &Transformer, tok: &Tokenizer, cfg: &AgentConfig) -> Resu
             "/status" => {
                 println!(
                     "params={} | max_seq_len={} | turns={}",
-                    model.config.param_count(),
-                    model.config.max_seq_len,
+                    model.config().param_count(),
+                    model.config().max_seq_len,
                     turn
                 );
                 continue;

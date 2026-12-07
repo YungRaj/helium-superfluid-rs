@@ -79,9 +79,10 @@ fn main() {
     for p in &files {
         let rel = p.display().to_string();
         let Ok(content) = fs::read_to_string(p) else { continue };
-        let preview: String = content.lines().take(12).collect::<Vec<_>>().join("\n");
+        let preview_lines: Vec<&str> = content.lines().take(12).collect();
+        let preview: String = preview_lines.join("\n");
         let mut syms: Vec<String> = Vec::new();
-        for l in content.lines().take(24) {
+        for l in &preview_lines {
             let t = l.trim();
             if let Some(rest) = t
                 .strip_prefix("pub mod ")
@@ -102,9 +103,10 @@ fn main() {
             }
         }
         let grounded = if syms.is_empty() {
-            format!("`{rel}` has {} lines.", content.lines().count())
+            let first = preview_lines.first().copied().unwrap_or("").trim();
+            format!("`{rel}` starts with `{first}` ({} shown lines).", preview_lines.len())
         } else {
-            format!("`{rel}` defines `{}` ({} lines).", syms.join("`, `"), content.lines().count())
+            format!("From `<|tool_result|>`, `{rel}` defines `{}`.", syms.join("`, `"))
         };
         for tmpl in &read_templates {
             let prompt = tmpl.replace("{}", &rel);
@@ -231,11 +233,56 @@ fn main() {
         ("What is LoRA?", "LoRA freezes base weights and trains low-rank adapter matrices A and B (`W + (alpha/r) * B * A`), cutting fine-tuning memory drastically."),
         ("Write an iterative Fibonacci function in Rust.", "```rust\npub fn fib(n: usize) -> usize {\n    let (mut a, mut b) = (0, 1);\n    for _ in 0..n {\n        let next = a + b;\n        a = b;\n        b = next;\n    }\n    a\n}\n```"),
         ("Write a binary search function in Rust.", "```rust\npub fn binary_search(arr: &[i32], target: i32) -> Option<usize> {\n    let (mut lo, mut hi) = (0, arr.len());\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if arr[mid] == target { return Some(mid); }\n        if arr[mid] < target { lo = mid + 1; } else { hi = mid; }\n    }\n    None\n}\n```"),
+        ("Write a Rust function to check if a number is prime.", "```rust\npub fn is_prime(n: u64) -> bool {\n    if n < 2 { return false; }\n    let mut d = 2;\n    while d * d <= n {\n        if n % d == 0 { return false; }\n        d += 1;\n    }\n    true\n}\n```"),
+        ("Write an iterative factorial function in Rust.", "```rust\npub fn factorial(n: u64) -> u64 {\n    (1..=n).product()\n}\n```"),
+        ("Write a Rust function to reverse a string.", "```rust\npub fn reverse_str(s: &str) -> String {\n    s.chars().rev().collect()\n}\n```"),
     ];
-    for _ in 0..3 {
+    for _ in 0..5 {
         for (q, a) in qa {
-            let asst = format!("<|thought|>I can answer this directly.<|/thought|>\n{a}");
+            let asst = format!("<|thought|>I can answer this directly without tools.<|/thought|>\n{a}");
             write_ex(&mut w, q, &asst, &mut count);
+        }
+    }
+
+    // 5. Synthetic unmemorizable trajectories forcing prompt-to-tool and tool_result grounding
+    let syn_modules = [
+        ("crates/alpha/src/cache.rs", "crates/alpha", "LruCache", "pub struct LruCache { cap: usize }"),
+        ("crates/beta/src/router.rs", "crates/beta", "RouteTable", "pub struct RouteTable { entries: Vec<String> }"),
+        ("src/net/codec.rs", "src/net", "decode_frame", "pub fn decode_frame(buf: &[u8]) -> Option<usize>"),
+        ("services/auth/token.rs", "services/auth", "verify_sig", "pub fn verify_sig(tok: &str) -> bool"),
+        ("lib/math/matrix.rs", "lib/math", "mat_mul", "pub fn mat_mul(a: &[f32], b: &[f32]) -> Vec<f32>"),
+        ("crates/storage/src/wal.rs", "crates/storage", "WalWriter", "pub struct WalWriter { fd: i32 }"),
+        ("crates/scheduler/src/queue.rs", "crates/scheduler", "TaskQueue", "pub struct TaskQueue { len: usize }"),
+        ("src/parser/lexer.rs", "src/parser", "next_token", "pub fn next_token(src: &str) -> Option<&str>"),
+    ];
+    for (fpath, fdir, sym, sig) in syn_modules {
+        for q in [
+            format!("Read {fpath} and summarize what it defines."),
+            format!("Inspect {fpath}."),
+        ] {
+            let asst = format!(
+                "<|thought|>I will read `{fpath}` using `read_file`.<|/thought|>\n<|tool_call|>{{\"name\":\"read_file\",\"path\":\"{fpath}\"}}<|/tool_call|>\n<|tool_result|>\n{sig}\n<|/tool_result|>\n`{fpath}` defines `{sym}` (`{sig}`)."
+            );
+            write_ex(&mut w, &q, &asst, &mut count);
+        }
+        for q in [
+            format!("Find where `{sym}` is defined in {fdir}."),
+            format!("Search for `{sym}` in {fdir}."),
+        ] {
+            let asst = format!(
+                "<|thought|>I will search for `{sym}` in `{fdir}` using `grep_search`.<|/thought|>\n<|tool_call|>{{\"name\":\"grep_search\",\"path\":\"{fdir}\",\"pattern\":\"{sym}\"}}<|/tool_call|>\n<|tool_result|>\n{fpath}: {sig}\n<|/tool_result|>\n`{sym}` is defined in `{fpath}`."
+            );
+            write_ex(&mut w, &q, &asst, &mut count);
+        }
+        for q in [
+            format!("List the files in {fdir}."),
+            format!("What files are inside {fdir}?"),
+        ] {
+            let fname = fpath.rsplit('/').next().unwrap_or(fpath);
+            let asst = format!(
+                "<|thought|>I will list `{fdir}` using `list_dir`.<|/thought|>\n<|tool_call|>{{\"name\":\"list_dir\",\"path\":\"{fdir}\"}}<|/tool_call|>\n<|tool_result|>\n{fname}\n<|/tool_result|>\n`{fdir}` contains `{fname}`."
+            );
+            write_ex(&mut w, &q, &asst, &mut count);
         }
     }
 

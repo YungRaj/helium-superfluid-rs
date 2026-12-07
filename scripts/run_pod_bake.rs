@@ -97,7 +97,7 @@ fn terminate_pod(api_key: &str, pod_id: &str) {
     }
 }
 
-fn deploy_pod(api_key: &str, max_cost: f64, min_vram_gb: f64, min_mem_gb: usize, pub_key: &str) -> Result<String, String> {
+fn deploy_pod(api_key: &str, max_cost: f64, min_vram_gb: f64, min_mem_gb: usize, gpu_filter: &str, pub_key: &str) -> Result<String, String> {
     let q = "{\"query\":\"query { gpuTypes { id memoryInGb secureCloud lowestPrice(input: {gpuCount: 1, secureCloud: true, supportPublicIp: true}) { uninterruptablePrice stockStatus } } }\"}";
     let resp = gql(api_key, q)?;
 
@@ -106,6 +106,9 @@ fn deploy_pod(api_key: &str, max_cost: f64, min_vram_gb: f64, min_mem_gb: usize,
         if let Some(end_id) = chunk.find('"') {
             let gid = &chunk[..end_id];
             if !gid.starts_with("NVIDIA") || !chunk.contains("\"secureCloud\":true") {
+                continue;
+            }
+            if !gpu_filter.is_empty() && !gid.contains(gpu_filter) {
                 continue;
             }
             let vram = extract_json_num(chunk, "memoryInGb").unwrap_or(0.0);
@@ -204,6 +207,9 @@ fn main() {
     let steps = get_arg(&args, "--steps", "600");
     let sft_steps: usize = get_arg(&args, "--sft-steps", "0").parse().unwrap_or(0);
     let dpo_steps: usize = get_arg(&args, "--dpo-steps", "0").parse().unwrap_or(0);
+    let grpo_steps: usize = get_arg(&args, "--grpo-steps", "0").parse().unwrap_or(0);
+    let gpu_filter = get_arg(&args, "--gpu-filter", "");
+    let no_grad_ckpt = args.iter().any(|a| a == "--no-grad-checkpoint");
     let vocab_size = get_arg(&args, "--vocab-size", "8192");
     let batch_size = get_arg(&args, "--batch-size", if preset == "coder-1b" { "2" } else { "4" });
     let seq_len = get_arg(&args, "--seq-len", "256");
@@ -215,7 +221,7 @@ fn main() {
     let api_key = load_api_key(&repo_root).expect("RunPod API key");
     let (priv_key, pub_key) = load_ssh_key().expect("SSH key");
 
-    let pod_id = deploy_pod(&api_key, max_cost, min_vram, min_mem, &pub_key).expect("deploy_pod");
+    let pod_id = deploy_pod(&api_key, max_cost, min_vram, min_mem, &gpu_filter, &pub_key).expect("deploy_pod");
     let res = (|| -> Result<(), String> {
         let (ip, port) = wait_for_ssh(&api_key, &pod_id, &priv_key)?;
         println!("[helium-runpod] SSH ready at root@{ip}:{port}");
@@ -240,9 +246,10 @@ fn main() {
             return Err("Failed to upload workspace".into());
         }
 
+        let gc_flag = if no_grad_ckpt { "" } else { " --grad-checkpoint" };
         let sft_cmd = if sft_steps > 0 {
             format!(
-                " && ./target/release/helium sft --backend cuda --data artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --resume artifacts/helium_{preset}_base.hsf --preset {preset} --batch-size 2 --seq-len 384 --grad-checkpoint --steps {sft_steps} --lr 3e-4 --log-every 25 --out artifacts/helium_{preset}_agent.hsf"
+                " && ./target/release/helium sft --backend cuda --data artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --resume artifacts/helium_{preset}_base.hsf --preset {preset} --batch-size 4 --seq-len 384{gc_flag} --steps {sft_steps} --eval-every 100 --lr 3e-4 --log-every 50 --out artifacts/helium_{preset}_agent.hsf"
             )
         } else {
             String::new()
@@ -250,6 +257,13 @@ fn main() {
         let dpo_cmd = if dpo_steps > 0 && sft_steps > 0 {
             format!(
                 " && ./target/release/helium dpo --backend cuda --ckpt artifacts/helium_{preset}_agent.hsf --data artifacts/dpo_pairs.jsonl --tok artifacts/helium_gpu.hsftok --steps {dpo_steps} --lr 1e-5 --beta 0.1 --out artifacts/helium_{preset}_dpo.hsf"
+            )
+        } else {
+            String::new()
+        };
+        let grpo_cmd = if grpo_steps > 0 && sft_steps > 0 {
+            format!(
+                " && ./target/release/helium grpo-agent --backend cuda --ckpt artifacts/helium_{preset}_agent.hsf --sft-anchor artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --steps {grpo_steps} --lr 5e-5 --out artifacts/helium_{preset}_rl.hsf"
             )
         } else {
             String::new()
@@ -263,7 +277,6 @@ fn main() {
             cd /workspace/helium && cargo build --release --no-default-features --features cuda && \
             mkdir -p /workspace/corpus artifacts/shards && cp -r crates /workspace/corpus/helium && \
             rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && cp artifacts/rich_sft.txt /workspace/corpus/rich_sft.txt && \
-            curl -sL https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt -o /workspace/corpus/tinystories_valid.txt || true && \
             git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
             git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
             git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
@@ -273,9 +286,9 @@ fn main() {
             ./target/release/helium prepare --data /workspace/corpus/helium --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_00_helium.bin && \
             ./target/release/helium prepare --data /workspace/corpus/rust-book --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_01_book.bin && \
             ./target/release/helium prepare --data /workspace/corpus/serde --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_02_serde.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/tokio --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_03_tokio.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/tinystories_valid.txt --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_04_stories.bin && \
-            ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len} --grad-checkpoint --eval-every 100 --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base.hsf{sft_cmd}{dpo_cmd}"
+            ./target/release/helium prepare --data /workspace/corpus/ripgrep --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_03_ripgrep.bin && \
+            ./target/release/helium prepare --data /workspace/corpus/tokio --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_04_tokio.bin && \
+            ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} --eval-every 200 --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base.hsf{sft_cmd}{dpo_cmd}{grpo_cmd}"
         );
         ssh_run(&ip, port, &priv_key, &remote_cmd)?;
 
@@ -287,6 +300,9 @@ fn main() {
         }
         if dpo_steps > 0 && sft_steps > 0 {
             downloads.push(format!("helium_{preset}_dpo.hsf"));
+        }
+        if grpo_steps > 0 && sft_steps > 0 {
+            downloads.push(format!("helium_{preset}_rl.hsf"));
         }
         for fname in downloads {
             let st = Command::new("scp")

@@ -10,6 +10,25 @@ fn write_ex(w: &mut BufWriter<File>, user: &str, assistant: &str, count: &mut us
     *count += 1;
 }
 
+fn write_dpo(
+    dw: &mut BufWriter<File>,
+    user: &str,
+    chosen: &str,
+    rejected: &str,
+    dpo_count: &mut usize,
+) {
+    let prompt = format!("{SYS}<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n");
+    writeln!(
+        dw,
+        "{{\"prompt\":\"{}\",\"chosen\":\"{}\",\"rejected\":\"{}\"}}",
+        json_esc(&prompt),
+        json_esc(chosen),
+        json_esc(rejected)
+    )
+    .unwrap();
+    *dpo_count += 1;
+}
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -33,27 +52,42 @@ fn main() {
     std::fs::create_dir_all("artifacts").unwrap();
     let f = File::create("artifacts/rich_sft.txt").unwrap();
     let mut w = BufWriter::new(f);
+    let df = File::create("artifacts/dpo_pairs.jsonl").unwrap();
+    let mut dw = BufWriter::new(df);
     let mut count = 0usize;
+    let mut dpo_count = 0usize;
 
-    // 1. Grounded read_file + grep_search across workspace files
+    // 1. Grounded read_file + grep_search across root & workspace files
     let mut files = Vec::new();
+    for root_f in ["Cargo.toml", "README.md"] {
+        let p = PathBuf::from(root_f);
+        if p.is_file() {
+            files.push(p);
+        }
+    }
     collect_files(Path::new("crates"), &mut files);
+    collect_files(Path::new("scripts"), &mut files);
     files.sort();
 
     let read_templates = [
         "Read {} and summarize its purpose.",
         "Open {} and tell me what it defines.",
+        "Inspect {} and list its contents.",
+        "Check {}.",
+        "Inspect {}.",
     ];
     for p in &files {
         let rel = p.display().to_string();
         let Ok(content) = fs::read_to_string(p) else { continue };
         let preview: String = content.lines().take(12).collect::<Vec<_>>().join("\n");
         let mut syms: Vec<String> = Vec::new();
-        for l in content.lines().take(12) {
+        for l in content.lines().take(24) {
             let t = l.trim();
             if let Some(rest) = t
                 .strip_prefix("pub mod ")
                 .or_else(|| t.strip_prefix("pub struct "))
+                .or_else(|| t.strip_prefix("pub enum "))
+                .or_else(|| t.strip_prefix("pub trait "))
                 .or_else(|| t.strip_prefix("pub fn "))
             {
                 let name = rest.split([';', '{', '(', '<', ' ']).next().unwrap_or("").trim();
@@ -74,24 +108,64 @@ fn main() {
         };
         for tmpl in &read_templates {
             let prompt = tmpl.replace("{}", &rel);
-            let asst = format!(
-                "<|thought|>I will read `{rel}` using `read_file`.<|/thought|>\n<|tool_call|>{{\"name\":\"read_file\",\"path\":\"{rel}\"}}<|/tool_call|>\n<|tool_result|>\n{preview}\n<|/tool_result|>\n{grounded}"
-            );
+            let call = format!("<|thought|>I will read `{rel}` using `read_file`.<|/thought|>\n<|tool_call|>{{\"name\":\"read_file\",\"path\":\"{rel}\"}}<|/tool_call|>");
+            let asst = format!("{call}\n<|tool_result|>\n{preview}\n<|/tool_result|>\n{grounded}");
             write_ex(&mut w, &prompt, &asst, &mut count);
+
+            let wrong_path = if rel == "Cargo.toml" { "crates/helium-core/src/optim.rs" } else { "Cargo.toml" };
+            write_dpo(
+                &mut dw,
+                &prompt,
+                &call,
+                &format!("<|thought|>I will read `{wrong_path}`.<|/thought|>\n<|tool_call|>{{\"name\":\"read_file\",\"path\":\"{wrong_path}\"}}<|/tool_call|>"),
+                &mut dpo_count,
+            );
+            write_dpo(
+                &mut dw,
+                &prompt,
+                &call,
+                "<|thought|>Reading file.<|/thought>\n<|tool_call|>{\"name\":\"read_file\",a.cpp\"}<|/tool_call|>",
+                &mut dpo_count,
+            );
         }
 
+        let mut grep_hits = 0usize;
         for line in content.lines() {
             let t = line.trim();
-            if t.starts_with("pub fn ") || t.starts_with("pub struct ") || t.starts_with("void hsf_") {
+            if t.starts_with("pub fn ")
+                || t.starts_with("pub struct ")
+                || t.starts_with("pub enum ")
+                || t.starts_with("pub trait ")
+                || t.starts_with("void hsf_")
+            {
                 let sym: String = t.split(['(', '{', '<']).next().unwrap_or(t).trim().to_string();
-                let crate_dir = rel.split('/').take(2).collect::<Vec<_>>().join("/");
-                let q = format!("Search for `{sym}` in {crate_dir}.");
-                let asst = format!(
-                    "<|thought|>I will search for `{sym}` using `grep_search`.<|/thought|>\n<|tool_call|>{{\"name\":\"grep_search\",\"path\":\"{crate_dir}\",\"pattern\":\"{}\"}}<|/tool_call|>\n<|tool_result|>\n{rel}: {t}\n<|/tool_result|>\n`{sym}` is defined in `{rel}`.",
-                    json_esc(&sym)
-                );
-                write_ex(&mut w, &q, &asst, &mut count);
-                break;
+                let crate_dir = if rel.starts_with("crates/") {
+                    rel.split('/').take(2).collect::<Vec<_>>().join("/")
+                } else {
+                    ".".to_string()
+                };
+                for q in [
+                    format!("Search for `{sym}` in {crate_dir}."),
+                    format!("Find where `{sym}` is defined in {crate_dir}."),
+                ] {
+                    let call = format!(
+                        "<|thought|>I will search for `{sym}` using `grep_search`.<|/thought|>\n<|tool_call|>{{\"name\":\"grep_search\",\"path\":\"{crate_dir}\",\"pattern\":\"{}\"}}<|/tool_call|>",
+                        json_esc(&sym)
+                    );
+                    let asst = format!("{call}\n<|tool_result|>\n{rel}: {t}\n<|/tool_result|>\n`{sym}` is defined in `{rel}`.");
+                    write_ex(&mut w, &q, &asst, &mut count);
+                    write_dpo(
+                        &mut dw,
+                        &q,
+                        &call,
+                        "<|thought|>Searching.<|/thought>\n<|tool_call|>{\"name\":\"read_file\",a.cpp\"}<|/tool_call|>",
+                        &mut dpo_count,
+                    );
+                }
+                grep_hits += 1;
+                if grep_hits >= 4 {
+                    break;
+                }
             }
         }
     }
@@ -119,16 +193,30 @@ fn main() {
         }
     }
 
-    // 3. run_command (balanced weight)
-    for _ in 0..3 {
+    // 3. run_command & find_files (balanced weight)
+    for _ in 0..4 {
         for (q, cmd, out, ans) in [
             ("Check the Rust compiler version.", "rustc --version", "exit=exit status: 0\nstdout:\nrustc 1.97.0-nightly", "The installed Rust compiler is `rustc 1.97.0-nightly`."),
-            ("Run the workspace tests.", "cargo test --workspace", "exit=exit status: 0\nstdout:\ntest result: ok. 9 passed; 0 failed", "All 9 workspace tests passed (`cargo test --workspace`)."),
+            ("Run cargo --version using run_command.", "cargo --version", "exit=exit status: 0\nstdout:\ncargo 1.97.0-nightly", "`cargo --version` reports `cargo 1.97.0-nightly`."),
+            ("Run the workspace tests.", "cargo test --workspace --release", "exit=exit status: 0\nstdout:\ntest result: ok. 13 passed; 0 failed", "All 13 workspace tests passed (`cargo test --workspace --release`)."),
             ("Check git status.", "git status -s", "exit=exit status: 0\nstdout:\n", "The git working tree is clean."),
             ("Run cargo check.", "cargo check --workspace", "exit=exit status: 0\nstdout:\nFinished dev profile", "`cargo check --workspace` succeeded with no errors."),
         ] {
-            let asst = format!("<|thought|>I will run `{cmd}` using `run_command`.<|/thought|>\n<|tool_call|>{{\"name\":\"run_command\",\"command\":\"{cmd}\"}}<|/tool_call|>\n<|tool_result|>\n{out}\n<|/tool_result|>\n{ans}");
+            let call = format!("<|thought|>I will run `{cmd}` using `run_command`.<|/thought|>\n<|tool_call|>{{\"name\":\"run_command\",\"command\":\"{cmd}\"}}<|/tool_call|>");
+            let asst = format!("{call}\n<|tool_result|>\n{out}\n<|/tool_result|>\n{ans}");
             write_ex(&mut w, q, &asst, &mut count);
+            write_dpo(
+                &mut dw,
+                q,
+                &call,
+                "<|thought|>Running.<|/thought>\n<|tool_call|>{\"name\":\"list_dir_dir_dir_dir\",\"path\":\".\"}<|/tool_call|>",
+                &mut dpo_count,
+            );
+        }
+        for pat in [".rs", ".cpp", ".toml"] {
+            let q = format!("Find all `{pat}` files in the repository.");
+            let asst = format!("<|thought|>I will search for `{pat}` files using `find_files`.<|/thought|>\n<|tool_call|>{{\"name\":\"find_files\",\"pattern\":\"{pat}\"}}<|/tool_call|>\n<|tool_result|>\ncrates/helium-core/src/lib.rs\n<|/tool_result|>\nFound matching `{pat}` files including `crates/helium-core/src/lib.rs`.");
+            write_ex(&mut w, &q, &asst, &mut count);
         }
     }
 
@@ -152,5 +240,6 @@ fn main() {
     }
 
     w.flush().unwrap();
-    println!("Generated {count} balanced grounded trajectories in artifacts/rich_sft.txt");
+    dw.flush().unwrap();
+    println!("Generated {count} grounded trajectories in artifacts/rich_sft.txt and {dpo_count} DPO pairs in artifacts/dpo_pairs.jsonl");
 }

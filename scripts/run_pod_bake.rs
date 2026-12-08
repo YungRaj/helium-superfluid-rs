@@ -317,13 +317,13 @@ fn main() {
             ./target/release/helium prepare --data /workspace/corpus/nomicon --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_08_nomicon_val.bin && \
             ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} --eval-every 200 --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base.hsf{sft_cmd}{dpo_cmd}{grpo_cmd}"
         );
-        // Write remote_cmd into /workspace/helium/bake.sh and run detached via nohup so SSH resets cannot kill training
-        let launcher = Command::new("ssh")
+        // Write remote_cmd into /workspace/helium/bake.sh synchronously, then launch detached via nohup
+        let uploader = Command::new("ssh")
             .args([
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
                 "-p", &port.to_string(), "-i", &priv_key, &format!("root@{ip}"),
-                "cat > /workspace/helium/bake.sh && chmod +x /workspace/helium/bake.sh && rm -f /workspace/bake.exit /workspace/bake.log && nohup bash -c 'bash /workspace/helium/bake.sh; echo $? > /workspace/bake.exit' > /workspace/bake.log 2>&1 < /dev/null & echo $! > /workspace/bake.pid",
+                "cat > /workspace/helium/bake.sh && chmod +x /workspace/helium/bake.sh",
             ])
             .stdin(Stdio::piped())
             .spawn()
@@ -334,10 +334,16 @@ fn main() {
                 }
                 child.wait()
             })
-            .map_err(|e| format!("Failed to launch detached bake: {e}"))?;
-        if !launcher.success() {
-            return Err("Failed to start detached remote bake".into());
+            .map_err(|e| format!("Failed to upload bake.sh: {e}"))?;
+        if !uploader.success() {
+            return Err("Failed to upload bake.sh".into());
         }
+        ssh_run(
+            &ip,
+            port,
+            &priv_key,
+            "rm -f /workspace/bake.exit /workspace/bake.log && nohup bash -c 'bash /workspace/helium/bake.sh; echo $? > /workspace/bake.exit' > /workspace/bake.log 2>&1 < /dev/null & echo $! > /workspace/bake.pid",
+        )?;
 
         let mut printed_lines = 0usize;
         let mut consecutive_ssh_errs = 0usize;

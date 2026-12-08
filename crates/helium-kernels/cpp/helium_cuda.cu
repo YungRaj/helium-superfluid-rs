@@ -699,3 +699,5 @@ int32_t hsf_cuda_cross_entropy_fwd_bwd(
 }
 
 } // extern "C"
+
+#include "helium_cuda_trainer.cuh"

@@ -505,6 +505,11 @@ pub fn train_pretrain<D: BatchSource>(
     let mut rng = Rng::new(train_cfg.seed ^ 0x5555_aaaa);
     let tokens_per_step = train_cfg.batch_size * train_cfg.seq_len * train_cfg.grad_accum_steps;
 
+    let cuda_trainer = create_cuda_trainer(&model, &opt, train_cfg.batch_size * train_cfg.seq_len);
+    if cuda_trainer.is_some() {
+        println!("[Helium Pretrain] GPU-resident CUDA trainer active (zero per-op PCIe copies)");
+    }
+
     println!(
         "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={}",
         model.config.param_count(),
@@ -520,44 +525,77 @@ pub fn train_pretrain<D: BatchSource>(
 
     for step in (start_step + 1)..=train_cfg.steps {
         let t0 = Instant::now();
-        for g in &mut grads {
-            g.zero_grad();
-        }
         let mut total_loss = 0.0f32;
-        for _ in 0..train_cfg.grad_accum_steps {
-            let (inputs, targets) =
-                dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
-            let (loss, _) = if train_cfg.grad_checkpoint {
-                model.forward_backward_checkpointed(
+        if let Some(ref ct) = cuda_trainer {
+            ct.zero_grad();
+            for _ in 0..train_cfg.grad_accum_steps {
+                let (inputs, targets) =
+                    dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+                let (loss, _) = ct.forward_backward(
                     &inputs,
                     &targets,
                     train_cfg.batch_size,
                     train_cfg.seq_len,
                     IGNORE_INDEX,
-                    &mut grads,
-                )
-            } else {
-                model.forward_backward(
-                    &inputs,
-                    &targets,
-                    train_cfg.batch_size,
-                    train_cfg.seq_len,
-                    IGNORE_INDEX,
-                    &mut grads,
-                )
-            };
-            total_loss += loss / train_cfg.grad_accum_steps as f32;
-        }
-        if train_cfg.grad_accum_steps > 1 {
-            let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+                );
+                total_loss += loss / train_cfg.grad_accum_steps as f32;
+            }
+        } else {
             for g in &mut grads {
-                for v in &mut g.data {
-                    *v *= inv;
+                g.zero_grad();
+            }
+            for _ in 0..train_cfg.grad_accum_steps {
+                let (inputs, targets) =
+                    dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+                let (loss, _) = if train_cfg.grad_checkpoint {
+                    model.forward_backward_checkpointed(
+                        &inputs,
+                        &targets,
+                        train_cfg.batch_size,
+                        train_cfg.seq_len,
+                        IGNORE_INDEX,
+                        &mut grads,
+                    )
+                } else {
+                    model.forward_backward(
+                        &inputs,
+                        &targets,
+                        train_cfg.batch_size,
+                        train_cfg.seq_len,
+                        IGNORE_INDEX,
+                        &mut grads,
+                    )
+                };
+                total_loss += loss / train_cfg.grad_accum_steps as f32;
+            }
+            if train_cfg.grad_accum_steps > 1 {
+                let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+                for g in &mut grads {
+                    for v in &mut g.data {
+                        *v *= inv;
+                    }
                 }
             }
         }
 
-        let (grad_norm, lr) = opt.step(&mut model, &grads);
+        let (grad_norm, lr) = if let Some(ref ct) = cuda_trainer {
+            opt.step += 1;
+            let lr = opt.current_lr();
+            let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+            let gn = ct.adamw_step(
+                inv,
+                lr,
+                opt.config.beta1,
+                opt.config.beta2,
+                opt.config.eps,
+                opt.config.weight_decay,
+                opt.config.grad_clip,
+                opt.step,
+            );
+            (gn, lr)
+        } else {
+            opt.step(&mut model, &grads)
+        };
         let dt = t0.elapsed().as_secs_f32().max(1e-6);
         let tok_s = tokens_per_step as f32 / dt;
 
@@ -576,7 +614,11 @@ pub fn train_pretrain<D: BatchSource>(
 
         if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
             let (vi, vt) = dataset.sample_val_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
-            let (vloss, _) = model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX);
+            let (vloss, _) = if let Some(ref ct) = cuda_trainer {
+                ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+            } else {
+                model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+            };
             let vppl = vloss.exp().min(99999.9);
             println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vppl);
             if let Ok(mut mf) = std::fs::OpenOptions::new().create(true).append(true).open(&metrics_path) {
@@ -584,18 +626,73 @@ pub fn train_pretrain<D: BatchSource>(
             }
             if vloss < best_val_loss {
                 best_val_loss = vloss;
+                if let Some(ref ct) = cuda_trainer {
+                    sync_cuda_trainer(ct, &mut model, &mut opt);
+                }
                 let _ = save_checkpoint(&best_path, &model, Some(&opt));
             }
         }
 
         if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
+            if let Some(ref ct) = cuda_trainer {
+                sync_cuda_trainer(ct, &mut model, &mut opt);
+            }
             save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
             println!("  -> saved checkpoint to {}", train_cfg.checkpoint_out.display());
         }
     }
 
+    if let Some(ref ct) = cuda_trainer {
+        sync_cuda_trainer(ct, &mut model, &mut opt);
+    }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
     Ok(model)
+}
+
+fn create_cuda_trainer(
+    model: &Transformer,
+    opt: &AdamW,
+    max_rows: usize,
+) -> Option<helium_kernels::CudaDeviceTrainer> {
+    if !helium_kernels::cuda_available() || model.config.n_experts > 1 {
+        return None;
+    }
+    let params = model.params();
+    let param_ptrs: Vec<*const f32> = params.iter().map(|p| p.data.as_ptr()).collect();
+    let param_sizes: Vec<i64> = params.iter().map(|p| p.data.len() as i64).collect();
+    let m_ptrs: Vec<*const f32> = opt.m.iter().map(|v| v.as_ptr()).collect();
+    let v_ptrs: Vec<*const f32> = opt.v.iter().map(|v| v.as_ptr()).collect();
+    let c = &model.config;
+    unsafe {
+        helium_kernels::CudaDeviceTrainer::new(
+            c.vocab_size,
+            c.dim,
+            c.hidden_dim,
+            c.n_layers,
+            c.n_heads,
+            c.n_kv_heads,
+            c.head_dim,
+            c.rope_theta,
+            c.rms_norm_eps,
+            c.qk_norm,
+            c.tie_word_embeddings,
+            max_rows,
+            &param_ptrs,
+            &param_sizes,
+            &m_ptrs,
+            &v_ptrs,
+        )
+    }
+}
+
+fn sync_cuda_trainer(ct: &helium_kernels::CudaDeviceTrainer, model: &mut Transformer, opt: &mut AdamW) {
+    let mut params = model.params_mut();
+    let mut param_ptrs: Vec<*mut f32> = params.iter_mut().map(|p| p.data.as_mut_ptr()).collect();
+    let mut m_ptrs: Vec<*mut f32> = opt.m.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let mut v_ptrs: Vec<*mut f32> = opt.v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    unsafe {
+        ct.sync_to_host(&mut param_ptrs, &mut m_ptrs, &mut v_ptrs);
+    }
 }
 
 pub fn train_sft(
@@ -628,6 +725,10 @@ pub fn train_sft(
 
     let mut grads = model.alloc_grads();
     let mut rng = Rng::new(train_cfg.seed ^ 0x1234_5678);
+    let cuda_trainer = create_cuda_trainer(&model, &opt, train_cfg.batch_size * train_cfg.seq_len);
+    if cuda_trainer.is_some() {
+        println!("[Helium Agentic SFT] GPU-resident CUDA trainer active");
+    }
 
     println!(
         "[Helium Agentic SFT] params={} | examples={} | steps={}",
@@ -638,43 +739,76 @@ pub fn train_sft(
 
     for step in 1..=train_cfg.steps {
         let t0 = Instant::now();
-        for g in &mut grads {
-            g.zero_grad();
-        }
         let mut total_loss = 0.0f32;
-        for _ in 0..train_cfg.grad_accum_steps {
-            let (inputs, targets) =
-                dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
-            let (loss, _) = if train_cfg.grad_checkpoint {
-                model.forward_backward_checkpointed(
+        if let Some(ref ct) = cuda_trainer {
+            ct.zero_grad();
+            for _ in 0..train_cfg.grad_accum_steps {
+                let (inputs, targets) =
+                    dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+                let (loss, _) = ct.forward_backward(
                     &inputs,
                     &targets,
                     train_cfg.batch_size,
                     train_cfg.seq_len,
                     IGNORE_INDEX,
-                    &mut grads,
-                )
-            } else {
-                model.forward_backward(
-                    &inputs,
-                    &targets,
-                    train_cfg.batch_size,
-                    train_cfg.seq_len,
-                    IGNORE_INDEX,
-                    &mut grads,
-                )
-            };
-            total_loss += loss / train_cfg.grad_accum_steps as f32;
-        }
-        if train_cfg.grad_accum_steps > 1 {
-            let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+                );
+                total_loss += loss / train_cfg.grad_accum_steps as f32;
+            }
+        } else {
             for g in &mut grads {
-                for v in &mut g.data {
-                    *v *= inv;
+                g.zero_grad();
+            }
+            for _ in 0..train_cfg.grad_accum_steps {
+                let (inputs, targets) =
+                    dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+                let (loss, _) = if train_cfg.grad_checkpoint {
+                    model.forward_backward_checkpointed(
+                        &inputs,
+                        &targets,
+                        train_cfg.batch_size,
+                        train_cfg.seq_len,
+                        IGNORE_INDEX,
+                        &mut grads,
+                    )
+                } else {
+                    model.forward_backward(
+                        &inputs,
+                        &targets,
+                        train_cfg.batch_size,
+                        train_cfg.seq_len,
+                        IGNORE_INDEX,
+                        &mut grads,
+                    )
+                };
+                total_loss += loss / train_cfg.grad_accum_steps as f32;
+            }
+            if train_cfg.grad_accum_steps > 1 {
+                let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+                for g in &mut grads {
+                    for v in &mut g.data {
+                        *v *= inv;
+                    }
                 }
             }
         }
-        let (grad_norm, lr) = opt.step(&mut model, &grads);
+        let (grad_norm, lr) = if let Some(ref ct) = cuda_trainer {
+            opt.step += 1;
+            let lr = opt.current_lr();
+            let inv = 1.0 / train_cfg.grad_accum_steps as f32;
+            let gn = ct.adamw_step(
+                inv,
+                lr,
+                opt.config.beta1,
+                opt.config.beta2,
+                opt.config.eps,
+                opt.config.weight_decay,
+                opt.config.grad_clip,
+                opt.step,
+            );
+            (gn, lr)
+        } else {
+            opt.step(&mut model, &grads)
+        };
         let dt = t0.elapsed().as_secs_f32().max(1e-6);
 
         if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps {
@@ -691,16 +825,26 @@ pub fn train_sft(
 
         if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
             let (vi, vt) = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
-            let (vloss, _) = model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX);
+            let (vloss, _) = if let Some(ref ct) = cuda_trainer {
+                ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+            } else {
+                model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+            };
             let vppl = vloss.exp().min(99999.9);
             println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vppl);
         }
 
         if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
+            if let Some(ref ct) = cuda_trainer {
+                sync_cuda_trainer(ct, &mut model, &mut opt);
+            }
             save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
         }
     }
 
+    if let Some(ref ct) = cuda_trainer {
+        sync_cuda_trainer(ct, &mut model, &mut opt);
+    }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
     Ok(model)
 }

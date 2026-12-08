@@ -11,6 +11,67 @@ unsafe extern "C" {
     pub fn hsf_cuda_available() -> i32;
     pub fn hsf_tpu_available() -> i32;
 
+    pub fn hsf_cuda_trainer_create(
+        vocab_size: i32,
+        dim: i32,
+        hidden_dim: i32,
+        n_layers: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: i32,
+        tie_word_embeddings: i32,
+        max_rows: i32,
+        param_ptrs: *const *const f32,
+        param_sizes: *const i64,
+        m_ptrs: *const *const f32,
+        v_ptrs: *const *const f32,
+        n_params: i32,
+    ) -> *mut std::ffi::c_void;
+    pub fn hsf_cuda_trainer_destroy(handle: *mut std::ffi::c_void);
+    pub fn hsf_cuda_trainer_zero_grad(handle: *mut std::ffi::c_void);
+    pub fn hsf_cuda_trainer_eval_loss(
+        handle: *mut std::ffi::c_void,
+        tokens: *const i32,
+        targets: *const i32,
+        batch: i32,
+        seq_len: i32,
+        ignore_index: i32,
+        loss_out: *mut f32,
+        valid_out: *mut i32,
+    ) -> i32;
+    pub fn hsf_cuda_trainer_forward_backward(
+        handle: *mut std::ffi::c_void,
+        tokens: *const i32,
+        targets: *const i32,
+        batch: i32,
+        seq_len: i32,
+        ignore_index: i32,
+        loss_out: *mut f32,
+        valid_out: *mut i32,
+    ) -> i32;
+    pub fn hsf_cuda_trainer_adamw_step(
+        handle: *mut std::ffi::c_void,
+        grad_scale: f32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        step_num: i32,
+        gnorm_out: *mut f32,
+    ) -> i32;
+    pub fn hsf_cuda_trainer_sync_to_host(
+        handle: *mut std::ffi::c_void,
+        param_ptrs: *const *mut f32,
+        m_ptrs: *const *mut f32,
+        v_ptrs: *const *mut f32,
+        n_params: i32,
+    );
+
     pub fn hsf_bf16_to_f32(src: *const u16, dst: *mut f32, n: i32);
     pub fn hsf_f32_to_bf16(src: *const f32, dst: *mut u16, n: i32);
     pub fn hsf_f16_to_f32(src: *const u16, dst: *mut f32, n: i32);
@@ -195,6 +256,151 @@ pub fn backend_name() -> String {
     unsafe {
         let ptr = hsf_backend_name();
         std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+pub fn cuda_available() -> bool {
+    unsafe { hsf_cuda_available() > 0 }
+}
+
+pub struct CudaDeviceTrainer {
+    handle: *mut std::ffi::c_void,
+}
+
+impl CudaDeviceTrainer {
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(
+        vocab_size: usize,
+        dim: usize,
+        hidden_dim: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: bool,
+        tie_word_embeddings: bool,
+        max_rows: usize,
+        param_ptrs: &[*const f32],
+        param_sizes: &[i64],
+        m_ptrs: &[*const f32],
+        v_ptrs: &[*const f32],
+    ) -> Option<Self> {
+        let handle = unsafe {
+            hsf_cuda_trainer_create(
+                vocab_size as i32,
+                dim as i32,
+                hidden_dim as i32,
+                n_layers as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                rope_theta,
+                rms_norm_eps,
+                qk_norm as i32,
+                tie_word_embeddings as i32,
+                max_rows as i32,
+                param_ptrs.as_ptr(),
+                param_sizes.as_ptr(),
+                m_ptrs.as_ptr(),
+                v_ptrs.as_ptr(),
+                param_ptrs.len() as i32,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle })
+        }
+    }
+
+    pub fn zero_grad(&self) {
+        unsafe { hsf_cuda_trainer_zero_grad(self.handle) };
+    }
+
+    pub fn eval_loss(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
+        let mut loss = 0.0f32;
+        let mut valid = 0i32;
+        unsafe {
+            hsf_cuda_trainer_eval_loss(
+                self.handle,
+                tokens.as_ptr(),
+                targets.as_ptr(),
+                batch as i32,
+                seq_len as i32,
+                ignore_index,
+                &mut loss,
+                &mut valid,
+            );
+        }
+        (loss, valid as usize)
+    }
+
+    pub fn forward_backward(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
+        let mut loss = 0.0f32;
+        let mut valid = 0i32;
+        unsafe {
+            hsf_cuda_trainer_forward_backward(
+                self.handle,
+                tokens.as_ptr(),
+                targets.as_ptr(),
+                batch as i32,
+                seq_len as i32,
+                ignore_index,
+                &mut loss,
+                &mut valid,
+            );
+        }
+        (loss, valid as usize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_step(
+        &self,
+        grad_scale: f32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        step_num: usize,
+    ) -> f32 {
+        let mut gnorm = 0.0f32;
+        unsafe {
+            hsf_cuda_trainer_adamw_step(
+                self.handle,
+                grad_scale,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                grad_clip,
+                step_num as i32,
+                &mut gnorm,
+            );
+        }
+        gnorm
+    }
+
+    pub unsafe fn sync_to_host(&self, param_ptrs: &mut [*mut f32], m_ptrs: &mut [*mut f32], v_ptrs: &mut [*mut f32]) {
+        unsafe {
+            hsf_cuda_trainer_sync_to_host(
+                self.handle,
+                param_ptrs.as_ptr(),
+                m_ptrs.as_ptr(),
+                v_ptrs.as_ptr(),
+                param_ptrs.len() as i32,
+            );
+        }
+    }
+}
+
+impl Drop for CudaDeviceTrainer {
+    fn drop(&mut self) {
+        unsafe { hsf_cuda_trainer_destroy(self.handle) };
     }
 }
 

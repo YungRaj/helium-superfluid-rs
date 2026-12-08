@@ -187,6 +187,8 @@ fn ssh_run(ip: &str, port: u16, priv_key: &str, cmd: &str) -> Result<(), String>
     let st = Command::new("ssh")
         .args([
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
+            "-o", "ConnectTimeout=20",
             "-p", &port.to_string(), "-i", priv_key, &format!("root@{ip}"), cmd,
         ])
         .status()
@@ -195,6 +197,22 @@ fn ssh_run(ip: &str, port: u16, priv_key: &str, cmd: &str) -> Result<(), String>
         return Err(format!("Remote command failed with exit {}", st));
     }
     Ok(())
+}
+
+fn ssh_capture(ip: &str, port: u16, priv_key: &str, cmd: &str) -> Result<String, String> {
+    let out = Command::new("ssh")
+        .args([
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
+            "-o", "ConnectTimeout=20",
+            "-p", &port.to_string(), "-i", priv_key, &format!("root@{ip}"), cmd,
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("SSH capture failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn get_arg(args: &[String], flag: &str, default: &str) -> String {
@@ -299,7 +317,64 @@ fn main() {
             ./target/release/helium prepare --data /workspace/corpus/nomicon --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_08_nomicon_val.bin && \
             ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} --eval-every 200 --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base.hsf{sft_cmd}{dpo_cmd}{grpo_cmd}"
         );
-        ssh_run(&ip, port, &priv_key, &remote_cmd)?;
+        // Write remote_cmd into /workspace/helium/bake.sh and run detached via nohup so SSH resets cannot kill training
+        let launcher = Command::new("ssh")
+            .args([
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
+                "-p", &port.to_string(), "-i", &priv_key, &format!("root@{ip}"),
+                "cat > /workspace/helium/bake.sh && chmod +x /workspace/helium/bake.sh && rm -f /workspace/bake.exit /workspace/bake.log && nohup bash -c 'bash /workspace/helium/bake.sh; echo $? > /workspace/bake.exit' > /workspace/bake.log 2>&1 < /dev/null & echo $! > /workspace/bake.pid",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut sin) = child.stdin.take() {
+                    sin.write_all(remote_cmd.as_bytes())?;
+                }
+                child.wait()
+            })
+            .map_err(|e| format!("Failed to launch detached bake: {e}"))?;
+        if !launcher.success() {
+            return Err("Failed to start detached remote bake".into());
+        }
+
+        let mut printed_lines = 0usize;
+        let mut consecutive_ssh_errs = 0usize;
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let poll_cmd = format!(
+                "tail -n +{} /workspace/bake.log 2>/dev/null || true; if [ -f /workspace/bake.exit ]; then echo \"__BAKE_EXIT__:$(cat /workspace/bake.exit)\"; fi",
+                printed_lines + 1
+            );
+            match ssh_capture(&ip, port, &priv_key, &poll_cmd) {
+                Ok(out) => {
+                    consecutive_ssh_errs = 0;
+                    let mut exit_code: Option<i32> = None;
+                    for line in out.lines() {
+                        if let Some(code_str) = line.strip_prefix("__BAKE_EXIT__:") {
+                            exit_code = code_str.trim().parse().ok();
+                        } else {
+                            println!("{line}");
+                            printed_lines += 1;
+                        }
+                    }
+                    if let Some(code) = exit_code {
+                        if code != 0 {
+                            return Err(format!("Remote bake exited with code {code}"));
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    consecutive_ssh_errs += 1;
+                    eprintln!("[helium-runpod] Transient SSH poll error ({consecutive_ssh_errs}/10): {e}");
+                    if consecutive_ssh_errs >= 10 {
+                        return Err("Lost SSH connectivity for 10 consecutive polls".into());
+                    }
+                }
+            }
+        }
 
         let out_dir = repo_root.join("artifacts");
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
@@ -317,6 +392,7 @@ fn main() {
             let st = Command::new("scp")
                 .args([
                     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
                     "-P", &port.to_string(), "-i", &priv_key,
                     &format!("root@{ip}:/workspace/helium/artifacts/{fname}"),
                     &out_dir.join(&fname).display().to_string(),

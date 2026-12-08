@@ -234,49 +234,91 @@ __global__ void causal_gqa_fwd_kernel(
     if (lse) lse[(b * n_heads + h) * seq_q + sq] = m + logf(fmaxf(l, 1e-30f));
 }
 
-__global__ void causal_gqa_bwd_kernel(
+__global__ void causal_gqa_bwd_dq_kernel(
     const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
-    float* dq, float* dk, float* dv,
+    float* dq,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
 ) {
-    int bh = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bh >= batch * n_kv_heads) return;
-    int b = bh / n_kv_heads;
-    int kvh = bh % n_kv_heads;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = batch * seq_q * n_heads;
+    if (idx >= total) return;
+
+    int group_size = n_heads / n_kv_heads;
+    int h = idx % n_heads;
+    int tmp = idx / n_heads;
+    int sq = tmp % seq_q;
+    int b = tmp / seq_q;
+    int kvh = h / group_size;
+
+    const float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
+    const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
+    float D_i = 0.0f;
+    for (int d = 0; d < head_dim; ++d) D_i += o_ptr[d] * do_ptr[d];
+
+    int max_kv = min(seq_kv - 1, pos_offset + sq);
+    const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
+    float* dq_ptr = dq + ((b * seq_q + sq) * n_heads + h) * head_dim;
+    float lse_i = lse[(b * n_heads + h) * seq_q + sq];
+
+    for (int skv = 0; skv <= max_kv; ++skv) {
+        const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+        const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+        float score = 0.0f;
+        for (int d = 0; d < head_dim; ++d) score += q_ptr[d] * k_ptr[d];
+        score *= scale;
+        float p = expf(score - lse_i);
+        float dp = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dp += do_ptr[d] * v_ptr[d];
+        float ds = p * (dp - D_i) * scale;
+        for (int d = 0; d < head_dim; ++d) {
+            dq_ptr[d] += ds * k_ptr[d];
+        }
+    }
+}
+
+__global__ void causal_gqa_bwd_dkv_kernel(
+    const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
+    float* dk, float* dv,
+    int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = batch * seq_kv * n_kv_heads;
+    if (idx >= total) return;
+
+    int kvh = idx % n_kv_heads;
+    int tmp = idx / n_kv_heads;
+    int skv = tmp % seq_kv;
+    int b = tmp / seq_kv;
     int group_size = n_heads / n_kv_heads;
 
+    const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+    const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+    float* dk_ptr = dk + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+    float* dv_ptr = dv + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
+
+    int min_sq = max(0, skv - pos_offset);
     for (int g = 0; g < group_size; ++g) {
         int h = kvh * group_size + g;
-        for (int sq = 0; sq < seq_q; ++sq) {
+        for (int sq = min_sq; sq < seq_q; ++sq) {
             const float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
             const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
-            float D_i = 0.0f;
-            for (int d = 0; d < head_dim; ++d) D_i += o_ptr[d] * do_ptr[d];
-
-            int max_kv = min(seq_kv - 1, pos_offset + sq);
             const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
-            float* dq_ptr = dq + ((b * seq_q + sq) * n_heads + h) * head_dim;
             float lse_i = lse[(b * n_heads + h) * seq_q + sq];
 
-            for (int skv = 0; skv <= max_kv; ++skv) {
-                const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
-                const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
-                float* dk_ptr = dk + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
-                float* dv_ptr = dv + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
-
-                float score = 0.0f;
-                for (int d = 0; d < head_dim; ++d) score += q_ptr[d] * k_ptr[d];
-                score *= scale;
-                float p = expf(score - lse_i);
-                float dp = 0.0f;
-                for (int d = 0; d < head_dim; ++d) dp += do_ptr[d] * v_ptr[d];
-                float ds = p * (dp - D_i) * scale;
-
-                for (int d = 0; d < head_dim; ++d) {
-                    dv_ptr[d] += p * do_ptr[d];
-                    dq_ptr[d] += ds * k_ptr[d];
-                    dk_ptr[d] += ds * q_ptr[d];
-                }
+            float D_i = 0.0f;
+            float score = 0.0f;
+            float dp = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                D_i += o_ptr[d] * do_ptr[d];
+                score += q_ptr[d] * k_ptr[d];
+                dp += do_ptr[d] * v_ptr[d];
+            }
+            score *= scale;
+            float p = expf(score - lse_i);
+            float ds = p * (dp - D_i) * scale;
+            for (int d = 0; d < head_dim; ++d) {
+                dv_ptr[d] += p * do_ptr[d];
+                dk_ptr[d] += ds * q_ptr[d];
             }
         }
     }
@@ -602,9 +644,13 @@ int32_t hsf_cuda_causal_gqa_bwd(
     cudaMemcpy(d_dk, dk, nkv * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_dv, dv, nkv * sizeof(float), cudaMemcpyHostToDevice);
 
-    int total_bh = batch * n_kv_heads;
-    int blocks = (total_bh + 63) / 64;
-    causal_gqa_bwd_kernel<<<blocks, 64>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+    int total_qh = batch * seq_q * n_heads;
+    int blocks_dq = (total_qh + 127) / 128;
+    causal_gqa_bwd_dq_kernel<<<blocks_dq, 128>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+
+    int total_kvh = batch * seq_kv * n_kv_heads;
+    int blocks_dkv = (total_kvh + 127) / 128;
+    causal_gqa_bwd_dkv_kernel<<<blocks_dkv, 128>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
 
     cudaMemcpy(dq, d_dq, nq * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(dk, d_dk, nkv * sizeof(float), cudaMemcpyDeviceToHost);

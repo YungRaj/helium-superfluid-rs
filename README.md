@@ -278,6 +278,7 @@ Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/
 | `helium agent` | Autonomous ReAct agent (`--prompt`, `--rag`, `--workspace`, `--skills-dir`, `--quantize q8`) |
 | `helium chat` | Interactive multi-turn coding REPL (`/clear`, `/status`, `/exit`) |
 | `helium eval` | Multi-batch perplexity (`--data`/`--bin`, `--batches`) or automated JSONL agentic suite (`--suite`, `--quantize q8`) |
+| `helium preflight` | Pre-training data, epoch-budget, JSON linter, cost estimate, and `--dry-run` safety gate |
 | `helium bench` | Benchmark forward/backward training throughput (`--preset`, `--steps`, `--backend`) |
 
 ---

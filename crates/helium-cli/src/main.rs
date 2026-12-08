@@ -33,6 +33,7 @@ USAGE:
   helium merge-lora (--ckpt <base.hsf> | --hf-dir <dir>) --lora <adapter.hsflora> --out <merged.hsf>
   helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
   helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8]
+  helium preflight [--preset medium] [--tok <tok>] [--bin <shards_or.bin> | --data <path>] [--sft <sft.txt>] [--steps 3000] [--sft-steps 1200] [--batch-size 16] [--seq-len 256] [--gpu-hourly 2.09] [--dry-run]
   helium grpo      (--ckpt <base.hsf> | --hf-dir <dir>) --prompts <p.txt> [--tok <tok>] --verify <cmd> --out <rl.hsf>
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
@@ -154,6 +155,7 @@ fn main() {
         "chat" => cmd_chat(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
+        "preflight" => cmd_preflight(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -1156,6 +1158,237 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         avg_loss.exp().min(99999.9),
         total_valid as f32 / dt
     );
+    Ok(())
+}
+
+fn cmd_preflight(args: &[String]) -> Result<(), String> {
+    use std::collections::HashSet;
+    let preset = get_arg(args, "--preset").unwrap_or_else(|| "medium".into());
+    let tok = load_tokenizer_from_args(args)?;
+    let mut cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    apply_arch_overrides(&mut cfg, args)?;
+
+    let steps: usize = get_arg(args, "--steps")
+        .unwrap_or_else(|| "1000".into())
+        .parse()
+        .map_err(|e| format!("invalid --steps: {e}"))?;
+    let sft_steps: usize = get_arg(args, "--sft-steps")
+        .unwrap_or_else(|| "200".into())
+        .parse()
+        .map_err(|e| format!("invalid --sft-steps: {e}"))?;
+    let batch_size: usize = get_arg(args, "--batch-size")
+        .unwrap_or_else(|| "16".into())
+        .parse()
+        .map_err(|e| format!("invalid --batch-size: {e}"))?;
+    let seq_len: usize = get_arg(args, "--seq-len")
+        .unwrap_or_else(|| "256".into())
+        .parse()
+        .map_err(|e| format!("invalid --seq-len: {e}"))?;
+    let grad_accum: usize = get_arg(args, "--grad-accum")
+        .unwrap_or_else(|| "1".into())
+        .parse()
+        .map_err(|e| format!("invalid --grad-accum: {e}"))?;
+    let gpu_hourly: f64 = get_arg(args, "--gpu-hourly")
+        .unwrap_or_else(|| "2.09".into())
+        .parse()
+        .map_err(|e| format!("invalid --gpu-hourly: {e}"))?;
+    let est_tok_s: f64 = get_arg(args, "--est-tok-s")
+        .unwrap_or_else(|| "992".into())
+        .parse()
+        .map_err(|e| format!("invalid --est-tok-s: {e}"))?;
+
+    let params = cfg.param_count();
+    let mut warns = 0usize;
+    let mut fails = 0usize;
+
+    println!("=== Helium Superfluid Pre-Flight Gate ===");
+    println!(
+        "  model               : preset={} | params={} ({:.2}M) | vocab={} | seq_len={}",
+        preset,
+        params,
+        params as f64 / 1e6,
+        cfg.vocab_size,
+        seq_len
+    );
+
+    let tokens_per_step = batch_size * seq_len * grad_accum;
+    let tokens_seen = steps * tokens_per_step;
+    let tokens_per_param = tokens_seen as f64 / params.max(1) as f64;
+    let est_hours = (tokens_seen as f64 / est_tok_s.max(1.0)) / 3600.0;
+    let est_cost = est_hours * gpu_hourly;
+
+    if let Some(bin_arg) = get_arg(args, "--bin") {
+        let p = PathBuf::from(&bin_arg);
+        let corpus_tokens: usize = if p.is_dir() {
+            ShardedMmapDataset::open_dir(&p)?
+                .shards
+                .iter()
+                .map(|s| s.len)
+                .sum()
+        } else {
+            MmapTokenDataset::open(&p)?.len
+        };
+        let epochs = tokens_seen as f64 / corpus_tokens.max(1) as f64;
+        println!(
+            "  pretrain corpus     : {} ({:.2}M tokens) | seen={:.2}M tokens | epochs={:.2}x | tok/param={:.2}",
+            p.display(),
+            corpus_tokens as f64 / 1e6,
+            tokens_seen as f64 / 1e6,
+            epochs,
+            tokens_per_param
+        );
+        if tokens_per_param < 1.0 && !has_flag(args, "--hf-dir") {
+            warns += 1;
+            println!(
+                "  [WARN] tok/param={:.2} (< 1.0). Scratch pretraining will be undertrained (Chinchilla ~20x = {:.1}B tokens); consider --hf-dir CPT/LoRA or more tokens/steps.",
+                tokens_per_param,
+                (params as f64 * 20.0) / 1e9
+            );
+        } else {
+            println!("  [PASS] pretrain token budget looks healthy.");
+        }
+        if epochs > 4.0 {
+            warns += 1;
+            println!(
+                "  [WARN] corpus epochs={:.2}x (> 4.0x) risks memorizing the pretraining shards.",
+                epochs
+            );
+        }
+    } else if let Some(data_arg) = get_arg(args, "--data") {
+        let text = collect_corpus_text(&PathBuf::from(&data_arg), 64 * 1024 * 1024)?;
+        let corpus_tokens = tok.encode(&text).len();
+        let epochs = tokens_seen as f64 / corpus_tokens.max(1) as f64;
+        println!(
+            "  pretrain text       : {} ({:.2}M tokens) | seen={:.2}M tokens | epochs={:.2}x | tok/param={:.2}",
+            data_arg,
+            corpus_tokens as f64 / 1e6,
+            tokens_seen as f64 / 1e6,
+            epochs,
+            tokens_per_param
+        );
+        if tokens_per_param < 1.0 {
+            warns += 1;
+            println!("  [WARN] tok/param={:.2} (< 1.0) for scratch pretraining.", tokens_per_param);
+        }
+        if epochs > 4.0 {
+            warns += 1;
+            println!("  [WARN] corpus epochs={:.2}x (> 4.0x) risks memorization.", epochs);
+        }
+    }
+
+    if let Some(sft_arg) = get_arg(args, "--sft") {
+        let raw = fs::read_to_string(&sft_arg).map_err(|e| format!("open {sft_arg}: {e}"))?;
+        let records: Vec<String> = if raw.contains("\n---\n") {
+            raw.split("\n---\n").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        } else {
+            raw.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        };
+        let mut unique = HashSet::new();
+        let mut truncated = 0usize;
+        let mut malformed_json = 0usize;
+        let mut total_toks = 0usize;
+        for rec in &records {
+            unique.insert(rec.as_str());
+            let ntok = tok.encode(rec).len();
+            total_toks += ntok;
+            if ntok > seq_len + 1 {
+                truncated += 1;
+            }
+            let mut rest = rec.as_str();
+            while let Some(s) = rest.find("<|tool_call|>") {
+                let after = &rest[s + 13..];
+                if let Some(e) = after.find("<|/tool_call|>") {
+                    if helium_core::json::parse_json(after[..e].trim()).is_err() {
+                        malformed_json += 1;
+                    }
+                    rest = &after[e + 14..];
+                } else {
+                    malformed_json += 1;
+                    break;
+                }
+            }
+        }
+        let n = records.len().max(1);
+        let dup_pct = 100.0 * (records.len().saturating_sub(unique.len())) as f64 / n as f64;
+        let trunc_pct = 100.0 * truncated as f64 / n as f64;
+        let avg_tok = total_toks as f64 / n as f64;
+        let sft_epochs = (sft_steps * batch_size) as f64 / n as f64;
+        let rec_lo = ((2 * records.len()) / batch_size.max(1)).max(10);
+        let rec_hi = ((4 * records.len()) / batch_size.max(1)).max(rec_lo);
+
+        println!(
+            "  sft dataset         : {} ({} examples, {:.1}% dups, avg {:.0} tok, {:.1}% > seq_len={})",
+            sft_arg, records.len(), dup_pct, avg_tok, trunc_pct, seq_len
+        );
+        println!(
+            "  sft schedule        : sft_steps={} * batch={} -> {:.2} epochs (recommended 2-4 epochs: --sft-steps {}..{})",
+            sft_steps, batch_size, sft_epochs, rec_lo, rec_hi
+        );
+        if malformed_json > 0 {
+            fails += 1;
+            println!("  [FAIL] found {} malformed <|tool_call|> JSON block(s) in SFT data!", malformed_json);
+        } else {
+            println!("  [PASS] all <|tool_call|> JSON blocks parsed cleanly.");
+        }
+        if sft_epochs > 5.0 {
+            warns += 1;
+            println!(
+                "  [WARN] SFT epochs={:.2}x (> 5.0x) will memorize trajectories! Lower --sft-steps to {}..{} or add more diverse examples.",
+                sft_epochs, rec_lo, rec_hi
+            );
+        } else if sft_epochs < 1.0 {
+            warns += 1;
+            println!("  [WARN] SFT epochs={:.2}x (< 1.0x) may underfit.", sft_epochs);
+        } else {
+            println!("  [PASS] SFT epoch budget ({:.2}x) is in the sweet spot (1-5x).", sft_epochs);
+        }
+        if trunc_pct > 10.0 {
+            warns += 1;
+            println!("  [WARN] {:.1}% of SFT trajectories exceed seq_len={}; consider increasing --seq-len.", trunc_pct, seq_len);
+        }
+    }
+
+    println!(
+        "  cost estimate       : {:.2}h @ ${:.2}/hr (~{:.0} tok/s) => ~${:.2} (pretrain only)",
+        est_hours, gpu_hourly, est_tok_s, est_cost
+    );
+
+    if has_flag(args, "--dry-run") {
+        let mut tiny_cfg = ModelConfig::from_preset("nano", tok.vocab_size())?;
+        tiny_cfg.dim = 64;
+        tiny_cfg.hidden_dim = 128;
+        tiny_cfg.n_layers = 2;
+        tiny_cfg.n_heads = 4;
+        tiny_cfg.n_kv_heads = 2;
+        tiny_cfg.head_dim = 16;
+        let model = Transformer::new(tiny_cfg, 42)?;
+        let mut grads = model.alloc_grads();
+        let dry_seq = seq_len.min(64);
+        let tokens = vec![42i32; 2 * dry_seq];
+        let targets = vec![43i32; 2 * dry_seq];
+        let mut losses = Vec::new();
+        for _ in 0..3 {
+            for g in &mut grads {
+                g.zero_grad();
+            }
+            let (l, _) = model.forward_backward(&tokens, &targets, 2, dry_seq, -100, &mut grads);
+            if !l.is_finite() {
+                return Err(format!("Dry-run produced non-finite loss: {l}"));
+            }
+            losses.push(l);
+        }
+        println!(
+            "  [PASS] local dry-run ({}, 3 steps): finite losses {:?}",
+            backend_name(),
+            losses.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>()
+        );
+    }
+
+    let verdict = if fails > 0 { "FAIL" } else if warns > 0 { "WARN" } else { "PASS" };
+    println!("=== Verdict: {verdict} (fails={fails}, warns={warns}) ===");
+    if fails > 0 {
+        return Err(format!("Preflight failed with {fails} error(s)"));
+    }
     Ok(())
 }
 

@@ -37,7 +37,7 @@ __global__ void scale_kernel(float* x, float s, size_t n) {
     if (idx < n) x[idx] *= s;
 }
 
-__global__ void sum_sq_kernel(const float* x, size_t n, double* out_sum) {
+__global__ void sum_sq_kernel(const float* x, size_t n, float* out_sum) {
     __shared__ double sdata[256];
     int tid = threadIdx.x;
     double sum = 0.0;
@@ -51,7 +51,7 @@ __global__ void sum_sq_kernel(const float* x, size_t n, double* out_sum) {
         if (tid < s) sdata[tid] += sdata[tid + s];
         __syncthreads();
     }
-    if (tid == 0) atomicAdd(out_sum, sdata[0]);
+    if (tid == 0) atomicAdd(out_sum, static_cast<float>(sdata[0]));
 }
 
 inline void dev_sgemm(
@@ -128,7 +128,7 @@ struct CudaTrainerState {
 
     int32_t* d_tokens = nullptr;
     int32_t* d_targets = nullptr;
-    double* d_norm_acc = nullptr;
+    float* d_norm_acc = nullptr;
     float* h_row_losses = nullptr;
 };
 
@@ -318,7 +318,7 @@ void* hsf_cuda_trainer_create(
 
     cudaMalloc(&st->d_tokens, r * sizeof(int32_t));
     cudaMalloc(&st->d_targets, r * sizeof(int32_t));
-    cudaMalloc(&st->d_norm_acc, sizeof(double));
+    cudaMalloc(&st->d_norm_acc, sizeof(float));
     st->h_row_losses = new float[r];
     return st;
 }
@@ -517,15 +517,15 @@ int32_t hsf_cuda_trainer_adamw_step(
         }
     }
 
-    cudaMemsetAsync(st->d_norm_acc, 0, sizeof(double));
+    cudaMemsetAsync(st->d_norm_acc, 0, sizeof(float));
     for (size_t i = 0; i < st->d_grads.size(); ++i) {
         size_t n = st->param_sizes[i];
         int blocks = static_cast<int>(std::min<size_t>((n + 255) / 256, 2048));
         sum_sq_kernel<<<blocks, 256>>>(st->d_grads[i], n, st->d_norm_acc);
     }
-    double h_norm_sq = 0.0;
-    cudaMemcpy(&h_norm_sq, st->d_norm_acc, sizeof(double), cudaMemcpyDeviceToHost);
-    float gnorm = sqrtf(static_cast<float>(h_norm_sq));
+    float h_norm_sq = 0.0f;
+    cudaMemcpy(&h_norm_sq, st->d_norm_acc, sizeof(float), cudaMemcpyDeviceToHost);
+    float gnorm = sqrtf(h_norm_sq);
     if (gnorm_out) *gnorm_out = gnorm;
 
     float clip_scale = (grad_clip > 0.0f && gnorm > grad_clip) ? (grad_clip / gnorm) : 1.0f;

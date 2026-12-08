@@ -8,6 +8,7 @@
 //!   rustc -O scripts/prep_corpus.rs -o target/prep_corpus
 //!   ./target/prep_corpus [--fineweb-pages 40] [--codealpaca-pages 30] [--gsm8k-pages 15]
 
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -122,6 +123,7 @@ fn main() {
         }
     }
 
+    let mut seen = HashSet::new();
     let mut ca_count = 0usize;
     for page in 0..codealpaca_pages {
         let offset = page * 100;
@@ -141,6 +143,9 @@ fn main() {
                 } else {
                     format!("{instr}\n\nInput:\n{inp}")
                 };
+                if user.len() + out.len() > 850 || !seen.insert(user.clone()) {
+                    continue;
+                }
                 writeln!(
                     sw,
                     "{SYS_AGENT}<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<|thought|>I can answer this directly without tools.<|/thought|>\n{out}<|im_end|>\n---"
@@ -162,7 +167,7 @@ fn main() {
             for chunk in body.split("\"row\":{").skip(1) {
                 let q = extract_json_field(chunk, "question").unwrap_or_default();
                 let a = extract_json_field(chunk, "answer").unwrap_or_default();
-                if q.is_empty() || a.is_empty() {
+                if q.is_empty() || a.is_empty() || q.len() + a.len() > 850 || !seen.insert(q.clone()) {
                     continue;
                 }
                 let (reasoning, final_ans) = if let Some((r, f)) = a.split_once("\n#### ") {
@@ -187,6 +192,6 @@ fn main() {
     }
     sw.flush().unwrap();
     println!(
-        "[prep_corpus] SFT total={sft_count} (CodeAlpaca={ca_count}, GSM8K={gsm_count}, plus 3x grounded agent trajectories) -> artifacts/rich_sft_all.txt"
+        "[prep_corpus] SFT total={sft_count} (CodeAlpaca={ca_count}, GSM8K={gsm_count}, plus grounded agent trajectories) -> artifacts/rich_sft_all.txt"
     );
 }

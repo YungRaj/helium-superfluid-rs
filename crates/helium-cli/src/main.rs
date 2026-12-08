@@ -342,12 +342,15 @@ fn cmd_grpo_agent(args: &[String]) -> Result<(), String> {
             if !completion.contains("<|tool_call|>") && completion.len() > 20 {
                 reward += 0.7;
             }
-        } else if let (Some(s), Some(e)) = (completion.find("<|tool_call|>"), completion.find("<|/tool_call|>")) {
-            let body = &completion[s + "<|tool_call|>".len()..e];
-            if body.contains(&format!("\"name\":\"{expected}\"")) {
-                reward += 0.7;
-            } else if body.contains("\"name\"") {
-                reward += 0.2;
+        } else if let Some(s) = completion.find("<|tool_call|>") {
+            let after = &completion[s + "<|tool_call|>".len()..];
+            if let Some(e) = after.find("<|/tool_call|>") {
+                let body = &after[..e];
+                if body.contains(&format!("\"name\":\"{expected}\"")) {
+                    reward += 0.7;
+                } else if body.contains("\"name\"") {
+                    reward += 0.2;
+                }
             }
         }
         reward

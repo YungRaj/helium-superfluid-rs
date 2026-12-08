@@ -6,14 +6,16 @@ pub mod model;
 pub mod moe;
 pub mod optim;
 pub mod quantized;
+pub mod rag;
 pub mod safetensors;
 pub mod sampler;
 pub mod tensor;
 
-pub use config::ModelConfig;
-pub use model::{KvCache, Transformer};
-pub use optim::{AdamW, AdamWConfig};
+pub use config::{ActFn, ModelConfig};
+pub use model::{layer_param_indices, KvCache, LayerParamIndices, Transformer};
+pub use optim::{AdamW, AdamWConfig, LrSchedule};
 pub use quantized::QuantizedTransformer;
+pub use rag::{RagChunk, RagHit, RagIndex};
 pub use sampler::{sample_token, SamplerConfig};
 pub use tensor::{Rng, Tensor};
 
@@ -64,6 +66,9 @@ mod tests {
             tie_word_embeddings: false,
             n_experts: 1,
             n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         };
         let mut model = Transformer::new(cfg.clone(), 123).unwrap();
         let tokens = [1, 5, 12, 7, 3, 9];
@@ -131,6 +136,9 @@ mod tests {
             tie_word_embeddings: true,
             n_experts: 1,
             n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         };
         let model = Transformer::new(cfg.clone(), 99).unwrap();
         let prompt = [2, 8, 15, 4];
@@ -171,6 +179,9 @@ mod tests {
             tie_word_embeddings: false,
             n_experts: 4,
             n_experts_per_tok: 2,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         };
         let model = Transformer::new(cfg.clone(), 77).unwrap();
         assert!(model.layers[0].moe.is_some());
@@ -206,5 +217,169 @@ mod tests {
         let bytes = std::fs::read(&tmp).unwrap();
         assert_eq!(&bytes[..8], b"HSFLORA1");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_qwen_bias_and_gemma_geglu_grads_and_hf_roundtrip() {
+        let tokens = [1, 4, 9, 3, 7];
+        let targets = [4, 9, 3, 7, 2];
+        let eps = 1e-3f32;
+
+        // 1. Qwen2.5-style: QKV biases enabled
+        let qwen_cfg = ModelConfig {
+            vocab_size: 24,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            max_seq_len: 16,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: true,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut qwen = Transformer::new(qwen_cfg.clone(), 314).unwrap();
+        qwen.layers[0].bq.as_mut().unwrap().data[0] = 0.15;
+        qwen.layers[0].bk.as_mut().unwrap().data[1] = -0.10;
+        let mut grads = qwen.alloc_grads();
+        let _ = qwen.forward_backward_checkpointed(&tokens, &targets, 1, 5, -100, &mut grads);
+
+        let p0 = layer_param_indices(&qwen_cfg, 0);
+        let bq_idx = p0.bq.unwrap();
+        for d in 0..3 {
+            let orig = qwen.layers[0].bq.as_ref().unwrap().data[d];
+            qwen.layers[0].bq.as_mut().unwrap().data[d] = orig + eps;
+            let (lp, _) = qwen.forward_loss(&tokens, &targets, 1, 5, -100);
+            qwen.layers[0].bq.as_mut().unwrap().data[d] = orig - eps;
+            let (lm, _) = qwen.forward_loss(&tokens, &targets, 1, 5, -100);
+            qwen.layers[0].bq.as_mut().unwrap().data[d] = orig;
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = grads[bq_idx].data[d];
+            assert!((num - ana).abs() < 5e-2, "bq[{d}] num={num} vs ana={ana}");
+        }
+
+        // 2. Gemma-style: GeGLU + sqrt(dim) embed_scale + tied embeddings + HF safetensors roundtrip
+        let gemma_cfg = ModelConfig {
+            vocab_size: 24,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::GeluTanh,
+            embed_scale: true,
+        };
+        let mut gemma = Transformer::new(gemma_cfg.clone(), 271).unwrap();
+        let mut g_grads = gemma.alloc_grads();
+        let _ = gemma.forward_backward(&tokens, &targets, 1, 5, -100, &mut g_grads);
+        let gp0 = layer_param_indices(&gemma_cfg, 0);
+
+        // Verify w_gate GeGLU gradient and tied scaled embedding gradient
+        for d in 0..3 {
+            let orig = gemma.layers[0].w_gate.data[d];
+            gemma.layers[0].w_gate.data[d] = orig + eps;
+            let (lp, _) = gemma.forward_loss(&tokens, &targets, 1, 5, -100);
+            gemma.layers[0].w_gate.data[d] = orig - eps;
+            let (lm, _) = gemma.forward_loss(&tokens, &targets, 1, 5, -100);
+            gemma.layers[0].w_gate.data[d] = orig;
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = g_grads[gp0.w_gate].data[d];
+            assert!((num - ana).abs() < 5e-2, "gemma w_gate[{d}] num={num} vs ana={ana}");
+        }
+        let emb_off = 4 * gemma_cfg.dim + 1;
+        let orig_e = gemma.tok_embeddings.data[emb_off];
+        gemma.tok_embeddings.data[emb_off] = orig_e + eps;
+        let (lp, _) = gemma.forward_loss(&tokens, &targets, 1, 5, -100);
+        gemma.tok_embeddings.data[emb_off] = orig_e - eps;
+        let (lm, _) = gemma.forward_loss(&tokens, &targets, 1, 5, -100);
+        gemma.tok_embeddings.data[emb_off] = orig_e;
+        let num_e = (lp - lm) / (2.0 * eps);
+        let ana_e = g_grads[0].data[emb_off];
+        assert!((num_e - ana_e).abs() < 6e-2, "gemma tied emb num={num_e} vs ana={ana_e}");
+
+        // Verify HuggingFace directory save/load roundtrip (including Gemma +1/-1 RMSNorm adjustment)
+        let hf_dir = std::env::temp_dir().join("helium_test_gemma_hf_dir");
+        let _ = std::fs::remove_dir_all(&hf_dir);
+        safetensors::save_hf_dir(&hf_dir, &gemma, false).unwrap();
+        let reloaded = safetensors::load_hf_dir(&hf_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&hf_dir);
+        assert!(reloaded.config.embed_scale);
+        assert_eq!(reloaded.config.act_fn, ActFn::GeluTanh);
+        let mut kv_a = KvCache::new(&gemma.config);
+        let mut kv_b = KvCache::new(&reloaded.config);
+        let la = gemma.forward_infer(&[1, 4, 9], &mut kv_a).unwrap();
+        let lb = reloaded.forward_infer(&[1, 4, 9], &mut kv_b).unwrap();
+        for (a, b) in la.iter().zip(lb.iter()) {
+            assert!((a - b).abs() < 1e-4, "HF roundtrip mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn test_rag_hybrid_search_and_ic_cpt_ordering() {
+        let chunks = vec![
+            RagChunk {
+                id: 0,
+                source: "parser/frame.c".into(),
+                kind: "code".into(),
+                symbol: "int parse_chunk_header(const uint8_t *buf, size_t len)".into(),
+                start_line: 10,
+                end_line: 35,
+                text: "uint32_t chunk_len = read_u32_le(buf);\nif (chunk_len + 8 < chunk_len) return -EINVAL;".into(),
+            },
+            RagChunk {
+                id: 1,
+                source: "ui/theme.ts".into(),
+                kind: "code".into(),
+                symbol: "function setButtonColor()".into(),
+                start_line: 1,
+                end_line: 12,
+                text: "export function setButtonColor(hex: string) { return hex; }".into(),
+            },
+            RagChunk {
+                id: 2,
+                source: "cards/int_wrap.jsonl".into(),
+                kind: "card".into(),
+                symbol: "u32 length addition wraparound".into(),
+                start_line: 1,
+                end_line: 1,
+                text: "invariant: 32-bit unsigned chunk_len + header_size wraps around before allocation".into(),
+            },
+        ];
+        let idx = RagIndex::from_chunks(chunks);
+        let hits = idx.search("chunk_len unsigned wraparound parse_chunk_header", 2);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].chunk.source, "parser/frame.c");
+        assert_eq!(hits[1].chunk.source, "cards/int_wrap.jsonl");
+
+        let rag_path = std::env::temp_dir().join("helium_test_idx.hsfrag");
+        idx.save(&rag_path).unwrap();
+        let idx2 = RagIndex::load(&rag_path).unwrap();
+        let _ = std::fs::remove_file(&rag_path);
+        assert_eq!(idx2.chunks.len(), 3);
+
+        let docs = vec![
+            ("frame.c".into(), "uint32_t chunk_len = read_u32_le(buf);".into()),
+            ("theme.ts".into(), "button color stylesheet css".into()),
+            ("frame.h".into(), "struct frame_hdr { uint32_t chunk_len; };".into()),
+        ];
+        let order = rag::order_documents_by_similarity(&docs);
+        // frame.c (0) should immediately be followed by frame.h (2), not theme.ts (1)
+        assert_eq!(order, vec![0, 2, 1]);
     }
 }

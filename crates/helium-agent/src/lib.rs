@@ -2,11 +2,11 @@
 //! Supports `.hsftok` and HuggingFace `tokenizer.json`, streaming KV-cache generation,
 //! `<|thought|>` reasoning, `<|tool_call|>` validation/retry, and a full sandboxed tool suite.
 
-use helium_core::{sample_token, InferModel, KvCache, Rng, SamplerConfig};
+use helium_core::{sample_token, InferModel, KvCache, RagIndex, Rng, SamplerConfig};
 use helium_tokenizer::Tokenizer;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug)]
@@ -17,6 +17,8 @@ pub struct AgentConfig {
     pub seed: u64,
     pub workspace: PathBuf,
     pub skills_dir: Option<PathBuf>,
+    pub rag_index: Option<PathBuf>,
+    pub rag_top_k: usize,
 }
 
 impl Default for AgentConfig {
@@ -28,6 +30,8 @@ impl Default for AgentConfig {
             seed: 42,
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             skills_dir: None,
+            rag_index: None,
+            rag_top_k: 3,
         }
     }
 }
@@ -169,17 +173,31 @@ fn parse_tool_call(raw: &str) -> Result<Option<ToolCall>, String> {
 }
 
 fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_p = Path::new(rel);
+    if rel_p.is_absolute()
+        || rel_p
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err("Access denied: path escapes workspace".into());
+    }
     let ws = fs::canonicalize(workspace).map_err(|e| e.to_string())?;
-    let candidate = ws.join(rel);
+    let mut ws_prefix = ws.as_os_str().to_string_lossy().into_owned();
+    if !ws_prefix.ends_with(std::path::MAIN_SEPARATOR) {
+        ws_prefix.push(std::path::MAIN_SEPARATOR);
+    }
+    let candidate = ws.join(rel_p);
     if let Ok(canon) = fs::canonicalize(&candidate) {
-        if !canon.starts_with(&ws) {
+        let cs = canon.as_os_str().to_string_lossy();
+        if canon != ws && !cs.starts_with(&ws_prefix) {
             return Err("Access denied: path escapes workspace".into());
         }
         return Ok(canon);
     }
     if let Some(parent) = candidate.parent() {
         if let Ok(canon_parent) = fs::canonicalize(parent) {
-            if !canon_parent.starts_with(&ws) {
+            let ps = canon_parent.as_os_str().to_string_lossy();
+            if canon_parent != ws && !ps.starts_with(&ws_prefix) {
                 return Err("Access denied: path escapes workspace".into());
             }
         }
@@ -236,8 +254,28 @@ fn find_recursive(dir: &Path, root: &Path, pat: &str, out: &mut Vec<String>) {
     }
 }
 
-fn execute_tool(workspace: &Path, call: &ToolCall) -> String {
+fn execute_tool(workspace: &Path, call: &ToolCall, rag: Option<&RagIndex>, rag_top_k: usize) -> String {
     match call.name.as_str() {
+        "rag_search" => {
+            let Some(idx) = rag else {
+                return "error: no RAG index configured (pass --rag <index.hsfrag>)".into();
+            };
+            let q = call
+                .pattern
+                .as_deref()
+                .or(call.content.as_deref())
+                .or(call.path.as_deref())
+                .unwrap_or("");
+            if q.trim().is_empty() {
+                return "error: missing 'pattern' query for rag_search".into();
+            }
+            let ctx = idx.format_context(q, rag_top_k.max(1), 2000);
+            if ctx.is_empty() {
+                "no relevant RAG chunks found".into()
+            } else {
+                ctx
+            }
+        }
         "read_file" => {
             let Some(ref rel) = call.path else {
                 return "error: missing 'path'".into();
@@ -365,8 +403,21 @@ pub fn run_agent<M: InferModel>(
 ) -> Result<String, String> {
     let mcfg = model.config();
     let skills_ctx = load_skills(cfg.skills_dir.as_deref());
+    let rag = match &cfg.rag_index {
+        Some(p) => Some(RagIndex::load(p)?),
+        None => None,
+    };
+    let rag_ctx = rag
+        .as_ref()
+        .map(|idx| idx.format_context(user_prompt, cfg.rag_top_k, 1400))
+        .unwrap_or_default();
+    let tool_list = if rag.is_some() {
+        "read_file, write_file, edit_file, list_dir, grep_search, find_files, rag_search, run_command"
+    } else {
+        "read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command"
+    };
     let sys_prompt = format!(
-        "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{{\"name\":\"list_dir\",\"path\":\".\"}}<|/tool_call|>\nExample read_file: <|tool_call|>{{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}}<|/tool_call|>\nWait for <|tool_result|> before answering.{skills_ctx}<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
+        "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: {tool_list}.\nTo call a tool, output ONLY:\n<|tool_call|>{{\"name\":\"list_dir\",\"path\":\".\"}}<|/tool_call|>\nExample read_file: <|tool_call|>{{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}}<|/tool_call|>\nWait for <|tool_result|> before answering.{skills_ctx}{rag_ctx}<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
     );
     let initial = sys_prompt.clone();
 
@@ -412,7 +463,7 @@ pub fn run_agent<M: InferModel>(
         if turn_text.contains("<|tool_call|>") {
             let obs = match parse_tool_call(&turn_text) {
                 Ok(Some(call)) => {
-                    let result = execute_tool(&cfg.workspace, &call);
+                    let result = execute_tool(&cfg.workspace, &call, rag.as_ref(), cfg.rag_top_k);
                     format!("\n<|tool_result|>\n{result}\n<|/tool_result|>\n")
                 }
                 Ok(None) => String::new(),

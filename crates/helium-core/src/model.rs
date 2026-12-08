@@ -6,9 +6,161 @@
 //! - SwiGLU Feed-Forward Network
 //! - KV-Cache autoregressive inference
 
-use crate::config::ModelConfig;
+use crate::config::{ActFn, ModelConfig};
 use crate::moe::MoeLayer;
 use crate::tensor::{Rng, Tensor};
+
+#[derive(Clone, Copy, Debug)]
+pub struct LayerParamIndices {
+    pub attn_norm: usize,
+    pub wq: usize,
+    pub wk: usize,
+    pub wv: usize,
+    pub wo: usize,
+    pub bq: Option<usize>,
+    pub bk: Option<usize>,
+    pub bv: Option<usize>,
+    pub q_norm: Option<usize>,
+    pub k_norm: Option<usize>,
+    pub ffn_norm: usize,
+    pub w_gate: usize,
+    pub w_up: usize,
+    pub w_down: usize,
+}
+
+pub fn layer_param_indices(cfg: &ModelConfig, layer_idx: usize) -> LayerParamIndices {
+    let base = 1 + layer_idx * cfg.per_layer_params();
+    let mut cur = base + 5;
+    let (bq, bk, bv) = if cfg.qkv_bias {
+        let idx = (Some(cur), Some(cur + 1), Some(cur + 2));
+        cur += 3;
+        idx
+    } else {
+        (None, None, None)
+    };
+    let (q_norm, k_norm) = if cfg.qk_norm {
+        let idx = (Some(cur), Some(cur + 1));
+        cur += 2;
+        idx
+    } else {
+        (None, None)
+    };
+    LayerParamIndices {
+        attn_norm: base,
+        wq: base + 1,
+        wk: base + 2,
+        wv: base + 3,
+        wo: base + 4,
+        bq,
+        bk,
+        bv,
+        q_norm,
+        k_norm,
+        ffn_norm: cur,
+        w_gate: cur + 1,
+        w_up: cur + 2,
+        w_down: cur + 3,
+    }
+}
+
+#[inline]
+pub fn gated_act_fwd(act: ActFn, gate: &[f32], up: &[f32], out: &mut [f32]) {
+    match act {
+        ActFn::Silu => helium_kernels::swiglu_fwd(gate, up, out),
+        ActFn::GeluTanh => {
+            const K: f32 = 0.797_884_6; // sqrt(2 / pi)
+            const C: f32 = 0.044_715;
+            for i in 0..gate.len() {
+                let g = gate[i];
+                let z = K * (g + C * g * g * g);
+                let gelu = 0.5 * g * (1.0 + z.tanh());
+                out[i] = gelu * up[i];
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn gated_act_bwd(
+    act: ActFn,
+    dout: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    dgate: &mut [f32],
+    dup: &mut [f32],
+) {
+    match act {
+        ActFn::Silu => helium_kernels::swiglu_bwd(dout, gate, up, dgate, dup),
+        ActFn::GeluTanh => {
+            const K: f32 = 0.797_884_6; // sqrt(2 / pi)
+            const C: f32 = 0.044_715;
+            for i in 0..dout.len() {
+                let g = gate[i];
+                let u = up[i];
+                let dy = dout[i];
+                let g2 = g * g;
+                let z = K * (g + C * g2 * g);
+                let t = z.tanh();
+                let gelu = 0.5 * g * (1.0 + t);
+                let dgelu = 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * K * (1.0 + 3.0 * C * g2);
+                dup[i] = dy * gelu;
+                dgate[i] = dy * u * dgelu;
+            }
+        }
+    }
+}
+
+#[inline]
+fn add_bias_rows(mat: &mut [f32], bias: Option<&Tensor>, rows: usize, cols: usize) {
+    if let Some(b) = bias {
+        for r in 0..rows {
+            let row = &mut mat[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                row[c] += b.data[c];
+            }
+        }
+    }
+}
+
+#[inline]
+fn accum_bias_grad(dmat: &[f32], dbias: &mut [f32], rows: usize, cols: usize) {
+    for r in 0..rows {
+        let row = &dmat[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            dbias[c] += row[c];
+        }
+    }
+}
+
+#[inline]
+fn embed_lookup(tokens: &[i32], emb: &[f32], x: &mut [f32], vocab_size: usize, dim: usize, scale: bool) {
+    let s = if scale { (dim as f32).sqrt() } else { 1.0 };
+    for (i, &tok) in tokens.iter().enumerate() {
+        let tid = (tok.max(0) as usize).min(vocab_size - 1);
+        let src = &emb[tid * dim..(tid + 1) * dim];
+        let dst = &mut x[i * dim..(i + 1) * dim];
+        if scale {
+            for d in 0..dim {
+                dst[d] = src[d] * s;
+            }
+        } else {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+#[inline]
+fn embed_scatter_grad(tokens: &[i32], dx: &[f32], emb_grad: &mut [f32], vocab_size: usize, dim: usize, scale: bool) {
+    let s = if scale { (dim as f32).sqrt() } else { 1.0 };
+    for (i, &tok) in tokens.iter().enumerate() {
+        let tid = (tok.max(0) as usize).min(vocab_size - 1);
+        let dst = &mut emb_grad[tid * dim..(tid + 1) * dim];
+        let src = &dx[i * dim..(i + 1) * dim];
+        for d in 0..dim {
+            dst[d] += s * src[d];
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct BlockWeights {
@@ -107,9 +259,21 @@ impl Transformer {
                 wk: Tensor::randn(&[kv_dim, config.dim], std_base, &mut rng),
                 wv: Tensor::randn(&[kv_dim, config.dim], std_base, &mut rng),
                 wo: Tensor::randn(&[config.dim, q_dim], std_base * resid_scale, &mut rng),
-                bq: None,
-                bk: None,
-                bv: None,
+                bq: if config.qkv_bias {
+                    Some(Tensor::zeros(&[q_dim]))
+                } else {
+                    None
+                },
+                bk: if config.qkv_bias {
+                    Some(Tensor::zeros(&[kv_dim]))
+                } else {
+                    None
+                },
+                bv: if config.qkv_bias {
+                    Some(Tensor::zeros(&[kv_dim]))
+                } else {
+                    None
+                },
                 q_norm: if config.qk_norm {
                     Some(Tensor::ones(&[config.head_dim]))
                 } else {
@@ -164,6 +328,15 @@ impl Transformer {
             out.push(&mut l.wk);
             out.push(&mut l.wv);
             out.push(&mut l.wo);
+            if let Some(bq) = &mut l.bq {
+                out.push(bq);
+            }
+            if let Some(bk) = &mut l.bk {
+                out.push(bk);
+            }
+            if let Some(bv) = &mut l.bv {
+                out.push(bv);
+            }
             if let Some(qn) = &mut l.q_norm {
                 out.push(qn);
             }
@@ -199,6 +372,15 @@ impl Transformer {
             out.push(&l.wk);
             out.push(&l.wv);
             out.push(&l.wo);
+            if let Some(bq) = &l.bq {
+                out.push(bq);
+            }
+            if let Some(bk) = &l.bk {
+                out.push(bk);
+            }
+            if let Some(bv) = &l.bv {
+                out.push(bv);
+            }
             if let Some(qn) = &l.q_norm {
                 out.push(qn);
             }
@@ -253,11 +435,7 @@ impl Transformer {
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
 
         let mut x = vec![0.0f32; seq_q * dim];
-        for (t, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            x[t * dim..(t + 1) * dim]
-                .copy_from_slice(&self.tok_embeddings.data[tid * dim..(tid + 1) * dim]);
-        }
+        embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
 
         let mut norm_buf = vec![0.0f32; seq_q * dim];
         let mut q = vec![0.0f32; seq_q * q_dim];
@@ -355,7 +533,7 @@ impl Transformer {
             } else {
                 helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
                 helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
-                helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
+                gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
                 helium_kernels::sgemm(false, true, seq_q, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
                 helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
             }
@@ -391,11 +569,7 @@ impl Transformer {
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
 
         let mut x = vec![0.0f32; rows * dim];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            x[i * dim..(i + 1) * dim]
-                .copy_from_slice(&self.tok_embeddings.data[tid * dim..(tid + 1) * dim]);
-        }
+        embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
 
         let mut norm_buf = vec![0.0f32; rows * dim];
         let mut q = vec![0.0f32; rows * q_dim];
@@ -412,6 +586,9 @@ impl Transformer {
             helium_kernels::sgemm(false, true, rows, q_dim, dim, 1.0, &norm_buf, &l.wq.data, 0.0, &mut q);
             helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &norm_buf, &l.wk.data, 0.0, &mut k);
             helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &norm_buf, &l.wv.data, 0.0, &mut v);
+            add_bias_rows(&mut q, l.bq.as_ref(), rows, q_dim);
+            add_bias_rows(&mut k, l.bk.as_ref(), rows, kv_dim);
+            add_bias_rows(&mut v, l.bv.as_ref(), rows, kv_dim);
 
             if let Some(qn) = &l.q_norm {
                 let mut tmp = vec![0.0f32; q.len()];
@@ -436,7 +613,7 @@ impl Transformer {
             } else {
                 helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
                 helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
-                helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
+                gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
                 helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
                 helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
             }
@@ -468,150 +645,14 @@ impl Transformer {
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
 
         let mut x = vec![0.0f32; rows * dim];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            x[i * dim..(i + 1) * dim]
-                .copy_from_slice(&self.tok_embeddings.data[tid * dim..(tid + 1) * dim]);
-        }
+        embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
 
         let mut acts = Vec::with_capacity(cfg.n_layers);
 
         for l in &self.layers {
-            let x_in = x.clone();
-            let mut attn_norm_out = vec![0.0f32; rows * dim];
-            let mut attn_inv_rms = vec![0.0f32; rows];
-            helium_kernels::rmsnorm_fwd(
-                &x_in,
-                &l.attn_norm.data,
-                &mut attn_norm_out,
-                Some(&mut attn_inv_rms),
-                rows,
-                dim,
-                cfg.rms_norm_eps,
-            );
-
-            let mut q_raw = vec![0.0f32; rows * q_dim];
-            let mut k_raw = vec![0.0f32; rows * kv_dim];
-            let mut v = vec![0.0f32; rows * kv_dim];
-            helium_kernels::sgemm(false, true, rows, q_dim, dim, 1.0, &attn_norm_out, &l.wq.data, 0.0, &mut q_raw);
-            helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &attn_norm_out, &l.wk.data, 0.0, &mut k_raw);
-            helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &attn_norm_out, &l.wv.data, 0.0, &mut v);
-
-            let mut q_rope = vec![0.0f32; rows * q_dim];
-            let mut k_rope = vec![0.0f32; rows * kv_dim];
-            let mut q_norm_inv_rms = Vec::new();
-            let mut k_norm_inv_rms = Vec::new();
-
-            if let Some(qn) = &l.q_norm {
-                q_norm_inv_rms.resize(rows * cfg.n_heads, 0.0);
-                helium_kernels::rmsnorm_fwd(
-                    &q_raw,
-                    &qn.data,
-                    &mut q_rope,
-                    Some(&mut q_norm_inv_rms),
-                    rows * cfg.n_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                );
-            } else {
-                q_rope.copy_from_slice(&q_raw);
-            }
-
-            if let Some(kn) = &l.k_norm {
-                k_norm_inv_rms.resize(rows * cfg.n_kv_heads, 0.0);
-                helium_kernels::rmsnorm_fwd(
-                    &k_raw,
-                    &kn.data,
-                    &mut k_rope,
-                    Some(&mut k_norm_inv_rms),
-                    rows * cfg.n_kv_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                );
-            } else {
-                k_rope.copy_from_slice(&k_raw);
-            }
-
-            helium_kernels::rope_fwd(
-                &mut q_rope,
-                Some(&mut k_rope),
-                batch,
-                seq_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                0,
-                cfg.rope_theta,
-            );
-
-            let mut attn_out = vec![0.0f32; rows * q_dim];
-            let mut lse = vec![0.0f32; batch * cfg.n_heads * seq_len];
-            helium_kernels::causal_gqa_fwd(
-                &q_rope,
-                &k_rope,
-                &v,
-                &mut attn_out,
-                Some(&mut lse),
-                batch,
-                seq_len,
-                seq_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                0,
-                scale,
-            );
-
-            let mut proj_out = vec![0.0f32; rows * dim];
-            helium_kernels::sgemm(false, true, rows, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
-            let mut x_mid = x_in.clone();
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x_mid);
-
-            let mut ffn_norm_out = vec![0.0f32; rows * dim];
-            let mut ffn_inv_rms = vec![0.0f32; rows];
-            helium_kernels::rmsnorm_fwd(
-                &x_mid,
-                &l.ffn_norm.data,
-                &mut ffn_norm_out,
-                Some(&mut ffn_inv_rms),
-                rows,
-                dim,
-                cfg.rms_norm_eps,
-            );
-
-            let mut gate = vec![0.0f32; rows * cfg.hidden_dim];
-            let mut up = vec![0.0f32; rows * cfg.hidden_dim];
-            helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &ffn_norm_out, &l.w_gate.data, 0.0, &mut gate);
-            helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &ffn_norm_out, &l.w_up.data, 0.0, &mut up);
-
-            let mut swiglu_out = vec![0.0f32; rows * cfg.hidden_dim];
-            helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu_out);
-
-            let mut ffn_proj = vec![0.0f32; rows * dim];
-            helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu_out, &l.w_down.data, 0.0, &mut ffn_proj);
-            x = x_mid.clone();
-            helium_kernels::vec_axpy(1.0, &ffn_proj, &mut x);
-
-            acts.push(BlockActivations {
-                x_in,
-                attn_norm_out,
-                attn_inv_rms,
-                q_raw,
-                k_raw,
-                q_norm_inv_rms,
-                k_norm_inv_rms,
-                q_rope,
-                k_rope,
-                v,
-                attn_out,
-                lse,
-                x_mid,
-                ffn_norm_out,
-                ffn_inv_rms,
-                gate,
-                up,
-                swiglu_out,
-            });
+            let (next_x, act) = self.forward_single_layer(l, x, batch, seq_len);
+            x = next_x;
+            acts.push(act);
         }
 
         // Final norm + logits + cross-entropy
@@ -645,7 +686,7 @@ impl Transformer {
         }
 
         // Compute parameter index offsets
-        let per_layer_params = 9 + if cfg.qk_norm { 2 } else { 0 };
+        let per_layer_params = cfg.per_layer_params();
         let norm_grad_idx = 1 + cfg.n_layers * per_layer_params;
         let lm_head_grad_idx = if cfg.tie_word_embeddings { 0 } else { norm_grad_idx + 1 };
 
@@ -683,34 +724,19 @@ impl Transformer {
         for layer_idx in (0..cfg.n_layers).rev() {
             let l = &self.layers[layer_idx];
             let a = &acts[layer_idx];
-            let base = 1 + layer_idx * per_layer_params;
-            let idx_attn_norm = base;
-            let idx_wq = base + 1;
-            let idx_wk = base + 2;
-            let idx_wv = base + 3;
-            let idx_wo = base + 4;
-            let (idx_qn, idx_kn, ffn_off) = if cfg.qk_norm {
-                (Some(base + 5), Some(base + 6), base + 7)
-            } else {
-                (None, None, base + 5)
-            };
-            let idx_ffn_norm = ffn_off;
-            let idx_wgate = ffn_off + 1;
-            let idx_wup = ffn_off + 2;
-            let idx_wdown = ffn_off + 3;
+            let p_idx = layer_param_indices(cfg, layer_idx);
 
             // FFN backward: dx is gradient wrt x_out (= x_mid + ffn_proj)
-            // d_swiglu = dx @ w_down; d_wdown += dx^T @ swiglu_out
             helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, &dx, &l.w_down.data, 0.0, &mut d_swiglu);
-            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, &dx, &a.swiglu_out, 1.0, &mut grads[idx_wdown].data);
+            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, &dx, &a.swiglu_out, 1.0, &mut grads[p_idx.w_down].data);
 
-            helium_kernels::swiglu_bwd(&d_swiglu, &a.gate, &a.up, &mut d_gate, &mut d_up);
+            gated_act_bwd(cfg.act_fn, &d_swiglu, &a.gate, &a.up, &mut d_gate, &mut d_up);
 
             // d_ffn_norm_out = d_gate @ w_gate + d_up @ w_up
             helium_kernels::sgemm(false, false, rows, dim, cfg.hidden_dim, 1.0, &d_gate, &l.w_gate.data, 0.0, &mut d_ffn_norm_out);
             helium_kernels::sgemm(false, false, rows, dim, cfg.hidden_dim, 1.0, &d_up, &l.w_up.data, 1.0, &mut d_ffn_norm_out);
-            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_gate, &a.ffn_norm_out, 1.0, &mut grads[idx_wgate].data);
-            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_up, &a.ffn_norm_out, 1.0, &mut grads[idx_wup].data);
+            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_gate, &a.ffn_norm_out, 1.0, &mut grads[p_idx.w_gate].data);
+            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_up, &a.ffn_norm_out, 1.0, &mut grads[p_idx.w_up].data);
 
             // Residual into dx_mid (dx already holds residual from x_out -> x_mid)
             let mut dx_mid = dx.clone();
@@ -720,14 +746,14 @@ impl Transformer {
                 &l.ffn_norm.data,
                 &a.ffn_inv_rms,
                 &mut dx_mid,
-                &mut grads[idx_ffn_norm].data,
+                &mut grads[p_idx.ffn_norm].data,
                 rows,
                 dim,
             );
 
             // Attention backward
             helium_kernels::sgemm(false, false, rows, q_dim, dim, 1.0, &dx_mid, &l.wo.data, 0.0, &mut d_attn_out);
-            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, &dx_mid, &a.attn_out, 1.0, &mut grads[idx_wo].data);
+            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, &dx_mid, &a.attn_out, 1.0, &mut grads[p_idx.wo].data);
 
             dq_rope.fill(0.0);
             dk_rope.fill(0.0);
@@ -764,7 +790,7 @@ impl Transformer {
                 cfg.rope_theta,
             );
 
-            if let (Some(qn), Some(iqn)) = (&l.q_norm, idx_qn) {
+            if let (Some(qn), Some(iqn)) = (&l.q_norm, p_idx.q_norm) {
                 dq_raw.fill(0.0);
                 helium_kernels::rmsnorm_bwd(
                     &dq_rope,
@@ -780,7 +806,7 @@ impl Transformer {
                 dq_raw.copy_from_slice(&dq_rope);
             }
 
-            if let (Some(kn), Some(ikn)) = (&l.k_norm, idx_kn) {
+            if let (Some(kn), Some(ikn)) = (&l.k_norm, p_idx.k_norm) {
                 dk_raw.fill(0.0);
                 helium_kernels::rmsnorm_bwd(
                     &dk_rope,
@@ -796,14 +822,24 @@ impl Transformer {
                 dk_raw.copy_from_slice(&dk_rope);
             }
 
+            if let Some(ibq) = p_idx.bq {
+                accum_bias_grad(&dq_raw, &mut grads[ibq].data, rows, q_dim);
+            }
+            if let Some(ibk) = p_idx.bk {
+                accum_bias_grad(&dk_raw, &mut grads[ibk].data, rows, kv_dim);
+            }
+            if let Some(ibv) = p_idx.bv {
+                accum_bias_grad(&dv, &mut grads[ibv].data, rows, kv_dim);
+            }
+
             // d_attn_norm_out = dq_raw @ wq + dk_raw @ wk + dv @ wv
             helium_kernels::sgemm(false, false, rows, dim, q_dim, 1.0, &dq_raw, &l.wq.data, 0.0, &mut d_attn_norm_out);
             helium_kernels::sgemm(false, false, rows, dim, kv_dim, 1.0, &dk_raw, &l.wk.data, 1.0, &mut d_attn_norm_out);
             helium_kernels::sgemm(false, false, rows, dim, kv_dim, 1.0, &dv, &l.wv.data, 1.0, &mut d_attn_norm_out);
 
-            helium_kernels::sgemm(true, false, q_dim, dim, rows, 1.0, &dq_raw, &a.attn_norm_out, 1.0, &mut grads[idx_wq].data);
-            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dk_raw, &a.attn_norm_out, 1.0, &mut grads[idx_wk].data);
-            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dv, &a.attn_norm_out, 1.0, &mut grads[idx_wv].data);
+            helium_kernels::sgemm(true, false, q_dim, dim, rows, 1.0, &dq_raw, &a.attn_norm_out, 1.0, &mut grads[p_idx.wq].data);
+            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dk_raw, &a.attn_norm_out, 1.0, &mut grads[p_idx.wk].data);
+            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dv, &a.attn_norm_out, 1.0, &mut grads[p_idx.wv].data);
 
             // Residual into dx (= dx_mid + d_attn_norm)
             dx = dx_mid;
@@ -813,22 +849,14 @@ impl Transformer {
                 &l.attn_norm.data,
                 &a.attn_inv_rms,
                 &mut dx,
-                &mut grads[idx_attn_norm].data,
+                &mut grads[p_idx.attn_norm].data,
                 rows,
                 dim,
             );
         }
 
         // Embedding backward scatter-add
-        let emb_grad = &mut grads[0].data;
-        for (i, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            let dst = &mut emb_grad[tid * dim..(tid + 1) * dim];
-            let src = &dx[i * dim..(i + 1) * dim];
-            for d in 0..dim {
-                dst[d] += src[d];
-            }
-        }
+        embed_scatter_grad(tokens, &dx, &mut grads[0].data, cfg.vocab_size, dim, cfg.embed_scale);
 
         (loss, valid_count)
     }
@@ -865,6 +893,9 @@ impl Transformer {
         helium_kernels::sgemm(false, true, rows, q_dim, dim, 1.0, &attn_norm_out, &l.wq.data, 0.0, &mut q_raw);
         helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &attn_norm_out, &l.wk.data, 0.0, &mut k_raw);
         helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &attn_norm_out, &l.wv.data, 0.0, &mut v);
+        add_bias_rows(&mut q_raw, l.bq.as_ref(), rows, q_dim);
+        add_bias_rows(&mut k_raw, l.bk.as_ref(), rows, kv_dim);
+        add_bias_rows(&mut v, l.bv.as_ref(), rows, kv_dim);
 
         let mut q_rope = vec![0.0f32; rows * q_dim];
         let mut k_rope = vec![0.0f32; rows * kv_dim];
@@ -954,7 +985,7 @@ impl Transformer {
         helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &ffn_norm_out, &l.w_up.data, 0.0, &mut up);
 
         let mut swiglu_out = vec![0.0f32; rows * cfg.hidden_dim];
-        helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu_out);
+        gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu_out);
 
         let mut ffn_proj = vec![0.0f32; rows * dim];
         helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu_out, &l.w_down.data, 0.0, &mut ffn_proj);
@@ -1004,11 +1035,7 @@ impl Transformer {
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
 
         let mut x = vec![0.0f32; rows * dim];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            x[i * dim..(i + 1) * dim]
-                .copy_from_slice(&self.tok_embeddings.data[tid * dim..(tid + 1) * dim]);
-        }
+        embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
 
         let mut layer_inputs = Vec::with_capacity(cfg.n_layers);
         for l in &self.layers {
@@ -1046,7 +1073,7 @@ impl Transformer {
             return (0.0, 0);
         }
 
-        let per_layer_params = 9 + if cfg.qk_norm { 2 } else { 0 };
+        let per_layer_params = cfg.per_layer_params();
         let norm_grad_idx = 1 + cfg.n_layers * per_layer_params;
         let lm_head_grad_idx = if cfg.tie_word_embeddings { 0 } else { norm_grad_idx + 1 };
 
@@ -1083,37 +1110,22 @@ impl Transformer {
             // Recompute this layer's activations from its checkpointed input
             let x_in = std::mem::take(&mut layer_inputs[layer_idx]);
             let (_, a) = self.forward_single_layer(l, x_in, batch, seq_len);
-
-            let base = 1 + layer_idx * per_layer_params;
-            let idx_attn_norm = base;
-            let idx_wq = base + 1;
-            let idx_wk = base + 2;
-            let idx_wv = base + 3;
-            let idx_wo = base + 4;
-            let (idx_qn, idx_kn, ffn_off) = if cfg.qk_norm {
-                (Some(base + 5), Some(base + 6), base + 7)
-            } else {
-                (None, None, base + 5)
-            };
-            let idx_ffn_norm = ffn_off;
-            let idx_wgate = ffn_off + 1;
-            let idx_wup = ffn_off + 2;
-            let idx_wdown = ffn_off + 3;
+            let p_idx = layer_param_indices(cfg, layer_idx);
 
             helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, &dx, &l.w_down.data, 0.0, &mut d_swiglu);
-            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, &dx, &a.swiglu_out, 1.0, &mut grads[idx_wdown].data);
-            helium_kernels::swiglu_bwd(&d_swiglu, &a.gate, &a.up, &mut d_gate, &mut d_up);
+            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, &dx, &a.swiglu_out, 1.0, &mut grads[p_idx.w_down].data);
+            gated_act_bwd(cfg.act_fn, &d_swiglu, &a.gate, &a.up, &mut d_gate, &mut d_up);
 
             helium_kernels::sgemm(false, false, rows, dim, cfg.hidden_dim, 1.0, &d_gate, &l.w_gate.data, 0.0, &mut d_ffn_norm_out);
             helium_kernels::sgemm(false, false, rows, dim, cfg.hidden_dim, 1.0, &d_up, &l.w_up.data, 1.0, &mut d_ffn_norm_out);
-            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_gate, &a.ffn_norm_out, 1.0, &mut grads[idx_wgate].data);
-            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_up, &a.ffn_norm_out, 1.0, &mut grads[idx_wup].data);
+            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_gate, &a.ffn_norm_out, 1.0, &mut grads[p_idx.w_gate].data);
+            helium_kernels::sgemm(true, false, cfg.hidden_dim, dim, rows, 1.0, &d_up, &a.ffn_norm_out, 1.0, &mut grads[p_idx.w_up].data);
 
             let mut dx_mid = dx.clone();
-            helium_kernels::rmsnorm_bwd(&d_ffn_norm_out, &a.x_mid, &l.ffn_norm.data, &a.ffn_inv_rms, &mut dx_mid, &mut grads[idx_ffn_norm].data, rows, dim);
+            helium_kernels::rmsnorm_bwd(&d_ffn_norm_out, &a.x_mid, &l.ffn_norm.data, &a.ffn_inv_rms, &mut dx_mid, &mut grads[p_idx.ffn_norm].data, rows, dim);
 
             helium_kernels::sgemm(false, false, rows, q_dim, dim, 1.0, &dx_mid, &l.wo.data, 0.0, &mut d_attn_out);
-            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, &dx_mid, &a.attn_out, 1.0, &mut grads[idx_wo].data);
+            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, &dx_mid, &a.attn_out, 1.0, &mut grads[p_idx.wo].data);
 
             dq_rope.fill(0.0);
             dk_rope.fill(0.0);
@@ -1121,39 +1133,41 @@ impl Transformer {
             helium_kernels::causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
             helium_kernels::rope_bwd(&mut dq_rope, Some(&mut dk_rope), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
 
-            if let (Some(qn), Some(iqn)) = (&l.q_norm, idx_qn) {
+            if let (Some(qn), Some(iqn)) = (&l.q_norm, p_idx.q_norm) {
                 dq_raw.fill(0.0);
                 helium_kernels::rmsnorm_bwd(&dq_rope, &a.q_raw, &qn.data, &a.q_norm_inv_rms, &mut dq_raw, &mut grads[iqn].data, rows * cfg.n_heads, cfg.head_dim);
             } else {
                 dq_raw.copy_from_slice(&dq_rope);
             }
-            if let (Some(kn), Some(ikn)) = (&l.k_norm, idx_kn) {
+            if let (Some(kn), Some(ikn)) = (&l.k_norm, p_idx.k_norm) {
                 dk_raw.fill(0.0);
                 helium_kernels::rmsnorm_bwd(&dk_rope, &a.k_raw, &kn.data, &a.k_norm_inv_rms, &mut dk_raw, &mut grads[ikn].data, rows * cfg.n_kv_heads, cfg.head_dim);
             } else {
                 dk_raw.copy_from_slice(&dk_rope);
             }
 
+            if let Some(ibq) = p_idx.bq {
+                accum_bias_grad(&dq_raw, &mut grads[ibq].data, rows, q_dim);
+            }
+            if let Some(ibk) = p_idx.bk {
+                accum_bias_grad(&dk_raw, &mut grads[ibk].data, rows, kv_dim);
+            }
+            if let Some(ibv) = p_idx.bv {
+                accum_bias_grad(&dv, &mut grads[ibv].data, rows, kv_dim);
+            }
+
             helium_kernels::sgemm(false, false, rows, dim, q_dim, 1.0, &dq_raw, &l.wq.data, 0.0, &mut d_attn_norm_out);
             helium_kernels::sgemm(false, false, rows, dim, kv_dim, 1.0, &dk_raw, &l.wk.data, 1.0, &mut d_attn_norm_out);
             helium_kernels::sgemm(false, false, rows, dim, kv_dim, 1.0, &dv, &l.wv.data, 1.0, &mut d_attn_norm_out);
-            helium_kernels::sgemm(true, false, q_dim, dim, rows, 1.0, &dq_raw, &a.attn_norm_out, 1.0, &mut grads[idx_wq].data);
-            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dk_raw, &a.attn_norm_out, 1.0, &mut grads[idx_wk].data);
-            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dv, &a.attn_norm_out, 1.0, &mut grads[idx_wv].data);
+            helium_kernels::sgemm(true, false, q_dim, dim, rows, 1.0, &dq_raw, &a.attn_norm_out, 1.0, &mut grads[p_idx.wq].data);
+            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dk_raw, &a.attn_norm_out, 1.0, &mut grads[p_idx.wk].data);
+            helium_kernels::sgemm(true, false, kv_dim, dim, rows, 1.0, &dv, &a.attn_norm_out, 1.0, &mut grads[p_idx.wv].data);
 
             dx = dx_mid;
-            helium_kernels::rmsnorm_bwd(&d_attn_norm_out, &a.x_in, &l.attn_norm.data, &a.attn_inv_rms, &mut dx, &mut grads[idx_attn_norm].data, rows, dim);
+            helium_kernels::rmsnorm_bwd(&d_attn_norm_out, &a.x_in, &l.attn_norm.data, &a.attn_inv_rms, &mut dx, &mut grads[p_idx.attn_norm].data, rows, dim);
         }
 
-        let emb_grad = &mut grads[0].data;
-        for (i, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            let dst = &mut emb_grad[tid * dim..(tid + 1) * dim];
-            let src = &dx[i * dim..(i + 1) * dim];
-            for d in 0..dim {
-                dst[d] += src[d];
-            }
-        }
+        embed_scatter_grad(tokens, &dx, &mut grads[0].data, cfg.vocab_size, dim, cfg.embed_scale);
 
         (loss, valid_count)
     }

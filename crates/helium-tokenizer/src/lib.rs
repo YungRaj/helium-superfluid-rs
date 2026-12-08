@@ -53,10 +53,31 @@ pub enum Tokenizer {
 
 impl Tokenizer {
     pub fn load_auto(path: &Path) -> Result<Self, String> {
+        if path.is_dir() {
+            let tj = path.join("tokenizer.json");
+            if tj.is_file() {
+                return Ok(Self::Hf(HfTokenizer::from_file(&tj)?));
+            }
+            return Err(format!("No tokenizer.json found inside {}", path.display()));
+        }
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             Ok(Self::Hf(HfTokenizer::from_file(path)?))
         } else {
             Ok(Self::Helium(BpeTokenizer::load(path)?))
+        }
+    }
+
+    pub fn bos_id(&self) -> i32 {
+        match self {
+            Self::Helium(_) => BOS_ID,
+            Self::Hf(t) => t.bos_id,
+        }
+    }
+
+    pub fn im_start_id(&self) -> Option<i32> {
+        match self {
+            Self::Helium(_) => Some(IM_START_ID),
+            Self::Hf(t) => t.im_start_id,
         }
     }
 
@@ -407,5 +428,44 @@ mod tests {
         assert!(ids.contains(&THOUGHT_START_ID));
         assert!(ids.contains(&IM_END_ID));
         assert_eq!(tok.decode(&ids), sample);
+    }
+
+    #[test]
+    fn test_hf_metaspace_gemma_and_tuple_merges() {
+        let gemma_json = r#"{
+          "added_tokens": [
+            {"id": 0, "content": "<pad>"},
+            {"id": 1, "content": "<eos>"},
+            {"id": 2, "content": "<bos>"},
+            {"id": 3, "content": "<start_of_turn>"},
+            {"id": 4, "content": "<end_of_turn>"}
+          ],
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "<pad>": 0, "<eos>": 1, "<bos>": 2, "<start_of_turn>": 3, "<end_of_turn>": 4,
+              "<0x0A>": 5, "▁": 6, "f": 7, "n": 8, "m": 9, "a": 10, "i": 11,
+              "fn": 12, "▁m": 13, "▁ma": 14, "in": 15, "▁main": 16
+            },
+            "merges": [
+              ["f", "n"],
+              ["▁", "m"],
+              ["▁m", "a"],
+              ["i", "n"],
+              ["▁ma", "in"]
+            ]
+          }
+        }"#;
+        let hf = HfTokenizer::from_json_str(gemma_json).unwrap();
+        assert!(hf.is_metaspace);
+        assert_eq!(hf.eos_id, 1);
+        assert_eq!(hf.bos_id, 2);
+        assert_eq!(hf.im_start_id, Some(3));
+        assert_eq!(hf.im_end_id, Some(4));
+
+        let text = "<start_of_turn>fn main\n<end_of_turn>";
+        let ids = hf.encode(text);
+        assert_eq!(ids, vec![3, 12, 16, 5, 4]);
+        assert_eq!(hf.decode(&ids), text);
     }
 }

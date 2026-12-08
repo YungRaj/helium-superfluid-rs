@@ -1,4 +1,7 @@
-//! HuggingFace `tokenizer.json` BPE loader (Qwen2 / Llama-3 / GPT-2 byte-level BPE).
+//! HuggingFace `tokenizer.json` BPE loader supporting:
+//! - GPT-2 / Qwen2 / Qwen2.5 / Qwen3 / Llama-3 ByteLevel BPE (`Ġ` byte map)
+//! - Gemma / Gemma 2 / SentencePiece Metaspace BPE (`▁` space + `<0xXX>` byte fallback)
+//! - Both legacy `"a b"` string merges and `tokenizers >= 0.20` `["a", "b"]` tuple merges.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,6 +15,7 @@ pub struct HfTokenizer {
     pub added_tokens: Vec<(String, i32)>,
     pub byte_to_unicode: [char; 256],
     pub unicode_to_byte: HashMap<char, u8>,
+    pub is_metaspace: bool,
     pub eos_id: i32,
     pub bos_id: i32,
     pub im_start_id: Option<i32>,
@@ -41,14 +45,26 @@ fn build_gpt2_byte_map() -> ([char; 256], HashMap<char, u8>) {
     (b2u, u2b)
 }
 
+fn parse_hex_byte_token(tok: &str) -> Option<u8> {
+    if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+        u8::from_str_radix(&tok[3..5], 16).ok()
+    } else {
+        None
+    }
+}
+
 impl HfTokenizer {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::from_json_str(&text)
+    }
+
+    pub fn from_json_str(text: &str) -> Result<Self, String> {
         let (b2u, u2b) = build_gpt2_byte_map();
 
         let mut token_to_id: HashMap<String, i32> = HashMap::new();
         let mut added_tokens: Vec<(String, i32)> = Vec::new();
-        let mut merges_raw: Vec<String> = Vec::new();
+        let mut merge_pairs: Vec<(String, String)> = Vec::new();
 
         // Extract "added_tokens" array entries: {"id": N, "content": "..."}
         if let Some(at_pos) = text.find("\"added_tokens\"") {
@@ -86,10 +102,11 @@ impl HfTokenizer {
             }
         }
 
-        // Extract "vocab": { "tok": id, ... }
-        if let Some(v_pos) = text.find("\"vocab\"") {
-            if let Some(obj_start) = text[v_pos..].find('{') {
-                let slice = &text[v_pos + obj_start + 1..];
+        // Extract "vocab": { "tok": id, ... } (search inside "model" first if present)
+        let model_scope = text.find("\"model\"").map(|p| &text[p..]).unwrap_or(text);
+        if let Some(v_pos) = model_scope.find("\"vocab\"") {
+            if let Some(obj_start) = model_scope[v_pos..].find('{') {
+                let slice = &model_scope[v_pos + obj_start + 1..];
                 let mut i = 0;
                 let b = slice.as_bytes();
                 while i < b.len() {
@@ -128,10 +145,10 @@ impl HfTokenizer {
             }
         }
 
-        // Extract "merges": [ "a b", ... ]
-        if let Some(m_pos) = text.find("\"merges\"") {
-            if let Some(arr_start) = text[m_pos..].find('[') {
-                let slice = &text[m_pos + arr_start + 1..];
+        // Extract "merges": supports both ["a b", ...] and [["a", "b"], ...]
+        if let Some(m_pos) = model_scope.find("\"merges\"") {
+            if let Some(arr_start) = model_scope[m_pos..].find('[') {
+                let slice = &model_scope[m_pos + arr_start + 1..];
                 let b = slice.as_bytes();
                 let mut i = 0;
                 while i < b.len() {
@@ -141,9 +158,33 @@ impl HfTokenizer {
                     if i >= b.len() || b[i] == b']' {
                         break;
                     }
-                    if b[i] == b'"' {
+                    if b[i] == b'[' {
+                        // Tuple format: ["left", "right"]
+                        i += 1;
+                        while i < b.len() && b[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if let Some((left, ni)) = parse_json_str(b, i) {
+                            i = ni;
+                            while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+                                i += 1;
+                            }
+                            if let Some((right, ni2)) = parse_json_str(b, i) {
+                                merge_pairs.push((left, right));
+                                i = ni2;
+                            }
+                        }
+                        while i < b.len() && b[i] != b']' {
+                            i += 1;
+                        }
+                        if i < b.len() {
+                            i += 1;
+                        }
+                    } else if b[i] == b'"' {
                         if let Some((m, next_i)) = parse_json_str(b, i) {
-                            merges_raw.push(m);
+                            if let Some((left, right)) = m.split_once(' ') {
+                                merge_pairs.push((left.to_string(), right.to_string()));
+                            }
                             i = next_i;
                         } else {
                             break;
@@ -155,6 +196,13 @@ impl HfTokenizer {
             }
         }
 
+        // Auto-detect SentencePiece / Metaspace (Gemma) vs GPT-2 ByteLevel (Qwen / Llama-3)
+        let has_metaspace = token_to_id.contains_key("\u{2581}")
+            || token_to_id.contains_key("<0x20>")
+            || token_to_id.keys().any(|k| k.starts_with('\u{2581}'));
+        let has_gpt2_space = token_to_id.contains_key("\u{0120}");
+        let is_metaspace = has_metaspace && !has_gpt2_space;
+
         let max_id = token_to_id.values().copied().max().unwrap_or(0).max(0) as usize;
         let mut vocab = vec![Vec::new(); max_id + 1];
         for (tok, &id) in &token_to_id {
@@ -162,6 +210,12 @@ impl HfTokenizer {
                 let is_added = added_tokens.iter().any(|(_, aid)| *aid == id);
                 if is_added {
                     vocab[id as usize] = tok.as_bytes().to_vec();
+                } else if is_metaspace {
+                    if let Some(byte) = parse_hex_byte_token(tok) {
+                        vocab[id as usize] = vec![byte];
+                    } else {
+                        vocab[id as usize] = tok.replace('\u{2581}', " ").into_bytes();
+                    }
                 } else {
                     let bytes: Vec<u8> = tok
                         .chars()
@@ -172,31 +226,40 @@ impl HfTokenizer {
             }
         }
 
-        let mut merge_ranks = HashMap::with_capacity(merges_raw.len());
-        for (rank, m) in merges_raw.iter().enumerate() {
-            if let Some((a, b)) = m.split_once(' ') {
-                if let (Some(&ida), Some(&idb)) = (token_to_id.get(a), token_to_id.get(b)) {
-                    let merged = format!("{a}{b}");
-                    if let Some(&id_out) = token_to_id.get(&merged) {
-                        merge_ranks.insert((ida as u32, idb as u32), (rank, id_out as u32));
-                    }
+        let mut merge_ranks = HashMap::with_capacity(merge_pairs.len());
+        for (rank, (a, b)) in merge_pairs.iter().enumerate() {
+            if let (Some(&ida), Some(&idb)) = (token_to_id.get(a), token_to_id.get(b)) {
+                let merged = format!("{a}{b}");
+                if let Some(&id_out) = token_to_id.get(&merged) {
+                    merge_ranks.insert((ida as u32, idb as u32), (rank, id_out as u32));
                 }
             }
         }
 
+        // Sort added_tokens longest-first for greedy special token matching on ties
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
         let eos_id = token_to_id
             .get("<|endoftext|>")
+            .or_else(|| token_to_id.get("<eos>"))
             .or_else(|| token_to_id.get("<|eos|>"))
             .or_else(|| token_to_id.get("</s>"))
             .copied()
             .unwrap_or(2);
         let bos_id = token_to_id
             .get("<|begin_of_text|>")
+            .or_else(|| token_to_id.get("<bos>"))
             .or_else(|| token_to_id.get("<s>"))
             .copied()
             .unwrap_or(1);
-        let im_start_id = token_to_id.get("<|im_start|>").copied();
-        let im_end_id = token_to_id.get("<|im_end|>").copied();
+        let im_start_id = token_to_id
+            .get("<|im_start|>")
+            .or_else(|| token_to_id.get("<start_of_turn>"))
+            .copied();
+        let im_end_id = token_to_id
+            .get("<|im_end|>")
+            .or_else(|| token_to_id.get("<end_of_turn>"))
+            .copied();
 
         Ok(Self {
             vocab,
@@ -205,6 +268,7 @@ impl HfTokenizer {
             added_tokens,
             byte_to_unicode: b2u,
             unicode_to_byte: u2b,
+            is_metaspace,
             eos_id,
             bos_id,
             im_start_id,
@@ -222,10 +286,15 @@ impl HfTokenizer {
         while !rest.is_empty() {
             let mut earliest: Option<(usize, usize, i32)> = None;
             for (sp, id) in &self.added_tokens {
+                if sp.is_empty() {
+                    continue;
+                }
                 if let Some(pos) = rest.find(sp.as_str()) {
                     match earliest {
                         None => earliest = Some((pos, sp.len(), *id)),
-                        Some((bp, _, _)) if pos < bp => earliest = Some((pos, sp.len(), *id)),
+                        Some((bp, blen, _)) if pos < bp || (pos == bp && sp.len() > blen) => {
+                            earliest = Some((pos, sp.len(), *id));
+                        }
                         _ => {}
                     }
                 }
@@ -248,16 +317,40 @@ impl HfTokenizer {
     }
 
     fn encode_bpe_segment(&self, text: &str) -> Vec<i32> {
-        let mut ids: Vec<u32> = text
-            .as_bytes()
-            .iter()
-            .filter_map(|&b| {
-                let ch = self.byte_to_unicode[b as usize];
-                let mut buf = [0u8; 4];
+        let mut ids: Vec<u32> = if self.is_metaspace {
+            let normalized = text.replace(' ', "\u{2581}");
+            let mut v = Vec::with_capacity(normalized.len());
+            let mut buf = [0u8; 4];
+            for ch in normalized.chars() {
                 let s = ch.encode_utf8(&mut buf);
-                self.token_to_id.get(s).map(|&id| id as u32)
-            })
-            .collect();
+                if let Some(&id) = self.token_to_id.get(s) {
+                    v.push(id as u32);
+                } else {
+                    for &b in s.as_bytes() {
+                        let hex_up = format!("<0x{b:02X}>");
+                        let hex_lo = format!("<0x{b:02x}>");
+                        if let Some(&id) = self
+                            .token_to_id
+                            .get(&hex_up)
+                            .or_else(|| self.token_to_id.get(&hex_lo))
+                        {
+                            v.push(id as u32);
+                        }
+                    }
+                }
+            }
+            v
+        } else {
+            text.as_bytes()
+                .iter()
+                .filter_map(|&b| {
+                    let ch = self.byte_to_unicode[b as usize];
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    self.token_to_id.get(s).map(|&id| id as u32)
+                })
+                .collect()
+        };
 
         if ids.len() < 2 {
             return ids.into_iter().map(|x| x as i32).collect();

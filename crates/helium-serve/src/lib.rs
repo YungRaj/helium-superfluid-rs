@@ -7,12 +7,15 @@
 
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::{
-    sample_token, KvCache, ModelConfig, QuantizedTransformer, Rng, SamplerConfig, Transformer,
+    sample_token, KvCache, ModelConfig, QuantizedTransformer, RagIndex, Rng, SamplerConfig,
+    Transformer,
 };
 use helium_tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub enum ServeModel {
     Fp32(Transformer),
@@ -46,6 +49,8 @@ pub struct ServeState {
     pub model: ServeModel,
     pub tok: Tokenizer,
     pub model_id: String,
+    pub rag: Option<RagIndex>,
+    pub rag_top_k: usize,
 }
 
 fn json_escape(s: &str) -> String {
@@ -142,8 +147,9 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
 }
 
 fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+    // TODO(security): Local inference server binds to 127.0.0.1 by default; add bearer auth/rate-limiting if exposed beyond localhost.
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -184,6 +190,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
         }
     }
 
+    if !matches!(method, "GET" | "POST" | "OPTIONS") {
+        write_http_json(&mut stream, "405 Method Not Allowed", "{\"error\":\"method not allowed\"}");
+        return;
+    }
+    if content_len > MAX_HTTP_BODY_BYTES {
+        write_http_json(&mut stream, "413 Payload Too Large", "{\"error\":\"request body exceeds 4MB limit\"}");
+        return;
+    }
+
     let mut body_bytes = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
         write_http_json(&mut stream, "400 Bad Request", "{\"error\":\"incomplete body\"}");
@@ -192,7 +207,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
     let body_str = String::from_utf8_lossy(&body_bytes);
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -233,7 +248,21 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
 
     let messages = json.get("messages").and_then(JsonValue::as_arr).unwrap_or(&[]);
     let tools = json.get("tools").and_then(JsonValue::as_arr);
-    let prompt = format_chatml_with_tools(messages, tools);
+    let mut prompt = format_chatml_with_tools(messages, tools);
+    if let Some(ref idx) = state.rag {
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(JsonValue::as_str) == Some("user"))
+            .and_then(|m| m.get("content").and_then(JsonValue::as_str))
+            .unwrap_or("");
+        if !last_user.is_empty() {
+            let ctx = idx.format_context(last_user, state.rag_top_k.max(1), 1500);
+            if !ctx.is_empty() {
+                prompt = format!("<|im_start|>system\n{ctx}<|im_end|>\n{prompt}");
+            }
+        }
+    }
     let max_tokens = json
         .get("max_tokens")
         .and_then(JsonValue::as_usize)
@@ -270,7 +299,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     let im_end = state.tok.im_end_id();
 
     if is_stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         if stream.write_all(hdr.as_bytes()).is_err() {
             return;
         }

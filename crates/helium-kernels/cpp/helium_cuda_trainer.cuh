@@ -65,7 +65,17 @@ inline void dev_sgemm(
     cublasOperation_t opA = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
     int ldb = trans_b ? K : N;
     int lda = trans_a ? M : K;
-    cublasSgemm(cublas, opB, opA, N, M, K, &alpha, dB, ldb, dA, lda, &beta, dC, N);
+    cublasGemmEx(
+        cublas, opB, opA,
+        N, M, K,
+        &alpha,
+        dB, CUDA_R_32F, ldb,
+        dA, CUDA_R_32F, lda,
+        &beta,
+        dC, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F_FAST_16BF,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
 }
 
 struct DeviceLayerActs {

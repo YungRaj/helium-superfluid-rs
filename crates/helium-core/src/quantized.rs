@@ -1,7 +1,7 @@
 //! Q8_0 Quantized Transformer for ~4x smaller memory footprint and fast local inference.
 
 use crate::config::ModelConfig;
-use crate::model::{KvCache, Transformer};
+use crate::model::{gated_act_fwd, KvCache, Transformer};
 use crate::tensor::Tensor;
 
 pub const Q8_BLOCK_SIZE: usize = 32;
@@ -144,9 +144,18 @@ impl QuantizedTransformer {
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
 
         let mut x = vec![0.0f32; seq_q * dim];
+        let emb_s = if cfg.embed_scale { (dim as f32).sqrt() } else { 1.0 };
         for (t, &tok) in tokens.iter().enumerate() {
-            let tid = (tok as usize).min(cfg.vocab_size - 1);
-            x[t * dim..(t + 1) * dim].copy_from_slice(&self.tok_embeddings[tid * dim..(tid + 1) * dim]);
+            let tid = (tok.max(0) as usize).min(cfg.vocab_size - 1);
+            let src = &self.tok_embeddings[tid * dim..(tid + 1) * dim];
+            let dst = &mut x[t * dim..(t + 1) * dim];
+            if cfg.embed_scale {
+                for d in 0..dim {
+                    dst[d] = src[d] * emb_s;
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
 
         let mut norm_buf = vec![0.0f32; seq_q * dim];
@@ -220,7 +229,7 @@ impl QuantizedTransformer {
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
             l.w_gate.matmul(&norm_buf, seq_q, &mut gate);
             l.w_up.matmul(&norm_buf, seq_q, &mut up);
-            helium_kernels::swiglu_fwd(&gate, &up, &mut swiglu);
+            gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
             l.w_down.matmul(&swiglu, seq_q, &mut proj_out);
             helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
         }

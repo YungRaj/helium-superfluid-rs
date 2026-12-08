@@ -267,7 +267,7 @@ fn main() {
         let gc_flag = if no_grad_ckpt { "" } else { " --grad-checkpoint" };
         let sft_cmd = if sft_steps > 0 {
             format!(
-                " && ./target/release/helium sft --backend cuda --data artifacts/rich_sft_all.txt --tok artifacts/helium_gpu.hsftok --resume artifacts/helium_{preset}_base.hsf --preset {preset} --batch-size 4 --seq-len 384{gc_flag} --steps {sft_steps} --eval-every 100 --lr 2e-4 --log-every 50 --out artifacts/helium_{preset}_agent.hsf"
+                " && ./target/release/helium sft --backend cuda --data artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --resume artifacts/helium_{preset}_base.hsf --preset {preset} --batch-size 4 --seq-len 384{gc_flag} --steps {sft_steps} --eval-every 100 --lr 2e-4 --log-every 50 --out artifacts/helium_{preset}_agent.hsf"
             )
         } else {
             String::new()

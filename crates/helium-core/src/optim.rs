@@ -1,7 +1,17 @@
-//! AdamW optimizer with cosine learning rate schedule, linear warmup, and global gradient clipping.
+//! AdamW optimizer with Cosine & Warmup-Stable-Decay (WSD) schedules, linear warmup, and global gradient clipping.
 
 use crate::model::Transformer;
 use crate::tensor::Tensor;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LrSchedule {
+    /// Standard linear warmup followed by cosine decay to `min_lr`.
+    Cosine,
+    /// Warmup-Stable-Decay (WSD) for Continual Pre-Training / Mid-Training:
+    /// holds peak `lr` constant after warmup, then cosine-anneals to `min_lr`
+    /// during the final `decay_fraction` (e.g. `0.20`) of `total_steps`.
+    Wsd { decay_fraction: f32 },
+}
 
 #[derive(Clone, Debug)]
 pub struct AdamWConfig {
@@ -14,6 +24,7 @@ pub struct AdamWConfig {
     pub grad_clip: f32,
     pub warmup_steps: usize,
     pub total_steps: usize,
+    pub schedule: LrSchedule,
 }
 
 impl Default for AdamWConfig {
@@ -28,6 +39,7 @@ impl Default for AdamWConfig {
             grad_clip: 1.0,
             warmup_steps: 100,
             total_steps: 10_000,
+            schedule: LrSchedule::Cosine,
         }
     }
 }
@@ -59,9 +71,25 @@ impl AdamW {
             return self.config.lr * ((s + 1.0) / warmup);
         }
         let total = self.config.total_steps.max(self.config.warmup_steps + 1) as f32;
-        let progress = ((s - warmup) / (total - warmup)).clamp(0.0, 1.0);
-        let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
-        self.config.min_lr + (self.config.lr - self.config.min_lr) * cosine
+        match self.config.schedule {
+            LrSchedule::Cosine => {
+                let progress = ((s - warmup) / (total - warmup)).clamp(0.0, 1.0);
+                let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
+                self.config.min_lr + (self.config.lr - self.config.min_lr) * cosine
+            }
+            LrSchedule::Wsd { decay_fraction } => {
+                let df = decay_fraction.clamp(0.01, 0.95);
+                let decay_steps = ((total - warmup) * df).max(1.0);
+                let decay_start = (total - decay_steps).max(warmup);
+                if s < decay_start {
+                    self.config.lr
+                } else {
+                    let progress = ((s - decay_start) / decay_steps).clamp(0.0, 1.0);
+                    let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
+                    self.config.min_lr + (self.config.lr - self.config.min_lr) * cosine
+                }
+            }
+        }
     }
 
     /// Perform one AdamW update step, returning `(grad_norm, lr)`.

@@ -1,4 +1,31 @@
 //! Model architecture configuration for Helium Superfluid.
+//! Supports native Helium presets as well as Llama, Qwen2/Qwen2.5/Qwen3, and Gemma/Gemma2 families.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActFn {
+    /// SwiGLU (`silu(gate) * up`) — Helium, Llama, Qwen2/2.5/3
+    Silu,
+    /// GeGLU (`gelu_tanh(gate) * up`) — Gemma / Gemma 2 / Gemma 3
+    GeluTanh,
+}
+
+impl ActFn {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Silu => "silu",
+            Self::GeluTanh => "gelu_tanh",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Self {
+        let clean = s.trim().trim_matches('"').to_lowercase();
+        if clean.contains("gelu") {
+            Self::GeluTanh
+        } else {
+            Self::Silu
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
@@ -14,9 +41,21 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub qk_norm: bool,
     pub tie_word_embeddings: bool,
-    /// Number of MoE experts (1 = dense SwiGLU)
+    /// Number of MoE experts (1 = dense FFN)
     pub n_experts: usize,
     pub n_experts_per_tok: usize,
+    /// Optional Q/K/V linear projection biases (enabled in Qwen2 / Qwen2.5)
+    pub qkv_bias: bool,
+    /// Gated FFN activation (`Silu` for Llama/Qwen/Helium, `GeluTanh` for Gemma)
+    pub act_fn: ActFn,
+    /// Scale input token embeddings by `sqrt(dim)` (enabled in Gemma family)
+    pub embed_scale: bool,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self::nano(2048)
+    }
 }
 
 impl ModelConfig {
@@ -37,6 +76,9 @@ impl ModelConfig {
             tie_word_embeddings: true,
             n_experts: 1,
             n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         }
     }
 
@@ -57,6 +99,9 @@ impl ModelConfig {
             tie_word_embeddings: false,
             n_experts: 1,
             n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         }
     }
 
@@ -77,6 +122,9 @@ impl ModelConfig {
             tie_word_embeddings: false,
             n_experts: 1,
             n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         }
     }
 
@@ -97,6 +145,55 @@ impl ModelConfig {
             tie_word_embeddings: false,
             n_experts: 1,
             n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        }
+    }
+
+    /// Qwen2.5-0.5B-compatible architecture preset
+    pub fn qwen25_0_5b(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            dim: 896,
+            hidden_dim: 4864,
+            n_layers: 24,
+            n_heads: 14,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 8192,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: true,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        }
+    }
+
+    /// Gemma-style architecture preset (GeGLU + sqrt(dim) embedding scale)
+    pub fn gemma_small(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            dim: 768,
+            hidden_dim: 3072,
+            n_layers: 12,
+            n_heads: 12,
+            n_kv_heads: 4,
+            head_dim: 64,
+            max_seq_len: 4096,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::GeluTanh,
+            embed_scale: true,
         }
     }
 
@@ -117,7 +214,30 @@ impl ModelConfig {
             tie_word_embeddings: false,
             n_experts: 8,
             n_experts_per_tok: 2,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
         }
+    }
+
+    /// True if compatible with the fixed-layout GPU-resident CUDA fast path.
+    pub fn is_cuda_trainer_compatible(&self) -> bool {
+        self.n_experts <= 1 && !self.qkv_bias && self.act_fn == ActFn::Silu && !self.embed_scale
+    }
+
+    /// Number of parameter tensors per transformer block in `Transformer::params()`.
+    pub fn per_layer_params(&self) -> usize {
+        let mut count = 9; // attn_norm, wq, wk, wv, wo, ffn_norm, w_gate, w_up, w_down
+        if self.qkv_bias {
+            count += 3; // bq, bk, bv
+        }
+        if self.qk_norm {
+            count += 2; // q_norm, k_norm
+        }
+        if self.n_experts > 1 {
+            count += 1 + 3 * self.n_experts;
+        }
+        count
     }
 
     /// NTK-aware RoPE base scaling for extending context length at inference/fine-tuning.
@@ -137,8 +257,10 @@ impl ModelConfig {
             "moe-small" => Ok(Self::moe_small(vocab_size)),
             "medium" => Ok(Self::medium(vocab_size)),
             "coder-1b" | "1b" => Ok(Self::coder_1b(vocab_size)),
+            "qwen2.5-0.5b" | "qwen-0.5b" => Ok(Self::qwen25_0_5b(vocab_size)),
+            "gemma-small" | "gemma" => Ok(Self::gemma_small(vocab_size)),
             _ => Err(format!(
-                "Unknown preset '{name}'. Available: nano, small, moe-small, medium, coder-1b"
+                "Unknown preset '{name}'. Available: nano, small, moe-small, medium, coder-1b, qwen-0.5b, gemma-small"
             )),
         }
     }
@@ -162,14 +284,15 @@ impl ModelConfig {
         let embed = self.vocab_size * self.dim;
         let lm_head = if self.tie_word_embeddings { 0 } else { embed };
         let qk_norm = if self.qk_norm { 2 * self.head_dim } else { 0 };
-        let attn = self.dim * q_dim + 2 * self.dim * kv_dim + q_dim * self.dim + self.dim + qk_norm;
+        let bias = if self.qkv_bias { q_dim + 2 * kv_dim } else { 0 };
+        let attn = self.dim * q_dim + 2 * self.dim * kv_dim + q_dim * self.dim + self.dim + qk_norm + bias;
         let ffn = 3 * self.dim * self.hidden_dim * self.n_experts.max(1) + self.dim;
         embed + lm_head + self.n_layers * (attn + ffn) + self.dim
     }
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{}}}",
+            "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{},\"qkv_bias\":{},\"act_fn\":\"{}\",\"embed_scale\":{}}}",
             self.vocab_size,
             self.dim,
             self.hidden_dim,
@@ -184,6 +307,9 @@ impl ModelConfig {
             self.tie_word_embeddings,
             self.n_experts,
             self.n_experts_per_tok,
+            self.qkv_bias,
+            self.act_fn.as_str(),
+            self.embed_scale,
         )
     }
 
@@ -210,6 +336,11 @@ impl ModelConfig {
             tie_word_embeddings: extract(s, "tie_word_embeddings")?.parse().map_err(|e| format!("{e}"))?,
             n_experts: extract(s, "n_experts").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             n_experts_per_tok: extract(s, "n_experts_per_tok").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            qkv_bias: extract(s, "qkv_bias").ok().and_then(|v| v.parse().ok()).unwrap_or(false),
+            act_fn: extract(s, "act_fn")
+                .map(|v| ActFn::from_str_name(&v))
+                .unwrap_or(ActFn::Silu),
+            embed_scale: extract(s, "embed_scale").ok().and_then(|v| v.parse().ok()).unwrap_or(false),
         })
     }
 }

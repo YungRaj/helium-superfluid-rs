@@ -1,10 +1,17 @@
-//! Pretraining & Agentic Supervised Fine-Tuning (SFT) pipeline for Helium Superfluid.
+//! Pretraining, Continual Pre-Training (CPT), & Agentic Supervised Fine-Tuning (SFT) pipeline for Helium Superfluid.
+
+pub mod cpt;
+pub use cpt::{
+    format_causal_jsonl_record, mask_eos_boundaries, normalize_hex_runs, pack_cpt_corpus,
+    train_cpt, BoundaryMaskedSource, CptConfig, CptPackConfig, MixtureComponent, MixtureDataset,
+};
 
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
 use helium_core::lora::{LoraAdapter, LoraConfig};
-use helium_core::{AdamW, AdamWConfig, ModelConfig, Rng, Transformer};
+use helium_core::{layer_param_indices, AdamW, AdamWConfig, ModelConfig, Rng, Transformer};
 use helium_tokenizer::{
-    BpeTokenizer, BOS_ID, EOS_ID, IM_END_ID, IM_START_ID, TOOL_RESULT_END_ID, TOOL_RESULT_START_ID,
+    BpeTokenizer, Tokenizer, BOS_ID, EOS_ID, IM_END_ID, IM_START_ID, TOOL_RESULT_END_ID,
+    TOOL_RESULT_START_ID,
 };
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -347,6 +354,113 @@ impl SftDataset {
     }
 
     pub fn from_file(path: &Path, tok: &BpeTokenizer, max_seq_len: usize) -> Result<Self, String> {
+        let records = Self::read_record_chunks(path)?;
+        Ok(Self::from_chatml_records(&records, tok, max_seq_len))
+    }
+
+    /// Universal ChatML / Gemma-turn SFT loader supporting both `.hsftok` and HuggingFace `tokenizer.json` (Qwen / Gemma).
+    pub fn from_file_any(path: &Path, tok: &Tokenizer, max_seq_len: usize) -> Result<Self, String> {
+        let records = Self::read_record_chunks(path)?;
+        Ok(Self::from_records_any(&records, tok, max_seq_len))
+    }
+
+    pub fn from_records_any(records: &[String], tok: &Tokenizer, max_seq_len: usize) -> Self {
+        match tok {
+            Tokenizer::Helium(bt) => Self::from_chatml_records(records, bt, max_seq_len),
+            Tokenizer::Hf(ht) => {
+                let mut examples = Vec::new();
+                let chatml_asst = ht.encode("<|im_start|>assistant\n");
+                let gemma_asst = ht.encode("<start_of_turn>model\n");
+                let tr_start = ht.encode("<|tool_result|>");
+                let tr_end = ht.encode("<|/tool_result|>");
+                let im_end = ht.im_end_id.unwrap_or(ht.eos_id);
+
+                for rec in records {
+                    let ids = ht.encode(rec);
+                    if ids.len() < 4 {
+                        continue;
+                    }
+                    let len = ids.len().min(max_seq_len + 1);
+                    let seq = &ids[..len];
+                    let mut train_mask = vec![false; seq.len()];
+                    let mut in_assistant = false;
+                    let mut in_tool_result = false;
+                    let mut i = 0usize;
+
+                    while i < seq.len() {
+                        if !chatml_asst.is_empty()
+                            && i + chatml_asst.len() <= seq.len()
+                            && seq[i..i + chatml_asst.len()] == chatml_asst[..]
+                        {
+                            in_assistant = true;
+                            in_tool_result = false;
+                            i += chatml_asst.len();
+                            continue;
+                        }
+                        if !gemma_asst.is_empty()
+                            && i + gemma_asst.len() <= seq.len()
+                            && seq[i..i + gemma_asst.len()] == gemma_asst[..]
+                        {
+                            in_assistant = true;
+                            in_tool_result = false;
+                            i += gemma_asst.len();
+                            continue;
+                        }
+                        if Some(seq[i]) == ht.im_start_id {
+                            in_assistant = false;
+                            in_tool_result = false;
+                            i += 1;
+                            continue;
+                        }
+                        if seq[i] == im_end {
+                            if in_assistant {
+                                train_mask[i] = true;
+                            }
+                            in_assistant = false;
+                            in_tool_result = false;
+                            i += 1;
+                            continue;
+                        }
+                        if !tr_start.is_empty()
+                            && i + tr_start.len() <= seq.len()
+                            && seq[i..i + tr_start.len()] == tr_start[..]
+                        {
+                            if in_assistant {
+                                in_tool_result = true;
+                            }
+                            i += tr_start.len();
+                            continue;
+                        }
+                        if !tr_end.is_empty()
+                            && i + tr_end.len() <= seq.len()
+                            && seq[i..i + tr_end.len()] == tr_end[..]
+                        {
+                            in_tool_result = false;
+                            i += tr_end.len();
+                            continue;
+                        }
+                        if in_assistant && !in_tool_result {
+                            train_mask[i] = true;
+                        }
+                        i += 1;
+                    }
+
+                    let mut inputs = Vec::with_capacity(seq.len() - 1);
+                    let mut targets = Vec::with_capacity(seq.len() - 1);
+                    for t in 0..seq.len() - 1 {
+                        inputs.push(seq[t]);
+                        targets.push(if train_mask[t + 1] { seq[t + 1] } else { IGNORE_INDEX });
+                    }
+                    if targets.iter().any(|&t| t != IGNORE_INDEX) {
+                        examples.push(SftExample { tokens: inputs, targets });
+                    }
+                }
+                Self { examples }
+            }
+        }
+    }
+
+    fn read_record_chunks(path: &Path) -> Result<Vec<String>, String> {
         let f = File::open(path).map_err(|e| e.to_string())?;
         let r = BufReader::new(f);
         let mut records = Vec::new();
@@ -365,7 +479,7 @@ impl SftDataset {
         if !cur.trim().is_empty() {
             records.push(cur);
         }
-        Ok(Self::from_chatml_records(&records, tok, max_seq_len))
+        Ok(records)
     }
 
     pub fn sample_batch(
@@ -654,7 +768,7 @@ fn create_cuda_trainer(
     opt: &AdamW,
     max_rows: usize,
 ) -> Option<helium_kernels::CudaDeviceTrainer> {
-    if !helium_kernels::cuda_available() || model.config.n_experts > 1 {
+    if !helium_kernels::cuda_available() || !model.config.is_cuda_trainer_compatible() {
         return None;
     }
     let params = model.params();
@@ -980,7 +1094,6 @@ pub fn train_lora(
     let mut lora = LoraAdapter::new(&model, lora_cfg, train_cfg.seed);
     let scale = lora.scale();
     let n_layers = model.config.n_layers;
-    let per_layer_params = 9 + if model.config.qk_norm { 2 } else { 0 };
 
     // Snapshot frozen base weights for wq, wv, wo
     let base_w: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = model
@@ -1043,12 +1156,12 @@ pub fn train_lora(
         let bc2 = 1.0 - 0.999f32.powi(step as i32);
 
         for i in 0..n_layers {
-            let base = 1 + i * per_layer_params;
+            let p_idx = layer_param_indices(&model.config, i);
             let layer_lora = &mut lora.layers[i];
             let pairs = [
-                (base + 1, &mut layer_lora.wq, 0usize),
-                (base + 3, &mut layer_lora.wv, 2usize),
-                (base + 4, &mut layer_lora.wo, 4usize),
+                (p_idx.wq, &mut layer_lora.wq, 0usize),
+                (p_idx.wv, &mut layer_lora.wv, 2usize),
+                (p_idx.wo, &mut layer_lora.wo, 4usize),
             ];
             for (g_idx, pair, mv_off) in pairs {
                 let out_dim = pair.b.shape[0];
@@ -1172,5 +1285,84 @@ mod tests {
         assert!(unmasked.contains(&TOOL_CALL_START_ID), "Missing TOOL_CALL_START_ID: {decoded}");
         assert!(!decoded.contains("Cargo.toml\n<|/tool_result|>"), "Tool result leaked into loss");
         assert!(decoded.contains("Found Cargo.toml."));
+    }
+
+    #[test]
+    fn test_cpt_mixture_wsd_freeze_and_causal_packer() {
+        use helium_core::LrSchedule;
+
+        // 1. Symbolic hex run normalizer
+        let raw_hex = "payload = \"\\x41\\x41\\x41\\x41\\x41\\x41\\x41\\x41\\x41\\x41\"";
+        let norm_hex = normalize_hex_runs(raw_hex);
+        assert!(norm_hex.contains("(b\"\\x41\" * 0xa)"), "Got: {norm_hex}");
+
+        // 2. Causal JSONL pack ordering: Context -> Diagnostics -> Root-Cause -> Verification -> Resolution
+        let rec = helium_core::json::parse_json(
+            r#"{"id":"bug_42","fix_diff":"- len + 4\n+ len.checked_add(4)","pre_code":"uint32_t total = len + 4;","diagnostics":"ASAN: heap-buffer-overflow","analysis":"32-bit wraparound when len >= 0xfffffffc","trigger":"struct.pack('<I', 0xfffffffd)"}"#,
+        )
+        .unwrap();
+        let (_, body) = format_causal_jsonl_record(&rec, true).unwrap();
+        let p_ctx = body.find("### Context").unwrap();
+        let p_diag = body.find("### Diagnostics").unwrap();
+        let p_ana = body.find("### Root-Cause Analysis").unwrap();
+        let p_trig = body.find("### Verification Test").unwrap();
+        let p_res = body.find("### Resolution").unwrap();
+        assert!(p_ctx < p_diag && p_diag < p_ana && p_ana < p_trig && p_trig < p_res);
+
+        // 3. EOS boundary masking + MixtureDataset + CPT with frozen embeddings & L2-SP
+        let mut t_in = vec![10, EOS_ID, 20, 21];
+        let mut t_tg = vec![EOS_ID, 20, 21, 22];
+        mask_eos_boundaries(&t_in, &mut t_tg, EOS_ID);
+        assert_eq!(t_tg, vec![EOS_ID, IGNORE_INDEX, 21, 22]);
+        t_in.clear();
+
+        let ds_domain = TokenDataset { tokens: vec![5, 6, 7, 8, EOS_ID, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] };
+        let ds_replay = TokenDataset { tokens: vec![11, 12, 13, 14, EOS_ID, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] };
+        let mix = MixtureDataset::new(
+            vec![
+                MixtureComponent { name: "domain".into(), weight: 0.7, source: Box::new(ds_domain) },
+                MixtureComponent { name: "replay".into(), weight: 0.3, source: Box::new(ds_replay) },
+            ],
+            Some(EOS_ID),
+        )
+        .unwrap();
+
+        let mut cfg = ModelConfig::gemma_small(32);
+        cfg.dim = 16;
+        cfg.hidden_dim = 32;
+        cfg.n_layers = 2;
+        cfg.n_heads = 4;
+        cfg.n_kv_heads = 2;
+        cfg.head_dim = 4;
+        cfg.max_seq_len = 16;
+        cfg.tie_word_embeddings = false; // test freezing input embeddings independently
+        let base_model = Transformer::new(cfg, 99).unwrap();
+        let orig_emb = base_model.tok_embeddings.data.clone();
+
+        let ckpt_tmp = std::env::temp_dir().join("helium_test_cpt_out.hsf");
+        let tcfg = TrainConfig {
+            batch_size: 2,
+            seq_len: 8,
+            steps: 12,
+            lr: 5e-3,
+            min_lr: 5e-4,
+            warmup_steps: 2,
+            eval_every: 6,
+            save_every: 0,
+            checkpoint_out: ckpt_tmp.clone(),
+            ..Default::default()
+        };
+        let ccfg = CptConfig {
+            schedule: LrSchedule::Wsd { decay_fraction: 0.25 },
+            freeze_embeddings: true,
+            l2sp_alpha: 1e-3,
+            eos_id: Some(EOS_ID),
+        };
+
+        let adapted = train_cpt(base_model, tcfg, ccfg, &mix, Some(&mix)).unwrap();
+        assert_eq!(adapted.tok_embeddings.data, orig_emb, "Embeddings should remain frozen");
+        let _ = std::fs::remove_file(&ckpt_tmp);
+        let _ = std::fs::remove_file(ckpt_tmp.with_extension("best.hsf"));
+        let _ = std::fs::remove_file(ckpt_tmp.with_extension("cpt_metrics.jsonl"));
     }
 }

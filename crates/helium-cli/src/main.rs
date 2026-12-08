@@ -1,13 +1,14 @@
 use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
 use helium_core::lora::LoraConfig;
-use helium_core::safetensors::{load_hf_config, load_safetensors};
-use helium_core::{ModelConfig, SamplerConfig, Transformer};
+use helium_core::safetensors::{load_hf_config, load_hf_dir, load_safetensors, save_hf_dir};
+use helium_core::{LrSchedule, ModelConfig, RagIndex, SamplerConfig, Transformer};
 use helium_kernels::{auto_select_backend, backend_name, set_backend, DeviceBackend};
 use helium_serve::{serve, ServeState};
 use helium_tokenizer::{BpeTokenizer, Tokenizer};
 use helium_train::{
-    collect_corpus_text, train_dpo, train_grpo, train_lora, train_pretrain, train_sft,
+    collect_corpus_text, pack_cpt_corpus, train_cpt, train_dpo, train_grpo, train_lora,
+    train_pretrain, train_sft, BoundaryMaskedSource, CptConfig, CptPackConfig, MixtureDataset,
     MmapTokenDataset, SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
 };
 use std::env;
@@ -21,29 +22,39 @@ fn print_usage() {
         r#"Helium Superfluid (HSF) - Full-Stack Rust + C++20 LLM & Agentic AI Framework
 
 USAGE:
-  helium tokenize --data <path> --out <tok.hsftok> [--vocab-size 2048]
-  helium prepare  --data <path> --tok <tok> --out <tokens.bin>
-  helium train    (--data <path> | --bin <tokens.bin>) --tok <tok> --out <ckpt.hsf> [options]
-  helium sft      --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
-  helium lora     (--ckpt <base.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --data <sft.txt> --tok <tok> --out <adapted.hsf>
-  helium grpo     (--ckpt <base.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --prompts <p.txt> --tok <tok> --verify <cmd> --out <rl.hsf>
-  helium dpo      (--ckpt <base.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --data <pairs.jsonl> --tok <tok> --out <dpo.hsf>
-  helium serve    (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> [--port 8080] [--model-id helium-superfluid]
-  helium generate (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> --prompt <text>
-  helium agent    (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> --prompt <text>
-  helium chat     (--ckpt <ckpt.hsf> | --safetensors <m.safetensors> --hf-config <c.json>) --tok <tok> [--workspace .]
-  helium bench    [--preset nano|small] [--steps 5] [--backend auto|cpu|metal|cuda|tpu]
+  helium tokenize  --data <path> --out <tok.hsftok> [--vocab-size 2048]
+  helium prepare   --data <path> --tok <tok> --out <tokens.bin>
+  helium pack-cpt  [--data <dir>] [--packs <causal.jsonl>] [--rag <idx.hsfrag>] --tok <tok> --out <cpt.bin>
+  helium train     (--data <path> | --bin <tokens.bin>) --tok <tok> --out <ckpt.hsf> [options]
+  helium cpt       (--ckpt <m.hsf> | --hf-dir <qwen_or_gemma_dir>) (--mix <a.bin:0.5,b.bin:0.5> | --bin <t.bin>) --out <cpt.hsf>
+  helium sft       --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
+  helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf>
+  helium grpo      (--ckpt <base.hsf> | --hf-dir <dir>) --prompts <p.txt> [--tok <tok>] --verify <cmd> --out <rl.hsf>
+  helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
+  helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
+  helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir>) --out <hf_dir> [--dtype bf16|fp32]
+  helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080]
+  helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
+  helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
+  helium chat      (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--workspace .]
+  helium bench     [--preset nano|small|qwen-0.5b|gemma-small] [--steps 5] [--backend auto|cpu|metal|cuda|tpu]
 
 OPTIONS:
   --backend <auto|cpu|metal|cuda|tpu>     Compute backend (default: auto)
-  --preset <nano|small|medium|coder-1b>   Model size preset (default: nano)
+  --hf-dir <dir>                          HuggingFace model dir (Qwen2/2.5/3, Gemma/2, Llama)
+  --preset <nano|small|medium|coder-1b|qwen-0.5b|gemma-small>
+  --mix <a.bin:0.5,b.bin:0.3,c.bin:0.2>   Weighted CPT replay mixture streams
+  --schedule <wsd|cosine>                 LR schedule for CPT (default: wsd)
+  --freeze-embeddings                     Freeze token embeddings during CPT
+  --l2sp <alpha>                          L2-SP anchor toward pretrained base weights (e.g. 1e-4)
+  --rag <idx.hsfrag>                      Hybrid BM25+dense RAG index for CPT/agent/serve/generate
   --steps <N>                             Training steps (default: 200)
   --batch-size <B>                        Micro-batch size (default: 4)
   --seq-len <S>                           Sequence length (default: 128)
   --grad-accum <G>                        Gradient accumulation steps (default: 1)
   --grad-checkpoint                       Enable activation checkpointing
   --rank <R>                              LoRA rank (default: 16)
-  --lr <LR>                               Peak learning rate (default: 6e-4)
+  --lr <LR>                               Peak learning rate (default: 6e-4; CPT default: 5e-5)
   --resume <ckpt.hsf>                     Resume weights/optimizer from checkpoint
   --max-tokens <N>                        Max new tokens for generation (default: 256)
   --temp <T>                              Sampling temperature (default: 0.7)
@@ -79,12 +90,26 @@ fn load_model_from_args(args: &[String]) -> Result<(Transformer, usize), String>
     if let Some(ckpt) = get_arg(args, "--ckpt") {
         return load_checkpoint(&PathBuf::from(ckpt), None);
     }
+    if let Some(hf_dir) = get_arg(args, "--hf-dir") {
+        let model = load_hf_dir(&PathBuf::from(hf_dir))?;
+        return Ok((model, 0));
+    }
     if let (Some(st), Some(cfg_path)) = (get_arg(args, "--safetensors"), get_arg(args, "--hf-config")) {
         let cfg = load_hf_config(&PathBuf::from(cfg_path))?;
         let model = load_safetensors(&PathBuf::from(st), cfg)?;
         return Ok((model, 0));
     }
-    Err("Provide either --ckpt <file.hsf> or --safetensors <model.safetensors> --hf-config <config.json>".into())
+    Err("Provide --ckpt <file.hsf>, --hf-dir <model_dir>, or --safetensors <m.safetensors> --hf-config <config.json>".into())
+}
+
+fn load_tokenizer_from_args(args: &[String]) -> Result<Tokenizer, String> {
+    if let Some(tok_p) = get_arg(args, "--tok") {
+        return Tokenizer::load_auto(&PathBuf::from(tok_p));
+    }
+    if let Some(hf_dir) = get_arg(args, "--hf-dir") {
+        return Tokenizer::load_auto(&PathBuf::from(hf_dir));
+    }
+    Err("Missing --tok <tok.hsftok|tokenizer.json> (or pass --hf-dir containing tokenizer.json)".into())
 }
 
 fn main() {
@@ -105,12 +130,16 @@ fn main() {
     let res: Result<(), String> = match cmd {
         "tokenize" => cmd_tokenize(&args[2..]),
         "prepare" => cmd_prepare(&args[2..]),
+        "pack-cpt" => cmd_pack_cpt(&args[2..]),
         "train" => cmd_train(&args[2..]),
+        "cpt" => cmd_cpt(&args[2..]),
         "sft" => cmd_sft(&args[2..]),
         "lora" => cmd_lora(&args[2..]),
         "grpo" => cmd_grpo(&args[2..]),
         "grpo-agent" => cmd_grpo_agent(&args[2..]),
         "dpo" => cmd_dpo(&args[2..]),
+        "rag" => cmd_rag(&args[2..]),
+        "export-hf" => cmd_export_hf(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
         "agent" => cmd_agent(&args[2..]),
@@ -233,30 +262,32 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
 
 fn cmd_sft(args: &[String]) -> Result<(), String> {
     let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data")?);
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let preset = get_arg(args, "--preset").unwrap_or_else(|| "nano".into());
 
-    let tok = BpeTokenizer::load(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
     let train_cfg = parse_train_cfg(args, "checkpoints/helium_sft.hsf")?;
 
-    let dataset = SftDataset::from_file(&data_path, &tok, train_cfg.seq_len)?;
+    let dataset = SftDataset::from_file_any(&data_path, &tok, train_cfg.seq_len)?;
     let _ = train_sft(model_cfg, train_cfg, &dataset)?;
     Ok(())
 }
 
 fn cmd_lora(args: &[String]) -> Result<(), String> {
     let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data")?);
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let rank: usize = get_arg(args, "--rank")
         .unwrap_or_else(|| "16".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
 
     let (model, _) = load_model_from_args(args)?;
-    let tok = BpeTokenizer::load(&tok_path)?;
-    let train_cfg = parse_train_cfg(args, "checkpoints/helium_lora.hsf")?;
-    let dataset = SftDataset::from_file(&data_path, &tok, train_cfg.seq_len)?;
+    let tok = load_tokenizer_from_args(args)?;
+    let mut train_cfg = parse_train_cfg(args, "checkpoints/helium_lora.hsf")?;
+    if get_arg(args, "--lr").is_none() {
+        train_cfg.lr = 1e-4;
+        train_cfg.min_lr = 1e-5;
+    }
+    let dataset = SftDataset::from_file_any(&data_path, &tok, train_cfg.seq_len)?;
     let lora_cfg = LoraConfig {
         rank,
         alpha: (rank * 2) as f32,
@@ -265,9 +296,207 @@ fn cmd_lora(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_pack_cpt(args: &[String]) -> Result<(), String> {
+    let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <cpt.bin>")?);
+    let tok = load_tokenizer_from_args(args)?;
+    let cfg = CptPackConfig {
+        code_dir: get_arg(args, "--data").map(PathBuf::from),
+        packs_jsonl: get_arg(args, "--packs").map(PathBuf::from),
+        rag_index: get_arg(args, "--rag").map(PathBuf::from),
+        rag_top_k: get_arg(args, "--rag-top-k")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
+        ic_cpt_order: !has_flag(args, "--no-ic-cpt"),
+        normalize_hex: !has_flag(args, "--raw-hex"),
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let (ds, doc_count) = pack_cpt_corpus(&cfg, &tok)?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    ds.save_bin(&out_path)?;
+    println!(
+        "[Helium Pack-CPT] packed {} causal docs -> {} tokens ({}) in {:.2}s",
+        doc_count,
+        ds.tokens.len(),
+        out_path.display(),
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn cmd_cpt(args: &[String]) -> Result<(), String> {
+    let (model, _) = load_model_from_args(args)?;
+    let tok_opt = load_tokenizer_from_args(args).ok();
+    let eos_id = tok_opt.as_ref().map(Tokenizer::eos_id);
+
+    let mut train_cfg = parse_train_cfg(args, "checkpoints/helium_cpt.hsf")?;
+    // Default to a CPT-safe low learning rate (5e-5) when --lr is omitted to prevent warmup shock
+    if get_arg(args, "--lr").is_none() {
+        train_cfg.lr = 5e-5;
+        train_cfg.min_lr = 5e-6;
+    }
+    if get_arg(args, "--eval-every").is_some() {
+        if let Some(ev) = get_arg(args, "--eval-every").and_then(|v| v.parse().ok()) {
+            train_cfg.eval_every = ev;
+        }
+    }
+
+    let wsd_decay: f32 = get_arg(args, "--wsd-decay")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.20);
+    let schedule = match get_arg(args, "--schedule").as_deref() {
+        Some("cosine") => LrSchedule::Cosine,
+        _ => LrSchedule::Wsd {
+            decay_fraction: wsd_decay,
+        },
+    };
+    let l2sp_alpha: f32 = get_arg(args, "--l2sp")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+
+    let cpt_cfg = CptConfig {
+        schedule,
+        freeze_embeddings: has_flag(args, "--freeze-embeddings"),
+        l2sp_alpha,
+        eos_id,
+    };
+
+    if let Some(mix_spec) = get_arg(args, "--mix") {
+        let mix = MixtureDataset::from_spec(&mix_spec, eos_id)?;
+        let summary: Vec<String> = mix
+            .components
+            .iter()
+            .map(|c| format!("{}:{:.0}%", c.name, c.weight * 100.0))
+            .collect();
+        println!(
+            "[Helium CPT] backend={} | mixture=[{}]",
+            backend_name(),
+            summary.join(", ")
+        );
+        let _ = train_cpt(model, train_cfg, cpt_cfg, &mix, Some(&mix))?;
+        return Ok(());
+    }
+
+    if let Some(bin_path) = get_arg(args, "--bin") {
+        let p = PathBuf::from(bin_path);
+        if p.is_dir() {
+            let ds = ShardedMmapDataset::open_dir(&p)?;
+            if let Some(eos) = eos_id {
+                let masked = BoundaryMaskedSource { inner: ds, eos_id: eos };
+                let _ = train_cpt(model, train_cfg, cpt_cfg, &masked, None)?;
+            } else {
+                let _ = train_cpt(model, train_cfg, cpt_cfg, &ds, None)?;
+            }
+        } else {
+            let ds = MmapTokenDataset::open(&p)?;
+            if let Some(eos) = eos_id {
+                let masked = BoundaryMaskedSource { inner: ds, eos_id: eos };
+                let _ = train_cpt(model, train_cfg, cpt_cfg, &masked, None)?;
+            } else {
+                let _ = train_cpt(model, train_cfg, cpt_cfg, &ds, None)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let data_path = PathBuf::from(
+        get_arg(args, "--data").ok_or("Provide --mix <spec>, --bin <tokens.bin>, or --data <dir>")?,
+    );
+    let tok = tok_opt.ok_or("Missing --tok (required when tokenizing raw --data on the fly)")?;
+    let pack_cfg = CptPackConfig {
+        code_dir: Some(data_path),
+        rag_index: get_arg(args, "--rag").map(PathBuf::from),
+        ..Default::default()
+    };
+    let (ds, docs) = pack_cpt_corpus(&pack_cfg, &tok)?;
+    println!(
+        "[Helium CPT] packed {} docs ({} tokens) on the fly",
+        docs,
+        ds.tokens.len()
+    );
+    let _ = train_cpt(model, train_cfg, cpt_cfg, &ds, None)?;
+    Ok(())
+}
+
+fn cmd_rag(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    match sub {
+        "index" => {
+            let data = PathBuf::from(get_arg(&args[1..], "--data").ok_or("Missing --data <path>")?);
+            let out = PathBuf::from(get_arg(&args[1..], "--out").ok_or("Missing --out <index.hsfrag>")?);
+            let max_chars: usize = get_arg(&args[1..], "--chunk-chars")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1600);
+            let t0 = Instant::now();
+            let idx = RagIndex::build_from_path(&data, max_chars)?;
+            idx.save(&out)?;
+            println!(
+                "[Helium RAG] indexed {} chunks from {} -> {} in {:.2}s",
+                idx.chunks.len(),
+                data.display(),
+                out.display(),
+                t0.elapsed().as_secs_f32()
+            );
+            Ok(())
+        }
+        "query" => {
+            let idx_path = PathBuf::from(
+                get_arg(&args[1..], "--index")
+                    .or_else(|| get_arg(&args[1..], "--rag"))
+                    .ok_or("Missing --index <index.hsfrag>")?,
+            );
+            let query = get_arg(&args[1..], "--query").ok_or("Missing --query <text>")?;
+            let top_k: usize = get_arg(&args[1..], "--top-k")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
+            let idx = RagIndex::load(&idx_path)?;
+            let hits = idx.search(&query, top_k);
+            println!(
+                "[Helium RAG] {} hits (out of {} indexed chunks):",
+                hits.len(),
+                idx.chunks.len()
+            );
+            for (rank, h) in hits.iter().enumerate() {
+                println!(
+                    "\n#{} score={:.3} (bm25={:.2}, dense={:.2}) | {}:L{}-L{} [{}]\n{}",
+                    rank + 1,
+                    h.score,
+                    h.bm25_score,
+                    h.dense_score,
+                    h.chunk.source,
+                    h.chunk.start_line,
+                    h.chunk.end_line,
+                    h.chunk.symbol,
+                    h.chunk.text
+                );
+            }
+            Ok(())
+        }
+        _ => Err("Usage: `helium rag index --data <path> --out <idx.hsfrag>` or `helium rag query --index <idx.hsfrag> --query <text>`".into()),
+    }
+}
+
+fn cmd_export_hf(args: &[String]) -> Result<(), String> {
+    let out_dir = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <hf_dir>")?);
+    let use_bf16 = get_arg(args, "--dtype").as_deref() != Some("fp32");
+    let (model, step) = load_model_from_args(args)?;
+    save_hf_dir(&out_dir, &model, use_bf16)?;
+    println!(
+        "[Helium Export-HF] exported {} params (step={}, dtype={}) -> {}",
+        model.config.param_count(),
+        step,
+        if use_bf16 { "bf16" } else { "fp32" },
+        out_dir.display()
+    );
+    Ok(())
+}
+
 fn cmd_grpo(args: &[String]) -> Result<(), String> {
     let prompts_path = PathBuf::from(get_arg(args, "--prompts").ok_or("Missing --prompts")?);
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let verify_cmd = get_arg(args, "--verify").unwrap_or_else(|| "true".into());
     let steps: usize = get_arg(args, "--steps")
         .unwrap_or_else(|| "10".into())
@@ -280,7 +509,7 @@ fn cmd_grpo(args: &[String]) -> Result<(), String> {
     let out = PathBuf::from(get_arg(args, "--out").unwrap_or_else(|| "checkpoints/helium_grpo.hsf".into()));
 
     let (model, _) = load_model_from_args(args)?;
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let raw = fs::read_to_string(&prompts_path).map_err(|e| e.to_string())?;
     let prompts: Vec<String> = raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if prompts.is_empty() {
@@ -301,55 +530,63 @@ fn cmd_grpo(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_grpo_agent(args: &[String]) -> Result<(), String> {
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let steps: usize = get_arg(args, "--steps").unwrap_or_else(|| "16".into()).parse().map_err(|e| format!("{e}"))?;
     let lr: f32 = get_arg(args, "--lr").unwrap_or_else(|| "2e-5".into()).parse().map_err(|e| format!("{e}"))?;
     let out = PathBuf::from(get_arg(args, "--out").unwrap_or_else(|| "checkpoints/helium_grpo_agent.hsf".into()));
 
     let (model, _) = load_model_from_args(args)?;
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
 
     let sys = "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{\"name\":\"list_dir\",\"path\":\".\"}<|/tool_call|>\nExample read_file: <|tool_call|>{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}<|/tool_call|>\nWait for <|tool_result|> before answering.<|im_end|>\n";
     let tasks = [
-        ("List the files in crates.", "list_dir"),
-        ("Open crates/helium-core/src/lib.rs and tell me what it defines.", "read_file"),
-        ("Search for pub struct Transformer in crates/helium-core.", "grep_search"),
-        ("Check the Rust compiler version.", "run_command"),
-        ("Run the workspace tests.", "run_command"),
-        ("What is Helium Superfluid?", "direct"),
-        ("Explain what a Transformer does.", "direct"),
+        ("List the files in crates.", "list_dir", "crates"),
+        ("Open crates/helium-core/src/lib.rs and tell me what it defines.", "read_file", "crates/helium-core/src/lib.rs"),
+        ("Read crates/helium-core/src/sampler.rs and summarize its purpose.", "read_file", "crates/helium-core/src/sampler.rs"),
+        ("Search for pub struct Transformer in crates/helium-core.", "grep_search", "Transformer"),
+        ("Find where ModelConfig is defined in crates/helium-core.", "grep_search", "ModelConfig"),
+        ("Check the Rust compiler version.", "run_command", "rustc --version"),
+        ("Run cargo --version using run_command.", "run_command", "cargo --version"),
+        ("Run the workspace tests.", "run_command", "cargo test --workspace"),
+        ("What is Helium Superfluid?", "direct", "Rust"),
+        ("Write an iterative Fibonacci function in Rust.", "direct", "pub fn fib"),
     ];
     let prompts: Vec<String> = tasks
         .iter()
-        .map(|(q, _)| format!("{sys}<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"))
+        .map(|(q, _, _)| format!("{sys}<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"))
         .collect();
 
     let anchor_ds = get_arg(args, "--sft-anchor")
-        .and_then(|p| BpeTokenizer::load(&tok_path).ok().and_then(|bt| SftDataset::from_file(&PathBuf::from(p), &bt, 384).ok()));
+        .and_then(|p| SftDataset::from_file_any(&PathBuf::from(p), &tok, 384).ok());
     let anchor_ref = anchor_ds.as_ref().map(|ds| (ds, 0.35f32));
 
-    let _ = train_grpo(model, &tok, &prompts, 4, 64, steps, lr, anchor_ref, &out, |prompt, completion| {
-        let expected = tasks
+    let _ = train_grpo(model, &tok, &prompts, 4, 80, steps, lr, anchor_ref, &out, |prompt, completion| {
+        let (_, expected, expected_arg) = tasks
             .iter()
-            .find(|(q, _)| prompt.contains(q))
-            .map(|(_, t)| *t)
-            .unwrap_or("direct");
+            .find(|(q, _, _)| prompt.contains(q))
+            .copied()
+            .unwrap_or(("", "direct", ""));
         let mut reward = 0.0f32;
         if completion.contains("<|thought|>") && completion.contains("<|/thought|>") {
-            reward += 0.3;
+            reward += 0.2;
         }
         if expected == "direct" {
-            if !completion.contains("<|tool_call|>") && completion.len() > 20 {
-                reward += 0.7;
+            if !completion.contains("<|tool_call|>") && completion.contains(expected_arg) {
+                reward += 0.8;
+            } else if !completion.contains("<|tool_call|>") && completion.len() > 20 {
+                reward += 0.4;
             }
         } else if let Some(s) = completion.find("<|tool_call|>") {
             let after = &completion[s + "<|tool_call|>".len()..];
             if let Some(e) = after.find("<|/tool_call|>") {
                 let body = &after[..e];
-                if body.contains(&format!("\"name\":\"{expected}\"")) {
-                    reward += 0.7;
-                } else if body.contains("\"name\"") {
+                if helium_core::json::parse_json(body).is_ok() {
                     reward += 0.2;
+                }
+                if body.contains(&format!("\"name\":\"{expected}\"")) {
+                    reward += 0.3;
+                }
+                if !expected_arg.is_empty() && body.contains(expected_arg) {
+                    reward += 0.3;
                 }
             }
         }
@@ -360,7 +597,6 @@ fn cmd_grpo_agent(args: &[String]) -> Result<(), String> {
 
 fn cmd_dpo(args: &[String]) -> Result<(), String> {
     let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data (JSONL or TSV pairs)")?);
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out")?);
     let steps: usize = get_arg(args, "--steps")
         .unwrap_or_else(|| "100".into())
@@ -375,7 +611,7 @@ fn cmd_dpo(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
 
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let (model, _) = load_model_from_args(args)?;
     let raw = fs::read_to_string(&data_path).map_err(|e| format!("Failed to read {}: {e}", data_path.display()))?;
     let mut pairs = Vec::new();
@@ -416,15 +652,21 @@ fn cmd_dpo(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let port: u16 = get_arg(args, "--port")
         .unwrap_or_else(|| "8080".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
     let model_id = get_arg(args, "--model-id").unwrap_or_else(|| "helium-superfluid".into());
     let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+    let rag = match get_arg(args, "--rag") {
+        Some(p) => Some(RagIndex::load(&PathBuf::from(p))?),
+        None => None,
+    };
+    let rag_top_k: usize = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
 
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let (model, _) = load_model_from_args(args)?;
     let serve_model = if use_q8 {
         let q = helium_core::QuantizedTransformer::from_transformer(&model);
@@ -440,13 +682,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             model: serve_model,
             tok,
             model_id,
+            rag,
+            rag_top_k,
         },
     )
 }
 
 fn cmd_generate(args: &[String]) -> Result<(), String> {
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
-    let prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
+    let raw_prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
     let max_tokens: usize = get_arg(args, "--max-tokens")
         .unwrap_or_else(|| "256".into())
         .parse()
@@ -456,8 +699,18 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
     let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+    let rag_top_k: usize = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let prompt = if let Some(rag_path) = get_arg(args, "--rag") {
+        let idx = RagIndex::load(&PathBuf::from(rag_path))?;
+        let ctx = idx.format_context(&raw_prompt, rag_top_k, 1500);
+        format!("{ctx}\n{raw_prompt}")
+    } else {
+        raw_prompt
+    };
 
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
     let sampler = SamplerConfig {
         temperature: temp,
@@ -491,7 +744,6 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_agent(args: &[String]) -> Result<(), String> {
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
     let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
     let temp: f32 = get_arg(args, "--temp")
@@ -500,12 +752,18 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("{e}"))?;
     let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
 
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
     let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
+    let rag_index = get_arg(args, "--rag").map(PathBuf::from);
+    let rag_top_k = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
     let mut cfg = AgentConfig {
         workspace: workspace.clone(),
         skills_dir,
+        rag_index,
+        rag_top_k,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
@@ -536,14 +794,13 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_chat(args: &[String]) -> Result<(), String> {
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
     let temp: f32 = get_arg(args, "--temp")
         .unwrap_or_else(|| "0.3".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
 
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
     println!(
         "[Helium Chat REPL] backend={} | step={} | params={} | workspace={}",
@@ -553,9 +810,15 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
         workspace.display()
     );
     let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
+    let rag_index = get_arg(args, "--rag").map(PathBuf::from);
+    let rag_top_k = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
     let mut cfg = AgentConfig {
         workspace,
         skills_dir,
+        rag_index,
+        rag_top_k,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
@@ -565,11 +828,10 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
 
 fn cmd_eval(args: &[String]) -> Result<(), String> {
     let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data")?);
-    let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let seq_len: usize = get_arg(args, "--seq-len").unwrap_or_else(|| "256".into()).parse().map_err(|e| format!("{e}"))?;
     let batch: usize = get_arg(args, "--batch-size").unwrap_or_else(|| "4".into()).parse().map_err(|e| format!("{e}"))?;
 
-    let tok = Tokenizer::load_auto(&tok_path)?;
+    let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
     let text = collect_corpus_text(&data_path, 8 * 1024 * 1024)?;
     let ds = TokenDataset { tokens: tok.encode(&text) };

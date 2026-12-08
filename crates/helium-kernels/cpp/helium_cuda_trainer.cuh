@@ -213,6 +213,8 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
 
 extern "C" {
 
+void hsf_cuda_trainer_destroy(void* handle);
+
 void* hsf_cuda_trainer_create(
     int32_t vocab_size, int32_t dim, int32_t hidden_dim, int32_t n_layers,
     int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,

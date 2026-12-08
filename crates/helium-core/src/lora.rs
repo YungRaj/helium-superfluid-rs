@@ -134,4 +134,74 @@ impl LoraAdapter {
         w.flush().map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        use std::io::Read;
+        let mut r = std::io::BufReader::new(
+            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?,
+        );
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != b"HSFLORA1" {
+            return Err(format!(
+                "Invalid LoRA adapter magic in {} (expected HSFLORA1)",
+                path.display()
+            ));
+        }
+
+        let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u32, String> {
+            let mut buf = [0u8; 4];
+            r.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            Ok(u32::from_le_bytes(buf))
+        };
+        let read_f32 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<f32, String> {
+            let mut buf = [0u8; 4];
+            r.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            Ok(f32::from_le_bytes(buf))
+        };
+        let read_tensor =
+            |r: &mut std::io::BufReader<std::fs::File>| -> Result<Tensor, String> {
+                let s0 = read_u32(r)? as usize;
+                let s1 = read_u32(r)? as usize;
+                let n = s0
+                    .checked_mul(s1)
+                    .ok_or_else(|| "LoRA tensor shape overflow".to_string())?;
+                let mut raw = vec![0u8; n * 4];
+                r.read_exact(&mut raw).map_err(|e| e.to_string())?;
+                let data = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                Ok(Tensor {
+                    data,
+                    shape: vec![s0, s1],
+                })
+            };
+
+        let rank = read_u32(&mut r)? as usize;
+        let alpha = read_f32(&mut r)?;
+        let n_layers = read_u32(&mut r)? as usize;
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            layers.push(LoraLayer {
+                wq: LoraPair {
+                    a: read_tensor(&mut r)?,
+                    b: read_tensor(&mut r)?,
+                },
+                wv: LoraPair {
+                    a: read_tensor(&mut r)?,
+                    b: read_tensor(&mut r)?,
+                },
+                wo: LoraPair {
+                    a: read_tensor(&mut r)?,
+                    b: read_tensor(&mut r)?,
+                },
+            });
+        }
+
+        Ok(Self {
+            config: LoraConfig { rank, alpha },
+            layers,
+        })
+    }
 }

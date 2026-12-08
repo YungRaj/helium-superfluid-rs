@@ -1082,12 +1082,13 @@ where
 /// LoRA fine-tuning: freezes base model weights, computes exact low-rank gradients
 /// `dB = s * dW @ A^T` and `dA = s * B^T @ dW` on `wq, wv, wo`, updates A/B with AdamW,
 /// and merges the adapted LoRA weights into the returned model.
-pub fn train_lora(
+/// Train a LoRA adapter and return both the merged model and standalone `LoraAdapter`.
+pub fn train_lora_adapter(
     mut model: Transformer,
     lora_cfg: LoraConfig,
     train_cfg: TrainConfig,
     dataset: &SftDataset,
-) -> Result<Transformer, String> {
+) -> Result<(Transformer, LoraAdapter), String> {
     if dataset.examples.is_empty() {
         return Err("LoRA SFT dataset has 0 valid examples".into());
     }
@@ -1195,7 +1196,17 @@ pub fn train_lora(
     }
     lora.merge_into(&mut model);
     save_checkpoint(&train_cfg.checkpoint_out, &model, None)?;
-    Ok(model)
+    Ok((model, lora))
+}
+
+pub fn train_lora(
+    model: Transformer,
+    lora_cfg: LoraConfig,
+    train_cfg: TrainConfig,
+    dataset: &SftDataset,
+) -> Result<Transformer, String> {
+    let (m, _) = train_lora_adapter(model, lora_cfg, train_cfg, dataset)?;
+    Ok(m)
 }
 
 /// Direct Preference Optimization (SimPO-style margin alignment) over `(prompt, chosen, rejected)` triples.

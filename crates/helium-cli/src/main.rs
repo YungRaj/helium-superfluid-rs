@@ -1,15 +1,15 @@
 use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
-use helium_core::lora::LoraConfig;
+use helium_core::lora::{LoraAdapter, LoraConfig};
 use helium_core::safetensors::{load_hf_config, load_hf_dir, load_safetensors, save_hf_dir};
-use helium_core::{LrSchedule, ModelConfig, RagIndex, SamplerConfig, Transformer};
+use helium_core::{ActFn, LrSchedule, ModelConfig, RagIndex, SamplerConfig, Transformer};
 use helium_kernels::{auto_select_backend, backend_name, set_backend, DeviceBackend};
 use helium_serve::{serve, ServeState};
 use helium_tokenizer::{BpeTokenizer, Tokenizer};
 use helium_train::{
-    collect_corpus_text, pack_cpt_corpus, train_cpt, train_dpo, train_grpo, train_lora,
-    train_pretrain, train_sft, BoundaryMaskedSource, CptConfig, CptPackConfig, MixtureDataset,
-    MmapTokenDataset, SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
+    collect_corpus_text, pack_cpt_corpus, train_cpt, train_dpo, train_grpo,
+    train_lora_adapter, train_pretrain, train_sft, BoundaryMaskedSource, CptConfig, CptPackConfig,
+    MixtureDataset, MmapTokenDataset, SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
 };
 use std::env;
 use std::fs;
@@ -25,10 +25,14 @@ USAGE:
   helium tokenize  --data <path> --out <tok.hsftok> [--vocab-size 2048]
   helium prepare   --data <path> --tok <tok> --out <tokens.bin>
   helium pack-cpt  [--data <dir>] [--packs <causal.jsonl>] [--rag <idx.hsfrag>] --tok <tok> --out <cpt.bin>
+  helium init      --tok <tok> --out <ckpt.hsf> [--preset nano] [--dim N --layers N --heads N ...]
   helium train     (--data <path> | --bin <tokens.bin>) --tok <tok> --out <ckpt.hsf> [options]
   helium cpt       (--ckpt <m.hsf> | --hf-dir <qwen_or_gemma_dir>) (--mix <a.bin:0.5,b.bin:0.5> | --bin <t.bin>) --out <cpt.hsf>
   helium sft       --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
-  helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf>
+  helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf> [--lora-out <adapter.hsflora>]
+  helium merge-lora (--ckpt <base.hsf> | --hf-dir <dir>) --lora <adapter.hsflora> --out <merged.hsf>
+  helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
+  helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8]
   helium grpo      (--ckpt <base.hsf> | --hf-dir <dir>) --prompts <p.txt> [--tok <tok>] --verify <cmd> --out <rl.hsf>
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
@@ -43,6 +47,8 @@ OPTIONS:
   --backend <auto|cpu|metal|cuda|tpu>     Compute backend (default: auto)
   --hf-dir <dir>                          HuggingFace model dir (Qwen2/2.5/3, Gemma/2, Llama)
   --preset <nano|small|medium|coder-1b|qwen-0.5b|gemma-small>
+  --dim / --layers / --heads / --kv-heads / --hidden-dim / --max-seq-len / --rope-theta
+  --act-fn <silu|gelu>  --experts <N>  --top-k <N>  --tie-embeddings  --no-qk-norm  --qkv-bias
   --mix <a.bin:0.5,b.bin:0.3,c.bin:0.2>   Weighted CPT replay mixture streams
   --schedule <wsd|cosine>                 LR schedule for CPT (default: wsd)
   --freeze-embeddings                     Freeze token embeddings during CPT
@@ -131,10 +137,12 @@ fn main() {
         "tokenize" => cmd_tokenize(&args[2..]),
         "prepare" => cmd_prepare(&args[2..]),
         "pack-cpt" => cmd_pack_cpt(&args[2..]),
+        "init" => cmd_init(&args[2..]),
         "train" => cmd_train(&args[2..]),
         "cpt" => cmd_cpt(&args[2..]),
         "sft" => cmd_sft(&args[2..]),
         "lora" => cmd_lora(&args[2..]),
+        "merge-lora" => cmd_merge_lora(&args[2..]),
         "grpo" => cmd_grpo(&args[2..]),
         "grpo-agent" => cmd_grpo_agent(&args[2..]),
         "dpo" => cmd_dpo(&args[2..]),
@@ -144,6 +152,7 @@ fn main() {
         "generate" => cmd_generate(&args[2..]),
         "agent" => cmd_agent(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
+        "inspect" => cmd_inspect(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -235,7 +244,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let tok_path = PathBuf::from(get_arg(args, "--tok").ok_or("Missing --tok")?);
     let preset = get_arg(args, "--preset").unwrap_or_else(|| "nano".into());
     let tok = Tokenizer::load_auto(&tok_path)?;
-    let model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    let mut model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    apply_arch_overrides(&mut model_cfg, args)?;
     let train_cfg = parse_train_cfg(args, "checkpoints/helium_pretrain.hsf")?;
 
     let model = if let Some(bin_path) = get_arg(args, "--bin") {
@@ -265,7 +275,8 @@ fn cmd_sft(args: &[String]) -> Result<(), String> {
     let preset = get_arg(args, "--preset").unwrap_or_else(|| "nano".into());
 
     let tok = load_tokenizer_from_args(args)?;
-    let model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    let mut model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    apply_arch_overrides(&mut model_cfg, args)?;
     let train_cfg = parse_train_cfg(args, "checkpoints/helium_sft.hsf")?;
 
     let dataset = SftDataset::from_file_any(&data_path, &tok, train_cfg.seq_len)?;
@@ -292,7 +303,12 @@ fn cmd_lora(args: &[String]) -> Result<(), String> {
         rank,
         alpha: (rank * 2) as f32,
     };
-    let _ = train_lora(model, lora_cfg, train_cfg, &dataset)?;
+    let (_, adapter) = train_lora_adapter(model, lora_cfg, train_cfg, &dataset)?;
+    if let Some(lora_out) = get_arg(args, "--lora-out") {
+        let p = PathBuf::from(lora_out);
+        adapter.save(&p)?;
+        println!("[Helium LoRA] saved standalone adapter -> {}", p.display());
+    }
     Ok(())
 }
 
@@ -478,6 +494,116 @@ fn cmd_rag(args: &[String]) -> Result<(), String> {
         }
         _ => Err("Usage: `helium rag index --data <path> --out <idx.hsfrag>` or `helium rag query --index <idx.hsfrag> --query <text>`".into()),
     }
+}
+
+fn apply_arch_overrides(cfg: &mut ModelConfig, args: &[String]) -> Result<(), String> {
+    let mut touched_heads = false;
+    if let Some(v) = get_arg(args, "--dim") {
+        cfg.dim = v.parse().map_err(|e| format!("invalid --dim: {e}"))?;
+        touched_heads = true;
+    }
+    if let Some(v) = get_arg(args, "--layers") {
+        cfg.n_layers = v.parse().map_err(|e| format!("invalid --layers: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--heads") {
+        cfg.n_heads = v.parse().map_err(|e| format!("invalid --heads: {e}"))?;
+        touched_heads = true;
+    }
+    if let Some(v) = get_arg(args, "--kv-heads") {
+        cfg.n_kv_heads = v.parse().map_err(|e| format!("invalid --kv-heads: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--hidden-dim") {
+        cfg.hidden_dim = v.parse().map_err(|e| format!("invalid --hidden-dim: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--max-seq-len") {
+        cfg.max_seq_len = v.parse().map_err(|e| format!("invalid --max-seq-len: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--rope-theta") {
+        cfg.rope_theta = v.parse().map_err(|e| format!("invalid --rope-theta: {e}"))?;
+    }
+    if has_flag(args, "--tie-embeddings") {
+        cfg.tie_word_embeddings = true;
+    }
+    if has_flag(args, "--no-qk-norm") {
+        cfg.qk_norm = false;
+    }
+    if has_flag(args, "--qkv-bias") {
+        cfg.qkv_bias = true;
+    }
+    if let Some(v) = get_arg(args, "--act-fn") {
+        cfg.act_fn = ActFn::from_str_name(&v);
+    }
+    if let Some(v) = get_arg(args, "--experts") {
+        cfg.n_experts = v.parse().map_err(|e| format!("invalid --experts: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--top-k") {
+        cfg.n_experts_per_tok = v.parse().map_err(|e| format!("invalid --top-k: {e}"))?;
+    }
+    if cfg.n_heads == 0 || cfg.dim % cfg.n_heads != 0 {
+        return Err(format!("dim ({}) must be divisible by n_heads ({})", cfg.dim, cfg.n_heads));
+    }
+    if touched_heads {
+        cfg.head_dim = cfg.dim / cfg.n_heads;
+    }
+    if cfg.n_kv_heads == 0 || cfg.n_heads % cfg.n_kv_heads != 0 {
+        return Err(format!("n_heads ({}) must be divisible by n_kv_heads ({})", cfg.n_heads, cfg.n_kv_heads));
+    }
+    if cfg.n_experts_per_tok > cfg.n_experts {
+        return Err(format!("--top-k ({}) cannot exceed --experts ({})", cfg.n_experts_per_tok, cfg.n_experts));
+    }
+    Ok(())
+}
+
+fn cmd_init(args: &[String]) -> Result<(), String> {
+    let out = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <ckpt.hsf>")?);
+    let preset = get_arg(args, "--preset").unwrap_or_else(|| "nano".into());
+    let tok = load_tokenizer_from_args(args)?;
+    let seed: u64 = get_arg(args, "--seed")
+        .unwrap_or_else(|| "42".into())
+        .parse()
+        .map_err(|e| format!("invalid --seed: {e}"))?;
+    let mut cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    apply_arch_overrides(&mut cfg, args)?;
+    let model = Transformer::new(cfg.clone(), seed)?;
+    save_checkpoint(&out, &model, None)?;
+    println!(
+        "[Helium Init] created {} ({} params, dim={}, layers={}, heads={}/{}, experts={}, act={}) -> {}",
+        preset,
+        cfg.param_count(),
+        cfg.dim,
+        cfg.n_layers,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.n_experts,
+        cfg.act_fn.as_str(),
+        out.display()
+    );
+    Ok(())
+}
+
+fn cmd_merge_lora(args: &[String]) -> Result<(), String> {
+    let lora_path = PathBuf::from(get_arg(args, "--lora").ok_or("Missing --lora <adapter.hsflora>")?);
+    let out = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <merged.hsf>")?);
+    let (mut model, step) = load_model_from_args(args)?;
+    let adapter = LoraAdapter::load(&lora_path)?;
+    if adapter.layers.len() != model.layers.len() {
+        return Err(format!(
+            "LoRA layer count ({}) does not match model layer count ({})",
+            adapter.layers.len(),
+            model.layers.len()
+        ));
+    }
+    adapter.merge_into(&mut model);
+    save_checkpoint(&out, &model, None)?;
+    println!(
+        "[Helium Merge-LoRA] merged rank={} alpha={} ({} layers, base step={}) -> {}",
+        adapter.config.rank,
+        adapter.config.alpha,
+        adapter.layers.len(),
+        step,
+        out.display()
+    );
+    Ok(())
 }
 
 fn cmd_export_hf(args: &[String]) -> Result<(), String> {
@@ -826,25 +952,209 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_eval(args: &[String]) -> Result<(), String> {
-    let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data")?);
-    let seq_len: usize = get_arg(args, "--seq-len").unwrap_or_else(|| "256".into()).parse().map_err(|e| format!("{e}"))?;
-    let batch: usize = get_arg(args, "--batch-size").unwrap_or_else(|| "4".into()).parse().map_err(|e| format!("{e}"))?;
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let (model, step) = load_model_from_args(args)?;
+    let cfg = &model.config;
+    let total = cfg.param_count();
+    let embed = cfg.vocab_size * cfg.dim;
+    let lm_head = if cfg.tie_word_embeddings { 0 } else { embed };
+    let q_dim = cfg.n_heads * cfg.head_dim;
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    let per_layer_attn = cfg.dim * q_dim + 2 * cfg.dim * kv_dim + q_dim * cfg.dim;
+    let per_layer_mlp = 3 * cfg.dim * cfg.hidden_dim * cfg.n_experts.max(1);
+    let per_layer_norm = 2 * cfg.dim;
+    let fp32_mb = (total * 4) as f64 / (1024.0 * 1024.0);
+    let bf16_mb = (total * 2) as f64 / (1024.0 * 1024.0);
+    let q8_mb = helium_core::QuantizedTransformer::from_transformer(&model).memory_bytes() as f64
+        / (1024.0 * 1024.0);
 
+    println!("=== Helium Superfluid Model Inspection ===");
+    println!("  step                : {step}");
+    println!("  total_params        : {total} ({:.2}M)", total as f64 / 1e6);
+    println!(
+        "  architecture        : dim={}, hidden_dim={}, layers={}, heads={}/{} (GQA {}x), head_dim={}",
+        cfg.dim,
+        cfg.hidden_dim,
+        cfg.n_layers,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.n_heads / cfg.n_kv_heads.max(1),
+        cfg.head_dim
+    );
+    println!(
+        "  vocab / seq_len     : vocab={}, max_seq_len={}, rope_theta={:.1} (2x={:.1}, 4x={:.1})",
+        cfg.vocab_size,
+        cfg.max_seq_len,
+        cfg.rope_theta,
+        cfg.effective_rope_theta(2.0),
+        cfg.effective_rope_theta(4.0)
+    );
+    println!(
+        "  features            : act={}, qk_norm={}, qkv_bias={}, tie_emb={}, experts={}/{} top-k",
+        cfg.act_fn.as_str(),
+        cfg.qk_norm,
+        cfg.qkv_bias,
+        cfg.tie_word_embeddings,
+        cfg.n_experts,
+        cfg.n_experts_per_tok
+    );
+    println!(
+        "  param_breakdown     : embed={:.2}M, attn={:.2}M, mlp/moe={:.2}M, norms={:.3}M, lm_head={:.2}M",
+        embed as f64 / 1e6,
+        (per_layer_attn * cfg.n_layers) as f64 / 1e6,
+        (per_layer_mlp * cfg.n_layers) as f64 / 1e6,
+        ((per_layer_norm * cfg.n_layers + cfg.dim) as f64) / 1e6,
+        lm_head as f64 / 1e6
+    );
+    println!(
+        "  memory_footprint    : fp32={fp32_mb:.1} MB | bf16={bf16_mb:.1} MB | q8_0={q8_mb:.1} MB"
+    );
+    Ok(())
+}
+
+fn eval_suite_line<M: helium_core::InferModel>(
+    model: &M,
+    tok: &Tokenizer,
+    line: &str,
+    max_tokens: usize,
+    sampler: &SamplerConfig,
+    idx: usize,
+) -> Result<(bool, bool, bool, usize), String> {
+    let v = helium_core::json::parse_json(line)?;
+    let prompt = v
+        .get("prompt")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| format!("Suite line {}: missing \"prompt\"", idx + 1))?;
+    let expected_tool = v.get("expected_tool").and_then(|x| x.as_str());
+    let expected_contains = v.get("expected_contains").and_then(|x| x.as_str());
+
+    let chat_prompt = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+    let out = generate_text(model, tok, &chat_prompt, max_tokens, sampler, 42 + idx as u64, false)?;
+    let gen_toks = tok.encode(&out).len().max(1);
+
+    let mut tool_json_ok = false;
+    let mut tool_name_ok = expected_tool.is_none();
+    if let (Some(s), Some(e)) = (out.find("<|tool_call|>"), out.find("<|/tool_call|>")) {
+        if e > s + 13 {
+            let body = out[s + 13..e].trim();
+            if let Ok(tc) = helium_core::json::parse_json(body) {
+                tool_json_ok = true;
+                if let Some(exp) = expected_tool {
+                    tool_name_ok = tc.get("name").and_then(|x| x.as_str()) == Some(exp);
+                }
+            }
+        }
+    }
+    let contains_ok = expected_contains.is_none_or(|sub| out.contains(sub));
+    Ok((tool_json_ok, tool_name_ok, contains_ok, gen_toks))
+}
+
+fn cmd_eval(args: &[String]) -> Result<(), String> {
     let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
-    let text = collect_corpus_text(&data_path, 8 * 1024 * 1024)?;
-    let ds = TokenDataset { tokens: tok.encode(&text) };
+    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+
+    if let Some(suite_path) = get_arg(args, "--suite") {
+        let raw = fs::read_to_string(&suite_path).map_err(|e| e.to_string())?;
+        let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return Err("Eval suite JSONL is empty".into());
+        }
+        let max_tokens: usize = get_arg(args, "--max-tokens")
+            .unwrap_or_else(|| "160".into())
+            .parse()
+            .map_err(|e| format!("{e}"))?;
+        let temp: f32 = get_arg(args, "--temp")
+            .unwrap_or_else(|| "0.2".into())
+            .parse()
+            .map_err(|e| format!("{e}"))?;
+        let sampler = SamplerConfig {
+            temperature: temp,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let (mut json_ok, mut tool_ok, mut cont_ok, mut total_toks) = (0usize, 0usize, 0usize, 0usize);
+        if use_q8 {
+            let q = helium_core::QuantizedTransformer::from_transformer(&model);
+            drop(model);
+            for (i, line) in lines.iter().enumerate() {
+                let (j, t, c, nt) = eval_suite_line(&q, &tok, line, max_tokens, &sampler, i)?;
+                json_ok += usize::from(j);
+                tool_ok += usize::from(t);
+                cont_ok += usize::from(c);
+                total_toks += nt;
+            }
+        } else {
+            for (i, line) in lines.iter().enumerate() {
+                let (j, t, c, nt) = eval_suite_line(&model, &tok, line, max_tokens, &sampler, i)?;
+                json_ok += usize::from(j);
+                tool_ok += usize::from(t);
+                cont_ok += usize::from(c);
+                total_toks += nt;
+            }
+        }
+        let dt = t0.elapsed().as_secs_f32().max(1e-4);
+        let n = lines.len() as f32;
+        println!(
+            "[Helium Eval Suite] step={} | quant={} | cases={} | tool_json={:.1}% | tool_name={:.1}% | match={:.1}% | {:.1} tok/s",
+            step,
+            if use_q8 { "q8_0" } else { "fp32" },
+            lines.len(),
+            100.0 * json_ok as f32 / n,
+            100.0 * tool_ok as f32 / n,
+            100.0 * cont_ok as f32 / n,
+            total_toks as f32 / dt
+        );
+        return Ok(());
+    }
+
+    let seq_len: usize = get_arg(args, "--seq-len")
+        .unwrap_or_else(|| "256".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let batch: usize = get_arg(args, "--batch-size")
+        .unwrap_or_else(|| "4".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let batches: usize = get_arg(args, "--batches")
+        .unwrap_or_else(|| "16".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+
     let mut rng = helium_core::Rng::new(42);
-    let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
-    let (loss, valid) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
+    let mut loss_sum = 0.0f64;
+    let mut total_valid = 0usize;
+    let t0 = Instant::now();
+    if let Some(bin_path) = get_arg(args, "--bin") {
+        let ds = MmapTokenDataset::open(&PathBuf::from(bin_path))?;
+        for _ in 0..batches {
+            let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
+            let (l, v) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
+            loss_sum += l as f64 * v as f64;
+            total_valid += v;
+        }
+    } else {
+        let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data, --bin, or --suite")?);
+        let text = collect_corpus_text(&data_path, 8 * 1024 * 1024)?;
+        let ds = TokenDataset { tokens: tok.encode(&text) };
+        for _ in 0..batches {
+            let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
+            let (l, v) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
+            loss_sum += l as f64 * v as f64;
+            total_valid += v;
+        }
+    }
+    let dt = t0.elapsed().as_secs_f32().max(1e-4);
+    let avg_loss = (loss_sum / total_valid.max(1) as f64) as f32;
     println!(
-        "[Helium Eval] step={} | params={} | tokens={} | loss={:.4} | ppl={:.2}",
+        "[Helium Eval] step={} | params={} | batches={} | tokens={} | loss={:.4} | ppl={:.2} | {:.0} tok/s",
         step,
         model.config.param_count(),
-        valid,
-        loss,
-        loss.exp().min(99999.9)
+        batches,
+        total_valid,
+        avg_loss,
+        avg_loss.exp().min(99999.9),
+        total_valid as f32 / dt
     );
     Ok(())
 }

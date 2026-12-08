@@ -260,24 +260,31 @@ Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/
 | :--- | :--- |
 | `helium tokenize` | Train Byte-Level BPE tokenizer (`--data`, `--vocab-size`, `--out`) |
 | `helium prepare` | Tokenize text/code directory into binary `.bin` shard (`--data`, `--tok`, `--out`) |
-| `helium train` | Causal LM pretraining on `--data` or sharded `--bin` (`--preset`, `--steps`, `--batch-size`, `--seq-len`, `--grad-accum`, `--grad-checkpoint`, `--eval-every`, `--resume`) |
+| `helium pack-cpt` | Pack code + causal JSONL + RAG context into `.bin` for CPT (`--data`, `--packs`, `--rag`, `--out`) |
+| `helium init` | Initialize a custom or preset model checkpoint (`--dim`, `--layers`, `--heads`, `--kv-heads`, `--hidden-dim`, `--act-fn`, `--experts`, `--top-k`) |
+| `helium train` | Causal LM pretraining on `--data` or sharded `--bin` (`--preset` + custom arch overrides, `--steps`, `--batch-size`, `--seq-len`, `--grad-accum`, `--grad-checkpoint`, `--eval-every`, `--resume`) |
+| `helium cpt` | Continual Pre-Training with replay `--mix`, `--schedule wsd|cosine`, `--freeze-embeddings`, `--l2sp` |
 | `helium sft` | Agentic Supervised Fine-Tuning with loss masking on `--data` ChatML file |
-| `helium lora` | Low-Rank Adaptation on `.hsf` or `--safetensors` + `--hf-config` (`--rank`) |
+| `helium lora` | Low-Rank Adaptation on `.hsf` or `--hf-dir` (`--rank`, `--lora-out <adapter.hsflora>`) |
+| `helium merge-lora` | Merge a saved `.hsflora` adapter into a base `.hsf` or HuggingFace model (`--lora`, `--out`) |
 | `helium dpo` | SimPO/DPO preference alignment on JSONL/TSV pairs (`--beta`, `--steps`, `--lr`) |
 | `helium grpo` | Verifiable RL with external `--verify <cmd>` grader |
 | `helium grpo-agent` | Agentic tool-use RL with `--sft-anchor` KL regularization |
-| `helium serve` | OpenAI-compatible HTTP/SSE server (`--port`, `--model-id`, `--quantize q8`) |
-| `helium generate` | Autoregressive text/code generation (`--prompt`, `--max-tokens`, `--temp`, `--quantize q8`) |
-| `helium agent` | Autonomous ReAct agent (`--prompt`, `--workspace`, `--skills-dir`, `--quantize q8`) |
+| `helium rag` | Build/query hybrid BM25 + dense feature-hashed RAG index (`index`, `query`) |
+| `helium export-hf` | Export `.hsf` checkpoint to HuggingFace `safetensors` + `config.json` (`--dtype bf16|fp32`) |
+| `helium inspect` | Print full architecture, component parameter counts, FP32/BF16/Q8_0 memory footprint, and RoPE scaling |
+| `helium serve` | OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `--rag`, `--quantize q8`) |
+| `helium generate` | Autoregressive text/code generation (`--prompt`, `--rag`, `--max-tokens`, `--temp`, `--quantize q8`) |
+| `helium agent` | Autonomous ReAct agent (`--prompt`, `--rag`, `--workspace`, `--skills-dir`, `--quantize q8`) |
 | `helium chat` | Interactive multi-turn coding REPL (`/clear`, `/status`, `/exit`) |
-| `helium eval` | Evaluate loss and perplexity on a `.bin` dataset |
+| `helium eval` | Multi-batch perplexity (`--data`/`--bin`, `--batches`) or automated JSONL agentic suite (`--suite`, `--quantize q8`) |
 | `helium bench` | Benchmark forward/backward training throughput (`--preset`, `--steps`, `--backend`) |
 
 ---
 
 ## Measured Benchmarks & Verification
 
-- **Unit Tests (`cargo test --workspace --release`)**: **13/13 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-core` (3: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (1), and `helium-train` (1: SFT masking).
+- **Unit Tests (`cargo test --workspace --release`)**: **17/17 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-core` (5: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save/load roundtrip, Qwen bias + Gemma GeGLU + HF roundtrip, hybrid BM25+dense RAG & IC-CPT), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (2), and `helium-train` (2: SFT masking, CPT mixture + WSD + causal packer).
 - **Apple M4 Pro (`Apple Metal GPU` backend)**:
   - `helium bench --preset nano --steps 5`: **`5,448 train tok/s`** (`0.47s`)
   - `helium bench --preset small --steps 5`: **`781 train tok/s`** (`3.28s`)
@@ -286,6 +293,11 @@ Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/
   - Pretraining (`2,000` steps): `train_loss 8.26` → `0.83`, best `val_loss` **`2.7999` (`val_ppl 16.44`)**
   - Agentic SFT (`800` steps): best `val_loss` **`0.0021` (`val_ppl 1.00`)**
   - `grpo-agent --sft-anchor` (`40` steps): reached **`mean_reward 1.000`**
+- **NVIDIA A100 80GB PCIe (`287.36M` `medium` bake, 9 Rust/docs shards / `46.51M` corpus tokens, GPU-resident BF16 Tensor Cores)**:
+  - Pretraining (`3,000` steps, `12.29M` tokens): `992 tok/s` (`100%` GPU util), `train_loss` **`0.7880` (`ppl 2.20`)**, best `val_loss` **`2.4115` (`val_ppl 11.15`)**
+  - Agentic SFT (`1,200` steps, `517` trajectories): `val_loss` **`0.0000` (`val_ppl 1.00`)**
+  - `grpo-agent --sft-anchor` (`80` steps): reached **`mean_reward 1.000`**, fixing `grep_search` JSON tool-call formatting
+  - Local Apple M4 Pro `--quantize q8` (`331.3 MB` RAM, down from `1,096.2 MB` FP32): **`40.4–42.1 tok/s`**, `match=100.0%` on 5-case `helium eval --suite`
 
 ---
 

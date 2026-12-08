@@ -210,12 +210,19 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff < 0.25, "Q8 logits diverged: max_diff={max_diff}");
 
-        // Standalone LoRA save check
+        // Standalone LoRA save + load roundtrip check
         let adapter = lora::LoraAdapter::new(&dense, lora::LoraConfig::default(), 42);
         let tmp = std::env::temp_dir().join("helium_test_lora.hsflora");
         adapter.save(&tmp).unwrap();
         let bytes = std::fs::read(&tmp).unwrap();
         assert_eq!(&bytes[..8], b"HSFLORA1");
+        let loaded = lora::LoraAdapter::load(&tmp).unwrap();
+        assert_eq!(loaded.config.rank, adapter.config.rank);
+        assert!((loaded.config.alpha - adapter.config.alpha).abs() < 1e-6);
+        assert_eq!(loaded.layers.len(), adapter.layers.len());
+        assert_eq!(loaded.layers[0].wq.a.shape, adapter.layers[0].wq.a.shape);
+        assert_eq!(loaded.layers[0].wq.a.data, adapter.layers[0].wq.a.data);
+        assert_eq!(loaded.layers[0].wo.b.data, adapter.layers[0].wo.b.data);
         let _ = std::fs::remove_file(&tmp);
     }
 

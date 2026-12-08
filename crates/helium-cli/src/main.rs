@@ -1294,7 +1294,25 @@ fn cmd_preflight(args: &[String]) -> Result<(), String> {
             if ntok > seq_len + 1 {
                 truncated += 1;
             }
-            let mut rest = rec.as_str();
+            // Only lint assistant tool calls (skip system prompt & <|tool_result|> file contents)
+            let mut body = rec.as_str();
+            if let Some(a_idx) = body.find("<|im_start|>assistant") {
+                body = &body[a_idx..];
+            }
+            let mut stripped = String::with_capacity(body.len());
+            let mut cur = body;
+            while let Some(rs) = cur.find("<|tool_result|>") {
+                stripped.push_str(&cur[..rs]);
+                let after = &cur[rs + 15..];
+                if let Some(re) = after.find("<|/tool_result|>") {
+                    cur = &after[re + 16..];
+                } else {
+                    cur = "";
+                    break;
+                }
+            }
+            stripped.push_str(cur);
+            let mut rest = stripped.as_str();
             while let Some(s) = rest.find("<|tool_call|>") {
                 let after = &rest[s + 13..];
                 if let Some(e) = after.find("<|/tool_call|>") {

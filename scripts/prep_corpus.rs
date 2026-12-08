@@ -112,15 +112,13 @@ fn main() {
     let mut sw = BufWriter::new(sft_out);
     let mut sft_count = 0usize;
 
-    // Weight grounded agent trajectories 3x so tool-use remains sharp alongside general SFT
+    // Include grounded agent trajectories once (deduplicated) alongside CodeAlpaca-20k + GSM8K
     if let Ok(agent_sft) = fs::read_to_string("artifacts/rich_sft.txt") {
         let trimmed = agent_sft.trim();
         if !trimmed.is_empty() {
             let n_rec = trimmed.split("\n---\n").count();
-            for _ in 0..3 {
-                writeln!(sw, "{trimmed}\n---").unwrap();
-                sft_count += n_rec;
-            }
+            writeln!(sw, "{trimmed}\n---").unwrap();
+            sft_count += n_rec;
         }
     }
 

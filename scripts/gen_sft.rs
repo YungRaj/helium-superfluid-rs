@@ -1,12 +1,20 @@
 //! Generates a balanced, grounded ChatML + Agentic Tool-Use + Coding Q&A SFT dataset.
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const SYS: &str = "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{\"name\":\"list_dir\",\"path\":\".\"}<|/tool_call|>\nExample read_file: <|tool_call|>{\"name\":\"read_file\",\"path\":\"Cargo.toml\"}<|/tool_call|>\nWait for <|tool_result|> before answering.<|im_end|>\n";
 
 fn write_ex(w: &mut BufWriter<File>, user: &str, assistant: &str, count: &mut usize) {
-    writeln!(w, "{SYS}<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{assistant}<|im_end|>\n---").unwrap();
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let rec = format!("{SYS}<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{assistant}<|im_end|>");
+    let mut guard = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+    if !guard.insert(rec.clone()) {
+        return;
+    }
+    writeln!(w, "{rec}\n---").unwrap();
     *count += 1;
 }
 
@@ -79,8 +87,13 @@ fn main() {
     for p in &files {
         let rel = p.display().to_string();
         let Ok(content) = fs::read_to_string(p) else { continue };
-        let preview_lines: Vec<&str> = content.lines().take(12).collect();
-        let preview: String = preview_lines.join("\n");
+        let preview_lines: Vec<&str> = content.lines().take(6).collect();
+        let raw_preview: String = preview_lines.join("\n");
+        let preview = raw_preview
+            .replace("<|tool_call|>", "[tool_call]")
+            .replace("<|/tool_call|>", "[/tool_call]")
+            .replace("<|im_start|>", "[im_start]")
+            .replace("<|im_end|>", "[im_end]");
         let mut syms: Vec<String> = Vec::new();
         for l in &preview_lines {
             let t = l.trim();
@@ -236,12 +249,13 @@ fn main() {
         ("Write a Rust function to check if a number is prime.", "```rust\npub fn is_prime(n: u64) -> bool {\n    if n < 2 { return false; }\n    let mut d = 2;\n    while d * d <= n {\n        if n % d == 0 { return false; }\n        d += 1;\n    }\n    true\n}\n```"),
         ("Write an iterative factorial function in Rust.", "```rust\npub fn factorial(n: u64) -> u64 {\n    (1..=n).product()\n}\n```"),
         ("Write a Rust function to reverse a string.", "```rust\npub fn reverse_str(s: &str) -> String {\n    s.chars().rev().collect()\n}\n```"),
+        ("Write a Rust function to count word frequencies.", "```rust\nuse std::collections::HashMap;\npub fn word_freq(s: &str) -> HashMap<&str, usize> {\n    let mut m = HashMap::new();\n    for w in s.split_whitespace() { *m.entry(w).or_insert(0) += 1; }\n    m\n}\n```"),
+        ("Write a Rust function to compute GCD using Euclid's algorithm.", "```rust\npub fn gcd(mut a: u64, mut b: u64) -> u64 {\n    while b != 0 { let t = a % b; a = b; b = t; }\n    a\n}\n```"),
+        ("Write a Rust function to flatten a nested vector.", "```rust\npub fn flatten<T>(vv: Vec<Vec<T>>) -> Vec<T> {\n    vv.into_iter().flatten().collect()\n}\n```"),
     ];
-    for _ in 0..5 {
-        for (q, a) in qa {
-            let asst = format!("<|thought|>I can answer this directly without tools.<|/thought|>\n{a}");
-            write_ex(&mut w, q, &asst, &mut count);
-        }
+    for (q, a) in qa {
+        let asst = format!("<|thought|>I can answer this directly without tools.<|/thought|>\n{a}");
+        write_ex(&mut w, q, &asst, &mut count);
     }
 
     // 5. Synthetic unmemorizable trajectories forcing prompt-to-tool and tool_result grounding

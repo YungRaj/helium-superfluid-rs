@@ -229,8 +229,18 @@ fn main() {
     let owm_mb = get_arg(&args, "--owm-mb", "150");
     let code_mb = get_arg(&args, "--code-mb", "400");
     let tok_sample_mb = get_arg(&args, "--tok-sample-mb", "64");
-    let train_flags = get_arg(&args, "--train-flags", "--schedule wsd --wsd-decay 0.2 --warmup 500 --eval-every 1000 --eval-batches 8");
-    let mix_weights = get_arg(&args, "--mix-weights", "");
+    // Recipe defaults: WSD with 1-sqrt cooldown to ~0 (min_lr = lr/100), ~3% warmup, sparse checkpoints.
+    let train_flags = get_arg(
+        &args,
+        "--train-flags",
+        "--lr 1e-3 --min-lr 1e-5 --schedule wsd --wsd-decay 0.2 --warmup 500 --weight-decay 0.1 --eval-every 1000 --eval-batches 8 --save-every 1000",
+    );
+    // Up-weight the (small) Rust / systems-code shards so the coding domain is not drowned out by web text.
+    let mix_weights = get_arg(
+        &args,
+        "--mix-weights",
+        "helium=4,book=3,serde=3,ripgrep=3,tokio=3,rust_crates=3,rust_extra=3,cpp_cuda=1.5,python_code=1.5",
+    );
     let bench_limit = get_arg(&args, "--bench-limit", "1000");
     let arch_flags = get_arg(&args, "--arch-flags", "");
     let resume_base = get_arg(&args, "--resume-base", "");
@@ -410,8 +420,8 @@ fn main() {
                 ./target/release/helium prepare --data /workspace/corpus/cosmopedia --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_10_cosmopedia.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/open_web_math --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_11_open_web_math.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/python_code --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_12_python_code.bin && \
-                ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards{mix_arg} --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --est-tok-s 44000 --dry-run || true && \
-                ./target/release/helium train --backend cuda --bin artifacts/shards{mix_arg} --tok artifacts/helium_gpu.hsftok --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} {train_flags} --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base{tag}.hsf && \
+                ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards{mix_arg} --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --est-tok-s 44000 {train_flags} --dry-run || true && \
+                HSF_CUDA_PROFILE=1 ./target/release/helium train --backend cuda --bin artifacts/shards{mix_arg} --tok artifacts/helium_gpu.hsftok --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} {train_flags} --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base{tag}.hsf && \
                 ./target/release/helium eval-base --backend cuda --ckpt artifacts/helium_{preset}_base{tag}.hsf --tok artifacts/helium_gpu.hsftok --tasks artifacts/bench --limit {bench_limit} --json-out artifacts/evals/helium_{preset}_base{tag}.json{sft_cmd}{dpo_cmd}{grpo_cmd}"
             )
         };
@@ -422,6 +432,7 @@ fn main() {
             if ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq g++; fi; \
             if ! command -v nvcc >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq nvidia-cuda-toolkit; fi; \
             cd /workspace/helium && cargo build --release --no-default-features --features cuda && \
+            ./target/release/helium cuda-selftest && \
             {train_or_resume}"
         );
         // Write remote_cmd into /workspace/helium/bake.sh synchronously, then launch detached via nohup

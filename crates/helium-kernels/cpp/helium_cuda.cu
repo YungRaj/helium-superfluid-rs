@@ -83,34 +83,80 @@ __global__ void rmsnorm_fwd_kernel(
     }
 }
 
+__device__ __forceinline__ float warp_sum_bcast(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_xor_sync(0xffffffffu, val, offset);
+    return val;
+}
+
+__device__ __forceinline__ float warp_max_bcast(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    return val;
+}
+
+// Block-wide reductions (blockDim.x must be a multiple of 32, <= 1024). All threads get the result.
+__device__ __forceinline__ float block_sum(float v, float* sh) {
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_sum_bcast(v);
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    float t = (lane < nw) ? sh[lane] : 0.0f;
+    t = warp_sum_bcast(t);
+    __syncthreads();
+    return t;
+}
+
+__device__ __forceinline__ float block_max(float v, float* sh) {
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_max_bcast(v);
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    float t = (lane < nw) ? sh[lane] : -INFINITY;
+    t = warp_max_bcast(t);
+    __syncthreads();
+    return t;
+}
+
+// RMSNorm backward. Each block walks a strided subset of rows and accumulates dweight in shared
+// memory (one owner thread per column), then flushes with a single atomicAdd per column per block.
+// The previous version issued rows*dim global atomics onto the same `dim` addresses every step.
+// Launch with launch_rmsnorm_bwd().
 __global__ void rmsnorm_bwd_kernel(
     const float* dout, const float* x, const float* w, const float* inv_rms,
     float* dx, float* dweight, int rows, int dim
 ) {
-    int r = blockIdx.x;
-    if (r >= rows) return;
-    const float* xr = x + r * dim;
-    const float* dy = dout + r * dim;
-    float* dxr = dx + r * dim;
-    float inv = inv_rms[r];
-    float inv3 = inv * inv * inv;
-
-    __shared__ float s_dot;
-    if (threadIdx.x == 0) s_dot = 0.0f;
+    extern __shared__ float s_dw[];
+    __shared__ float red[32];
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) s_dw[d] = 0.0f;
     __syncthreads();
-
-    float local = 0.0f;
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        local += dy[d] * w[d] * xr[d];
-        atomicAdd(&dweight[d], dy[d] * xr[d] * inv);
+    for (int r = blockIdx.x; r < rows; r += gridDim.x) {
+        const float* xr = x + static_cast<size_t>(r) * dim;
+        const float* dy = dout + static_cast<size_t>(r) * dim;
+        float* dxr = dx + static_cast<size_t>(r) * dim;
+        float inv = inv_rms[r];
+        float local = 0.0f;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            float g = dy[d];
+            float xv = xr[d];
+            local += g * w[d] * xv;
+            s_dw[d] += g * xv * inv;
+        }
+        float dot = block_sum(local, red);
+        float coeff = dot * inv * inv * inv / static_cast<float>(dim);
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            dxr[d] += dy[d] * w[d] * inv - xr[d] * coeff;
+        }
     }
-    atomicAdd(&s_dot, local);
     __syncthreads();
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) atomicAdd(&dweight[d], s_dw[d]);
+}
 
-    float coeff = s_dot * inv3 / static_cast<float>(dim);
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        dxr[d] += dy[d] * w[d] * inv - xr[d] * coeff;
-    }
+inline void launch_rmsnorm_bwd(
+    const float* dout, const float* x, const float* w, const float* inv_rms,
+    float* dx, float* dweight, int rows, int dim
+) {
+    int blocks = rows < 1024 ? rows : 1024;
+    if (blocks <= 0) return;
+    rmsnorm_bwd_kernel<<<blocks, 256, static_cast<size_t>(dim) * sizeof(float)>>>(dout, x, w, inv_rms, dx, dweight, rows, dim);
 }
 
 __global__ void rope_kernel(
@@ -271,7 +317,8 @@ __global__ void causal_gqa_bwd_dq_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
     float* __restrict__ dq,
-    int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
+    int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale,
+    float* __restrict__ d_out_buf
 ) {
     int idx = blockIdx.x;
     int total = batch * seq_q * n_heads;
@@ -306,6 +353,7 @@ __global__ void causal_gqa_bwd_dq_kernel(
         dq_acc[i] = 0.0f;
     }
     float D_i = warp_sum_32(d_partial);
+    if (d_out_buf && lane == 0) d_out_buf[(b * n_heads + h) * seq_q + sq] = D_i;
     int max_kv = min(seq_kv - 1, pos_offset + sq);
     float lse_i = lse[(b * n_heads + h) * seq_q + sq];
 
@@ -347,7 +395,8 @@ __global__ void causal_gqa_bwd_dkv_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
     float* __restrict__ dk, float* __restrict__ dv,
-    int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
+    int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale,
+    const float* __restrict__ d_in_buf
 ) {
     int idx = blockIdx.x;
     int total = batch * seq_kv * n_kv_heads;
@@ -384,7 +433,6 @@ __global__ void causal_gqa_bwd_dkv_kernel(
     for (int g = 0; g < group_size; ++g) {
         int h = kvh * group_size + g;
         for (int sq = min_sq; sq < seq_q; ++sq) {
-            const float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
             const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
             const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
             float lse_i = lse[(b * n_heads + h) * seq_q + sq];
@@ -395,12 +443,11 @@ __global__ void causal_gqa_bwd_dkv_kernel(
             for (int i = 0; i < 8; ++i) {
                 int d = lane + i * 32;
                 if (d < head_dim) {
-                    float o_val = o_ptr[d];
                     float do_val = do_ptr[d];
                     float q_val = q_ptr[d];
                     do_reg[i] = do_val;
                     q_reg[i] = q_val;
-                    d_part += o_val * do_val;
+                    if (!d_in_buf) d_part += out[((b * seq_q + sq) * n_heads + h) * head_dim + d] * do_val;
                     s_part += q_val * k_reg[i];
                     dp_part += do_val * v_reg[i];
                 } else {
@@ -408,7 +455,8 @@ __global__ void causal_gqa_bwd_dkv_kernel(
                     q_reg[i] = 0.0f;
                 }
             }
-            float D_i = warp_sum_32(d_part);
+            // D_i = <o_i, do_i> is precomputed once per (row, head) by the dq kernel when available.
+            float D_i = d_in_buf ? d_in_buf[(b * n_heads + h) * seq_q + sq] : warp_sum_32(d_part);
             float score = warp_sum_32(s_part) * scale;
             float dp = warp_sum_32(dp_part);
             float p = expf(score - lse_i);
@@ -431,32 +479,359 @@ __global__ void causal_gqa_bwd_dkv_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Tiled causal GQA attention for training (seq_q == seq_kv, pos_offset == 0, head_dim <= 128).
+//
+// Each 256-thread block owns ATTN_QB = 8 consecutive queries (one warp each) of a single
+// (batch, head). Keys/values are staged through shared memory in tiles of ATTN_KT = 32 and shared
+// by all 8 warps; inside a tile each lane scores a different key (no per-key warp reductions),
+// then the warp folds the tile into an online softmax. Compared with the warp-per-query kernels
+// above (one 5-step shuffle reduction and two global loads per key per query), this cuts global
+// K/V traffic 8x and shuffles ~30x. Shared-memory rows indexed by lane are padded to
+// head_dim + 1 floats to avoid bank conflicts.
+// ---------------------------------------------------------------------------------------------
+constexpr int ATTN_QB = 8;
+constexpr int ATTN_KT = 32;
+constexpr int ATTN_MAX_HD = 128;
+
+inline size_t attn_fwd_smem(int hd) {
+    return sizeof(float) * (ATTN_QB * hd + ATTN_KT * (hd + 1) + ATTN_KT * hd + ATTN_QB * ATTN_KT);
+}
+inline size_t attn_dq_smem(int hd) {
+    return sizeof(float) * (2 * ATTN_QB * hd + 2 * ATTN_KT * (hd + 1) + ATTN_QB * ATTN_KT);
+}
+inline size_t attn_dkv_smem(int hd) {
+    return sizeof(float) * (2 * ATTN_QB * hd + 2 * ATTN_KT * (hd + 1) + 2 * ATTN_KT + 2 * ATTN_QB * ATTN_KT);
+}
+
+__global__ void attn_fwd_tiled_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    float* __restrict__ out, float* __restrict__ lse,
+    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale
+) {
+    extern __shared__ float smem[];
+    float* Qs = smem;                          // [QB][hd]       (pre-scaled)
+    float* Ks = Qs + ATTN_QB * hd;             // [KT][hd + 1]
+    float* Vs = Ks + ATTN_KT * (hd + 1);       // [KT][hd]
+    float* Ps = Vs + ATTN_KT * hd;             // [QB][KT]
+
+    int qblocks = (seq + ATTN_QB - 1) / ATTN_QB;
+    int qb = blockIdx.x % qblocks;
+    int tmp = blockIdx.x / qblocks;
+    int h = tmp % n_heads;
+    int b = tmp / n_heads;
+    if (b >= batch) return;
+    int kvh = h / (n_heads / n_kv_heads);
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int sq = qb * ATTN_QB + warp;
+    bool valid_q = sq < seq;
+
+    for (int idx = threadIdx.x; idx < ATTN_QB * hd; idx += blockDim.x) {
+        int w = idx / hd, d = idx % hd, s_ = qb * ATTN_QB + w;
+        Qs[idx] = (s_ < seq) ? q[(static_cast<size_t>(b * seq + s_) * n_heads + h) * hd + d] * scale : 0.0f;
+    }
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m = -INFINITY, l = 0.0f;
+    int q_last = min(seq - 1, qb * ATTN_QB + ATTN_QB - 1);
+
+    for (int k0 = 0; k0 <= q_last; k0 += ATTN_KT) {
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < ATTN_KT * hd; idx += blockDim.x) {
+            int j = idx / hd, d = idx % hd, sk = k0 + j;
+            float kk = 0.0f, vv = 0.0f;
+            if (sk < seq) {
+                size_t off = (static_cast<size_t>(b * seq + sk) * n_kv_heads + kvh) * hd + d;
+                kk = k[off];
+                vv = v[off];
+            }
+            Ks[j * (hd + 1) + d] = kk;
+            Vs[j * hd + d] = vv;
+        }
+        __syncthreads();
+        if (valid_q && k0 <= sq) {
+            int sk = k0 + lane;
+            float s = -INFINITY;
+            if (sk <= sq) {
+                float dot = 0.0f;
+                const float* qrow = Qs + warp * hd;
+                const float* krow = Ks + lane * (hd + 1);
+                for (int d = 0; d < hd; ++d) dot += qrow[d] * krow[d];
+                s = dot;
+            }
+            float new_m = fmaxf(m, warp_max_bcast(s)); // finite: key k0 <= sq is always valid
+            float p = (sk <= sq) ? expf(s - new_m) : 0.0f;
+            float corr = expf(m - new_m);
+            l = l * corr + warp_sum_bcast(p);
+            Ps[warp * ATTN_KT + lane] = p;
+            __syncwarp();
+            int jmax = min(ATTN_KT, sq - k0 + 1);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[i] *= corr;
+            for (int jj = 0; jj < jmax; ++jj) {
+                float pj = Ps[warp * ATTN_KT + jj];
+                const float* vrow = Vs + jj * hd;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int d = lane + 32 * i;
+                    if (d < hd) acc[i] += pj * vrow[d];
+                }
+            }
+            m = new_m;
+            __syncwarp();
+        }
+    }
+    if (valid_q) {
+        float inv_l = 1.0f / l;
+        float* orow = out + (static_cast<size_t>(b * seq + sq) * n_heads + h) * hd;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int d = lane + 32 * i;
+            if (d < hd) orow[d] = acc[i] * inv_l;
+        }
+        if (lane == 0) lse[(b * n_heads + h) * seq + sq] = m + logf(l);
+    }
+}
+
+// dQ (and D_i = <o_i, do_i>, written to d_buf for the dK/dV kernel). Same block layout as forward.
+__global__ void attn_bwd_dq_tiled_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
+    float* __restrict__ dq, float* __restrict__ d_buf,
+    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale
+) {
+    extern __shared__ float smem[];
+    float* Qs = smem;                          // [QB][hd]
+    float* DOs = Qs + ATTN_QB * hd;            // [QB][hd]
+    float* Ks = DOs + ATTN_QB * hd;            // [KT][hd + 1]
+    float* Vs = Ks + ATTN_KT * (hd + 1);       // [KT][hd + 1]
+    float* Ps = Vs + ATTN_KT * (hd + 1);       // [QB][KT]  (holds dS)
+
+    int qblocks = (seq + ATTN_QB - 1) / ATTN_QB;
+    int qb = blockIdx.x % qblocks;
+    int tmp = blockIdx.x / qblocks;
+    int h = tmp % n_heads;
+    int b = tmp / n_heads;
+    if (b >= batch) return;
+    int kvh = h / (n_heads / n_kv_heads);
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int sq = qb * ATTN_QB + warp;
+    bool valid_q = sq < seq;
+
+    for (int idx = threadIdx.x; idx < ATTN_QB * hd; idx += blockDim.x) {
+        int w = idx / hd, d = idx % hd, s_ = qb * ATTN_QB + w;
+        size_t off = (static_cast<size_t>(b * seq + s_) * n_heads + h) * hd + d;
+        Qs[idx] = (s_ < seq) ? q[off] : 0.0f;
+        DOs[idx] = (s_ < seq) ? dout[off] : 0.0f;
+    }
+    float D_i = 0.0f, lse_i = 0.0f;
+    if (valid_q) {
+        const float* orow = out + (static_cast<size_t>(b * seq + sq) * n_heads + h) * hd;
+        const float* dorow = dout + (static_cast<size_t>(b * seq + sq) * n_heads + h) * hd;
+        float part = 0.0f;
+        for (int d = lane; d < hd; d += 32) part += orow[d] * dorow[d];
+        D_i = warp_sum_bcast(part);
+        lse_i = lse[(b * n_heads + h) * seq + sq];
+        if (lane == 0 && d_buf) d_buf[(b * n_heads + h) * seq + sq] = D_i;
+    }
+    float dq_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int q_last = min(seq - 1, qb * ATTN_QB + ATTN_QB - 1);
+
+    for (int k0 = 0; k0 <= q_last; k0 += ATTN_KT) {
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < ATTN_KT * hd; idx += blockDim.x) {
+            int j = idx / hd, d = idx % hd, sk = k0 + j;
+            float kk = 0.0f, vv = 0.0f;
+            if (sk < seq) {
+                size_t off = (static_cast<size_t>(b * seq + sk) * n_kv_heads + kvh) * hd + d;
+                kk = k[off];
+                vv = v[off];
+            }
+            Ks[j * (hd + 1) + d] = kk;
+            Vs[j * (hd + 1) + d] = vv;
+        }
+        __syncthreads();
+        if (valid_q && k0 <= sq) {
+            int sk = k0 + lane;
+            float ds = 0.0f;
+            if (sk <= sq) {
+                const float* qrow = Qs + warp * hd;
+                const float* dorow = DOs + warp * hd;
+                const float* krow = Ks + lane * (hd + 1);
+                const float* vrow = Vs + lane * (hd + 1);
+                float s = 0.0f, dp = 0.0f;
+                for (int d = 0; d < hd; ++d) {
+                    s += qrow[d] * krow[d];
+                    dp += dorow[d] * vrow[d];
+                }
+                float p = expf(s * scale - lse_i);
+                ds = p * (dp - D_i) * scale;
+            }
+            Ps[warp * ATTN_KT + lane] = ds;
+            __syncwarp();
+            int jmax = min(ATTN_KT, sq - k0 + 1);
+            for (int jj = 0; jj < jmax; ++jj) {
+                float dsj = Ps[warp * ATTN_KT + jj];
+                const float* krow = Ks + jj * (hd + 1);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int d = lane + 32 * i;
+                    if (d < hd) dq_acc[i] += dsj * krow[d];
+                }
+            }
+            __syncwarp();
+        }
+    }
+    if (valid_q) {
+        float* dqrow = dq + (static_cast<size_t>(b * seq + sq) * n_heads + h) * hd;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int d = lane + 32 * i;
+            if (d < hd) dqrow[d] += dq_acc[i];
+        }
+    }
+}
+
+// dK / dV. Each block owns ATTN_QB = 8 consecutive keys (one warp each) of one (batch, kv head)
+// and streams tiles of 32 queries (for every query head sharing this kv head) through shared
+// memory; lane j handles query q0 + j. Requires d_buf from attn_bwd_dq_tiled_kernel.
+__global__ void attn_bwd_dkv_tiled_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ lse, const float* __restrict__ dout, const float* __restrict__ d_buf,
+    float* __restrict__ dk, float* __restrict__ dv,
+    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale
+) {
+    extern __shared__ float smem[];
+    float* Kb = smem;                          // [QB][hd]
+    float* Vb = Kb + ATTN_QB * hd;             // [QB][hd]
+    float* Qs = Vb + ATTN_QB * hd;             // [KT][hd + 1]
+    float* DOs = Qs + ATTN_KT * (hd + 1);      // [KT][hd + 1]
+    float* Ls = DOs + ATTN_KT * (hd + 1);      // [KT]
+    float* Ds = Ls + ATTN_KT;                  // [KT]
+    float* Pp = Ds + ATTN_KT;                  // [QB][KT]
+    float* Pd = Pp + ATTN_QB * ATTN_KT;        // [QB][KT]
+
+    int kblocks = (seq + ATTN_QB - 1) / ATTN_QB;
+    int kb = blockIdx.x % kblocks;
+    int tmp = blockIdx.x / kblocks;
+    int kvh = tmp % n_kv_heads;
+    int b = tmp / n_kv_heads;
+    if (b >= batch) return;
+    int group = n_heads / n_kv_heads;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int sk = kb * ATTN_QB + warp;
+    bool valid_k = sk < seq;
+    int k_first = kb * ATTN_QB;
+
+    for (int idx = threadIdx.x; idx < ATTN_QB * hd; idx += blockDim.x) {
+        int w = idx / hd, d = idx % hd, s_ = k_first + w;
+        size_t off = (static_cast<size_t>(b * seq + s_) * n_kv_heads + kvh) * hd + d;
+        Kb[idx] = (s_ < seq) ? k[off] : 0.0f;
+        Vb[idx] = (s_ < seq) ? v[off] : 0.0f;
+    }
+    float dk_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float dv_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int g = 0; g < group; ++g) {
+        int h = kvh * group + g;
+        for (int q0 = k_first; q0 < seq; q0 += ATTN_KT) {
+            __syncthreads();
+            for (int idx = threadIdx.x; idx < ATTN_KT * hd; idx += blockDim.x) {
+                int j = idx / hd, d = idx % hd, s_ = q0 + j;
+                float qq = 0.0f, dd = 0.0f;
+                if (s_ < seq) {
+                    size_t off = (static_cast<size_t>(b * seq + s_) * n_heads + h) * hd + d;
+                    qq = q[off];
+                    dd = dout[off];
+                }
+                Qs[j * (hd + 1) + d] = qq;
+                DOs[j * (hd + 1) + d] = dd;
+            }
+            for (int j = threadIdx.x; j < ATTN_KT; j += blockDim.x) {
+                int s_ = q0 + j;
+                Ls[j] = (s_ < seq) ? lse[(b * n_heads + h) * seq + s_] : 0.0f;
+                Ds[j] = (s_ < seq) ? d_buf[(b * n_heads + h) * seq + s_] : 0.0f;
+            }
+            __syncthreads();
+            if (valid_k) {
+                int sq = q0 + lane;
+                float p = 0.0f, ds = 0.0f;
+                if (sq < seq && sq >= sk) {
+                    const float* krow = Kb + warp * hd;
+                    const float* vrow = Vb + warp * hd;
+                    const float* qrow = Qs + lane * (hd + 1);
+                    const float* dorow = DOs + lane * (hd + 1);
+                    float s = 0.0f, dp = 0.0f;
+                    for (int d = 0; d < hd; ++d) {
+                        s += qrow[d] * krow[d];
+                        dp += dorow[d] * vrow[d];
+                    }
+                    p = expf(s * scale - Ls[lane]);
+                    ds = p * (dp - Ds[lane]) * scale;
+                }
+                Pp[warp * ATTN_KT + lane] = p;
+                Pd[warp * ATTN_KT + lane] = ds;
+                __syncwarp();
+                for (int jj = 0; jj < ATTN_KT; ++jj) {
+                    float pj = Pp[warp * ATTN_KT + jj];
+                    float dsj = Pd[warp * ATTN_KT + jj];
+                    const float* qrow = Qs + jj * (hd + 1);
+                    const float* dorow = DOs + jj * (hd + 1);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int d = lane + 32 * i;
+                        if (d < hd) {
+                            dv_acc[i] += pj * dorow[d];
+                            dk_acc[i] += dsj * qrow[d];
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+    if (valid_k) {
+        size_t off = (static_cast<size_t>(b * seq + sk) * n_kv_heads + kvh) * hd;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int d = lane + 32 * i;
+            if (d < hd) {
+                dk[off + d] += dk_acc[i];
+                dv[off + d] += dv_acc[i];
+            }
+        }
+    }
+}
+
+// Cross-entropy forward(+backward). One 256-thread block per row with coalesced vocab reads and
+// block-wide max/sum reductions (the previous version used one thread per row looping serially
+// over the whole vocabulary three times with fully uncoalesced loads). Launch <<<rows, 256>>>.
 __global__ void cross_entropy_kernel(
     const float* logits, const int32_t* targets, float* dlogits, float* row_losses,
     int rows, int vocab_size, int ignore_index, float inv_valid
 ) {
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float red[32];
+    int r = blockIdx.x;
     if (r >= rows) return;
     int t = targets[r];
     const float* row = logits + static_cast<size_t>(r) * vocab_size;
     float* drow = dlogits ? (dlogits + static_cast<size_t>(r) * vocab_size) : nullptr;
     if (t == ignore_index || t < 0 || t >= vocab_size) {
-        row_losses[r] = 0.0f;
+        if (threadIdx.x == 0) row_losses[r] = 0.0f;
         if (drow) {
-            for (int v = 0; v < vocab_size; ++v) drow[v] = 0.0f;
+            for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) drow[v] = 0.0f;
         }
         return;
     }
-    float max_val = -1e30f;
-    for (int v = 0; v < vocab_size; ++v) {
-        if (row[v] > max_val) max_val = row[v];
-    }
-    float sum_exp = 0.0f;
-    for (int v = 0; v < vocab_size; ++v) sum_exp += expf(row[v] - max_val);
-    float lse = max_val + logf(sum_exp);
-    row_losses[r] = lse - row[t];
+    float m = -INFINITY;
+    for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) m = fmaxf(m, row[v]);
+    m = block_max(m, red);
+    float se = 0.0f;
+    for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) se += expf(row[v] - m);
+    se = block_sum(se, red);
+    float lse = m + logf(se);
+    if (threadIdx.x == 0) row_losses[r] = lse - row[t];
     if (drow) {
-        for (int v = 0; v < vocab_size; ++v) {
+        for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
             float p = expf(row[v] - lse);
             drow[v] = (p - (v == t ? 1.0f : 0.0f)) * inv_valid;
         }
@@ -609,7 +984,7 @@ int32_t hsf_cuda_rmsnorm_bwd(
     cudaMemcpy(d_dx, dx, n * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_dw, dweight, dim * sizeof(float), cudaMemcpyHostToDevice);
 
-    rmsnorm_bwd_kernel<<<rows, 256>>>(d_dout, d_x, d_w, d_inv, d_dx, d_dw, rows, dim);
+    launch_rmsnorm_bwd(d_dout, d_x, d_w, d_inv, d_dx, d_dw, rows, dim);
     cudaMemcpy(dx, d_dx, n * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(dweight, d_dw, dim * sizeof(float), cudaMemcpyDeviceToHost);
     return 1;
@@ -761,10 +1136,10 @@ int32_t hsf_cuda_causal_gqa_bwd(
     cudaMemcpy(d_dv, dv, nkv * sizeof(float), cudaMemcpyHostToDevice);
 
     int total_qh = batch * seq_q * n_heads;
-    causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+    causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale, nullptr);
 
     int total_kvh = batch * seq_kv * n_kv_heads;
-    causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+    causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale, nullptr);
 
     cudaMemcpy(dq, d_dq, nq * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(dk, d_dk, nkv * sizeof(float), cudaMemcpyDeviceToHost);
@@ -800,7 +1175,7 @@ int32_t hsf_cuda_cross_entropy_fwd_bwd(
     cudaMemcpy(d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
     float inv_valid = 1.0f / static_cast<float>(valid_count);
     int blocks = (rows + 127) / 128;
-    cross_entropy_kernel<<<blocks, 128>>>(d_logits, d_targets, d_dlogits, d_rl, rows, vocab_size, ignore_index, inv_valid);
+    cross_entropy_kernel<<<rows, 256>>>(d_logits, d_targets, d_dlogits, d_rl, rows, vocab_size, ignore_index, inv_valid);
 
     float* h_rl = new float[rows];
     cudaMemcpy(h_rl, d_rl, rows * sizeof(float), cudaMemcpyDeviceToHost);

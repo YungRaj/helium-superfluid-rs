@@ -177,9 +177,14 @@ impl Drop for MmapTokenDataset {
 }
 
 /// Recursively collect text/code files from a path (file or directory).
+///
+/// Directory entries are visited in sorted order (deterministic shards). Source/config files get a
+/// `// file: <path relative to the root>` header and an `<|eos|>` separator; prose `.md`/`.txt`
+/// files are appended verbatim (they may already contain `<|eos|>`-separated documents). Generated,
+/// minified or vendored-data code files (> 1 MB, or any line > 1,000 chars) are skipped.
 pub fn collect_corpus_text(path: &Path, max_bytes: usize) -> Result<String, String> {
     let mut buf = String::new();
-    collect_recursive(path, &mut buf, max_bytes)?;
+    collect_recursive(path, path, &mut buf, max_bytes)?;
     if buf.is_empty() {
         return Err(format!("No readable text/code found at {}", path.display()));
     }
@@ -197,7 +202,19 @@ fn is_text_ext(path: &Path) -> bool {
     )
 }
 
-fn collect_recursive(path: &Path, buf: &mut String, max_bytes: usize) -> Result<(), String> {
+fn is_prose_ext(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref(),
+        Some("md") | Some("txt")
+    )
+}
+
+/// Heuristic filter for machine-generated / minified / data-dump source files.
+fn is_low_quality_code(content: &str) -> bool {
+    content.len() > 1_000_000 || content.lines().any(|l| l.len() > 1_000)
+}
+
+fn collect_recursive(root: &Path, path: &Path, buf: &mut String, max_bytes: usize) -> Result<(), String> {
     if buf.len() >= max_bytes {
         return Ok(());
     }
@@ -209,20 +226,28 @@ fn collect_recursive(path: &Path, buf: &mut String, max_bytes: usize) -> Result<
         return Ok(());
     }
     if path.is_dir() {
-        let entries = fs::read_dir(path).map_err(|e| e.to_string())?;
-        for entry in entries.flatten() {
-            let p = entry.path();
+        let mut entries: Vec<PathBuf> = fs::read_dir(path).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with('.') || name == "target" || name == "node_modules" {
                 continue;
             }
             if p.is_dir() {
-                collect_recursive(&p, buf, max_bytes)?;
+                collect_recursive(root, &p, buf, max_bytes)?;
             } else if is_text_ext(&p) {
                 if let Ok(content) = fs::read_to_string(&p) {
-                    buf.push_str(&format!("// file: {}\n", p.display()));
-                    buf.push_str(&content);
-                    buf.push_str("\n<|eos|>\n");
+                    if is_prose_ext(&p) {
+                        buf.push_str(&content);
+                        if !content.trim_end().ends_with("<|eos|>") {
+                            buf.push_str("\n<|eos|>\n");
+                        }
+                    } else if !is_low_quality_code(&content) {
+                        let rel = p.strip_prefix(root).unwrap_or(&p);
+                        buf.push_str(&format!("// file: {}\n", rel.display()));
+                        buf.push_str(&content);
+                        buf.push_str("\n<|eos|>\n");
+                    }
                 }
             }
             if buf.len() >= max_bytes {
@@ -716,6 +741,16 @@ pub struct ShardedMmapDataset {
     train_idx: Vec<usize>,
     cum_weights: Vec<f64>,
     domains: Vec<ValDomain>,
+    /// Per-shard count of training windows drawn so far (drives without-replacement sampling).
+    cursors: Vec<std::sync::atomic::AtomicUsize>,
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
 }
 
 fn is_val_shard_name(stem: &str) -> bool {
@@ -819,7 +854,8 @@ impl ShardedMmapDataset {
         if train_idx.is_empty() || acc <= 0.0 {
             return Err("No trainable shards (all shards are validation-only or weighted to zero)".into());
         }
-        Ok(Self { shards, names, val_only, holdout, train_idx, cum_weights, domains })
+        let cursors = (0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        Ok(Self { shards, names, val_only, holdout, train_idx, cum_weights, domains, cursors })
     }
 
     /// Number of training tokens in shard `i` (excluding its held-out tail).
@@ -885,7 +921,31 @@ impl BatchSource for ShardedMmapDataset {
         let s = self.train_idx[k];
         let toks = self.shards[s].tokens();
         let hi = toks.len().saturating_sub(self.holdout[s]).max(seq_len + 2).min(toks.len());
-        sample_slice_range(toks, 0, hi, batch_size, seq_len, rng)
+        // Without-replacement sampling: each shard is cut into non-overlapping `seq_len` windows that
+        // are visited in a pseudo-random permutation, re-shuffled every epoch. Uniform random starts
+        // (with replacement) re-show ~21% overlapping tokens in a half-epoch run and leave others unseen.
+        let n_win = (hi - 1) / seq_len;
+        if n_win < 2 {
+            return sample_slice_range(toks, 0, hi, batch_size, seq_len, rng);
+        }
+        let mut mult = ((n_win as f64 * 0.618_033_988_7) as usize) | 1;
+        while gcd(mult, n_win) != 1 {
+            mult += 2;
+        }
+        let mut inputs = Vec::with_capacity(batch_size * seq_len);
+        let mut targets = Vec::with_capacity(batch_size * seq_len);
+        for _ in 0..batch_size {
+            let c = self.cursors[s].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (epoch, j) = (c / n_win, c % n_win);
+            let mut h = (s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (epoch as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+            h ^= h >> 29;
+            let offset = (h % n_win as u64) as usize;
+            let w = ((mult as u128 * j as u128 + offset as u128) % n_win as u128) as usize;
+            let start = w * seq_len;
+            inputs.extend_from_slice(&toks[start..start + seq_len]);
+            targets.extend_from_slice(&toks[start + 1..start + seq_len + 1]);
+        }
+        (inputs, targets)
     }
     fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
         let d = (rng.next_u64() as usize) % self.domains.len();
@@ -957,6 +1017,18 @@ pub fn train_pretrain<D: BatchSource>(
     );
 
     let start_step = opt.step;
+    if start_step > 0 {
+        // Replay the data stream so a resumed run continues where it stopped instead of re-reading
+        // the beginning of every shard's permutation (which would silently repeat data).
+        let t_ff = Instant::now();
+        for _ in 0..start_step * train_cfg.grad_accum_steps {
+            let _ = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+        }
+        println!(
+            "[Helium Pretrain] resumed at step {start_step}: fast-forwarded data stream in {:.1}s",
+            t_ff.elapsed().as_secs_f32()
+        );
+    }
     let mut best_val_loss = f32::INFINITY;
     let metrics_path = train_cfg.checkpoint_out.with_extension("metrics.jsonl");
     let best_path = train_cfg.checkpoint_out.with_extension("best.hsf");
@@ -1085,7 +1157,8 @@ pub fn train_pretrain<D: BatchSource>(
                     .collect();
                 let _ = writeln!(
                     mf,
-                    "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1},\"domains\":{{{}}}}}",
+                    "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1},\"tokens_seen\":{},\"domains\":{{{}}}}}",
+                    step * tokens_per_step,
                     dj.join(",")
                 );
             }
@@ -1159,6 +1232,225 @@ fn sync_cuda_trainer(ct: &helium_kernels::CudaDeviceTrainer, model: &mut Transfo
     unsafe {
         ct.sync_to_host(&mut param_ptrs, &mut m_ptrs, &mut v_ptrs);
     }
+}
+
+/// Numerically cross-check the GPU-resident CUDA trainer against the host reference implementation.
+///
+/// Builds a tiny model, then runs the same batches through (a) the CPU `Transformer` +
+/// host `AdamW` and (b) `CudaDeviceTrainer`, comparing the forward loss and a short training
+/// trajectory. Intended to run on a GPU pod **before** an expensive training run so kernel bugs
+/// fail fast. Returns a human-readable report, or `Err` if CUDA is unavailable or results diverge.
+pub fn cuda_selftest(qk_norm: bool, qkv_bias: bool, tie: bool, head_dim: usize) -> Result<String, String> {
+    if !helium_kernels::cuda_available() {
+        return Err("CUDA is not available on this machine".into());
+    }
+    let mut cfg = ModelConfig::nano(512);
+    cfg.dim = 128;
+    cfg.hidden_dim = 352;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = head_dim;
+    cfg.max_seq_len = 128;
+    cfg.qk_norm = qk_norm;
+    cfg.qkv_bias = qkv_bias;
+    cfg.tie_word_embeddings = tie;
+    if !cfg.is_cuda_trainer_compatible() {
+        return Err("selftest config is not CUDA-trainer compatible".into());
+    }
+    // The reference must use the independent host kernels, not the standalone CUDA op path.
+    let prev_backend = helium_kernels::get_backend();
+    helium_kernels::set_backend(helium_kernels::DeviceBackend::Cpu);
+    let result = cuda_selftest_inner(cfg);
+    helium_kernels::set_backend(prev_backend);
+    result
+}
+
+fn cuda_selftest_inner(cfg: ModelConfig) -> Result<String, String> {
+    // Odd batch and a sequence length that is not a multiple of the 32-key attention tile.
+    let (batch, seq) = (3usize, 72usize);
+    let opt_cfg = AdamWConfig { lr: 3e-3, min_lr: 3e-3, warmup_steps: 0, total_steps: 100, weight_decay: 0.1, ..Default::default() };
+    let mut cpu_model = Transformer::new(cfg.clone(), 1234)?;
+    let gpu_model = cpu_model.clone();
+    let mut cpu_opt = AdamW::new(&cpu_model, opt_cfg.clone());
+    let mut gpu_opt = AdamW::new(&gpu_model, opt_cfg);
+    let ct = create_cuda_trainer(&gpu_model, &gpu_opt, batch * seq).ok_or("failed to create CUDA trainer")?;
+    let mut grads = cpu_model.alloc_grads();
+
+    // Structured (learnable) data: noisy repeating sequences, so losses fall measurably in 8 steps.
+    let mut rng = Rng::new(99);
+    let make_batch = |rng: &mut Rng| {
+        let mut toks = Vec::with_capacity(batch * (seq + 1));
+        for _ in 0..batch {
+            let start = (rng.next_u64() % 400) as i32;
+            for i in 0..=seq {
+                let noise = (rng.next_u64() % 10 == 0) as i32 * 7;
+                toks.push((start + (i as i32 % 13) * 5 + noise) % 512);
+            }
+        }
+        let mut inputs = Vec::with_capacity(batch * seq);
+        let mut targets = Vec::with_capacity(batch * seq);
+        for b in 0..batch {
+            let row = &toks[b * (seq + 1)..(b + 1) * (seq + 1)];
+            inputs.extend_from_slice(&row[..seq]);
+            targets.extend_from_slice(&row[1..]);
+        }
+        // Exercise ignore_index handling.
+        targets[3] = IGNORE_INDEX;
+        (inputs, targets)
+    };
+
+    let mut report = String::new();
+    let (vi, vt) = make_batch(&mut rng);
+    let (cpu_l0, _) = cpu_model.forward_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    let (gpu_l0, _) = ct.eval_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    report.push_str(&format!("forward: cpu={cpu_l0:.5} gpu={gpu_l0:.5}\n"));
+    let mut worst = (cpu_l0 - gpu_l0).abs();
+
+    for step in 1..=8 {
+        let (inp, tgt) = make_batch(&mut rng);
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let (cl, _) = cpu_model.forward_backward(&inp, &tgt, batch, seq, IGNORE_INDEX, &mut grads);
+        let (cgn, _) = cpu_opt.step(&mut cpu_model, &grads);
+        ct.zero_grad();
+        let (gl, _) = ct.forward_backward(&inp, &tgt, batch, seq, IGNORE_INDEX);
+        gpu_opt.step += 1;
+        let lr = gpu_opt.current_lr();
+        let c = &gpu_opt.config;
+        let ggn = ct.adamw_step(1.0, lr, c.beta1, c.beta2, c.eps, c.weight_decay, c.grad_clip, gpu_opt.step);
+        report.push_str(&format!(
+            "step {step}: loss cpu={cl:.5} gpu={gl:.5} | grad_norm cpu={cgn:.4} gpu={ggn:.4}\n"
+        ));
+        worst = worst.max((cl - gl).abs());
+        let gn_rel = (cgn - ggn).abs() / cgn.max(1e-6);
+        if gn_rel > 0.05 {
+            return Err(format!("{report}FAIL: gradient norm mismatch {:.2}% at step {step}", 100.0 * gn_rel));
+        }
+    }
+    let (cpu_l1, _) = cpu_model.forward_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    let (gpu_l1, _) = ct.eval_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    report.push_str(&format!("after 8 steps: cpu={cpu_l1:.5} gpu={gpu_l1:.5}\n"));
+    worst = worst.max((cpu_l1 - gpu_l1).abs());
+    if !(cpu_l1 < cpu_l0 && gpu_l1 < gpu_l0) {
+        return Err(format!("{report}FAIL: loss did not decrease"));
+    }
+    // GPU GEMMs run in BF16 tensor-core mode, so allow small absolute drift.
+    if worst > 0.05 {
+        return Err(format!("{report}FAIL: max |cpu-gpu| loss difference {worst:.4} > 0.05"));
+    }
+    report.push_str(&format!("PASS (max |cpu-gpu| loss difference {worst:.4})\n"));
+    Ok(report)
+}
+
+/// Numerically cross-check the GPU-resident CUDA trainer against the host reference implementation.
+///
+/// Builds a tiny model, then runs the same batches through (a) the CPU `Transformer` +
+/// host `AdamW` and (b) `CudaDeviceTrainer`, comparing the forward loss and a short training
+/// trajectory. Intended to run on a GPU pod **before** an expensive training run so kernel bugs
+/// fail fast. Returns a human-readable report, or `Err` if CUDA is unavailable or results diverge.
+pub fn cuda_selftest(qk_norm: bool, qkv_bias: bool, tie: bool) -> Result<String, String> {
+    if !helium_kernels::cuda_available() {
+        return Err("CUDA is not available on this machine".into());
+    }
+    let mut cfg = ModelConfig::nano(512);
+    cfg.dim = 128;
+    cfg.hidden_dim = 352;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.max_seq_len = 64;
+    cfg.qk_norm = qk_norm;
+    cfg.qkv_bias = qkv_bias;
+    cfg.tie_word_embeddings = tie;
+    if !cfg.is_cuda_trainer_compatible() {
+        return Err("selftest config is not CUDA-trainer compatible".into());
+    }
+    // The reference must use the independent host kernels, not the standalone CUDA op path.
+    let prev_backend = helium_kernels::get_backend();
+    helium_kernels::set_backend(helium_kernels::DeviceBackend::Cpu);
+    let result = cuda_selftest_inner(cfg);
+    helium_kernels::set_backend(prev_backend);
+    result
+}
+
+fn cuda_selftest_inner(cfg: ModelConfig) -> Result<String, String> {
+    let (batch, seq) = (4usize, 64usize);
+    let opt_cfg = AdamWConfig { lr: 3e-3, min_lr: 3e-3, warmup_steps: 0, total_steps: 100, weight_decay: 0.1, ..Default::default() };
+    let mut cpu_model = Transformer::new(cfg.clone(), 1234)?;
+    let gpu_model = cpu_model.clone();
+    let mut cpu_opt = AdamW::new(&cpu_model, opt_cfg.clone());
+    let mut gpu_opt = AdamW::new(&gpu_model, opt_cfg);
+    let ct = create_cuda_trainer(&gpu_model, &gpu_opt, batch * seq).ok_or("failed to create CUDA trainer")?;
+    let mut grads = cpu_model.alloc_grads();
+
+    // Structured (learnable) data: noisy repeating sequences, so losses fall measurably in 8 steps.
+    let mut rng = Rng::new(99);
+    let make_batch = |rng: &mut Rng| {
+        let mut toks = Vec::with_capacity(batch * (seq + 1));
+        for _ in 0..batch {
+            let start = (rng.next_u64() % 400) as i32;
+            for i in 0..=seq {
+                let noise = (rng.next_u64() % 10 == 0) as i32 * 7;
+                toks.push((start + (i as i32 % 13) * 5 + noise) % 512);
+            }
+        }
+        let mut inputs = Vec::with_capacity(batch * seq);
+        let mut targets = Vec::with_capacity(batch * seq);
+        for b in 0..batch {
+            let row = &toks[b * (seq + 1)..(b + 1) * (seq + 1)];
+            inputs.extend_from_slice(&row[..seq]);
+            targets.extend_from_slice(&row[1..]);
+        }
+        // Exercise ignore_index handling.
+        targets[3] = IGNORE_INDEX;
+        (inputs, targets)
+    };
+
+    let mut report = String::new();
+    let (vi, vt) = make_batch(&mut rng);
+    let (cpu_l0, _) = cpu_model.forward_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    let (gpu_l0, _) = ct.eval_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    report.push_str(&format!("forward: cpu={cpu_l0:.5} gpu={gpu_l0:.5}\n"));
+    let mut worst = (cpu_l0 - gpu_l0).abs();
+
+    for step in 1..=8 {
+        let (inp, tgt) = make_batch(&mut rng);
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let (cl, _) = cpu_model.forward_backward(&inp, &tgt, batch, seq, IGNORE_INDEX, &mut grads);
+        let (cgn, _) = cpu_opt.step(&mut cpu_model, &grads);
+        ct.zero_grad();
+        let (gl, _) = ct.forward_backward(&inp, &tgt, batch, seq, IGNORE_INDEX);
+        gpu_opt.step += 1;
+        let lr = gpu_opt.current_lr();
+        let c = &gpu_opt.config;
+        let ggn = ct.adamw_step(1.0, lr, c.beta1, c.beta2, c.eps, c.weight_decay, c.grad_clip, gpu_opt.step);
+        report.push_str(&format!(
+            "step {step}: loss cpu={cl:.5} gpu={gl:.5} | grad_norm cpu={cgn:.4} gpu={ggn:.4}\n"
+        ));
+        worst = worst.max((cl - gl).abs());
+        let gn_rel = (cgn - ggn).abs() / cgn.max(1e-6);
+        if gn_rel > 0.05 {
+            return Err(format!("{report}FAIL: gradient norm mismatch {:.2}% at step {step}", 100.0 * gn_rel));
+        }
+    }
+    let (cpu_l1, _) = cpu_model.forward_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    let (gpu_l1, _) = ct.eval_loss(&vi, &vt, batch, seq, IGNORE_INDEX);
+    report.push_str(&format!("after 8 steps: cpu={cpu_l1:.5} gpu={gpu_l1:.5}\n"));
+    worst = worst.max((cpu_l1 - gpu_l1).abs());
+    if !(cpu_l1 < cpu_l0 && gpu_l1 < gpu_l0) {
+        return Err(format!("{report}FAIL: loss did not decrease"));
+    }
+    // GPU GEMMs run in BF16 tensor-core mode, so allow small absolute drift.
+    if worst > 0.05 {
+        return Err(format!("{report}FAIL: max |cpu-gpu| loss difference {worst:.4} > 0.05"));
+    }
+    report.push_str(&format!("PASS (max |cpu-gpu| loss difference {worst:.4})\n"));
+    Ok(report)
 }
 
 /// Run loss-masked Supervised Fine-Tuning (SFT) over ChatML/agentic trajectories.
@@ -1696,6 +1988,29 @@ mod tests {
         }
         let weighted = ShardedMmapDataset::open_dir_weighted(&dir, &[("small".to_string(), 0.0)]).unwrap();
         assert_eq!(weighted.sample_prob(1), 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sharded_sampling_is_without_replacement() {
+        let dir = std::env::temp_dir().join(format!("hsf_shard_perm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TokenDataset { tokens: (0..100_000).collect() }.save_bin(&dir.join("shard_00_seq.bin")).unwrap();
+        let ds = ShardedMmapDataset::open_dir(&dir).unwrap();
+        let seq = 64usize;
+        let hi = 100_000 - ds.holdout[0];
+        let n_win = (hi - 1) / seq;
+        let mut rng = Rng::new(3);
+        let mut starts = std::collections::HashSet::new();
+        for _ in 0..n_win {
+            let (inp, tgt) = ds.sample_batch(1, seq, &mut rng);
+            assert_eq!(inp[0] as usize % seq, 0, "windows must be aligned and non-overlapping");
+            assert_eq!(tgt[seq - 1], inp[seq - 1] + 1);
+            assert!((inp[seq - 1] as usize) < hi, "window crossed into held-out tail");
+            assert!(starts.insert(inp[0]), "window repeated within one epoch");
+        }
+        assert_eq!(starts.len(), n_win, "one epoch must cover every window exactly once");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -8,9 +8,10 @@ use crate::tensor::Tensor;
 pub enum LrSchedule {
     /// Standard linear warmup followed by cosine decay to `min_lr`.
     Cosine,
-    /// Warmup-Stable-Decay (WSD) for Continual Pre-Training / Mid-Training:
-    /// holds peak `lr` constant after warmup, then cosine-anneals to `min_lr`
-    /// during the final `decay_fraction` (e.g. `0.20`) of `total_steps`.
+    /// Warmup-Stable-Decay (WSD) for pretraining and Continual Pre-Training / Mid-Training:
+    /// holds peak `lr` constant after warmup, then anneals to `min_lr` with the "1-sqrt" shape
+    /// (`lr = min + (peak - min) * (1 - sqrt(progress))`, Hägele et al. 2024, which matches or beats
+    /// cosine) during the final `decay_fraction` (e.g. `0.20`) of `total_steps`.
     Wsd {
         /// Fraction of `total_steps` reserved for final cosine annealing (e.g. `0.20`).
         decay_fraction: f32,
@@ -107,8 +108,7 @@ impl AdamW {
                     self.config.lr
                 } else {
                     let progress = ((s - decay_start) / decay_steps).clamp(0.0, 1.0);
-                    let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
-                    self.config.min_lr + (self.config.lr - self.config.min_lr) * cosine
+                    self.config.min_lr + (self.config.lr - self.config.min_lr) * (1.0 - progress.sqrt())
                 }
             }
         }

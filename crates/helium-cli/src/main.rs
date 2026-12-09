@@ -9,12 +9,12 @@ use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
 use helium_core::lora::{LoraAdapter, LoraConfig};
 use helium_core::safetensors::{load_hf_config, load_hf_dir, load_safetensors, save_hf_dir};
-use helium_core::{ActFn, LrSchedule, ModelConfig, RagIndex, SamplerConfig, Transformer};
+use helium_core::{ActFn, AdamW, AdamWConfig, LrSchedule, ModelConfig, RagIndex, SamplerConfig, Transformer};
 use helium_kernels::{auto_select_backend, backend_name, set_backend, DeviceBackend};
 use helium_serve::{serve, ServeState};
 use helium_tokenizer::{BpeTokenizer, Tokenizer};
 use helium_train::{
-    collect_corpus_text, pack_cpt_corpus, train_cpt, train_dpo, train_grpo,
+    collect_corpus_text, pack_cpt_corpus, train_cpt, BatchSource, train_dpo, train_grpo,
     train_lora_adapter, train_pretrain, train_sft, BoundaryMaskedSource, CptConfig, CptPackConfig,
     MixtureDataset, MmapTokenDataset, SftDataset, ShardedMmapDataset, TokenDataset, TrainConfig,
 };
@@ -40,6 +40,7 @@ USAGE:
   helium merge-lora (--ckpt <base.hsf> | --hf-dir <dir>) --lora <adapter.hsflora> --out <merged.hsf>
   helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
   helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8]
+  helium cuda-selftest   (GPU pods: cross-check CUDA trainer vs CPU reference before training)
   helium fetch-bench [--out artifacts/bench] [--tasks hellaswag,arc_easy,...] [--limit 1000]
   helium eval-base (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--tasks artifacts/bench] [--limit 500] [--bpb <text_path>]... [--json-out r.json]
   helium preflight [--preset medium] [--tok <tok>] [--bin <shards_or.bin> | --data <path>] [--sft <sft.txt>] [--steps 3000] [--sft-steps 1200] [--batch-size 16] [--seq-len 256] [--gpu-hourly 2.09] [--dry-run]
@@ -166,6 +167,7 @@ fn main() {
         "eval" => cmd_eval(&args[2..]),
         "eval-base" => cmd_eval_base(&args[2..]),
         "fetch-bench" => cmd_fetch_bench(&args[2..]),
+        "cuda-selftest" => cmd_cuda_selftest(&args[2..]),
         "preflight" => cmd_preflight(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -1252,6 +1254,18 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_cuda_selftest(_args: &[String]) -> Result<(), String> {
+    // Cover every CUDA-trainer layout variant: QK-norm on/off, QKV bias on/off, tied/untied head.
+    let variants = [(true, false, false, 64), (false, true, true, 32), (true, true, false, 128)];
+    for (qk, bias, tie, hd) in variants {
+        println!("=== CUDA trainer selftest: qk_norm={qk} qkv_bias={bias} tie_embeddings={tie} head_dim={hd} ===");
+        let report = helium_train::cuda_selftest(qk, bias, tie, hd)?;
+        print!("{report}");
+    }
+    println!("[cuda-selftest] all variants PASS");
+    Ok(())
+}
+
 fn cmd_fetch_bench(args: &[String]) -> Result<(), String> {
     let out = PathBuf::from(get_arg(args, "--out").unwrap_or_else(|| "artifacts/bench".into()));
     let limit: usize = get_arg(args, "--limit")
@@ -1507,35 +1521,99 @@ fn cmd_preflight(args: &[String]) -> Result<(), String> {
         est_hours, gpu_hourly, est_tok_s, est_cost
     );
 
+    // GPU memory estimate for the GPU-resident CUDA trainer (fp32 params/grads/Adam moments plus
+    // per-row activations kept for backward), so batch sizes that would OOM are caught up front.
+    {
+        let rows = (batch_size * seq_len) as f64;
+        let (d, h, v) = (cfg.dim as f64, cfg.hidden_dim as f64, cfg.vocab_size as f64);
+        let q = (cfg.n_heads * cfg.head_dim) as f64;
+        let kv = (cfg.n_kv_heads * cfg.head_dim) as f64;
+        let per_layer = 4.0 * d + 3.0 * q + 3.0 * kv + 3.0 * h + 2.0 * cfg.n_heads as f64 + 4.0;
+        let global = 2.0 * v + 6.0 * d + 3.0 * h + 3.0 * q + 3.0 * kv;
+        let act_bytes = rows * 4.0 * (cfg.n_layers as f64 * per_layer + global);
+        let param_bytes = params as f64 * 16.0;
+        let total_gb = (act_bytes + param_bytes) / 1e9;
+        let gpu_gb: f64 = get_arg(args, "--gpu-mem-gb").and_then(|v| v.parse().ok()).unwrap_or(80.0);
+        println!(
+            "  gpu memory estimate : {:.1} GB (activations {:.1} GB @ {} rows/micro-batch + weights/grads/Adam {:.2} GB) of {:.0} GB",
+            total_gb,
+            act_bytes / 1e9,
+            batch_size * seq_len,
+            param_bytes / 1e9,
+            gpu_gb
+        );
+        if total_gb > 0.9 * gpu_gb {
+            fails += 1;
+            println!("  [FAIL] estimated GPU memory exceeds 90% of {gpu_gb:.0} GB; lower --batch-size and raise --grad-accum.");
+        }
+    }
+
     if has_flag(args, "--dry-run") {
-        let mut tiny_cfg = ModelConfig::from_preset("nano", tok.vocab_size())?;
-        tiny_cfg.dim = 64;
-        tiny_cfg.hidden_dim = 128;
-        tiny_cfg.n_layers = 2;
-        tiny_cfg.n_heads = 4;
-        tiny_cfg.n_kv_heads = 2;
-        tiny_cfg.head_dim = 16;
-        let model = Transformer::new(tiny_cfg, 42)?;
+        // Pilot run: the REAL architecture on REAL shard batches with the configured learning rate.
+        // Catches divergence, NaNs, bad LR, or broken data before any GPU money is spent.
+        let lr: f32 = get_arg(args, "--lr").and_then(|v| v.parse().ok()).unwrap_or(1e-3);
+        let mut model = Transformer::new(cfg.clone(), 42)?;
+        let mut opt = AdamW::new(
+            &model,
+            AdamWConfig { lr, min_lr: lr, warmup_steps: 2, total_steps: 1000, ..Default::default() },
+        );
         let mut grads = model.alloc_grads();
-        let dry_seq = seq_len.min(64);
-        let tokens = vec![42i32; 2 * dry_seq];
-        let targets = vec![43i32; 2 * dry_seq];
+        let dry_seq = seq_len.min(128);
+        let dry_batch = 4usize;
+        let shards = get_arg(args, "--bin").map(PathBuf::from).filter(|p| p.is_dir());
+        let ds = match shards {
+            Some(p) => Some(ShardedMmapDataset::open_dir(&p)?),
+            None => None,
+        };
+        let mut rng = helium_core::Rng::new(7);
+        let fixed: Vec<i32> = (0..dry_batch * (dry_seq + 1)).map(|i| ((i * 7) % 97) as i32 + 20).collect();
         let mut losses = Vec::new();
-        for _ in 0..3 {
+        let pilot_steps = 12;
+        let t0 = Instant::now();
+        for _ in 0..pilot_steps {
+            let (tokens, targets) = match &ds {
+                Some(d) => d.sample_batch(dry_batch, dry_seq, &mut rng),
+                None => {
+                    let mut inp = Vec::new();
+                    let mut tgt = Vec::new();
+                    for b in 0..dry_batch {
+                        let row = &fixed[b * (dry_seq + 1)..(b + 1) * (dry_seq + 1)];
+                        inp.extend_from_slice(&row[..dry_seq]);
+                        tgt.extend_from_slice(&row[1..]);
+                    }
+                    (inp, tgt)
+                }
+            };
             for g in &mut grads {
                 g.zero_grad();
             }
-            let (l, _) = model.forward_backward(&tokens, &targets, 2, dry_seq, -100, &mut grads);
+            let (l, _) = model.forward_backward(&tokens, &targets, dry_batch, dry_seq, -100, &mut grads);
             if !l.is_finite() {
                 return Err(format!("Dry-run produced non-finite loss: {l}"));
             }
+            let (gn, _) = opt.step(&mut model, &grads);
+            if !gn.is_finite() {
+                return Err(format!("Dry-run produced non-finite gradient norm: {gn}"));
+            }
             losses.push(l);
         }
+        let head = losses[..3].iter().sum::<f32>() / 3.0;
+        let tail = losses[pilot_steps - 3..].iter().sum::<f32>() / 3.0;
         println!(
-            "  [PASS] local dry-run ({}, 3 steps): finite losses {:?}",
+            "  pilot ({}, real arch, {} steps @ lr {lr:.1e}, {:.1}s): loss {:.3} -> {:.3} {:?}",
             backend_name(),
-            losses.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>()
+            pilot_steps,
+            t0.elapsed().as_secs_f32(),
+            head,
+            tail,
+            losses.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>()
         );
+        if tail < head {
+            println!("  [PASS] pilot loss decreases with the configured architecture, data and learning rate.");
+        } else {
+            warns += 1;
+            println!("  [WARN] pilot loss did not decrease ({head:.3} -> {tail:.3}); learning rate may be too high or data broken.");
+        }
     }
 
     let verdict = if fails > 0 { "FAIL" } else if warns > 0 { "WARN" } else { "PASS" };

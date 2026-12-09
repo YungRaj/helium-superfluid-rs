@@ -2,8 +2,55 @@
 // Included at the bottom of helium_cuda.cu.
 
 #include <vector>
+#include <cstdlib>
 
 namespace {
+
+// Opt-in per-phase GPU timing for the CUDA trainer (set HSF_CUDA_PROFILE=1). Uses CUDA events, so
+// it measures device time per phase; prints averages every 50 micro-steps (first 5 reports only). Use it to find the hot
+// spot (GEMMs vs attention vs cross-entropy) before optimizing kernels.
+struct TrainerProfiler {
+    bool enabled = false;
+    bool active = false;   // true only inside forward_backward (not eval)
+    int calls = 0;
+    // phase events: 0 start, 1 after forward, 2 after cross-entropy, 3 after backward
+    cudaEvent_t ph[4];
+    std::vector<cudaEvent_t> attn_f0, attn_f1, attn_b0, attn_b1;
+    double acc_fwd = 0, acc_ce = 0, acc_bwd = 0, acc_attn_f = 0, acc_attn_b = 0;
+
+    void init(int n_layers) {
+        enabled = std::getenv("HSF_CUDA_PROFILE") != nullptr;
+        if (!enabled) return;
+        for (auto& e : ph) cudaEventCreate(&e);
+        for (auto* v : {&attn_f0, &attn_f1, &attn_b0, &attn_b1}) {
+            v->resize(n_layers);
+            for (auto& e : *v) cudaEventCreate(&e);
+        }
+    }
+    void mark(int i) { if (enabled && active) cudaEventRecord(ph[i]); }
+    void mark_attn(std::vector<cudaEvent_t>& v, int l) { if (enabled && active) cudaEventRecord(v[l]); }
+    static double ms(cudaEvent_t a, cudaEvent_t b) { float t = 0.0f; cudaEventElapsedTime(&t, a, b); return t; }
+    void finish(int n_layers) {
+        if (!enabled || !active) return;
+        active = false;
+        cudaEventSynchronize(ph[3]);
+        acc_fwd += ms(ph[0], ph[1]);
+        acc_ce += ms(ph[1], ph[2]);
+        acc_bwd += ms(ph[2], ph[3]);
+        for (int l = 0; l < n_layers; ++l) {
+            acc_attn_f += ms(attn_f0[l], attn_f1[l]);
+            acc_attn_b += ms(attn_b0[l], attn_b1[l]);
+        }
+        if (++calls % 50 == 0) {
+            double n = 50.0;
+            std::printf("[cuda-profile] avg ms/micro-step: forward %.2f (attention %.2f) | cross-entropy %.2f | backward %.2f (attention %.2f) | total %.2f\n",
+                acc_fwd / n, acc_attn_f / n, acc_ce / n, acc_bwd / n, acc_attn_b / n, (acc_fwd + acc_ce + acc_bwd) / n);
+            std::fflush(stdout);
+            acc_fwd = acc_ce = acc_bwd = acc_attn_f = acc_attn_b = 0;
+            if (calls >= 250) enabled = false; // 5 reports are enough; stop adding event overhead
+        }
+    }
+};
 
 __global__ void embed_fwd_kernel(const int32_t* tokens, const float* emb, float* out, int rows, int dim) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -153,11 +200,16 @@ struct CudaTrainerState {
     float* d_dq_raw = nullptr;
     float* d_dk_raw = nullptr;
     float* d_dattn_norm_out = nullptr;
+    float* d_attn_D = nullptr; // <o_i, do_i> per (row, head), shared by attention dq/dkv kernels
 
     int32_t* d_tokens = nullptr;
     int32_t* d_targets = nullptr;
     float* d_norm_acc = nullptr;
     float* h_row_losses = nullptr;
+    TrainerProfiler prof;
+    // Use the shared-memory tiled attention kernels (head_dim <= 128); HSF_ATTN_NAIVE=1 forces the
+    // original warp-per-query kernels for A/B debugging.
+    bool tiled_attn = true;
 };
 
 static float* dev_alloc(size_t count) {
@@ -221,10 +273,20 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
         rope_kernel<<<rows, rblock>>>(a.q_rope, a.k_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 0);
 
         int total_qh = rows * st->n_heads;
-        causal_gqa_fwd_kernel<<<total_qh, 32>>>(
-            a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
-            batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
-        );
+        st->prof.mark_attn(st->prof.attn_f0, l);
+        if (st->tiled_attn) {
+            int qblocks = (seq_len + ATTN_QB - 1) / ATTN_QB;
+            attn_fwd_tiled_kernel<<<batch * st->n_heads * qblocks, 32 * ATTN_QB, attn_fwd_smem(st->head_dim)>>>(
+                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
+                batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale
+            );
+        } else {
+            causal_gqa_fwd_kernel<<<total_qh, 32>>>(
+                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
+                batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
+            );
+        }
+        st->prof.mark_attn(st->prof.attn_f1, l);
 
         dev_sgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, a.attn_out, w_o, 0.0f, a.x_mid);
         add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(a.x_mid, a.x_in, static_cast<size_t>(rows) * dim);
@@ -371,11 +433,15 @@ void* hsf_cuda_trainer_create(
     st->d_dq_raw = dev_alloc(r * st->q_dim);
     st->d_dk_raw = dev_alloc(r * st->kv_dim);
     st->d_dattn_norm_out = dev_alloc(r * dim);
+    st->d_attn_D = dev_alloc(r * n_heads);
 
     cudaMalloc(&st->d_tokens, r * sizeof(int32_t));
     cudaMalloc(&st->d_targets, r * sizeof(int32_t));
     cudaMalloc(&st->d_norm_acc, sizeof(float));
     st->h_row_losses = new float[r];
+    st->prof.init(n_layers);
+    st->tiled_attn = head_dim <= ATTN_MAX_HD && std::getenv("HSF_ATTN_NAIVE") == nullptr;
+    std::printf("[cuda-trainer] attention kernels: %s\n", st->tiled_attn ? "tiled shared-memory" : "warp-per-query (naive)");
     return st;
 }
 
@@ -400,7 +466,7 @@ void hsf_cuda_trainer_destroy(void* handle) {
     dev_free(st->d_dswiglu); dev_free(st->d_dgate); dev_free(st->d_dup);
     dev_free(st->d_dffn_norm_out); dev_free(st->d_dattn_out);
     dev_free(st->d_dq_rope); dev_free(st->d_dk_rope); dev_free(st->d_dv);
-    dev_free(st->d_dq_raw); dev_free(st->d_dk_raw); dev_free(st->d_dattn_norm_out);
+    dev_free(st->d_dq_raw); dev_free(st->d_dk_raw); dev_free(st->d_dattn_norm_out); dev_free(st->d_attn_D);
     dev_free(st->d_tokens); dev_free(st->d_targets); dev_free(st->d_norm_acc);
     delete[] st->h_row_losses;
     delete st;
@@ -438,7 +504,7 @@ int32_t hsf_cuda_trainer_eval_loss(
     trainer_forward_only(st, batch, seq_len);
 
     float inv_valid = 1.0f / static_cast<float>(valid_count);
-    cross_entropy_kernel<<<(rows + 127) / 128, 128>>>(st->d_logits, st->d_targets, nullptr, st->d_row_losses, rows, st->vocab_size, ignore_index, inv_valid);
+    cross_entropy_kernel<<<rows, 256>>>(st->d_logits, st->d_targets, nullptr, st->d_row_losses, rows, st->vocab_size, ignore_index, inv_valid);
     cudaMemcpy(st->h_row_losses, st->d_row_losses, rows * sizeof(float), cudaMemcpyDeviceToHost);
     double sum_loss = 0.0;
     for (int r = 0; r < rows; ++r) sum_loss += st->h_row_losses[r];
@@ -468,11 +534,14 @@ int32_t hsf_cuda_trainer_forward_backward(
 
     cudaMemcpyAsync(st->d_tokens, tokens, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpyAsync(st->d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
+    st->prof.active = st->prof.enabled;
+    st->prof.mark(0);
     trainer_forward_only(st, batch, seq_len);
+    st->prof.mark(1);
 
     float inv_valid = 1.0f / static_cast<float>(valid_count);
-    cross_entropy_kernel<<<(rows + 127) / 128, 128>>>(st->d_logits, st->d_targets, st->d_dlogits, st->d_row_losses, rows, st->vocab_size, ignore_index, inv_valid);
-    cudaMemcpyAsync(st->h_row_losses, st->d_row_losses, rows * sizeof(float), cudaMemcpyDeviceToHost);
+    cross_entropy_kernel<<<rows, 256>>>(st->d_logits, st->d_targets, st->d_dlogits, st->d_row_losses, rows, st->vocab_size, ignore_index, inv_valid);
+    st->prof.mark(2);
 
     int dim = st->dim;
     int q_dim = st->q_dim;
@@ -489,7 +558,7 @@ int32_t hsf_cuda_trainer_forward_backward(
     dev_sgemm(st->cublas, true, false, st->vocab_size, dim, rows, 1.0f, st->d_dlogits, st->d_final_norm_out, 1.0f, st->d_grads[head_idx]);
 
     cudaMemsetAsync(st->d_dx, 0, static_cast<size_t>(rows) * dim * sizeof(float));
-    rmsnorm_bwd_kernel<<<rows, 256>>>(st->d_dfinal_norm_out, st->d_x_last, st->d_params[norm_idx], st->d_final_inv_rms, st->d_dx, st->d_grads[norm_idx], rows, dim);
+    launch_rmsnorm_bwd(st->d_dfinal_norm_out, st->d_x_last, st->d_params[norm_idx], st->d_final_inv_rms, st->d_dx, st->d_grads[norm_idx], rows, dim);
 
     for (int l = st->n_layers - 1; l >= 0; --l) {
         size_t base = 1 + static_cast<size_t>(l) * per_layer;
@@ -508,7 +577,7 @@ int32_t hsf_cuda_trainer_forward_backward(
         dev_sgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_dup, a.ffn_norm_out, 1.0f, st->d_grads[ffn_off + 2]);
 
         cudaMemcpyAsync(st->d_dx_mid, st->d_dx, static_cast<size_t>(rows) * dim * sizeof(float), cudaMemcpyDeviceToDevice);
-        rmsnorm_bwd_kernel<<<rows, 256>>>(st->d_dffn_norm_out, a.x_mid, st->d_params[ffn_off + 0], a.ffn_inv_rms, st->d_dx_mid, st->d_grads[ffn_off + 0], rows, dim);
+        launch_rmsnorm_bwd(st->d_dffn_norm_out, a.x_mid, st->d_params[ffn_off + 0], a.ffn_inv_rms, st->d_dx_mid, st->d_grads[ffn_off + 0], rows, dim);
 
         dev_sgemm(st->cublas, false, false, rows, q_dim, dim, 1.0f, st->d_dx_mid, st->d_params[base + 4], 0.0f, st->d_dattn_out);
         dev_sgemm(st->cublas, true, false, dim, q_dim, rows, 1.0f, st->d_dx_mid, a.attn_out, 1.0f, st->d_grads[base + 4]);
@@ -518,15 +587,29 @@ int32_t hsf_cuda_trainer_forward_backward(
         cudaMemsetAsync(st->d_dv, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
 
         int total_qh = rows * st->n_heads;
-        causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(
-            a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dq_rope,
-            batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
-        );
-        int total_kvh = rows * st->n_kv_heads;
-        causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(
-            a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dk_rope, st->d_dv,
-            batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
-        );
+        st->prof.mark_attn(st->prof.attn_b0, l);
+        if (st->tiled_attn) {
+            int blocks = (seq_len + ATTN_QB - 1) / ATTN_QB;
+            attn_bwd_dq_tiled_kernel<<<batch * st->n_heads * blocks, 32 * ATTN_QB, attn_dq_smem(st->head_dim)>>>(
+                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dq_rope, st->d_attn_D,
+                batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale
+            );
+            attn_bwd_dkv_tiled_kernel<<<batch * st->n_kv_heads * blocks, 32 * ATTN_QB, attn_dkv_smem(st->head_dim)>>>(
+                a.q_rope, a.k_rope, a.v, a.lse, st->d_dattn_out, st->d_attn_D, st->d_dk_rope, st->d_dv,
+                batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale
+            );
+        } else {
+            causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(
+                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dq_rope,
+                batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale, st->d_attn_D
+            );
+            int total_kvh = rows * st->n_kv_heads;
+            causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(
+                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dk_rope, st->d_dv,
+                batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale, st->d_attn_D
+            );
+        }
+        st->prof.mark_attn(st->prof.attn_b1, l);
 
         dim3 rblock(32, 4);
         rope_kernel<<<rows, rblock>>>(st->d_dq_rope, st->d_dk_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 1);
@@ -534,8 +617,8 @@ int32_t hsf_cuda_trainer_forward_backward(
         if (st->qk_norm) {
             cudaMemsetAsync(st->d_dq_raw, 0, static_cast<size_t>(rows) * q_dim * sizeof(float));
             cudaMemsetAsync(st->d_dk_raw, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
-            rmsnorm_bwd_kernel<<<rows * st->n_heads, 256>>>(st->d_dq_rope, a.q_raw, st->d_params[qk_off + 0], a.q_inv_rms, st->d_dq_raw, st->d_grads[qk_off + 0], rows * st->n_heads, st->head_dim);
-            rmsnorm_bwd_kernel<<<rows * st->n_kv_heads, 256>>>(st->d_dk_rope, a.k_raw, st->d_params[qk_off + 1], a.k_inv_rms, st->d_dk_raw, st->d_grads[qk_off + 1], rows * st->n_kv_heads, st->head_dim);
+            launch_rmsnorm_bwd(st->d_dq_rope, a.q_raw, st->d_params[qk_off + 0], a.q_inv_rms, st->d_dq_raw, st->d_grads[qk_off + 0], rows * st->n_heads, st->head_dim);
+            launch_rmsnorm_bwd(st->d_dk_rope, a.k_raw, st->d_params[qk_off + 1], a.k_inv_rms, st->d_dk_raw, st->d_grads[qk_off + 1], rows * st->n_kv_heads, st->head_dim);
         } else {
             cudaMemcpyAsync(st->d_dq_raw, st->d_dq_rope, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
             cudaMemcpyAsync(st->d_dk_raw, st->d_dk_rope, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -556,11 +639,15 @@ int32_t hsf_cuda_trainer_forward_backward(
         dev_sgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_dv, a.attn_norm_out, 1.0f, st->d_grads[base + 3]);
 
         cudaMemcpyAsync(st->d_dx, st->d_dx_mid, static_cast<size_t>(rows) * dim * sizeof(float), cudaMemcpyDeviceToDevice);
-        rmsnorm_bwd_kernel<<<rows, 256>>>(st->d_dattn_norm_out, a.x_in, st->d_params[base + 0], a.attn_inv_rms, st->d_dx, st->d_grads[base + 0], rows, dim);
+        launch_rmsnorm_bwd(st->d_dattn_norm_out, a.x_in, st->d_params[base + 0], a.attn_inv_rms, st->d_dx, st->d_grads[base + 0], rows, dim);
     }
 
     embed_bwd_kernel<<<(rows * dim + 255) / 256, 256>>>(st->d_tokens, st->d_dx, st->d_grads[0], rows, dim);
-    cudaDeviceSynchronize();
+    st->prof.mark(3);
+    st->prof.finish(st->n_layers);
+    // Copy per-row losses only after the whole backward pass is queued: a D2H copy into pageable
+    // memory blocks the host, which previously stalled kernel submission between fwd and bwd.
+    cudaMemcpy(st->h_row_losses, st->d_row_losses, rows * sizeof(float), cudaMemcpyDeviceToHost);
     double sum_loss = 0.0;
     for (int r = 0; r < rows; ++r) sum_loss += st->h_row_losses[r];
     if (loss_out) *loss_out = static_cast<float>(sum_loss / static_cast<double>(valid_count));

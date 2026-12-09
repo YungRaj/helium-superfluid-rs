@@ -166,6 +166,25 @@ mkdir -p artifacts/shards
   --out artifacts/helium_small_base.hsf
 ```
 
+### 2a. GPU Safety Nets (catch problems before paying for a long run)
+
+```bash
+# On a CUDA machine: cross-check the GPU-resident trainer against the CPU reference (forward loss,
+# 8-step training trajectory, gradient norms) across QK-norm / QKV-bias / tied-head / head_dim variants
+./target/release/helium cuda-selftest
+
+# Per-phase GPU timing (forward / attention / cross-entropy / backward), first 5 reports only
+HSF_CUDA_PROFILE=1 ./target/release/helium train --backend cuda ...
+
+# A/B the shared-memory tiled attention kernels against the original warp-per-query kernels
+HSF_ATTN_NAIVE=1 ./target/release/helium train --backend cuda ...
+
+# Without a CUDA toolkit (e.g. macOS): syntax/type-check all CUDA host + device code with clang
+scripts/check_cuda.sh
+```
+
+`helium preflight --dry-run` also runs a 12-step **pilot** of the real architecture on real shard batches at the configured `--lr` (fails on NaN/Inf, warns if loss does not fall) and estimates GPU memory for the chosen `--batch-size`/`--seq-len`.
+
 ### 2b. Benchmark the Base Model
 
 ```bash
@@ -305,7 +324,7 @@ Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/
 
 ## Measured Benchmarks & Verification
 
-- **Unit Tests (`cargo test --workspace --release`)**: **20/20 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-cli` (1: benchmark row conversion), `helium-core` (5: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save/load roundtrip, Qwen bias + Gemma GeGLU + HF roundtrip, hybrid BM25+dense RAG & IC-CPT), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (3: incl. parallel-encode equivalence), and `helium-train` (3: SFT masking, CPT mixture + WSD + causal packer, size-proportional shard mixing + disjoint per-domain validation).
+- **Unit Tests (`cargo test --workspace --release`)**: **21/21 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-cli` (1: benchmark row conversion), `helium-core` (5: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save/load roundtrip, Qwen bias + Gemma GeGLU + HF roundtrip, hybrid BM25+dense RAG & IC-CPT), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (3: incl. parallel-encode equivalence), and `helium-train` (4: SFT masking, CPT mixture + WSD + causal packer, size-proportional shard mixing + disjoint per-domain validation, without-replacement window sampling).
 - **Apple M4 Pro (`Apple Metal GPU` backend)**:
   - `helium bench --preset nano --steps 5`: **`5,448 train tok/s`** (`0.47s`)
   - `helium bench --preset small --steps 5`: **`781 train tok/s`** (`3.28s`)

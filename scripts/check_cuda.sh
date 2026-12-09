@@ -5,7 +5,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLANG="${CLANG:-$(command -v /opt/homebrew/opt/llvm/bin/clang++ || command -v clang++)}"
-"$CLANG" -x cuda --cuda-gpu-arch=sm_80 -nocudainc -nocudalib -std=c++17 -fsyntax-only \
-  -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
-  "$ROOT/crates/helium-kernels/cpp/helium_cuda.cu"
-echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh: OK"
+# sm_80: tensor-core (mma.sync) attention path; sm_75: the pre-Ampere fallback branch (build.rs also
+# embeds compute_75 PTX).
+for ARCH in sm_80 sm_75; do
+  "$CLANG" -x cuda --cuda-gpu-arch=$ARCH -nocudainc -nocudalib -std=c++17 -fsyntax-only \
+    -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
+    "$ROOT/crates/helium-kernels/cpp/helium_cuda.cu"
+done
+echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh + helium_attn_mma.cuh (sm_80, sm_75): OK"

@@ -456,11 +456,15 @@ fn main() {
         if !uploader.success() {
             return Err("Failed to upload bake.sh".into());
         }
+        // NOTE: `rm ...;` (not `&&`) so that only the fully-redirected nohup command is backgrounded.
+        // With `a && nohup b > log &` bash backgrounds the whole `&&` list in a subshell that keeps
+        // the SSH session's stdout open, so this call would block for the entire bake, logs would
+        // never stream, and a single dropped connection would make us terminate the pod mid-run.
         ssh_run(
             &ip,
             port,
             &priv_key,
-            "rm -f /workspace/bake.exit /workspace/bake.log && nohup bash -c 'bash /workspace/helium/bake.sh; echo $? > /workspace/bake.exit' > /workspace/bake.log 2>&1 < /dev/null & echo $! > /workspace/bake.pid",
+            "rm -f /workspace/bake.exit /workspace/bake.log; nohup bash -c 'bash /workspace/helium/bake.sh; echo $? > /workspace/bake.exit' > /workspace/bake.log 2>&1 < /dev/null & echo $! > /workspace/bake.pid",
         )?;
 
         let mut printed_lines = 0usize;

@@ -41,6 +41,8 @@ USAGE:
   helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
   helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8]
   helium cuda-selftest   (GPU pods: cross-check CUDA trainer vs CPU reference before training)
+  helium cuda-attn-bench [--batch-size 64] [--seq-len 512] [--heads 8] [--kv-heads 2] [--head-dim 64] [--iters 10] [--naive]
+                         (GPU pods: time naive / tiled / mma attention fwd+bwd kernels)
   helium fetch-bench [--out artifacts/bench] [--tasks hellaswag,arc_easy,...] [--limit 1000]
   helium eval-base (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--tasks artifacts/bench] [--limit 500] [--bpb <text_path>]... [--json-out r.json]
   helium preflight [--preset medium] [--tok <tok>] [--bin <shards_or.bin> | --data <path>] [--sft <sft.txt>] [--steps 3000] [--sft-steps 1200] [--batch-size 16] [--seq-len 256] [--gpu-hourly 2.09] [--dry-run]
@@ -168,6 +170,7 @@ fn main() {
         "eval-base" => cmd_eval_base(&args[2..]),
         "fetch-bench" => cmd_fetch_bench(&args[2..]),
         "cuda-selftest" => cmd_cuda_selftest(&args[2..]),
+        "cuda-attn-bench" => cmd_cuda_attn_bench(&args[2..]),
         "preflight" => cmd_preflight(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -1255,6 +1258,9 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_cuda_selftest(_args: &[String]) -> Result<(), String> {
+    // Attention kernels first: tensor-core (mma) vs FP32 tiled on random inputs.
+    println!("=== CUDA attention kernel selftest (mma vs tiled) ===");
+    print!("{}", helium_train::cuda_attn_selftest()?);
     // Cover every CUDA-trainer layout variant: QK-norm on/off, QKV bias on/off, tied/untied head.
     let variants = [(true, false, false, 64), (false, true, true, 32), (true, true, false, 128)];
     for (qk, bias, tie, hd) in variants {
@@ -1263,6 +1269,24 @@ fn cmd_cuda_selftest(_args: &[String]) -> Result<(), String> {
         print!("{report}");
     }
     println!("[cuda-selftest] all variants PASS");
+    Ok(())
+}
+
+fn cmd_cuda_attn_bench(args: &[String]) -> Result<(), String> {
+    let num = |flag: &str, default: usize| -> Result<usize, String> {
+        match get_arg(args, flag) {
+            Some(v) => v.parse::<usize>().map_err(|_| format!("invalid {flag}: {v}")),
+            None => Ok(default),
+        }
+    };
+    let batch = num("--batch-size", 64)?;
+    let seq = num("--seq-len", 512)?;
+    let heads = num("--heads", 8)?;
+    let kv_heads = num("--kv-heads", 2)?;
+    let head_dim = num("--head-dim", 64)?;
+    let iters = num("--iters", 10)?;
+    let naive = args.iter().any(|a| a == "--naive");
+    print!("{}", helium_train::cuda_attn_bench(batch, seq, heads, kv_heads, head_dim, iters, naive)?);
     Ok(())
 }
 

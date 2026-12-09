@@ -17,6 +17,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", metal_src.display());
     println!("cargo:rerun-if-changed={}", cuda_src.display());
     println!("cargo:rerun-if-changed={}", tpu_src.display());
+    println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_cuda_trainer.cuh").display());
+    println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_attn_mma.cuh").display());
+    println!("cargo:rerun-if-env-changed=HSF_CUDA_ARCH_FLAGS");
 
     let compiler = env::var("CXX").unwrap_or_else(|_| {
         for cand in [
@@ -121,7 +124,21 @@ fn main() {
                 "nvcc".to_string()
             }
         });
+        // GPU targets: native SASS for sm_80 (A100; also runs on sm_86/sm_89) where the tensor-core
+        // (mma.sync BF16) attention kernels live, compute_80 PTX so newer GPUs (e.g. H100) can JIT
+        // it, and compute_75 PTX as a fallback for older GPUs (which then use the FP32 attention
+        // kernels; the host checks the compute capability). Override with HSF_CUDA_ARCH_FLAGS,
+        // e.g. HSF_CUDA_ARCH_FLAGS="-gencode=arch=compute_90,code=sm_90".
+        let arch_flags: Vec<String> = match env::var("HSF_CUDA_ARCH_FLAGS") {
+            Ok(s) if !s.trim().is_empty() => s.split_whitespace().map(str::to_string).collect(),
+            _ => vec![
+                "-gencode=arch=compute_75,code=compute_75".into(),
+                "-gencode=arch=compute_80,code=sm_80".into(),
+                "-gencode=arch=compute_80,code=compute_80".into(),
+            ],
+        };
         let mut ccmd = Command::new(&nvcc);
+        ccmd.args(&arch_flags);
         ccmd.arg("-O3")
             .arg("-std=c++17")
             .arg("-Xcompiler")

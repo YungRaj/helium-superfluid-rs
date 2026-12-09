@@ -270,6 +270,8 @@ int32_t hsf_cuda_trainer_eval_loss(void*, const int32_t*, const int32_t*, int32_
 int32_t hsf_cuda_trainer_forward_backward(void*, const int32_t*, const int32_t*, int32_t, int32_t, int32_t, float*, int32_t*) { return 0; }
 int32_t hsf_cuda_trainer_adamw_step(void*, float, float, float, float, float, float, float, int32_t, float*) { return 0; }
 void hsf_cuda_trainer_sync_to_host(void*, float* const*, float* const*, float* const*, int32_t) {}
+int32_t hsf_cuda_attn_selftest(int32_t, int32_t, int32_t, int32_t, int32_t, uint64_t, float*) { return -1; }
+int32_t hsf_cuda_attn_bench(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float*) { return -1; }
 }
 #endif
 #if !defined(HELIUM_USE_TPU)

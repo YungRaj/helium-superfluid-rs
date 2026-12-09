@@ -1266,6 +1266,98 @@ pub fn cuda_selftest(qk_norm: bool, qkv_bias: bool, tie: bool, head_dim: usize) 
     result
 }
 
+/// Cross-check the tensor-core (mma, BF16) CUDA attention kernels against the FP32 tiled kernels
+/// on random inputs (forward output + LSE and accumulated dQ/dK/dV), over head_dim 64/128, GQA
+/// group sizes 1/2/4 and sequence lengths that are not multiples of the 64-row tile. Returns a
+/// report, or `Err` if any error exceeds the BF16 tolerance. Skips (Ok) if mma is unsupported.
+pub fn cuda_attn_selftest() -> Result<String, String> {
+    if !helium_kernels::cuda_available() {
+        return Err("CUDA is not available on this machine".into());
+    }
+    // (batch, seq, n_heads, n_kv_heads, head_dim)
+    let cases = [
+        (3usize, 72usize, 4usize, 2usize, 64usize),
+        (2, 130, 8, 2, 64),
+        (2, 256, 4, 4, 64),
+        (1, 200, 4, 1, 128),
+        (3, 72, 4, 2, 128),
+        (2, 512, 8, 2, 64),
+    ];
+    // Relative to the max |reference| (gradients: of the accumulated delta). BF16 inputs with FP32
+    // accumulation give ~0.5% on these inputs; 3% leaves margin while catching indexing bugs.
+    const REL_TOL: f32 = 0.03;
+    const LSE_TOL: f32 = 0.03;
+    let mut report = String::new();
+    let mut failed = false;
+    for (i, &(b, t, h, kvh, hd)) in cases.iter().enumerate() {
+        match helium_kernels::cuda_attn_selftest(b, t, h, kvh, hd, 1000 + i as u64)? {
+            None => {
+                report.push_str(&format!("attn mma vs tiled B={b} T={t} H={h} KVH={kvh} hd={hd}: SKIP (mma unsupported on this GPU)\n"));
+            }
+            Some(e) => {
+                let ok = e.iter().all(|x| x.is_finite())
+                    && e[0] <= REL_TOL
+                    && e[1] <= LSE_TOL
+                    && e[2] <= REL_TOL
+                    && e[3] <= REL_TOL
+                    && e[4] <= REL_TOL;
+                failed |= !ok;
+                report.push_str(&format!(
+                    "attn mma vs tiled B={b} T={t} H={h} KVH={kvh} hd={hd}: out {:.2e} lse {:.2e} dq {:.2e} dk {:.2e} dv {:.2e} {}\n",
+                    e[0],
+                    e[1],
+                    e[2],
+                    e[3],
+                    e[4],
+                    if ok { "OK" } else { "FAIL" }
+                ));
+            }
+        }
+    }
+    if failed {
+        return Err(format!("{report}FAIL: mma attention kernels disagree with the FP32 tiled kernels (tol rel {REL_TOL}, lse {LSE_TOL})"));
+    }
+    report.push_str("PASS (attention kernels)\n");
+    Ok(report)
+}
+
+/// Benchmark CUDA training attention (fwd + bwd) for each kernel family at the given shape and
+/// return a human-readable table (ms per call, speed-up of mma over tiled).
+pub fn cuda_attn_bench(
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    iters: usize,
+    include_naive: bool,
+) -> Result<String, String> {
+    if !helium_kernels::cuda_available() {
+        return Err("CUDA is not available on this machine".into());
+    }
+    if n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
+        return Err("n_heads must be a multiple of n_kv_heads".into());
+    }
+    let res = helium_kernels::cuda_attn_bench(batch, seq, n_heads, n_kv_heads, head_dim, iters, include_naive)?;
+    let names = ["naive", "tiled", "mma"];
+    let mut out = format!("attention B={batch} T={seq} H={n_heads} KVH={n_kv_heads} hd={head_dim} (ms per layer call, avg of {iters})\n");
+    for (name, r) in names.iter().zip(res.iter()) {
+        match r {
+            Some((f, b)) => out.push_str(&format!("  {name:<6} fwd {f:>9.3}  bwd {b:>9.3}  total {:>9.3}\n", f + b)),
+            None => out.push_str(&format!("  {name:<6} (skipped / unsupported)\n")),
+        }
+    }
+    if let (Some((tf, tb)), Some((mf, mb))) = (res[1], res[2]) {
+        out.push_str(&format!(
+            "  mma speed-up vs tiled: fwd {:.2}x  bwd {:.2}x  total {:.2}x\n",
+            tf / mf.max(1e-6),
+            tb / mb.max(1e-6),
+            (tf + tb) / (mf + mb).max(1e-6)
+        ));
+    }
+    Ok(out)
+}
+
 fn cuda_selftest_inner(cfg: ModelConfig) -> Result<String, String> {
     // Odd batch and a sequence length that is not a multiple of the 32-key attention tile.
     let (batch, seq) = (3usize, 72usize);

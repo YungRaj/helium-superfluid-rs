@@ -17,6 +17,7 @@ struct TrainerProfiler {
     cudaEvent_t ph[4];
     std::vector<cudaEvent_t> attn_f0, attn_f1, attn_b0, attn_b1;
     double acc_fwd = 0, acc_ce = 0, acc_bwd = 0, acc_attn_f = 0, acc_attn_b = 0;
+    const char* attn_name = "";
 
     void init(int n_layers) {
         enabled = std::getenv("HSF_CUDA_PROFILE") != nullptr;
@@ -43,8 +44,8 @@ struct TrainerProfiler {
         }
         if (++calls % 50 == 0) {
             double n = 50.0;
-            std::printf("[cuda-profile] avg ms/micro-step: forward %.2f (attention %.2f) | cross-entropy %.2f | backward %.2f (attention %.2f) | total %.2f\n",
-                acc_fwd / n, acc_attn_f / n, acc_ce / n, acc_bwd / n, acc_attn_b / n, (acc_fwd + acc_ce + acc_bwd) / n);
+            std::printf("[cuda-profile] avg ms/micro-step: forward %.2f (attention %.2f) | cross-entropy %.2f | backward %.2f (attention %.2f) | total %.2f [attn=%s]\n",
+                acc_fwd / n, acc_attn_f / n, acc_ce / n, acc_bwd / n, acc_attn_b / n, (acc_fwd + acc_ce + acc_bwd) / n, attn_name);
             std::fflush(stdout);
             acc_fwd = acc_ce = acc_bwd = acc_attn_f = acc_attn_b = 0;
             if (calls >= 250) enabled = false; // 5 reports are enough; stop adding event overhead
@@ -162,6 +163,68 @@ struct DeviceLayerActs {
     float* swiglu_out = nullptr;
 };
 
+enum { ATTN_KERNEL_NAIVE = 0, ATTN_KERNEL_TILED = 1, ATTN_KERNEL_MMA = 2 };
+
+inline const char* attn_kernel_name(int kind) {
+    switch (kind) {
+        case ATTN_KERNEL_MMA: return "mma (tensor-core BF16 flash-attention)";
+        case ATTN_KERNEL_TILED: return "tiled (shared-memory FP32)";
+        default: return "naive (warp-per-query FP32)";
+    }
+}
+
+// Pick the attention kernels for `head_dim`. Override with HSF_ATTN_KERNEL=mma|tiled|naive
+// (HSF_ATTN_NAIVE=1 is still honoured). Unsupported requests fall back: mma -> tiled -> naive.
+inline int select_attn_kernel(int head_dim) {
+    const char* env = std::getenv("HSF_ATTN_KERNEL");
+    int want = ATTN_KERNEL_MMA;
+    if (std::getenv("HSF_ATTN_NAIVE") != nullptr) want = ATTN_KERNEL_NAIVE;
+    if (env && *env) {
+        if (std::strcmp(env, "mma") == 0) want = ATTN_KERNEL_MMA;
+        else if (std::strcmp(env, "tiled") == 0) want = ATTN_KERNEL_TILED;
+        else if (std::strcmp(env, "naive") == 0) want = ATTN_KERNEL_NAIVE;
+        else std::printf("[cuda-trainer] unknown HSF_ATTN_KERNEL=%s (expected mma|tiled|naive); using default\n", env);
+    }
+    if (want == ATTN_KERNEL_MMA && !attn_mma_supported(head_dim)) want = ATTN_KERNEL_TILED;
+    if (want == ATTN_KERNEL_TILED && head_dim > ATTN_MAX_HD) want = ATTN_KERNEL_NAIVE;
+    return want;
+}
+
+// Causal GQA attention forward for training (seq_q == seq_kv, pos_offset 0): out, lse.
+inline void attn_train_fwd(int kind, const float* q, const float* k, const float* v, float* out, float* lse,
+                           int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale) {
+    if (kind == ATTN_KERNEL_MMA) {
+        launch_attn_fwd_mma(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    } else if (kind == ATTN_KERNEL_TILED) {
+        int qblocks = (seq + ATTN_QB - 1) / ATTN_QB;
+        attn_fwd_tiled_kernel<<<batch * n_heads * qblocks, 32 * ATTN_QB, attn_fwd_smem(head_dim)>>>(
+            q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    } else {
+        causal_gqa_fwd_kernel<<<batch * seq * n_heads, 32>>>(
+            q, k, v, out, lse, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale);
+    }
+}
+
+// Causal GQA attention backward for training: dq/dk/dv are accumulated (+=). d_buf: [B, H, T] scratch.
+inline void attn_train_bwd(int kind, const float* q, const float* k, const float* v, const float* out, const float* lse,
+                           const float* dout, float* dq, float* dk, float* dv, float* d_buf,
+                           int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale) {
+    if (kind == ATTN_KERNEL_MMA) {
+        launch_attn_bwd_mma(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    } else if (kind == ATTN_KERNEL_TILED) {
+        int blocks = (seq + ATTN_QB - 1) / ATTN_QB;
+        attn_bwd_dq_tiled_kernel<<<batch * n_heads * blocks, 32 * ATTN_QB, attn_dq_smem(head_dim)>>>(
+            q, k, v, out, lse, dout, dq, d_buf, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+        attn_bwd_dkv_tiled_kernel<<<batch * n_kv_heads * blocks, 32 * ATTN_QB, attn_dkv_smem(head_dim)>>>(
+            q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    } else {
+        causal_gqa_bwd_dq_kernel<<<batch * seq * n_heads, 32>>>(
+            q, k, v, out, lse, dout, dq, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, d_buf);
+        causal_gqa_bwd_dkv_kernel<<<batch * seq * n_kv_heads, 32>>>(
+            q, k, v, out, lse, dout, dk, dv, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, d_buf);
+    }
+}
+
 struct CudaTrainerState {
     int vocab_size, dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim;
     int q_dim, kv_dim, max_rows;
@@ -207,9 +270,9 @@ struct CudaTrainerState {
     float* d_norm_acc = nullptr;
     float* h_row_losses = nullptr;
     TrainerProfiler prof;
-    // Use the shared-memory tiled attention kernels (head_dim <= 128); HSF_ATTN_NAIVE=1 forces the
-    // original warp-per-query kernels for A/B debugging.
-    bool tiled_attn = true;
+    // Attention kernel family (see select_attn_kernel): tensor-core mma (default on sm_80+ with
+    // head_dim 64/128), shared-memory tiled FP32, or the original warp-per-query kernels.
+    int attn_kernel = ATTN_KERNEL_TILED;
 };
 
 static float* dev_alloc(size_t count) {
@@ -272,20 +335,9 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
         dim3 rblock(32, 4);
         rope_kernel<<<rows, rblock>>>(a.q_rope, a.k_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 0);
 
-        int total_qh = rows * st->n_heads;
         st->prof.mark_attn(st->prof.attn_f0, l);
-        if (st->tiled_attn) {
-            int qblocks = (seq_len + ATTN_QB - 1) / ATTN_QB;
-            attn_fwd_tiled_kernel<<<batch * st->n_heads * qblocks, 32 * ATTN_QB, attn_fwd_smem(st->head_dim)>>>(
-                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
-                batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale
-            );
-        } else {
-            causal_gqa_fwd_kernel<<<total_qh, 32>>>(
-                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
-                batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
-            );
-        }
+        attn_train_fwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
+                       batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
         st->prof.mark_attn(st->prof.attn_f1, l);
 
         dev_sgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, a.attn_out, w_o, 0.0f, a.x_mid);
@@ -440,8 +492,9 @@ void* hsf_cuda_trainer_create(
     cudaMalloc(&st->d_norm_acc, sizeof(float));
     st->h_row_losses = new float[r];
     st->prof.init(n_layers);
-    st->tiled_attn = head_dim <= ATTN_MAX_HD && std::getenv("HSF_ATTN_NAIVE") == nullptr;
-    std::printf("[cuda-trainer] attention kernels: %s\n", st->tiled_attn ? "tiled shared-memory" : "warp-per-query (naive)");
+    st->attn_kernel = select_attn_kernel(head_dim);
+    st->prof.attn_name = attn_kernel_name(st->attn_kernel);
+    std::printf("[cuda-trainer] attention kernels: %s\n", attn_kernel_name(st->attn_kernel));
     return st;
 }
 
@@ -586,29 +639,10 @@ int32_t hsf_cuda_trainer_forward_backward(
         cudaMemsetAsync(st->d_dk_rope, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
         cudaMemsetAsync(st->d_dv, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
 
-        int total_qh = rows * st->n_heads;
         st->prof.mark_attn(st->prof.attn_b0, l);
-        if (st->tiled_attn) {
-            int blocks = (seq_len + ATTN_QB - 1) / ATTN_QB;
-            attn_bwd_dq_tiled_kernel<<<batch * st->n_heads * blocks, 32 * ATTN_QB, attn_dq_smem(st->head_dim)>>>(
-                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dq_rope, st->d_attn_D,
-                batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale
-            );
-            attn_bwd_dkv_tiled_kernel<<<batch * st->n_kv_heads * blocks, 32 * ATTN_QB, attn_dkv_smem(st->head_dim)>>>(
-                a.q_rope, a.k_rope, a.v, a.lse, st->d_dattn_out, st->d_attn_D, st->d_dk_rope, st->d_dv,
-                batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale
-            );
-        } else {
-            causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(
-                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dq_rope,
-                batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale, st->d_attn_D
-            );
-            int total_kvh = rows * st->n_kv_heads;
-            causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(
-                a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dk_rope, st->d_dv,
-                batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale, st->d_attn_D
-            );
-        }
+        attn_train_bwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out,
+                       st->d_dq_rope, st->d_dk_rope, st->d_dv, st->d_attn_D,
+                       batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
         st->prof.mark_attn(st->prof.attn_b1, l);
 
         dim3 rblock(32, 4);
@@ -710,6 +744,157 @@ void hsf_cuda_trainer_sync_to_host(
         if (m_ptrs && m_ptrs[i]) cudaMemcpy(m_ptrs[i], st->d_m[i], bytes, cudaMemcpyDeviceToHost);
         if (v_ptrs && v_ptrs[i]) cudaMemcpy(v_ptrs[i], st->d_v[i], bytes, cudaMemcpyDeviceToHost);
     }
+}
+
+} // extern "C"
+
+// ------------------------------------------------------------------------------------------
+// Attention kernel A/B tooling (used by `helium cuda-selftest` and `helium cuda-attn-bench`).
+// ------------------------------------------------------------------------------------------
+
+namespace {
+struct AttnTestBufs {
+    size_t nq = 0, nkv = 0, nl = 0;
+    float *q = nullptr, *k = nullptr, *v = nullptr, *dout = nullptr, *dbuf = nullptr;
+    float *out[2] = {nullptr, nullptr}, *lse[2] = {nullptr, nullptr};
+    float *dq[2] = {nullptr, nullptr}, *dk[2] = {nullptr, nullptr}, *dv[2] = {nullptr, nullptr};
+    std::vector<float> h_dq0, h_dk0, h_dv0;
+
+    bool init(int batch, int seq, int n_heads, int n_kv_heads, int head_dim, uint64_t seed) {
+        nq = static_cast<size_t>(batch) * seq * n_heads * head_dim;
+        nkv = static_cast<size_t>(batch) * seq * n_kv_heads * head_dim;
+        nl = static_cast<size_t>(batch) * n_heads * seq;
+        q = dev_alloc(nq); k = dev_alloc(nkv); v = dev_alloc(nkv); dout = dev_alloc(nq); dbuf = dev_alloc(nl);
+        bool ok = q && k && v && dout && dbuf;
+        for (int i = 0; i < 2; ++i) {
+            out[i] = dev_alloc(nq); lse[i] = dev_alloc(nl); dq[i] = dev_alloc(nq); dk[i] = dev_alloc(nkv); dv[i] = dev_alloc(nkv);
+            ok = ok && out[i] && lse[i] && dq[i] && dk[i] && dv[i];
+        }
+        if (!ok) return false;
+        uint64_t st = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        auto fill = [&](std::vector<float>& h, size_t n, float amp) {
+            h.resize(n);
+            for (auto& x : h) {
+                st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+                x = amp * (static_cast<float>((st >> 40) & 0xFFFFFF) / 8388608.0f - 1.0f);
+            }
+        };
+        std::vector<float> h;
+        fill(h, nq, 1.5f); cudaMemcpy(q, h.data(), nq * sizeof(float), cudaMemcpyHostToDevice);
+        fill(h, nkv, 1.5f); cudaMemcpy(k, h.data(), nkv * sizeof(float), cudaMemcpyHostToDevice);
+        fill(h, nkv, 1.0f); cudaMemcpy(v, h.data(), nkv * sizeof(float), cudaMemcpyHostToDevice);
+        fill(h, nq, 1.0f); cudaMemcpy(dout, h.data(), nq * sizeof(float), cudaMemcpyHostToDevice);
+        // Non-zero initial gradients check the += accumulation contract.
+        fill(h_dq0, nq, 0.1f); fill(h_dk0, nkv, 0.1f); fill(h_dv0, nkv, 0.1f);
+        reset_grads();
+        return true;
+    }
+    void reset_grads() {
+        for (int i = 0; i < 2; ++i) {
+            cudaMemcpy(dq[i], h_dq0.data(), nq * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dk[i], h_dk0.data(), nkv * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dv[i], h_dv0.data(), nkv * sizeof(float), cudaMemcpyHostToDevice);
+        }
+    }
+    ~AttnTestBufs() {
+        dev_free(q); dev_free(k); dev_free(v); dev_free(dout); dev_free(dbuf);
+        for (int i = 0; i < 2; ++i) { dev_free(out[i]); dev_free(lse[i]); dev_free(dq[i]); dev_free(dk[i]); dev_free(dv[i]); }
+    }
+};
+
+// max |a - b| / max |b - base| over n elements (base = initial accumulator, may be empty).
+inline float attn_rel_err(const float* d_a, const float* d_b, size_t n, const std::vector<float>* base) {
+    std::vector<float> a(n), b(n);
+    cudaMemcpy(a.data(), d_a, n * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(b.data(), d_b, n * sizeof(float), cudaMemcpyDeviceToHost);
+    double mx = 0.0, ref = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+        if (!(d == d)) return INFINITY;  // NaN
+        mx = std::max(mx, d);
+        ref = std::max(ref, std::fabs(static_cast<double>(b[i]) - (base ? (*base)[i] : 0.0f)));
+    }
+    return static_cast<float>(mx / std::max(ref, 1e-12));
+}
+inline float attn_abs_err(const float* d_a, const float* d_b, size_t n) {
+    std::vector<float> a(n), b(n);
+    cudaMemcpy(a.data(), d_a, n * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(b.data(), d_b, n * sizeof(float), cudaMemcpyDeviceToHost);
+    double mx = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+        if (!(d == d)) return INFINITY;
+        mx = std::max(mx, d);
+    }
+    return static_cast<float>(mx);
+}
+} // namespace
+
+extern "C" {
+
+// Cross-check the tensor-core (mma) attention kernels against the FP32 tiled kernels on random
+// inputs. errs_out[5] = { out rel, lse abs, dq rel, dk rel, dv rel } (rel = max abs diff / max
+// |tiled value|, gradients measured on the accumulated delta). Returns 1 if the comparison ran,
+// 0 if the mma path is unsupported here (device < sm_80 or head_dim not 64/128), -1 on failure.
+int32_t hsf_cuda_attn_selftest(int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+                               uint64_t seed, float* errs_out) {
+    if (batch <= 0 || seq <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0) return -1;
+    if (!attn_mma_supported(head_dim) || head_dim > ATTN_MAX_HD) return 0;
+    AttnTestBufs t;
+    if (!t.init(batch, seq, n_heads, n_kv_heads, head_dim, seed)) return -1;
+    const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+    const int kinds[2] = {ATTN_KERNEL_TILED, ATTN_KERNEL_MMA};
+    for (int i = 0; i < 2; ++i) {
+        attn_train_fwd(kinds[i], t.q, t.k, t.v, t.out[i], t.lse[i], batch, seq, n_heads, n_kv_heads, head_dim, scale);
+        attn_train_bwd(kinds[i], t.q, t.k, t.v, t.out[i], t.lse[i], t.dout, t.dq[i], t.dk[i], t.dv[i], t.dbuf,
+                       batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) return -1;
+    errs_out[0] = attn_rel_err(t.out[1], t.out[0], t.nq, nullptr);
+    errs_out[1] = attn_abs_err(t.lse[1], t.lse[0], t.nl);
+    errs_out[2] = attn_rel_err(t.dq[1], t.dq[0], t.nq, &t.h_dq0);
+    errs_out[3] = attn_rel_err(t.dk[1], t.dk[0], t.nkv, &t.h_dk0);
+    errs_out[4] = attn_rel_err(t.dv[1], t.dv[0], t.nkv, &t.h_dv0);
+    return 1;
+}
+
+// Time attention forward and backward (ms per call, averaged over `iters` after one warm-up) for
+// each kernel family: ms_out[6] = { naive fwd, naive bwd, tiled fwd, tiled bwd, mma fwd, mma bwd };
+// unsupported families report -1. Returns 1 on success, -1 on failure.
+int32_t hsf_cuda_attn_bench(int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+                            int32_t iters, int32_t include_naive, float* ms_out) {
+    if (batch <= 0 || seq <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || iters <= 0) return -1;
+    AttnTestBufs t;
+    if (!t.init(batch, seq, n_heads, n_kv_heads, head_dim, 7)) return -1;
+    const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+    cudaEvent_t e0, e1, e2;
+    cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+    for (int kind = ATTN_KERNEL_NAIVE; kind <= ATTN_KERNEL_MMA; ++kind) {
+        bool ok = (kind == ATTN_KERNEL_NAIVE) ? (include_naive != 0)
+                : (kind == ATTN_KERNEL_TILED) ? (head_dim <= ATTN_MAX_HD) : attn_mma_supported(head_dim);
+        ms_out[2 * kind] = ms_out[2 * kind + 1] = -1.0f;
+        if (!ok) continue;
+        double f = 0.0, b = 0.0;
+        for (int it = 0; it <= iters; ++it) {
+            cudaEventRecord(e0);
+            attn_train_fwd(kind, t.q, t.k, t.v, t.out[0], t.lse[0], batch, seq, n_heads, n_kv_heads, head_dim, scale);
+            cudaEventRecord(e1);
+            attn_train_bwd(kind, t.q, t.k, t.v, t.out[0], t.lse[0], t.dout, t.dq[0], t.dk[0], t.dv[0], t.dbuf,
+                           batch, seq, n_heads, n_kv_heads, head_dim, scale);
+            cudaEventRecord(e2);
+            cudaEventSynchronize(e2);
+            if (it == 0) continue;  // warm-up (also sets smem attributes)
+            float a = 0.0f, c = 0.0f;
+            cudaEventElapsedTime(&a, e0, e1);
+            cudaEventElapsedTime(&c, e1, e2);
+            f += a; b += c;
+        }
+        ms_out[2 * kind] = static_cast<float>(f / iters);
+        ms_out[2 * kind + 1] = static_cast<float>(b / iters);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+    if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) return -1;
+    return 1;
 }
 
 } // extern "C"

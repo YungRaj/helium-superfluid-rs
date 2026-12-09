@@ -176,8 +176,12 @@ mkdir -p artifacts/shards
 # Per-phase GPU timing (forward / attention / cross-entropy / backward), first 5 reports only
 HSF_CUDA_PROFILE=1 ./target/release/helium train --backend cuda ...
 
-# A/B the shared-memory tiled attention kernels against the original warp-per-query kernels
-HSF_ATTN_NAIVE=1 ./target/release/helium train --backend cuda ...
+# Attention kernels: tensor-core BF16 flash-attention ("mma", default on sm_80+ for head_dim 64/128),
+# shared-memory FP32 "tiled", or the original warp-per-query "naive" kernels (HSF_ATTN_NAIVE=1 also works)
+HSF_ATTN_KERNEL=tiled ./target/release/helium train --backend cuda ...
+
+# Micro-benchmark attention fwd+bwd per kernel family at the training shape
+./target/release/helium cuda-attn-bench --batch-size 64 --seq-len 512 --heads 8 --kv-heads 2 --head-dim 64
 
 # Without a CUDA toolkit (e.g. macOS): syntax/type-check all CUDA host + device code with clang
 scripts/check_cuda.sh

@@ -89,6 +89,31 @@ unsafe extern "C" {
         n_params: i32,
     );
 
+    /// Cross-checks the tensor-core (mma) training attention kernels against the FP32 tiled ones on
+    /// random inputs; writes `[out rel, lse abs, dq rel, dk rel, dv rel]` errors to `errs_out`.
+    /// Returns 1 if run, 0 if the mma path is unsupported (device < sm_80 / head_dim), -1 on failure.
+    pub fn hsf_cuda_attn_selftest(
+        batch: i32,
+        seq: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        seed: u64,
+        errs_out: *mut f32,
+    ) -> i32;
+    /// Times training attention fwd/bwd per kernel family; writes ms
+    /// `[naive fwd, naive bwd, tiled fwd, tiled bwd, mma fwd, mma bwd]` (-1 = unsupported/skipped).
+    pub fn hsf_cuda_attn_bench(
+        batch: i32,
+        seq: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        iters: i32,
+        include_naive: i32,
+        ms_out: *mut f32,
+    ) -> i32;
+
     /// Converts `n` IEEE-754 BF16 values (`u16`) to F32.
     pub fn hsf_bf16_to_f32(src: *const u16, dst: *mut f32, n: i32);
     /// Converts `n` F32 values to IEEE-754 BF16 (`u16`).
@@ -464,6 +489,59 @@ impl Drop for CudaDeviceTrainer {
     fn drop(&mut self) {
         unsafe { hsf_cuda_trainer_destroy(self.handle) };
     }
+}
+
+/// Compares the tensor-core (mma) CUDA training attention kernels with the FP32 tiled kernels on
+/// random inputs. Returns `Ok(Some([out_rel, lse_abs, dq_rel, dk_rel, dv_rel]))`, `Ok(None)` if the
+/// mma path is unsupported on this device/head_dim, or `Err` on a CUDA failure.
+pub fn cuda_attn_selftest(
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    seed: u64,
+) -> Result<Option<[f32; 5]>, String> {
+    let mut errs = [0.0f32; 5];
+    let rc = unsafe {
+        hsf_cuda_attn_selftest(batch as i32, seq as i32, n_heads as i32, n_kv_heads as i32, head_dim as i32, seed, errs.as_mut_ptr())
+    };
+    match rc {
+        1 => Ok(Some(errs)),
+        0 => Ok(None),
+        _ => Err("CUDA attention selftest failed (allocation or kernel error)".into()),
+    }
+}
+
+/// Benchmarks CUDA training attention (forward, backward ms per call) for each kernel family:
+/// `[naive, tiled, mma]`, each `Some((fwd_ms, bwd_ms))` or `None` if unsupported/skipped.
+pub fn cuda_attn_bench(
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    iters: usize,
+    include_naive: bool,
+) -> Result<[Option<(f32, f32)>; 3], String> {
+    let mut ms = [-1.0f32; 6];
+    let rc = unsafe {
+        hsf_cuda_attn_bench(
+            batch as i32,
+            seq as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            iters as i32,
+            include_naive as i32,
+            ms.as_mut_ptr(),
+        )
+    };
+    if rc != 1 {
+        return Err("CUDA attention benchmark failed (allocation or kernel error)".into());
+    }
+    let pick = |i: usize| if ms[2 * i] >= 0.0 { Some((ms[2 * i], ms[2 * i + 1])) } else { None };
+    Ok([pick(0), pick(1), pick(2)])
 }
 
 /// Automatically selects the fastest available backend (`Cuda` -> `Tpu` -> `Metal` -> `Cpu`).

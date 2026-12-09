@@ -802,6 +802,9 @@ __global__ void attn_bwd_dkv_tiled_kernel(
     }
 }
 
+// Tensor-core (mma.sync BF16) flash-attention forward/backward; default training path on sm_80+.
+#include "helium_attn_mma.cuh"
+
 // Cross-entropy forward(+backward). One 256-thread block per row with coalesced vocab reads and
 // block-wide max/sum reductions (the previous version used one thread per row looping serially
 // over the whole vocabulary three times with fully uncoalesced loads). Launch <<<rows, 256>>>.

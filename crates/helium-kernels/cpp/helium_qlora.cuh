@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
 
     int rbeg, rend, expert = 0;
     if (GROUPED) {
-        const int tile = blockIdx.x;
+        const int tile = blockIdx.y;
         if (tile >= p.tile_offsets[p.n_experts]) return;  // block-uniform
         int lo = 0, hi = p.n_experts - 1;
         while (lo < hi) {
@@ -422,14 +422,14 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
         rbeg = p.offsets[expert] + (tile - p.tile_offsets[expert]) * BM;
         rend = p.offsets[expert + 1];
     } else {
-        rbeg = blockIdx.x * BM;
+        rbeg = blockIdx.y * BM;
         rend = p.M;
     }
     const uint8_t* w0 = p.w0 + (GROUPED ? expert * p.w_estride : 0);
     const float* s0 = p.s0 + (GROUPED ? expert * p.s_estride : 0);
     const uint8_t* w1 = p.w1 ? p.w1 + (GROUPED ? expert * p.w_estride : 0) : nullptr;
     const float* s1 = p.s1 ? p.s1 + (GROUPED ? expert * p.s_estride : 0) : nullptr;
-    const int n0 = blockIdx.y * (MODE == QL_FWD_SWIGLU ? 64 : QL_BN);
+    const int n0 = blockIdx.x * (MODE == QL_FWD_SWIGLU ? 64 : QL_BN);
     const int wrow_bytes = p.w_in / 2, wrow_blocks = p.w_in / 64;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -1279,12 +1279,17 @@ inline int ql_gemm_version() {
 template <int BM, int MODE, bool GROUPED>
 inline void ql_gemm_launch_t(const QlGemmArgs& a, int grid_x) {
     if (grid_x <= 0) return;
-    dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(MODE == QL_FWD_SWIGLU ? a.Nc / 64 : (a.Nc + QL_BN - 1) / QL_BN));
-    if (ql_gemm_version() == 1) {
+    const unsigned n_tiles = static_cast<unsigned>(MODE == QL_FWD_SWIGLU ? a.Nc / 64 : (a.Nc + QL_BN - 1) / QL_BN);
+    if (ql_gemm_version() == 1 || grid_x > 65535) {
+        dim3 grid(static_cast<unsigned>(grid_x), n_tiles);
         constexpr size_t smem = ql_gemm_smem<BM, MODE>();
         QL_LAUNCH(QL_K(ql_nf4_gemm_kernel<BM, MODE, GROUPED>), grid, BM * 2, smem, a);
         return;
     }
+    // v2 schedules n_tiles along blockIdx.x (inner) and (expert, row_tile) along blockIdx.y (outer)
+    // so all N-tiles of a row tile share its A slice in L2 (~384-768 KB) and consecutive row tiles
+    // of the same expert reuse its NF4 weights (~3.5-7 MB) in L2 instead of thrashing A across experts.
+    dim3 grid2(n_tiles, static_cast<unsigned>(grid_x));
     constexpr size_t smem2 = ql_gemm_v2_smem<BM, MODE>();
 #ifndef HSF_ATTN_SIM
     {   // > 48 KB dynamic shared memory needs a per-device, per-kernel opt-in (done on first use).
@@ -1297,7 +1302,7 @@ inline void ql_gemm_launch_t(const QlGemmArgs& a, int grid_x) {
         }
     }
 #endif
-    QL_LAUNCH(QL_K(ql_nf4_gemm_v2_kernel<BM, MODE, GROUPED>), grid, QL_V2_THREADS, smem2, a);
+    QL_LAUNCH(QL_K(ql_nf4_gemm_v2_kernel<BM, MODE, GROUPED>), grid2, QL_V2_THREADS, smem2, a);
 }
 
 // 128-row tiles only when they still give >= ~2 waves of blocks on a 108-SM A100.

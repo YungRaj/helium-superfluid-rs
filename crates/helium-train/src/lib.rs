@@ -60,6 +60,8 @@ pub struct TrainConfig {
     pub eval_batches: usize,
     /// Learning-rate schedule used by pretraining (`Cosine` or `Wsd`).
     pub schedule: LrSchedule,
+    /// CUDA device IDs to train on (default: `[0]`; multiple IDs enable multi-GPU DDP).
+    pub devices: Vec<usize>,
 }
 
 impl Default for TrainConfig {
@@ -83,6 +85,7 @@ impl Default for TrainConfig {
             seed: 42,
             eval_batches: 4,
             schedule: LrSchedule::Cosine,
+            devices: vec![0],
         }
     }
 }
@@ -1001,12 +1004,55 @@ pub fn train_pretrain<D: BatchSource>(
 
     let mut grads = model.alloc_grads();
     let mut rng = Rng::new(train_cfg.seed ^ 0x5555_aaaa);
-    let tokens_per_step = train_cfg.batch_size * train_cfg.seq_len * train_cfg.grad_accum_steps;
+    let devices = if train_cfg.devices.is_empty() {
+        vec![0usize]
+    } else {
+        train_cfg.devices.clone()
+    };
 
-    let cuda_trainer = create_cuda_trainer(&model, &opt, train_cfg.batch_size * train_cfg.seq_len);
-    if cuda_trainer.is_some() {
-        println!("[Helium Pretrain] GPU-resident CUDA trainer active (zero per-op PCIe copies)");
+    let mut cuda_trainers: Vec<helium_kernels::CudaDeviceTrainer> = Vec::new();
+    if helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
+        for &dev_id in &devices {
+            match create_cuda_trainer_on_device(
+                &model,
+                &opt,
+                train_cfg.batch_size * train_cfg.seq_len,
+                dev_id as i32,
+                train_cfg.grad_checkpoint,
+            ) {
+                Some(ct) => cuda_trainers.push(ct),
+                None => {
+                    if devices.len() > 1 {
+                        return Err(format!("Failed to initialize CUDA trainer on device {dev_id}"));
+                    }
+                    break;
+                }
+            }
+        }
     }
+    if cuda_trainers.len() > 1 {
+        println!(
+            "[Helium Pretrain] Multi-GPU DDP active on {} devices {:?} (grad_checkpoint={})",
+            cuda_trainers.len(),
+            devices,
+            train_cfg.grad_checkpoint
+        );
+    } else if cuda_trainers.len() == 1 {
+        println!(
+            "[Helium Pretrain] GPU-resident CUDA trainer active on device {} (zero per-op PCIe copies, grad_checkpoint={})",
+            cuda_trainers[0].device_id(),
+            train_cfg.grad_checkpoint
+        );
+    }
+
+    let n_dev = cuda_trainers.len().max(1);
+    let per_dev_accum = (train_cfg.grad_accum_steps + n_dev - 1) / n_dev;
+    let total_micro_batches = if cuda_trainers.len() > 1 {
+        per_dev_accum * n_dev
+    } else {
+        train_cfg.grad_accum_steps
+    };
+    let tokens_per_step = train_cfg.batch_size * train_cfg.seq_len * total_micro_batches;
 
     println!(
         "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={}",
@@ -1021,7 +1067,7 @@ pub fn train_pretrain<D: BatchSource>(
         // Replay the data stream so a resumed run continues where it stopped instead of re-reading
         // the beginning of every shard's permutation (which would silently repeat data).
         let t_ff = Instant::now();
-        for _ in 0..start_step * train_cfg.grad_accum_steps {
+        for _ in 0..start_step * total_micro_batches {
             let _ = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
         }
         println!(
@@ -1036,7 +1082,9 @@ pub fn train_pretrain<D: BatchSource>(
     for step in (start_step + 1)..=train_cfg.steps {
         let t0 = Instant::now();
         let mut total_loss = 0.0f32;
-        if let Some(ref ct) = cuda_trainer {
+        if cuda_trainers.len() == 1 {
+            // Single-GPU fast path (zero thread/allreduce overhead).
+            let ct = &cuda_trainers[0];
             ct.zero_grad();
             for _ in 0..train_cfg.grad_accum_steps {
                 let (inputs, targets) =
@@ -1049,6 +1097,40 @@ pub fn train_pretrain<D: BatchSource>(
                     IGNORE_INDEX,
                 );
                 total_loss += loss / train_cfg.grad_accum_steps as f32;
+            }
+        } else if cuda_trainers.len() > 1 {
+            // Multi-GPU DDP: shard micro-batches across devices in parallel, then allreduce gradients.
+            let mut dev_batches: Vec<Vec<(Vec<i32>, Vec<i32>)>> = Vec::with_capacity(n_dev);
+            for _ in 0..n_dev {
+                let mut b = Vec::with_capacity(per_dev_accum);
+                for _ in 0..per_dev_accum {
+                    b.push(dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng));
+                }
+                dev_batches.push(b);
+            }
+            let mut dev_losses = vec![0.0f32; n_dev];
+            let bs = train_cfg.batch_size;
+            let sl = train_cfg.seq_len;
+            std::thread::scope(|s| {
+                for ((ct, batches), loss_slot) in cuda_trainers
+                    .iter()
+                    .zip(dev_batches.iter())
+                    .zip(dev_losses.iter_mut())
+                {
+                    s.spawn(move || {
+                        ct.zero_grad();
+                        let mut acc = 0.0f32;
+                        for (inputs, targets) in batches {
+                            let (loss, _) = ct.forward_backward(inputs, targets, bs, sl, IGNORE_INDEX);
+                            acc += loss / per_dev_accum as f32;
+                        }
+                        *loss_slot = acc;
+                    });
+                }
+            });
+            total_loss = dev_losses.iter().sum::<f32>() / n_dev as f32;
+            if !helium_kernels::CudaDeviceTrainer::allreduce_grads(&cuda_trainers) {
+                return Err("Multi-GPU gradient allreduce failed".into());
             }
         } else {
             for g in &mut grads {
@@ -1088,11 +1170,11 @@ pub fn train_pretrain<D: BatchSource>(
             }
         }
 
-        let (grad_norm, lr) = if let Some(ref ct) = cuda_trainer {
+        let (grad_norm, lr) = if cuda_trainers.len() == 1 {
             opt.step += 1;
             let lr = opt.current_lr();
             let inv = 1.0 / train_cfg.grad_accum_steps as f32;
-            let gn = ct.adamw_step(
+            let gn = cuda_trainers[0].adamw_step(
                 inv,
                 lr,
                 opt.config.beta1,
@@ -1103,6 +1185,27 @@ pub fn train_pretrain<D: BatchSource>(
                 opt.step,
             );
             (gn, lr)
+        } else if cuda_trainers.len() > 1 {
+            opt.step += 1;
+            let lr = opt.current_lr();
+            let inv = 1.0 / per_dev_accum as f32;
+            let (b1, b2, eps, wd, clip, step_num) = (
+                opt.config.beta1,
+                opt.config.beta2,
+                opt.config.eps,
+                opt.config.weight_decay,
+                opt.config.grad_clip,
+                opt.step,
+            );
+            let mut gnorms = vec![0.0f32; n_dev];
+            std::thread::scope(|s| {
+                for (ct, gn_slot) in cuda_trainers.iter().zip(gnorms.iter_mut()) {
+                    s.spawn(move || {
+                        *gn_slot = ct.adamw_step(inv, lr, b1, b2, eps, wd, clip, step_num);
+                    });
+                }
+            });
+            (gnorms[0], lr)
         } else {
             opt.step(&mut model, &grads)
         };
@@ -1132,7 +1235,7 @@ pub fn train_pretrain<D: BatchSource>(
                 for _ in 0..train_cfg.eval_batches.max(1) {
                     let (vi, vt) =
                         dataset.sample_domain_val_batch(d, train_cfg.batch_size, train_cfg.seq_len, &mut erng);
-                    let (l, v) = if let Some(ref ct) = cuda_trainer {
+                    let (l, v) = if let Some(ct) = cuda_trainers.first() {
                         ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
                     } else {
                         model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
@@ -1164,7 +1267,7 @@ pub fn train_pretrain<D: BatchSource>(
             }
             if vloss < best_val_loss {
                 best_val_loss = vloss;
-                if let Some(ref ct) = cuda_trainer {
+                if let Some(ct) = cuda_trainers.first() {
                     sync_cuda_trainer(ct, &mut model, &mut opt);
                 }
                 let _ = save_checkpoint(&best_path, &model, Some(&opt));
@@ -1172,7 +1275,7 @@ pub fn train_pretrain<D: BatchSource>(
         }
 
         if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
-            if let Some(ref ct) = cuda_trainer {
+            if let Some(ct) = cuda_trainers.first() {
                 sync_cuda_trainer(ct, &mut model, &mut opt);
             }
             save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
@@ -1180,17 +1283,19 @@ pub fn train_pretrain<D: BatchSource>(
         }
     }
 
-    if let Some(ref ct) = cuda_trainer {
+    if let Some(ct) = cuda_trainers.first() {
         sync_cuda_trainer(ct, &mut model, &mut opt);
     }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
     Ok(model)
 }
 
-fn create_cuda_trainer(
+fn create_cuda_trainer_on_device(
     model: &Transformer,
     opt: &AdamW,
     max_rows: usize,
+    device_id: i32,
+    grad_checkpoint: bool,
 ) -> Option<helium_kernels::CudaDeviceTrainer> {
     if !helium_kernels::cuda_available() || !model.config.is_cuda_trainer_compatible() {
         return None;
@@ -1202,7 +1307,7 @@ fn create_cuda_trainer(
     let v_ptrs: Vec<*const f32> = opt.v.iter().map(|v| v.as_ptr()).collect();
     let c = &model.config;
     unsafe {
-        helium_kernels::CudaDeviceTrainer::new(
+        helium_kernels::CudaDeviceTrainer::new_on_device(
             c.vocab_size,
             c.dim,
             c.hidden_dim,
@@ -1220,8 +1325,18 @@ fn create_cuda_trainer(
             &param_sizes,
             &m_ptrs,
             &v_ptrs,
+            device_id,
+            grad_checkpoint,
         )
     }
+}
+
+fn create_cuda_trainer(
+    model: &Transformer,
+    opt: &AdamW,
+    max_rows: usize,
+) -> Option<helium_kernels::CudaDeviceTrainer> {
+    create_cuda_trainer_on_device(model, opt, max_rows, 0, false)
 }
 
 fn sync_cuda_trainer(ct: &helium_kernels::CudaDeviceTrainer, model: &mut Transformer, opt: &mut AdamW) {
@@ -1477,7 +1592,13 @@ pub fn train_sft(
 
     let mut grads = model.alloc_grads();
     let mut rng = Rng::new(train_cfg.seed ^ 0x1234_5678);
-    let cuda_trainer = create_cuda_trainer(&model, &opt, train_cfg.batch_size * train_cfg.seq_len);
+    let cuda_trainer = create_cuda_trainer_on_device(
+        &model,
+        &opt,
+        train_cfg.batch_size * train_cfg.seq_len,
+        train_cfg.devices.first().copied().unwrap_or(0) as i32,
+        train_cfg.grad_checkpoint,
+    );
     if cuda_trainer.is_some() {
         println!("[Helium Agentic SFT] GPU-resident CUDA trainer active");
     }

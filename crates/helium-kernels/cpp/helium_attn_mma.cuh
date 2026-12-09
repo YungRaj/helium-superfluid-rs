@@ -546,23 +546,27 @@ __global__ void attn_dkv_reduce_kernel(const float* __restrict__ pk, const float
 // True if the current device can run the mma kernels (sm_80+) and head_dim is 64 or 128.
 inline bool attn_mma_supported(int head_dim) {
     if (head_dim != 64 && head_dim != 128) return false;
-    static int cc_major = -1;
-    if (cc_major < 0) {
-        int dev = 0;
-        cc_major = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess) {
-            int major = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) cc_major = major;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static int cc_major[64] = {0};
+    if (cc_major[dev] == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major > 0) {
+            cc_major[dev] = major;
+        } else {
+            cc_major[dev] = -1;
         }
     }
-    return cc_major >= 8;
+    return cc_major[dev] >= 8;
 }
 
 template <int HD>
 inline void attn_mma_set_smem_attrs() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    static bool done[64] = {false};
+    if (done[dev]) return;
+    done[dev] = true;
     cudaFuncSetAttribute(attn_fwd_mma_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_mma_fwd_smem<HD>()));
     cudaFuncSetAttribute(attn_bwd_dq_mma_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_mma_bwd_smem<HD>()));
     cudaFuncSetAttribute(attn_bwd_dkv_mma_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(attn_mma_bwd_smem<HD>()));

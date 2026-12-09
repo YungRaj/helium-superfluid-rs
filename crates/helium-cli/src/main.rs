@@ -74,6 +74,7 @@ OPTIONS:
   --seq-len <S>                           Sequence length (default: 128)
   --grad-accum <G>                        Gradient accumulation steps (default: 1)
   --grad-checkpoint                       Enable activation checkpointing
+  --devices <0|0,1|auto>                  CUDA device IDs for training / multi-GPU DDP (default: 0)
   --rank <R>                              LoRA rank (default: 16)
   --lr <LR>                               Peak learning rate (default: 6e-4; CPT default: 5e-5)
   --resume <ckpt.hsf>                     Resume weights/optimizer from checkpoint
@@ -308,6 +309,28 @@ fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig, St
         Some(other) => return Err(format!("Unknown --schedule '{other}' (expected cosine|wsd)")),
     }
     cfg.grad_checkpoint = has_flag(args, "--grad-checkpoint");
+    if let Some(dev_spec) = get_arg(args, "--devices") {
+        let trimmed = dev_spec.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            let n = helium_kernels::cuda_device_count();
+            cfg.devices = if n >= 1 { (0..n).collect() } else { vec![0] };
+        } else {
+            let mut parsed = Vec::new();
+            for part in trimmed.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let id: usize = part
+                    .parse()
+                    .map_err(|e| format!("--devices '{part}': {e}"))?;
+                if parsed.contains(&id) {
+                    return Err(format!("--devices contains duplicate device id {id}"));
+                }
+                parsed.push(id);
+            }
+            if parsed.is_empty() {
+                return Err("--devices must specify at least one device id or 'auto'".into());
+            }
+            cfg.devices = parsed;
+        }
+    }
     cfg.checkpoint_out = PathBuf::from(
         get_arg(args, "--out").unwrap_or_else(|| default_out.to_string()),
     );

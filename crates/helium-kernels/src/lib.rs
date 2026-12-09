@@ -20,7 +20,31 @@ unsafe extern "C" {
     /// Returns non-zero if TPU/XLA acceleration is available at runtime.
     pub fn hsf_tpu_available() -> i32;
 
-    /// Allocates and initializes a resident CUDA full-model trainer handle.
+    /// Allocates and initializes a resident CUDA full-model trainer handle on a specific GPU device
+    /// with optional activation checkpointing.
+    pub fn hsf_cuda_trainer_create_on_device(
+        vocab_size: i32,
+        dim: i32,
+        hidden_dim: i32,
+        n_layers: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: i32,
+        qkv_bias: i32,
+        tie_word_embeddings: i32,
+        max_rows: i32,
+        param_ptrs: *const *const f32,
+        param_sizes: *const i64,
+        m_ptrs: *const *const f32,
+        v_ptrs: *const *const f32,
+        n_params: i32,
+        device_id: i32,
+        grad_checkpoint: i32,
+    ) -> *mut std::ffi::c_void;
+    /// Allocates and initializes a resident CUDA full-model trainer handle (device 0, no checkpointing).
     pub fn hsf_cuda_trainer_create(
         vocab_size: i32,
         dim: i32,
@@ -88,6 +112,11 @@ unsafe extern "C" {
         v_ptrs: *const *mut f32,
         n_params: i32,
     );
+    /// Averages FP32 gradients across multiple device-resident CUDA trainers (sum -> scale 1/N -> broadcast).
+    pub fn hsf_cuda_trainer_allreduce_grads(
+        handles: *const *mut std::ffi::c_void,
+        n_devices: i32,
+    ) -> i32;
 
     /// Cross-checks the tensor-core (mma) training attention kernels against the FP32 tiled ones on
     /// random inputs; writes `[out rel, lse abs, dq rel, dk rel, dv rel]` errors to `errs_out`.
@@ -333,13 +362,82 @@ pub fn cuda_available() -> bool {
     unsafe { hsf_cuda_available() > 0 }
 }
 
+/// Returns the number of visible CUDA devices (`0` if CUDA is unavailable).
+pub fn cuda_device_count() -> usize {
+    unsafe { hsf_cuda_available().max(0) as usize }
+}
+
 /// RAII wrapper around a device-resident CUDA transformer training context.
 pub struct CudaDeviceTrainer {
     handle: *mut std::ffi::c_void,
+    device_id: i32,
 }
 
+// Each `CudaDeviceTrainer` owns an independent device context and sets `cudaSetDevice(device_id)`
+// at the start of every C API call, so distinct trainers can execute concurrently on separate GPUs.
+unsafe impl Send for CudaDeviceTrainer {}
+unsafe impl Sync for CudaDeviceTrainer {}
+
 impl CudaDeviceTrainer {
-    /// Creates a new CUDA-resident trainer from host parameter and AdamW moment pointers.
+    /// Creates a new CUDA-resident trainer on `device_id` with optional activation checkpointing.
+    ///
+    /// # Safety
+    /// All pointer slices must point to valid contiguous buffers matching `param_sizes` for the
+    /// duration of initialization.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_on_device(
+        vocab_size: usize,
+        dim: usize,
+        hidden_dim: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: bool,
+        qkv_bias: bool,
+        tie_word_embeddings: bool,
+        max_rows: usize,
+        param_ptrs: &[*const f32],
+        param_sizes: &[i64],
+        m_ptrs: &[*const f32],
+        v_ptrs: &[*const f32],
+        device_id: i32,
+        grad_checkpoint: bool,
+    ) -> Option<Self> {
+        let handle = unsafe {
+            hsf_cuda_trainer_create_on_device(
+                vocab_size as i32,
+                dim as i32,
+                hidden_dim as i32,
+                n_layers as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                rope_theta,
+                rms_norm_eps,
+                qk_norm as i32,
+                qkv_bias as i32,
+                tie_word_embeddings as i32,
+                max_rows as i32,
+                param_ptrs.as_ptr(),
+                param_sizes.as_ptr(),
+                m_ptrs.as_ptr(),
+                v_ptrs.as_ptr(),
+                param_ptrs.len() as i32,
+                device_id,
+                grad_checkpoint as i32,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle, device_id })
+        }
+    }
+
+    /// Creates a new CUDA-resident trainer on device 0 without activation checkpointing.
     ///
     /// # Safety
     /// All pointer slices must point to valid contiguous buffers matching `param_sizes` for the
@@ -364,33 +462,43 @@ impl CudaDeviceTrainer {
         m_ptrs: &[*const f32],
         v_ptrs: &[*const f32],
     ) -> Option<Self> {
-        let handle = unsafe {
-            hsf_cuda_trainer_create(
-                vocab_size as i32,
-                dim as i32,
-                hidden_dim as i32,
-                n_layers as i32,
-                n_heads as i32,
-                n_kv_heads as i32,
-                head_dim as i32,
+        unsafe {
+            Self::new_on_device(
+                vocab_size,
+                dim,
+                hidden_dim,
+                n_layers,
+                n_heads,
+                n_kv_heads,
+                head_dim,
                 rope_theta,
                 rms_norm_eps,
-                qk_norm as i32,
-                qkv_bias as i32,
-                tie_word_embeddings as i32,
-                max_rows as i32,
-                param_ptrs.as_ptr(),
-                param_sizes.as_ptr(),
-                m_ptrs.as_ptr(),
-                v_ptrs.as_ptr(),
-                param_ptrs.len() as i32,
+                qk_norm,
+                qkv_bias,
+                tie_word_embeddings,
+                max_rows,
+                param_ptrs,
+                param_sizes,
+                m_ptrs,
+                v_ptrs,
+                0,
+                false,
             )
-        };
-        if handle.is_null() {
-            None
-        } else {
-            Some(Self { handle })
         }
+    }
+
+    /// Returns the CUDA device index this trainer is bound to.
+    pub fn device_id(&self) -> i32 {
+        self.device_id
+    }
+
+    /// Averages FP32 gradients across all `trainers` (sum into device 0, scale by `1/N`, broadcast).
+    pub fn allreduce_grads(trainers: &[Self]) -> bool {
+        if trainers.len() <= 1 {
+            return true;
+        }
+        let handles: Vec<*mut std::ffi::c_void> = trainers.iter().map(|t| t.handle).collect();
+        unsafe { hsf_cuda_trainer_allreduce_grads(handles.as_ptr(), handles.len() as i32) != 0 }
     }
 
     /// Zeros all device-resident gradient buffers.

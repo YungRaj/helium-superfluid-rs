@@ -833,6 +833,7 @@ __global__ void cross_entropy_kernel(
     se = block_sum(se, red);
     float lse = m + logf(se);
     if (threadIdx.x == 0) row_losses[r] = lse - row[t];
+    __syncthreads();
     if (drow) {
         for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
             float p = expf(row[v] - lse);

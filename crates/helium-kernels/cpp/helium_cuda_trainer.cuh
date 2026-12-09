@@ -118,6 +118,16 @@ __global__ void sum_sq_kernel(const float* x, size_t n, float* out_sum) {
     if (tid == 0) atomicAdd(out_sum, static_cast<float>(sdata[0]));
 }
 
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = static_cast<uint16_t>(mma_f2bf(src[idx]));
+}
+
+inline void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n) {
+    if (n == 0) return;
+    f32_to_bf16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(src, dst, n);
+}
+
 inline void dev_sgemm(
     cublasHandle_t cublas,
     bool trans_a, bool trans_b,
@@ -138,6 +148,31 @@ inline void dev_sgemm(
         &beta,
         dC, CUDA_R_32F, N,
         CUBLAS_COMPUTE_32F_FAST_16BF,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+}
+
+// True BF16 Tensor-Core GEMM: A and B are BF16 (uint16_t bits), C is FP32, FP32 accumulation.
+inline void dev_bgemm(
+    cublasHandle_t cublas,
+    bool trans_a, bool trans_b,
+    int M, int N, int K,
+    float alpha, const uint16_t* dA, const uint16_t* dB,
+    float beta, float* dC
+) {
+    cublasOperation_t opB = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t opA = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    int ldb = trans_b ? K : N;
+    int lda = trans_a ? M : K;
+    cublasGemmEx(
+        cublas, opB, opA,
+        N, M, K,
+        &alpha,
+        dB, CUDA_R_16BF, ldb,
+        dA, CUDA_R_16BF, lda,
+        &beta,
+        dC, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
 }
@@ -226,13 +261,18 @@ inline void attn_train_bwd(int kind, const float* q, const float* k, const float
 }
 
 struct CudaTrainerState {
+    int device_id = 0;
     int vocab_size, dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim;
     int q_dim, kv_dim, max_rows;
+    int lm_chunk = 512;
     float rope_theta, rms_norm_eps;
     bool qk_norm, qkv_bias, tie_word_embeddings;
+    bool use_bf16_gemm = true;
+    bool grad_checkpoint = false;
     cublasHandle_t cublas = nullptr;
 
     std::vector<float*> d_params;
+    std::vector<uint16_t*> d_params_bf16;
     std::vector<float*> d_grads;
     std::vector<float*> d_m;
     std::vector<float*> d_v;
@@ -240,12 +280,16 @@ struct CudaTrainerState {
     // 1 = apply decoupled weight decay, 0 = exempt (RMSNorm gains and biases), matching the host AdamW.
     std::vector<uint8_t> decay;
 
+    // Reusable BF16 scratch buffers for activation/gradient casts before dev_bgemm.
+    uint16_t* d_bf16_a = nullptr;
+    uint16_t* d_bf16_b = nullptr;
+
     std::vector<DeviceLayerActs> acts;
+    DeviceLayerActs recompute_acts; // shared layer workspace when grad_checkpoint == true
     float* d_x_last = nullptr;
     float* d_final_norm_out = nullptr;
     float* d_final_inv_rms = nullptr;
-    float* d_logits = nullptr;
-    float* d_dlogits = nullptr;
+    float* d_logits_chunk = nullptr; // [lm_chunk, vocab_size] reused for logits + in-place dlogits
     float* d_row_losses = nullptr;
 
     // Backward scratch buffers (reused across layers)
@@ -265,6 +309,12 @@ struct CudaTrainerState {
     float* d_dattn_norm_out = nullptr;
     float* d_attn_D = nullptr; // <o_i, do_i> per (row, head), shared by attention dq/dkv kernels
 
+    // Reusable multi-GPU gradient allreduce staging buffers (allocated lazily on device 0).
+    float* d_allreduce_buf = nullptr;
+    size_t allreduce_buf_elems = 0;
+    float* h_allreduce_buf = nullptr;
+    size_t h_allreduce_buf_elems = 0;
+
     int32_t* d_tokens = nullptr;
     int32_t* d_targets = nullptr;
     float* d_norm_acc = nullptr;
@@ -282,11 +332,76 @@ static float* dev_alloc(size_t count) {
     return p;
 }
 
+static uint16_t* dev_alloc_bf16(size_t count) {
+    uint16_t* p = nullptr;
+    if (count == 0) count = 1;
+    if (cudaMalloc(&p, count * sizeof(uint16_t)) != cudaSuccess) return nullptr;
+    return p;
+}
+
 static void dev_free(void* p) {
     if (p) cudaFree(p);
 }
 
-static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
+static bool alloc_layer_acts(
+    DeviceLayerActs& a, size_t r,
+    int dim, int q_dim, int kv_dim, int n_heads, int n_kv_heads, int hidden_dim,
+    bool qk_norm, bool alloc_x_in
+) {
+    if (alloc_x_in) a.x_in = dev_alloc(r * dim);
+    a.attn_norm_out = dev_alloc(r * dim);
+    a.attn_inv_rms = dev_alloc(r);
+    a.q_raw = dev_alloc(r * q_dim);
+    a.k_raw = dev_alloc(r * kv_dim);
+    a.q_rope = dev_alloc(r * q_dim);
+    a.k_rope = dev_alloc(r * kv_dim);
+    a.v = dev_alloc(r * kv_dim);
+    if (qk_norm) {
+        a.q_inv_rms = dev_alloc(r * n_heads);
+        a.k_inv_rms = dev_alloc(r * n_kv_heads);
+    }
+    a.attn_out = dev_alloc(r * q_dim);
+    a.lse = dev_alloc(r * n_heads);
+    a.x_mid = dev_alloc(r * dim);
+    a.ffn_norm_out = dev_alloc(r * dim);
+    a.ffn_inv_rms = dev_alloc(r);
+    a.gate = dev_alloc(r * hidden_dim);
+    a.up = dev_alloc(r * hidden_dim);
+    a.swiglu_out = dev_alloc(r * hidden_dim);
+    bool ok = (!alloc_x_in || a.x_in) && a.attn_norm_out && a.attn_inv_rms &&
+              a.q_raw && a.k_raw && a.q_rope && a.k_rope && a.v &&
+              (!qk_norm || (a.q_inv_rms && a.k_inv_rms)) &&
+              a.attn_out && a.lse && a.x_mid && a.ffn_norm_out && a.ffn_inv_rms &&
+              a.gate && a.up && a.swiglu_out;
+    return ok;
+}
+
+static void free_layer_acts(DeviceLayerActs& a) {
+    dev_free(a.x_in); dev_free(a.attn_norm_out); dev_free(a.attn_inv_rms);
+    dev_free(a.q_raw); dev_free(a.k_raw); dev_free(a.q_rope); dev_free(a.k_rope); dev_free(a.v);
+    dev_free(a.q_inv_rms); dev_free(a.k_inv_rms); dev_free(a.attn_out); dev_free(a.lse);
+    dev_free(a.x_mid); dev_free(a.ffn_norm_out); dev_free(a.ffn_inv_rms);
+    dev_free(a.gate); dev_free(a.up); dev_free(a.swiglu_out);
+    a = DeviceLayerActs{};
+}
+
+static void refresh_bf16_weights(CudaTrainerState* st) {
+    if (!st->use_bf16_gemm) return;
+    for (size_t i = 0; i < st->d_params_bf16.size(); ++i) {
+        if (st->d_params_bf16[i]) {
+            launch_f32_to_bf16(st->d_params[i], st->d_params_bf16[i], st->param_sizes[i]);
+        }
+    }
+}
+
+// Run one Transformer layer forward from `x_in`, storing intermediates into `a`.
+// When `x_next != nullptr`, also computes `x_next = w_down(swiglu_out) + x_mid`.
+// When `x_next == nullptr` (during activation-checkpointed backward recompute), skips the final
+// `w_down` GEMM and residual add since backward only needs `swiglu_out` and earlier activations.
+static void run_layer_forward(
+    CudaTrainerState* st, int l, DeviceLayerActs& a,
+    float* x_in, float* x_next, int batch, int seq_len, bool profile_attn
+) {
     int rows = batch * seq_len;
     int dim = st->dim;
     int q_dim = st->q_dim;
@@ -297,66 +412,95 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
     size_t qk_cnt = st->qk_norm ? 2 : 0;
     size_t per_layer = 9 + bias_cnt + qk_cnt;
 
+    size_t base = 1 + static_cast<size_t>(l) * per_layer;
+    float* w_anorm = st->d_params[base + 0];
+    size_t qk_off = base + 5 + bias_cnt;
+    size_t ffn_off = qk_off + qk_cnt;
+    float* w_fnorm = st->d_params[ffn_off + 0];
+
+    rmsnorm_fwd_kernel<<<rows, 256>>>(x_in, w_anorm, a.attn_norm_out, a.attn_inv_rms, rows, dim, st->rms_norm_eps);
+    if (st->use_bf16_gemm) {
+        // Cast attn_norm_out to BF16 once and reuse across Q, K, V projections.
+        launch_f32_to_bf16(a.attn_norm_out, st->d_bf16_a, static_cast<size_t>(rows) * dim);
+        dev_bgemm(st->cublas, false, true, rows, q_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 1], 0.0f, a.q_raw);
+        dev_bgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 2], 0.0f, a.k_raw);
+        dev_bgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 3], 0.0f, a.v);
+    } else {
+        dev_sgemm(st->cublas, false, true, rows, q_dim, dim, 1.0f, a.attn_norm_out, st->d_params[base + 1], 0.0f, a.q_raw);
+        dev_sgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, a.attn_norm_out, st->d_params[base + 2], 0.0f, a.k_raw);
+        dev_sgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, a.attn_norm_out, st->d_params[base + 3], 0.0f, a.v);
+    }
+    if (st->qkv_bias) {
+        add_bias_kernel<<<(rows * q_dim + 255) / 256, 256>>>(a.q_raw, st->d_params[base + 5], rows, q_dim);
+        add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.k_raw, st->d_params[base + 6], rows, kv_dim);
+        add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.v, st->d_params[base + 7], rows, kv_dim);
+    }
+
+    if (st->qk_norm) {
+        rmsnorm_fwd_kernel<<<rows * st->n_heads, 256>>>(a.q_raw, st->d_params[qk_off + 0], a.q_rope, a.q_inv_rms, rows * st->n_heads, st->head_dim, st->rms_norm_eps);
+        rmsnorm_fwd_kernel<<<rows * st->n_kv_heads, 256>>>(a.k_raw, st->d_params[qk_off + 1], a.k_rope, a.k_inv_rms, rows * st->n_kv_heads, st->head_dim, st->rms_norm_eps);
+    } else {
+        cudaMemcpyAsync(a.q_rope, a.q_raw, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(a.k_rope, a.k_raw, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);
+    }
+
+    dim3 rblock(32, 4);
+    rope_kernel<<<rows, rblock>>>(a.q_rope, a.k_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 0);
+
+    if (profile_attn) st->prof.mark_attn(st->prof.attn_f0, l);
+    attn_train_fwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
+                   batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
+    if (profile_attn) st->prof.mark_attn(st->prof.attn_f1, l);
+
+    if (st->use_bf16_gemm) {
+        launch_f32_to_bf16(a.attn_out, st->d_bf16_a, static_cast<size_t>(rows) * q_dim);
+        dev_bgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 4], 0.0f, a.x_mid);
+    } else {
+        dev_sgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, a.attn_out, st->d_params[base + 4], 0.0f, a.x_mid);
+    }
+    add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(a.x_mid, x_in, static_cast<size_t>(rows) * dim);
+
+    rmsnorm_fwd_kernel<<<rows, 256>>>(a.x_mid, w_fnorm, a.ffn_norm_out, a.ffn_inv_rms, rows, dim, st->rms_norm_eps);
+    if (st->use_bf16_gemm) {
+        // Cast ffn_norm_out to BF16 once and reuse across gate and up projections.
+        launch_f32_to_bf16(a.ffn_norm_out, st->d_bf16_a, static_cast<size_t>(rows) * dim);
+        dev_bgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 1], 0.0f, a.gate);
+        dev_bgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 2], 0.0f, a.up);
+    } else {
+        dev_sgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, a.ffn_norm_out, st->d_params[ffn_off + 1], 0.0f, a.gate);
+        dev_sgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, a.ffn_norm_out, st->d_params[ffn_off + 2], 0.0f, a.up);
+    }
+    swiglu_fwd_kernel<<<(static_cast<size_t>(rows) * hdim + 255) / 256, 256>>>(a.gate, a.up, a.swiglu_out, rows * hdim);
+
+    if (x_next) {
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(a.swiglu_out, st->d_bf16_a, static_cast<size_t>(rows) * hdim);
+            dev_bgemm(st->cublas, false, true, rows, dim, hdim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 3], 0.0f, x_next);
+        } else {
+            dev_sgemm(st->cublas, false, true, rows, dim, hdim, 1.0f, a.swiglu_out, st->d_params[ffn_off + 3], 0.0f, x_next);
+        }
+        add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(x_next, a.x_mid, static_cast<size_t>(rows) * dim);
+    }
+}
+
+static void trainer_forward_to_final_norm(CudaTrainerState* st, int batch, int seq_len) {
+    int rows = batch * seq_len;
+    int dim = st->dim;
+    size_t bias_cnt = st->qkv_bias ? 3 : 0;
+    size_t qk_cnt = st->qk_norm ? 2 : 0;
+    size_t per_layer = 9 + bias_cnt + qk_cnt;
+
     embed_fwd_kernel<<<(rows * dim + 255) / 256, 256>>>(st->d_tokens, st->d_params[0], st->acts[0].x_in, rows, dim);
 
     for (int l = 0; l < st->n_layers; ++l) {
-        size_t base = 1 + static_cast<size_t>(l) * per_layer;
-        float* w_anorm = st->d_params[base + 0];
-        float* w_q = st->d_params[base + 1];
-        float* w_k = st->d_params[base + 2];
-        float* w_v = st->d_params[base + 3];
-        float* w_o = st->d_params[base + 4];
-        size_t qk_off = base + 5 + bias_cnt;
-        size_t ffn_off = qk_off + qk_cnt;
-        float* w_fnorm = st->d_params[ffn_off + 0];
-        float* w_gate = st->d_params[ffn_off + 1];
-        float* w_up = st->d_params[ffn_off + 2];
-        float* w_down = st->d_params[ffn_off + 3];
-        auto& a = st->acts[l];
-
-        rmsnorm_fwd_kernel<<<rows, 256>>>(a.x_in, w_anorm, a.attn_norm_out, a.attn_inv_rms, rows, dim, st->rms_norm_eps);
-        dev_sgemm(st->cublas, false, true, rows, q_dim, dim, 1.0f, a.attn_norm_out, w_q, 0.0f, a.q_raw);
-        dev_sgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, a.attn_norm_out, w_k, 0.0f, a.k_raw);
-        dev_sgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, a.attn_norm_out, w_v, 0.0f, a.v);
-        if (st->qkv_bias) {
-            add_bias_kernel<<<(rows * q_dim + 255) / 256, 256>>>(a.q_raw, st->d_params[base + 5], rows, q_dim);
-            add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.k_raw, st->d_params[base + 6], rows, kv_dim);
-            add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.v, st->d_params[base + 7], rows, kv_dim);
-        }
-
-        if (st->qk_norm) {
-            rmsnorm_fwd_kernel<<<rows * st->n_heads, 256>>>(a.q_raw, st->d_params[qk_off + 0], a.q_rope, a.q_inv_rms, rows * st->n_heads, st->head_dim, st->rms_norm_eps);
-            rmsnorm_fwd_kernel<<<rows * st->n_kv_heads, 256>>>(a.k_raw, st->d_params[qk_off + 1], a.k_rope, a.k_inv_rms, rows * st->n_kv_heads, st->head_dim, st->rms_norm_eps);
-        } else {
-            cudaMemcpyAsync(a.q_rope, a.q_raw, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
-            cudaMemcpyAsync(a.k_rope, a.k_raw, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);
-        }
-
-        dim3 rblock(32, 4);
-        rope_kernel<<<rows, rblock>>>(a.q_rope, a.k_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 0);
-
-        st->prof.mark_attn(st->prof.attn_f0, l);
-        attn_train_fwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
-                       batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
-        st->prof.mark_attn(st->prof.attn_f1, l);
-
-        dev_sgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, a.attn_out, w_o, 0.0f, a.x_mid);
-        add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(a.x_mid, a.x_in, static_cast<size_t>(rows) * dim);
-
-        rmsnorm_fwd_kernel<<<rows, 256>>>(a.x_mid, w_fnorm, a.ffn_norm_out, a.ffn_inv_rms, rows, dim, st->rms_norm_eps);
-        dev_sgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, a.ffn_norm_out, w_gate, 0.0f, a.gate);
-        dev_sgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, a.ffn_norm_out, w_up, 0.0f, a.up);
-        swiglu_fwd_kernel<<<(static_cast<size_t>(rows) * hdim + 255) / 256, 256>>>(a.gate, a.up, a.swiglu_out, rows * hdim);
-
+        DeviceLayerActs& a = st->grad_checkpoint ? st->recompute_acts : st->acts[l];
+        float* x_in = st->acts[l].x_in;
         float* x_next = (l + 1 < st->n_layers) ? st->acts[l + 1].x_in : st->d_x_last;
-        dev_sgemm(st->cublas, false, true, rows, dim, hdim, 1.0f, a.swiglu_out, w_down, 0.0f, x_next);
-        add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(x_next, a.x_mid, static_cast<size_t>(rows) * dim);
+        run_layer_forward(st, l, a, x_in, x_next, batch, seq_len, true);
     }
 
     size_t norm_idx = 1 + static_cast<size_t>(st->n_layers) * per_layer;
-    float* d_head = st->tie_word_embeddings ? st->d_params[0] : st->d_params[norm_idx + 1];
     rmsnorm_fwd_kernel<<<rows, 256>>>(st->d_x_last, st->d_params[norm_idx], st->d_final_norm_out, st->d_final_inv_rms, rows, dim, st->rms_norm_eps);
-    dev_sgemm(st->cublas, false, true, rows, st->vocab_size, dim, 1.0f, st->d_final_norm_out, d_head, 0.0f, st->d_logits);
 }
 
 } // namespace
@@ -365,7 +509,7 @@ extern "C" {
 
 void hsf_cuda_trainer_destroy(void* handle);
 
-void* hsf_cuda_trainer_create(
+void* hsf_cuda_trainer_create_on_device(
     int32_t vocab_size, int32_t dim, int32_t hidden_dim, int32_t n_layers,
     int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
     float rope_theta, float rms_norm_eps,
@@ -373,9 +517,14 @@ void* hsf_cuda_trainer_create(
     int32_t max_rows,
     const float* const* param_ptrs, const int64_t* param_sizes,
     const float* const* m_ptrs, const float* const* v_ptrs,
-    int32_t n_params
+    int32_t n_params,
+    int32_t device_id,
+    int32_t grad_checkpoint
 ) {
+    if (cudaSetDevice(device_id) != cudaSuccess) return nullptr;
+
     auto* st = new CudaTrainerState();
+    st->device_id = device_id;
     st->vocab_size = vocab_size;
     st->dim = dim;
     st->hidden_dim = hidden_dim;
@@ -391,15 +540,39 @@ void* hsf_cuda_trainer_create(
     st->qk_norm = (qk_norm != 0);
     st->qkv_bias = (qkv_bias != 0);
     st->tie_word_embeddings = (tie_word_embeddings != 0);
+    st->grad_checkpoint = (grad_checkpoint != 0);
 
-    cublasCreate(&st->cublas);
+    // Chunk size for lm_head + fused cross-entropy (default 512, overridable via HSF_LM_CHUNK).
+    st->lm_chunk = 512;
+    if (const char* chunk_env = std::getenv("HSF_LM_CHUNK")) {
+        int v = std::atoi(chunk_env);
+        if (v >= 1) st->lm_chunk = v;
+    }
+    if (st->lm_chunk > max_rows) st->lm_chunk = max_rows;
+    if (st->lm_chunk < 1) st->lm_chunk = 1;
+
+    // True BF16 mixed-precision GEMMs: default ON on sm_80+, disableable via HSF_BF16_GEMM=0.
+    const char* bf16_env = std::getenv("HSF_BF16_GEMM");
+    st->use_bf16_gemm = !(bf16_env && std::strcmp(bf16_env, "0") == 0);
+    {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id) == cudaSuccess && major < 8) {
+            st->use_bf16_gemm = false;
+        }
+    }
+
+    if (cublasCreate(&st->cublas) != CUBLAS_STATUS_SUCCESS) {
+        hsf_cuda_trainer_destroy(st);
+        return nullptr;
+    }
     cublasSetMathMode(st->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
 
-    st->d_params.resize(n_params);
-    st->d_grads.resize(n_params);
-    st->d_m.resize(n_params);
-    st->d_v.resize(n_params);
-    st->param_sizes.resize(n_params);
+    st->d_params.resize(n_params, nullptr);
+    st->d_params_bf16.resize(n_params, nullptr);
+    st->d_grads.resize(n_params, nullptr);
+    st->d_m.resize(n_params, nullptr);
+    st->d_v.resize(n_params, nullptr);
+    st->param_sizes.resize(n_params, 0);
     for (int i = 0; i < n_params; ++i) {
         size_t sz = static_cast<size_t>(param_sizes[i]);
         st->param_sizes[i] = sz;
@@ -419,7 +592,7 @@ void* hsf_cuda_trainer_create(
         else cudaMemset(st->d_v[i], 0, sz * sizeof(float));
     }
 
-    // Weight-decay mask mirroring Transformer::params() layout:
+    // Weight-decay mask and BF16 shadow buffers mirroring Transformer::params() layout:
     // [embed] + n_layers * [attn_norm, wq, wk, wv, wo, (bq, bk, bv), (q_norm, k_norm), ffn_norm, gate, up, down] + [norm] + [(lm_head)]
     {
         st->decay.assign(static_cast<size_t>(n_params), 1);
@@ -427,48 +600,79 @@ void* hsf_cuda_trainer_create(
         size_t qk_cnt = st->qk_norm ? 2 : 0;
         size_t per_layer = 9 + bias_cnt + qk_cnt;
         auto exempt = [&](size_t idx) { if (idx < st->decay.size()) st->decay[idx] = 0; };
+        auto alloc_bf16_shadow = [&](size_t idx) -> bool {
+            if (!st->use_bf16_gemm || idx >= st->d_params_bf16.size()) return true;
+            if (!st->d_params_bf16[idx]) {
+                st->d_params_bf16[idx] = dev_alloc_bf16(st->param_sizes[idx]);
+                if (!st->d_params_bf16[idx]) return false;
+            }
+            return true;
+        };
         for (int l = 0; l < n_layers; ++l) {
             size_t base = 1 + static_cast<size_t>(l) * per_layer;
-            exempt(base + 0);                                   // attn_norm
+            exempt(base + 0);                                             // attn_norm
             for (size_t b = 0; b < bias_cnt; ++b) exempt(base + 5 + b);   // q/k/v biases
             size_t qk_off = base + 5 + bias_cnt;
-            for (size_t q = 0; q < qk_cnt; ++q) exempt(qk_off + q);      // q_norm / k_norm
-            exempt(qk_off + qk_cnt);                            // ffn_norm
+            for (size_t q = 0; q < qk_cnt; ++q) exempt(qk_off + q);       // q_norm / k_norm
+            size_t ffn_off = qk_off + qk_cnt;
+            exempt(ffn_off + 0);                                          // ffn_norm
+            if (!alloc_bf16_shadow(base + 1) || !alloc_bf16_shadow(base + 2) ||
+                !alloc_bf16_shadow(base + 3) || !alloc_bf16_shadow(base + 4) ||
+                !alloc_bf16_shadow(ffn_off + 1) || !alloc_bf16_shadow(ffn_off + 2) ||
+                !alloc_bf16_shadow(ffn_off + 3)) {
+                hsf_cuda_trainer_destroy(st);
+                return nullptr;
+            }
         }
-        exempt(1 + static_cast<size_t>(n_layers) * per_layer);  // final norm
+        size_t norm_idx = 1 + static_cast<size_t>(n_layers) * per_layer;
+        exempt(norm_idx);                                                 // final norm
+        size_t head_idx = st->tie_word_embeddings ? 0 : (norm_idx + 1);
+        if (!alloc_bf16_shadow(head_idx)) {
+            hsf_cuda_trainer_destroy(st);
+            return nullptr;
+        }
     }
 
     size_t r = static_cast<size_t>(max_rows);
-    st->acts.resize(n_layers);
-    for (int l = 0; l < n_layers; ++l) {
-        auto& a = st->acts[l];
-        a.x_in = dev_alloc(r * dim);
-        a.attn_norm_out = dev_alloc(r * dim);
-        a.attn_inv_rms = dev_alloc(r);
-        a.q_raw = dev_alloc(r * st->q_dim);
-        a.k_raw = dev_alloc(r * st->kv_dim);
-        a.q_rope = dev_alloc(r * st->q_dim);
-        a.k_rope = dev_alloc(r * st->kv_dim);
-        a.v = dev_alloc(r * st->kv_dim);
-        if (st->qk_norm) {
-            a.q_inv_rms = dev_alloc(r * n_heads);
-            a.k_inv_rms = dev_alloc(r * n_kv_heads);
+    if (st->use_bf16_gemm) {
+        size_t max_act_dim = static_cast<size_t>(std::max({dim, st->q_dim, st->kv_dim, hidden_dim}));
+        size_t bf16_a_elems = r * max_act_dim;
+        size_t bf16_b_elems = std::max(r * max_act_dim, static_cast<size_t>(st->lm_chunk) * vocab_size);
+        st->d_bf16_a = dev_alloc_bf16(bf16_a_elems);
+        st->d_bf16_b = dev_alloc_bf16(bf16_b_elems);
+        if (!st->d_bf16_a || !st->d_bf16_b) {
+            hsf_cuda_trainer_destroy(st);
+            return nullptr;
         }
-        a.attn_out = dev_alloc(r * st->q_dim);
-        a.lse = dev_alloc(r * n_heads);
-        a.x_mid = dev_alloc(r * dim);
-        a.ffn_norm_out = dev_alloc(r * dim);
-        a.ffn_inv_rms = dev_alloc(r);
-        a.gate = dev_alloc(r * hidden_dim);
-        a.up = dev_alloc(r * hidden_dim);
-        a.swiglu_out = dev_alloc(r * hidden_dim);
+        refresh_bf16_weights(st);
+    }
+
+    st->acts.resize(n_layers);
+    if (st->grad_checkpoint) {
+        for (int l = 0; l < n_layers; ++l) {
+            st->acts[l].x_in = dev_alloc(r * dim);
+            if (!st->acts[l].x_in) {
+                hsf_cuda_trainer_destroy(st);
+                return nullptr;
+            }
+        }
+        if (!alloc_layer_acts(st->recompute_acts, r, dim, st->q_dim, st->kv_dim, n_heads, n_kv_heads, hidden_dim, st->qk_norm, false)) {
+            hsf_cuda_trainer_destroy(st);
+            return nullptr;
+        }
+    } else {
+        for (int l = 0; l < n_layers; ++l) {
+            if (!alloc_layer_acts(st->acts[l], r, dim, st->q_dim, st->kv_dim, n_heads, n_kv_heads, hidden_dim, st->qk_norm, true)) {
+                hsf_cuda_trainer_destroy(st);
+                return nullptr;
+            }
+        }
     }
 
     st->d_x_last = dev_alloc(r * dim);
     st->d_final_norm_out = dev_alloc(r * dim);
     st->d_final_inv_rms = dev_alloc(r);
-    st->d_logits = dev_alloc(r * vocab_size);
-    st->d_dlogits = dev_alloc(r * vocab_size);
+    st->d_logits_chunk = dev_alloc(static_cast<size_t>(st->lm_chunk) * vocab_size);
     st->d_row_losses = dev_alloc(r);
 
     st->d_dx = dev_alloc(r * dim);
@@ -490,36 +694,74 @@ void* hsf_cuda_trainer_create(
     cudaMalloc(&st->d_tokens, r * sizeof(int32_t));
     cudaMalloc(&st->d_targets, r * sizeof(int32_t));
     cudaMalloc(&st->d_norm_acc, sizeof(float));
+    if (!st->d_x_last || !st->d_final_norm_out || !st->d_final_inv_rms || !st->d_logits_chunk || !st->d_row_losses ||
+        !st->d_dx || !st->d_dx_mid || !st->d_dfinal_norm_out || !st->d_dswiglu || !st->d_dgate || !st->d_dup ||
+        !st->d_dffn_norm_out || !st->d_dattn_out || !st->d_dq_rope || !st->d_dk_rope || !st->d_dv ||
+        !st->d_dq_raw || !st->d_dk_raw || !st->d_dattn_norm_out || !st->d_attn_D ||
+        !st->d_tokens || !st->d_targets || !st->d_norm_acc) {
+        hsf_cuda_trainer_destroy(st);
+        return nullptr;
+    }
+
     st->h_row_losses = new float[r];
     st->prof.init(n_layers);
     st->attn_kernel = select_attn_kernel(head_dim);
+    if (st->attn_kernel == ATTN_KERNEL_MMA) {
+        if (head_dim == 64) attn_mma_set_smem_attrs<64>();
+        else attn_mma_set_smem_attrs<128>();
+    }
     st->prof.attn_name = attn_kernel_name(st->attn_kernel);
-    std::printf("[cuda-trainer] attention kernels: %s\n", attn_kernel_name(st->attn_kernel));
+    std::printf(
+        "[cuda-trainer dev=%d] attention: %s | gemm: %s | lm_chunk: %d | grad_ckpt: %s\n",
+        device_id,
+        attn_kernel_name(st->attn_kernel),
+        st->use_bf16_gemm ? "bf16" : "fp32",
+        st->lm_chunk,
+        st->grad_checkpoint ? "on" : "off"
+    );
     return st;
+}
+
+void* hsf_cuda_trainer_create(
+    int32_t vocab_size, int32_t dim, int32_t hidden_dim, int32_t n_layers,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+    float rope_theta, float rms_norm_eps,
+    int32_t qk_norm, int32_t qkv_bias, int32_t tie_word_embeddings,
+    int32_t max_rows,
+    const float* const* param_ptrs, const int64_t* param_sizes,
+    const float* const* m_ptrs, const float* const* v_ptrs,
+    int32_t n_params
+) {
+    return hsf_cuda_trainer_create_on_device(
+        vocab_size, dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim,
+        rope_theta, rms_norm_eps, qk_norm, qkv_bias, tie_word_embeddings, max_rows,
+        param_ptrs, param_sizes, m_ptrs, v_ptrs, n_params, 0, 0
+    );
 }
 
 void hsf_cuda_trainer_destroy(void* handle) {
     if (!handle) return;
     auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
     if (st->cublas) cublasDestroy(st->cublas);
     for (auto p : st->d_params) dev_free(p);
+    for (auto p : st->d_params_bf16) dev_free(p);
     for (auto p : st->d_grads) dev_free(p);
     for (auto p : st->d_m) dev_free(p);
     for (auto p : st->d_v) dev_free(p);
-    for (auto& a : st->acts) {
-        dev_free(a.x_in); dev_free(a.attn_norm_out); dev_free(a.attn_inv_rms);
-        dev_free(a.q_raw); dev_free(a.k_raw); dev_free(a.q_rope); dev_free(a.k_rope); dev_free(a.v);
-        dev_free(a.q_inv_rms); dev_free(a.k_inv_rms); dev_free(a.attn_out); dev_free(a.lse);
-        dev_free(a.x_mid); dev_free(a.ffn_norm_out); dev_free(a.ffn_inv_rms);
-        dev_free(a.gate); dev_free(a.up); dev_free(a.swiglu_out);
-    }
+    dev_free(st->d_bf16_a);
+    dev_free(st->d_bf16_b);
+    for (auto& a : st->acts) free_layer_acts(a);
+    free_layer_acts(st->recompute_acts);
     dev_free(st->d_x_last); dev_free(st->d_final_norm_out); dev_free(st->d_final_inv_rms);
-    dev_free(st->d_logits); dev_free(st->d_dlogits); dev_free(st->d_row_losses);
+    dev_free(st->d_logits_chunk); dev_free(st->d_row_losses);
     dev_free(st->d_dx); dev_free(st->d_dx_mid); dev_free(st->d_dfinal_norm_out);
     dev_free(st->d_dswiglu); dev_free(st->d_dgate); dev_free(st->d_dup);
     dev_free(st->d_dffn_norm_out); dev_free(st->d_dattn_out);
     dev_free(st->d_dq_rope); dev_free(st->d_dk_rope); dev_free(st->d_dv);
     dev_free(st->d_dq_raw); dev_free(st->d_dk_raw); dev_free(st->d_dattn_norm_out); dev_free(st->d_attn_D);
+    dev_free(st->d_allreduce_buf);
+    if (st->h_allreduce_buf) cudaFreeHost(st->h_allreduce_buf);
     dev_free(st->d_tokens); dev_free(st->d_targets); dev_free(st->d_norm_acc);
     delete[] st->h_row_losses;
     delete st;
@@ -527,6 +769,7 @@ void hsf_cuda_trainer_destroy(void* handle) {
 
 void hsf_cuda_trainer_zero_grad(void* handle) {
     auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
     for (size_t i = 0; i < st->d_grads.size(); ++i) {
         cudaMemsetAsync(st->d_grads[i], 0, st->param_sizes[i] * sizeof(float));
     }
@@ -539,6 +782,7 @@ int32_t hsf_cuda_trainer_eval_loss(
     float* loss_out, int32_t* valid_out
 ) {
     auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
     int rows = batch * seq_len;
     if (rows > st->max_rows) return 0;
 
@@ -554,10 +798,27 @@ int32_t hsf_cuda_trainer_eval_loss(
 
     cudaMemcpyAsync(st->d_tokens, tokens, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpyAsync(st->d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
-    trainer_forward_only(st, batch, seq_len);
+    trainer_forward_to_final_norm(st, batch, seq_len);
 
+    size_t bias_cnt = st->qkv_bias ? 3 : 0;
+    size_t qk_cnt = st->qk_norm ? 2 : 0;
+    size_t per_layer = 9 + bias_cnt + qk_cnt;
+    size_t norm_idx = 1 + static_cast<size_t>(st->n_layers) * per_layer;
+    size_t head_idx = st->tie_word_embeddings ? 0 : (norm_idx + 1);
     float inv_valid = 1.0f / static_cast<float>(valid_count);
-    cross_entropy_kernel<<<rows, 256>>>(st->d_logits, st->d_targets, nullptr, st->d_row_losses, rows, st->vocab_size, ignore_index, inv_valid);
+
+    for (int r0 = 0; r0 < rows; r0 += st->lm_chunk) {
+        int c = std::min(st->lm_chunk, rows - r0);
+        const float* h_chunk = st->d_final_norm_out + static_cast<size_t>(r0) * st->dim;
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * st->dim);
+            dev_bgemm(st->cublas, false, true, c, st->vocab_size, st->dim, 1.0f, st->d_bf16_a, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
+        } else {
+            dev_sgemm(st->cublas, false, true, c, st->vocab_size, st->dim, 1.0f, h_chunk, st->d_params[head_idx], 0.0f, st->d_logits_chunk);
+        }
+        cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, nullptr, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+    }
+
     cudaMemcpy(st->h_row_losses, st->d_row_losses, rows * sizeof(float), cudaMemcpyDeviceToHost);
     double sum_loss = 0.0;
     for (int r = 0; r < rows; ++r) sum_loss += st->h_row_losses[r];
@@ -572,6 +833,7 @@ int32_t hsf_cuda_trainer_forward_backward(
     float* loss_out, int32_t* valid_out
 ) {
     auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
     int rows = batch * seq_len;
     if (rows > st->max_rows) return 0;
 
@@ -589,12 +851,8 @@ int32_t hsf_cuda_trainer_forward_backward(
     cudaMemcpyAsync(st->d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
     st->prof.active = st->prof.enabled;
     st->prof.mark(0);
-    trainer_forward_only(st, batch, seq_len);
+    trainer_forward_to_final_norm(st, batch, seq_len);
     st->prof.mark(1);
-
-    float inv_valid = 1.0f / static_cast<float>(valid_count);
-    cross_entropy_kernel<<<rows, 256>>>(st->d_logits, st->d_targets, st->d_dlogits, st->d_row_losses, rows, st->vocab_size, ignore_index, inv_valid);
-    st->prof.mark(2);
 
     int dim = st->dim;
     int q_dim = st->q_dim;
@@ -606,9 +864,28 @@ int32_t hsf_cuda_trainer_forward_backward(
     size_t per_layer = 9 + bias_cnt + qk_cnt;
     size_t norm_idx = 1 + static_cast<size_t>(st->n_layers) * per_layer;
     size_t head_idx = st->tie_word_embeddings ? 0 : (norm_idx + 1);
+    float inv_valid = 1.0f / static_cast<float>(valid_count);
 
-    dev_sgemm(st->cublas, false, false, rows, dim, st->vocab_size, 1.0f, st->d_dlogits, st->d_params[head_idx], 0.0f, st->d_dfinal_norm_out);
-    dev_sgemm(st->cublas, true, false, st->vocab_size, dim, rows, 1.0f, st->d_dlogits, st->d_final_norm_out, 1.0f, st->d_grads[head_idx]);
+    // Chunked lm_head forward + in-place fused cross-entropy + lm_head backward while logits chunk is hot in L2.
+    for (int r0 = 0; r0 < rows; r0 += st->lm_chunk) {
+        int c = std::min(st->lm_chunk, rows - r0);
+        const float* h_chunk = st->d_final_norm_out + static_cast<size_t>(r0) * dim;
+        float* dh_chunk = st->d_dfinal_norm_out + static_cast<size_t>(r0) * dim;
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
+            dev_bgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
+            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+            launch_f32_to_bf16(st->d_logits_chunk, st->d_bf16_b, static_cast<size_t>(c) * st->vocab_size);
+            dev_bgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_bf16_b, st->d_params_bf16[head_idx], 0.0f, dh_chunk);
+            dev_bgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_bf16_b, st->d_bf16_a, 1.0f, st->d_grads[head_idx]);
+        } else {
+            dev_sgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, h_chunk, st->d_params[head_idx], 0.0f, st->d_logits_chunk);
+            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+            dev_sgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_logits_chunk, st->d_params[head_idx], 0.0f, dh_chunk);
+            dev_sgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_logits_chunk, h_chunk, 1.0f, st->d_grads[head_idx]);
+        }
+    }
+    st->prof.mark(2);
 
     cudaMemsetAsync(st->d_dx, 0, static_cast<size_t>(rows) * dim * sizeof(float));
     launch_rmsnorm_bwd(st->d_dfinal_norm_out, st->d_x_last, st->d_params[norm_idx], st->d_final_inv_rms, st->d_dx, st->d_grads[norm_idx], rows, dim);
@@ -617,23 +894,51 @@ int32_t hsf_cuda_trainer_forward_backward(
         size_t base = 1 + static_cast<size_t>(l) * per_layer;
         size_t qk_off = base + 5 + bias_cnt;
         size_t ffn_off = qk_off + qk_cnt;
-        auto& a = st->acts[l];
+        float* x_in = st->acts[l].x_in;
+        DeviceLayerActs& a = st->grad_checkpoint ? st->recompute_acts : st->acts[l];
+        if (st->grad_checkpoint) {
+            run_layer_forward(st, l, a, x_in, nullptr, batch, seq_len, false);
+        }
 
-        dev_sgemm(st->cublas, false, false, rows, hdim, dim, 1.0f, st->d_dx, st->d_params[ffn_off + 3], 0.0f, st->d_dswiglu);
-        dev_sgemm(st->cublas, true, false, dim, hdim, rows, 1.0f, st->d_dx, a.swiglu_out, 1.0f, st->d_grads[ffn_off + 3]);
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(st->d_dx, st->d_bf16_a, static_cast<size_t>(rows) * dim);
+            launch_f32_to_bf16(a.swiglu_out, st->d_bf16_b, static_cast<size_t>(rows) * hdim);
+            dev_bgemm(st->cublas, false, false, rows, hdim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 3], 0.0f, st->d_dswiglu);
+            dev_bgemm(st->cublas, true, false, dim, hdim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[ffn_off + 3]);
+        } else {
+            dev_sgemm(st->cublas, false, false, rows, hdim, dim, 1.0f, st->d_dx, st->d_params[ffn_off + 3], 0.0f, st->d_dswiglu);
+            dev_sgemm(st->cublas, true, false, dim, hdim, rows, 1.0f, st->d_dx, a.swiglu_out, 1.0f, st->d_grads[ffn_off + 3]);
+        }
 
         swiglu_bwd_kernel<<<(static_cast<size_t>(rows) * hdim + 255) / 256, 256>>>(st->d_dswiglu, a.gate, a.up, st->d_dgate, st->d_dup, rows * hdim);
 
-        dev_sgemm(st->cublas, false, false, rows, dim, hdim, 1.0f, st->d_dgate, st->d_params[ffn_off + 1], 0.0f, st->d_dffn_norm_out);
-        dev_sgemm(st->cublas, false, false, rows, dim, hdim, 1.0f, st->d_dup, st->d_params[ffn_off + 2], 1.0f, st->d_dffn_norm_out);
-        dev_sgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_dgate, a.ffn_norm_out, 1.0f, st->d_grads[ffn_off + 1]);
-        dev_sgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_dup, a.ffn_norm_out, 1.0f, st->d_grads[ffn_off + 2]);
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(a.ffn_norm_out, st->d_bf16_b, static_cast<size_t>(rows) * dim);
+            launch_f32_to_bf16(st->d_dgate, st->d_bf16_a, static_cast<size_t>(rows) * hdim);
+            dev_bgemm(st->cublas, false, false, rows, dim, hdim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 1], 0.0f, st->d_dffn_norm_out);
+            dev_bgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[ffn_off + 1]);
+            launch_f32_to_bf16(st->d_dup, st->d_bf16_a, static_cast<size_t>(rows) * hdim);
+            dev_bgemm(st->cublas, false, false, rows, dim, hdim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 2], 1.0f, st->d_dffn_norm_out);
+            dev_bgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[ffn_off + 2]);
+        } else {
+            dev_sgemm(st->cublas, false, false, rows, dim, hdim, 1.0f, st->d_dgate, st->d_params[ffn_off + 1], 0.0f, st->d_dffn_norm_out);
+            dev_sgemm(st->cublas, false, false, rows, dim, hdim, 1.0f, st->d_dup, st->d_params[ffn_off + 2], 1.0f, st->d_dffn_norm_out);
+            dev_sgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_dgate, a.ffn_norm_out, 1.0f, st->d_grads[ffn_off + 1]);
+            dev_sgemm(st->cublas, true, false, hdim, dim, rows, 1.0f, st->d_dup, a.ffn_norm_out, 1.0f, st->d_grads[ffn_off + 2]);
+        }
 
         cudaMemcpyAsync(st->d_dx_mid, st->d_dx, static_cast<size_t>(rows) * dim * sizeof(float), cudaMemcpyDeviceToDevice);
         launch_rmsnorm_bwd(st->d_dffn_norm_out, a.x_mid, st->d_params[ffn_off + 0], a.ffn_inv_rms, st->d_dx_mid, st->d_grads[ffn_off + 0], rows, dim);
 
-        dev_sgemm(st->cublas, false, false, rows, q_dim, dim, 1.0f, st->d_dx_mid, st->d_params[base + 4], 0.0f, st->d_dattn_out);
-        dev_sgemm(st->cublas, true, false, dim, q_dim, rows, 1.0f, st->d_dx_mid, a.attn_out, 1.0f, st->d_grads[base + 4]);
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(st->d_dx_mid, st->d_bf16_a, static_cast<size_t>(rows) * dim);
+            launch_f32_to_bf16(a.attn_out, st->d_bf16_b, static_cast<size_t>(rows) * q_dim);
+            dev_bgemm(st->cublas, false, false, rows, q_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 4], 0.0f, st->d_dattn_out);
+            dev_bgemm(st->cublas, true, false, dim, q_dim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[base + 4]);
+        } else {
+            dev_sgemm(st->cublas, false, false, rows, q_dim, dim, 1.0f, st->d_dx_mid, st->d_params[base + 4], 0.0f, st->d_dattn_out);
+            dev_sgemm(st->cublas, true, false, dim, q_dim, rows, 1.0f, st->d_dx_mid, a.attn_out, 1.0f, st->d_grads[base + 4]);
+        }
 
         cudaMemsetAsync(st->d_dq_rope, 0, static_cast<size_t>(rows) * q_dim * sizeof(float));
         cudaMemsetAsync(st->d_dk_rope, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
@@ -664,16 +969,29 @@ int32_t hsf_cuda_trainer_forward_backward(
             bias_bwd_kernel<<<(kv_dim + 255) / 256, 256>>>(st->d_dv, st->d_grads[base + 7], rows, kv_dim);
         }
 
-        dev_sgemm(st->cublas, false, false, rows, dim, q_dim, 1.0f, st->d_dq_raw, st->d_params[base + 1], 0.0f, st->d_dattn_norm_out);
-        dev_sgemm(st->cublas, false, false, rows, dim, kv_dim, 1.0f, st->d_dk_raw, st->d_params[base + 2], 1.0f, st->d_dattn_norm_out);
-        dev_sgemm(st->cublas, false, false, rows, dim, kv_dim, 1.0f, st->d_dv, st->d_params[base + 3], 1.0f, st->d_dattn_norm_out);
+        if (st->use_bf16_gemm) {
+            launch_f32_to_bf16(a.attn_norm_out, st->d_bf16_b, static_cast<size_t>(rows) * dim);
+            launch_f32_to_bf16(st->d_dq_raw, st->d_bf16_a, static_cast<size_t>(rows) * q_dim);
+            dev_bgemm(st->cublas, false, false, rows, dim, q_dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 1], 0.0f, st->d_dattn_norm_out);
+            dev_bgemm(st->cublas, true, false, q_dim, dim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[base + 1]);
+            launch_f32_to_bf16(st->d_dk_raw, st->d_bf16_a, static_cast<size_t>(rows) * kv_dim);
+            dev_bgemm(st->cublas, false, false, rows, dim, kv_dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 2], 1.0f, st->d_dattn_norm_out);
+            dev_bgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[base + 2]);
+            launch_f32_to_bf16(st->d_dv, st->d_bf16_a, static_cast<size_t>(rows) * kv_dim);
+            dev_bgemm(st->cublas, false, false, rows, dim, kv_dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 3], 1.0f, st->d_dattn_norm_out);
+            dev_bgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_bf16_a, st->d_bf16_b, 1.0f, st->d_grads[base + 3]);
+        } else {
+            dev_sgemm(st->cublas, false, false, rows, dim, q_dim, 1.0f, st->d_dq_raw, st->d_params[base + 1], 0.0f, st->d_dattn_norm_out);
+            dev_sgemm(st->cublas, false, false, rows, dim, kv_dim, 1.0f, st->d_dk_raw, st->d_params[base + 2], 1.0f, st->d_dattn_norm_out);
+            dev_sgemm(st->cublas, false, false, rows, dim, kv_dim, 1.0f, st->d_dv, st->d_params[base + 3], 1.0f, st->d_dattn_norm_out);
 
-        dev_sgemm(st->cublas, true, false, q_dim, dim, rows, 1.0f, st->d_dq_raw, a.attn_norm_out, 1.0f, st->d_grads[base + 1]);
-        dev_sgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_dk_raw, a.attn_norm_out, 1.0f, st->d_grads[base + 2]);
-        dev_sgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_dv, a.attn_norm_out, 1.0f, st->d_grads[base + 3]);
+            dev_sgemm(st->cublas, true, false, q_dim, dim, rows, 1.0f, st->d_dq_raw, a.attn_norm_out, 1.0f, st->d_grads[base + 1]);
+            dev_sgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_dk_raw, a.attn_norm_out, 1.0f, st->d_grads[base + 2]);
+            dev_sgemm(st->cublas, true, false, kv_dim, dim, rows, 1.0f, st->d_dv, a.attn_norm_out, 1.0f, st->d_grads[base + 3]);
+        }
 
         cudaMemcpyAsync(st->d_dx, st->d_dx_mid, static_cast<size_t>(rows) * dim * sizeof(float), cudaMemcpyDeviceToDevice);
-        launch_rmsnorm_bwd(st->d_dattn_norm_out, a.x_in, st->d_params[base + 0], a.attn_inv_rms, st->d_dx, st->d_grads[base + 0], rows, dim);
+        launch_rmsnorm_bwd(st->d_dattn_norm_out, x_in, st->d_params[base + 0], a.attn_inv_rms, st->d_dx, st->d_grads[base + 0], rows, dim);
     }
 
     embed_bwd_kernel<<<(rows * dim + 255) / 256, 256>>>(st->d_tokens, st->d_dx, st->d_grads[0], rows, dim);
@@ -696,6 +1014,7 @@ int32_t hsf_cuda_trainer_adamw_step(
     float* gnorm_out
 ) {
     auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
     if (grad_scale != 1.0f) {
         for (size_t i = 0; i < st->d_grads.size(); ++i) {
             size_t n = st->param_sizes[i];
@@ -726,6 +1045,7 @@ int32_t hsf_cuda_trainer_adamw_step(
             (i < st->decay.size() && !st->decay[i]) ? 0.0f : weight_decay, bc1, bc2, clip_scale
         );
     }
+    refresh_bf16_weights(st);
     return 1;
 }
 
@@ -737,6 +1057,7 @@ void hsf_cuda_trainer_sync_to_host(
     int32_t n_params
 ) {
     auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
     cudaDeviceSynchronize();
     for (int i = 0; i < n_params && i < static_cast<int32_t>(st->d_params.size()); ++i) {
         size_t bytes = st->param_sizes[i] * sizeof(float);
@@ -744,6 +1065,128 @@ void hsf_cuda_trainer_sync_to_host(
         if (m_ptrs && m_ptrs[i]) cudaMemcpy(m_ptrs[i], st->d_m[i], bytes, cudaMemcpyDeviceToHost);
         if (v_ptrs && v_ptrs[i]) cudaMemcpy(v_ptrs[i], st->d_v[i], bytes, cudaMemcpyDeviceToHost);
     }
+}
+
+// Average FP32 gradients across `n_devices` trainers (sum into device 0, scale by 1/n_devices,
+// broadcast back to devices 1..n_devices-1). Uses P2P cudaMemcpyPeerAsync when available, with a
+// pinned-host staging fallback otherwise. Returns 1 on success, 0 on failure.
+int32_t hsf_cuda_trainer_allreduce_grads(void* const* handles, int32_t n_devices) {
+    if (n_devices <= 1) return 1;
+    if (!handles) return 0;
+    std::vector<CudaTrainerState*> sts(static_cast<size_t>(n_devices), nullptr);
+    for (int d = 0; d < n_devices; ++d) {
+        if (!handles[d]) return 0;
+        sts[d] = static_cast<CudaTrainerState*>(handles[d]);
+    }
+    CudaTrainerState* st0 = sts[0];
+    size_t n_params = st0->d_grads.size();
+    for (int d = 1; d < n_devices; ++d) {
+        if (sts[d]->d_grads.size() != n_params) return 0;
+    }
+
+    // Ensure all devices have completed backward passes before reading their gradient buffers.
+    for (int d = 0; d < n_devices; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        cudaDeviceSynchronize();
+    }
+
+    size_t max_elems = 0;
+    for (size_t i = 0; i < n_params; ++i) {
+        if (st0->param_sizes[i] > max_elems) max_elems = st0->param_sizes[i];
+    }
+    if (max_elems == 0) return 1;
+
+    // Check/enable P2P between device 0 and each peer device.
+    std::vector<bool> p2p(static_cast<size_t>(n_devices), false);
+    bool need_host_fallback = false;
+    for (int d = 1; d < n_devices; ++d) {
+        int can01 = 0, can10 = 0;
+        cudaDeviceCanAccessPeer(&can01, st0->device_id, sts[d]->device_id);
+        cudaDeviceCanAccessPeer(&can10, sts[d]->device_id, st0->device_id);
+        if (can01 && can10) {
+            cudaSetDevice(st0->device_id);
+            cudaError_t e1 = cudaDeviceEnablePeerAccess(sts[d]->device_id, 0);
+            if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            cudaSetDevice(sts[d]->device_id);
+            cudaError_t e2 = cudaDeviceEnablePeerAccess(st0->device_id, 0);
+            if (e2 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            p2p[d] = ((e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled) &&
+                      (e2 == cudaSuccess || e2 == cudaErrorPeerAccessAlreadyEnabled));
+        }
+        if (!p2p[d]) need_host_fallback = true;
+    }
+
+    cudaSetDevice(st0->device_id);
+    if (st0->allreduce_buf_elems < max_elems) {
+        dev_free(st0->d_allreduce_buf);
+        st0->d_allreduce_buf = dev_alloc(max_elems);
+        if (!st0->d_allreduce_buf) {
+            st0->allreduce_buf_elems = 0;
+            return 0;
+        }
+        st0->allreduce_buf_elems = max_elems;
+    }
+    if (need_host_fallback && st0->h_allreduce_buf_elems < max_elems) {
+        if (st0->h_allreduce_buf) {
+            cudaFreeHost(st0->h_allreduce_buf);
+            st0->h_allreduce_buf = nullptr;
+            st0->h_allreduce_buf_elems = 0;
+        }
+        if (cudaHostAlloc(reinterpret_cast<void**>(&st0->h_allreduce_buf), max_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            st0->h_allreduce_buf = nullptr;
+            return 0;
+        }
+        st0->h_allreduce_buf_elems = max_elems;
+    }
+
+    // Reduce-to-0: sum gradients from devices 1..n_devices-1 into device 0.
+    for (int d = 1; d < n_devices; ++d) {
+        for (size_t i = 0; i < n_params; ++i) {
+            size_t n = st0->param_sizes[i];
+            size_t bytes = n * sizeof(float);
+            if (p2p[d]) {
+                cudaSetDevice(st0->device_id);
+                cudaMemcpyPeerAsync(st0->d_allreduce_buf, st0->device_id, sts[d]->d_grads[i], sts[d]->device_id, bytes, 0);
+            } else {
+                cudaSetDevice(sts[d]->device_id);
+                cudaMemcpy(st0->h_allreduce_buf, sts[d]->d_grads[i], bytes, cudaMemcpyDeviceToHost);
+                cudaSetDevice(st0->device_id);
+                cudaMemcpyAsync(st0->d_allreduce_buf, st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice, 0);
+            }
+            add_inplace_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], st0->d_allreduce_buf, n);
+        }
+    }
+
+    // Scale summed gradients on device 0 by 1.0 / n_devices.
+    cudaSetDevice(st0->device_id);
+    float inv_n = 1.0f / static_cast<float>(n_devices);
+    for (size_t i = 0; i < n_params; ++i) {
+        size_t n = st0->param_sizes[i];
+        scale_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], inv_n, n);
+    }
+    cudaDeviceSynchronize();
+
+    // Broadcast averaged gradients from device 0 to devices 1..n_devices-1.
+    for (int d = 1; d < n_devices; ++d) {
+        for (size_t i = 0; i < n_params; ++i) {
+            size_t bytes = st0->param_sizes[i] * sizeof(float);
+            if (p2p[d]) {
+                cudaSetDevice(sts[d]->device_id);
+                cudaMemcpyPeerAsync(sts[d]->d_grads[i], sts[d]->device_id, st0->d_grads[i], st0->device_id, bytes, 0);
+            } else {
+                cudaSetDevice(st0->device_id);
+                cudaMemcpy(st0->h_allreduce_buf, st0->d_grads[i], bytes, cudaMemcpyDeviceToHost);
+                cudaSetDevice(sts[d]->device_id);
+                cudaMemcpy(sts[d]->d_grads[i], st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice);
+            }
+        }
+    }
+
+    for (int d = 0; d < n_devices; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        cudaDeviceSynchronize();
+    }
+    return 1;
 }
 
 } // extern "C"

@@ -390,9 +390,11 @@ fn deploy_pod(api_key: &str, c: &DeployCfg, pub_key: &str, deadline: Instant) ->
             continue;
         }
         let in_stock = chunk.contains("\"High\"") || chunk.contains("\"Medium\"") || chunk.contains("\"Low\"");
-        if let Some(per_gpu) = extract_json_num(chunk, "uninterruptablePrice") {
-            let hourly = per_gpu * c.gpu_count as f64;
-            if per_gpu > 0.0 && hourly <= c.max_cost && in_stock {
+        // NOTE: lowestPrice(input: {gpuCount: N}) already returns the TOTAL hourly price for N GPUs
+        // (verified: 8x A100-SXM = 17.52 = 8 x 2.19), so it must not be multiplied by gpu_count again.
+        if let Some(total) = extract_json_num(chunk, "uninterruptablePrice") {
+            let hourly = total;
+            if total > 0.0 && hourly <= c.max_cost && in_stock {
                 cands.push((hourly, gid.to_string()));
             }
         }

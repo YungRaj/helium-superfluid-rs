@@ -64,6 +64,12 @@ bool mo_lm_dx_dev(const float* dl, const uint16_t* w, float* dhn, uint16_t* scra
 
 // cuBLAS lm_head paths (row-major problems mapped onto column-major GEMMs).
 bool mo_lm_logits_dev(const float* hn, const uint16_t* w, float* logits, uint16_t* scratch, int C, int H, int V) {
+    if (C <= QL_GEMV_MAX_M && H % 256 == 0) {
+        // decode: weight-bandwidth-bound warp-per-vocab-row GEMV (fp32 activations); cuBLAS picks a slow
+        // kernel for N <= 8 (~3.4 ms vs ~0.8 ms for Qwen3's 151936 x 2048 head on an L40S).
+        QL_LAUNCH(moe_router_small_kernel, dim3(static_cast<unsigned>((V + 7) / 8)), 256, 0, hn, w, logits, C, V, H);
+        return true;
+    }
     cublasHandle_t h = mo_blas();
     if (h && scratch && mo_tc_ok()) {
         mo_f32_to_bf16(hn, scratch, static_cast<long long>(C) * H);

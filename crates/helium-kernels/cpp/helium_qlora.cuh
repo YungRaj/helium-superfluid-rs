@@ -32,7 +32,8 @@ constexpr int QL_LDB_F = QL_BK + 8;   // B tile [128 n][64 k] (fwd modes)
 constexpr int QL_LDB_B = QL_BN + 8;   // B tile [64 k][128 n] (bwd modes)
 constexpr int QL_GROUP_BM = 64;       // row tile of grouped (MoE) GEMMs; tile_offsets use it
 constexpr int QL_MAX_EPL = 16;        // router: experts per lane -> E <= 512
-constexpr int QL_GEMV_MAX_M = 8;
+constexpr int QL_GEMV_MAX_M = 8;      // rows per GEMV register chunk
+constexpr int QL_GEMV_AUTO_M = 64;    // auto: fp32 GEMV (chunks of 8 rows) up to this many rows, then tensor-core tiles
 
 enum { QL_FWD = 0, QL_BWD = 1, QL_FWD_SWIGLU = 2, QL_BWD_DSWIGLU = 3, QL_BWD_GU = 4 };
 
@@ -336,29 +337,66 @@ __global__ void __launch_bounds__(256) ql_nf4_gemv_kernel(
     if (n >= N) return;  // warp-uniform, no barriers below
     const uint8_t* wr = w + static_cast<size_t>(n) * (K / 2);
     const float* sr = s + static_cast<size_t>(n) * (K / 64);
+    for (int m0 = 0; m0 < M; m0 += QL_GEMV_MAX_M) {  // rows in chunks of 8 (weights re-read from L1/L2)
+        const int Mc = M - m0 < QL_GEMV_MAX_M ? M - m0 : QL_GEMV_MAX_M;
+        float acc[QL_GEMV_MAX_M];
+        #pragma unroll
+        for (int m = 0; m < QL_GEMV_MAX_M; ++m) acc[m] = 0.0f;
+        // Lane owns 8 consecutive codes (one 32-bit word) per 256-column step: the warp's weight (128 B) and
+        // activation (1 KB per row) loads are fully coalesced.
+        for (int c = lane * 8; c < K; c += 256) {
+            const uint32_t qw = *reinterpret_cast<const uint32_t*>(wr + c / 2);
+            const float sc = sr[c / 64];
+            float wv[8];
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) wv[b] = lut[(qw >> (4 * b)) & 15u] * sc;
+            #pragma unroll
+            for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
+                if (m < Mc) {
+                    const float* xr = X + static_cast<size_t>(m0 + m) * K + c;
+                    const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                    acc[m] += x0.x * wv[0] + x0.y * wv[1] + x0.z * wv[2] + x0.w * wv[3] + x1.x * wv[4] + x1.y * wv[5] + x1.z * wv[6] + x1.w * wv[7];
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
+            if (m < Mc) {
+                float a = acc[m];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+                if (lane == 0) {
+                    float* yp = Y + static_cast<size_t>(m0 + m) * N + n;
+                    *yp = accumulate ? (*yp + a) : a;
+                }
+            }
+        }
+    }
+}
+
+// ---- small-M (decode) helpers: LoRA, router, MoE expert GEMVs. FP32, weight-bandwidth bound. ----
+
+// tmp[M, r] = X[M, K] A[r, K]^T for M <= QL_GEMV_MAX_M (K % 4 == 0). One 256-thread block per rank row j
+// (8 warps split K; fixed-order shared-memory reduction: deterministic). dyn smem 8 * QL_GEMV_MAX_M floats.
+__global__ void __launch_bounds__(256) ql_lora_a_small_kernel(
+    const float* __restrict__ X, const float* __restrict__ A, float* __restrict__ tmp, int M, int K, int r
+) {
+    HSF_MMA_DYN_SMEM(ql_smem);
+    float* red = reinterpret_cast<float*>(ql_smem);  // [8 warps][QL_GEMV_MAX_M]
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int j = blockIdx.x;
+    const float* ar = A + static_cast<size_t>(j) * K;
     float acc[QL_GEMV_MAX_M];
     #pragma unroll
     for (int m = 0; m < QL_GEMV_MAX_M; ++m) acc[m] = 0.0f;
-    for (int c = lane * 32; c < K; c += 32 * 32) {
-        const uint4 q = *reinterpret_cast<const uint4*>(wr + c / 2);
-        const float sc = sr[c / 64];
-        const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
-        float wv[32];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) wv[8 * j + b] = lut[(qw[j] >> (4 * b)) & 15u] * sc;
+    for (int c = threadIdx.x * 4; c < K; c += 1024) {
+        const float4 a = *reinterpret_cast<const float4*>(ar + c);
         #pragma unroll
         for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
             if (m < M) {
-                const float* xr = X + static_cast<size_t>(m) * K + c;
-                float a = 0.0f;
-                #pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    const float4 xv = *reinterpret_cast<const float4*>(xr + 4 * v);
-                    a += xv.x * wv[4 * v] + xv.y * wv[4 * v + 1] + xv.z * wv[4 * v + 2] + xv.w * wv[4 * v + 3];
-                }
-                acc[m] += a;
+                const float4 x = *reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K + c);
+                acc[m] += x.x * a.x + x.y * a.y + x.z * a.z + x.w * a.w;
             }
         }
     }
@@ -368,10 +406,204 @@ __global__ void __launch_bounds__(256) ql_nf4_gemv_kernel(
             float a = acc[m];
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
-            if (lane == 0) {
-                float* yp = Y + static_cast<size_t>(m) * N + n;
-                *yp = accumulate ? (*yp + a) : a;
+            if (lane == 0) red[warp * QL_GEMV_MAX_M + m] = a;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < M) {
+        float a = 0.0f;
+        for (int w = 0; w < 8; ++w) a += red[w * QL_GEMV_MAX_M + threadIdx.x];
+        tmp[static_cast<size_t>(threadIdx.x) * r + j] = a;
+    }
+}
+
+// Y[M, N] += s * tmp[M, r] B[N, r]^T. One thread per output.
+__global__ void __launch_bounds__(256) ql_lora_b_small_kernel(
+    const float* __restrict__ tmp, const float* __restrict__ B, float* __restrict__ Y, int M, int N, int r, float s
+) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<long long>(M) * N) return;
+    const int m = static_cast<int>(idx / N), n = static_cast<int>(idx % N);
+    const float* tr = tmp + static_cast<size_t>(m) * r;
+    const float* br = B + static_cast<size_t>(n) * r;
+    float a = 0.0f;
+    for (int j = 0; j < r; ++j) a += tr[j] * br[j];
+    Y[idx] = s * a + Y[idx];
+}
+
+// Router logits for T <= QL_GEMV_MAX_M tokens: logits[t, e] = x[t, :] . W[e, :] (W bf16 [E, H], H % 256 == 0).
+// One warp per expert.
+__global__ void __launch_bounds__(256) moe_router_small_kernel(
+    const float* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ logits, int T, int E, int H
+) {
+    const int lane = threadIdx.x & 31;
+    const int e = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (e >= E) return;  // warp-uniform
+    const uint16_t* wr = W + static_cast<size_t>(e) * H;
+    for (int m0 = 0; m0 < T; m0 += QL_GEMV_MAX_M) {  // tokens in chunks of 8
+        const int Tc = T - m0 < QL_GEMV_MAX_M ? T - m0 : QL_GEMV_MAX_M;
+        float acc[QL_GEMV_MAX_M];
+        #pragma unroll
+        for (int m = 0; m < QL_GEMV_MAX_M; ++m) acc[m] = 0.0f;
+        for (int c = lane * 8; c < H; c += 256) {
+            const uint4 q = *reinterpret_cast<const uint4*>(wr + c);
+            float wv[8];
+            wv[0] = __uint_as_float(q.x << 16); wv[1] = __uint_as_float(q.x & 0xffff0000u);
+            wv[2] = __uint_as_float(q.y << 16); wv[3] = __uint_as_float(q.y & 0xffff0000u);
+            wv[4] = __uint_as_float(q.z << 16); wv[5] = __uint_as_float(q.z & 0xffff0000u);
+            wv[6] = __uint_as_float(q.w << 16); wv[7] = __uint_as_float(q.w & 0xffff0000u);
+            #pragma unroll
+            for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
+                if (m < Tc) {
+                    const float* xr = X + static_cast<size_t>(m0 + m) * H + c;
+                    const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                    acc[m] += x0.x * wv[0] + x0.y * wv[1] + x0.z * wv[2] + x0.w * wv[3] + x1.x * wv[4] + x1.y * wv[5] + x1.z * wv[6] + x1.w * wv[7];
+                }
             }
+        }
+        #pragma unroll
+        for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
+            if (m < Tc) {
+                float a = acc[m];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+                if (lane == 0) logits[static_cast<size_t>(m0 + m) * E + e] = a;
+            }
+        }
+    }
+}
+
+// MoE small-batch (decode) path: expert-contiguous rows in tiles of QL_MOE_GEMV_BM rows (tile_offsets
+// computed with bm = QL_MOE_GEMV_BM); every weight row is read once per tile, FP32 math (like
+// ql_nf4_gemv_kernel). grid (tiles, ceil(N / 8)), one warp per output column n.
+constexpr int QL_MOE_GEMV_BM = 8;
+constexpr int QL_MOE_GEMV_MAX_P = 256;  // P = T * k at or below which the forward takes this path
+
+__device__ __forceinline__ bool ql_moe_tile(const int* offsets, const int* tile_offsets, int E, int bm, int& expert, int& rbeg, int& nr) {
+    const int tile = blockIdx.x;
+    if (tile >= tile_offsets[E]) return false;
+    int lo = 0, hi = E - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (tile_offsets[mid] <= tile) lo = mid; else hi = mid - 1;
+    }
+    expert = lo;
+    rbeg = offsets[lo] + (tile - tile_offsets[lo]) * bm;
+    nr = offsets[lo + 1] - rbeg;
+    if (nr > bm) nr = bm;
+    return nr > 0;
+}
+
+// h[r, n] = silu(x_r . Wg[e][n]) * (x_r . Wu[e][n]), x_r = X[perm_token[r]]; optional gu_out [P, 2I] (g | u).
+__global__ void __launch_bounds__(256) moe_gu_gemv_kernel(
+    const float* __restrict__ X, const int* __restrict__ perm_token,
+    const uint8_t* __restrict__ gw, const float* __restrict__ gs, const uint8_t* __restrict__ uw, const float* __restrict__ us,
+    long long w_estride, long long s_estride, int H, int I,
+    const int* __restrict__ offsets, const int* __restrict__ tile_offsets, int E,
+    float* __restrict__ h, float* __restrict__ gu_out
+) {
+    HSF_MMA_DYN_SMEM(ql_smem);
+    float* lut = reinterpret_cast<float*>(ql_smem);
+    if (threadIdx.x < 16) lut[threadIdx.x] = ql_nf4_code_value(threadIdx.x);
+    __syncthreads();
+    int e, rbeg, nr;
+    if (!ql_moe_tile(offsets, tile_offsets, E, QL_MOE_GEMV_BM, e, rbeg, nr)) return;  // block-uniform
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (n >= I) return;  // warp-uniform
+    const uint8_t* wg = gw + e * w_estride + static_cast<size_t>(n) * (H / 2);
+    const uint8_t* wu = uw + e * w_estride + static_cast<size_t>(n) * (H / 2);
+    const float* sg = gs + e * s_estride + static_cast<size_t>(n) * (H / 64);
+    const float* su = us + e * s_estride + static_cast<size_t>(n) * (H / 64);
+    int tok[QL_MOE_GEMV_BM];
+    #pragma unroll
+    for (int m = 0; m < QL_MOE_GEMV_BM; ++m) tok[m] = m < nr ? perm_token[rbeg + m] : 0;
+    float ag[QL_MOE_GEMV_BM], au[QL_MOE_GEMV_BM];
+    #pragma unroll
+    for (int m = 0; m < QL_MOE_GEMV_BM; ++m) ag[m] = au[m] = 0.0f;
+    for (int c = lane * 8; c < H; c += 256) {  // coalesced: lane owns 8 consecutive codes per step
+        const uint32_t qg = *reinterpret_cast<const uint32_t*>(wg + c / 2);
+        const uint32_t qu = *reinterpret_cast<const uint32_t*>(wu + c / 2);
+        const float scg = sg[c / 64], scu = su[c / 64];
+        float vg[8], vu[8];
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            vg[b] = lut[(qg >> (4 * b)) & 15u] * scg;
+            vu[b] = lut[(qu >> (4 * b)) & 15u] * scu;
+        }
+        #pragma unroll
+        for (int m = 0; m < QL_MOE_GEMV_BM; ++m) {
+            if (m < nr) {
+                const float* xr = X + static_cast<size_t>(tok[m]) * H + c;
+                const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                ag[m] += x0.x * vg[0] + x0.y * vg[1] + x0.z * vg[2] + x0.w * vg[3] + x1.x * vg[4] + x1.y * vg[5] + x1.z * vg[6] + x1.w * vg[7];
+                au[m] += x0.x * vu[0] + x0.y * vu[1] + x0.z * vu[2] + x0.w * vu[3] + x1.x * vu[4] + x1.y * vu[5] + x1.z * vu[6] + x1.w * vu[7];
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < QL_MOE_GEMV_BM; ++m) {
+        if (m < nr) {
+            float g = ag[m], u = au[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                g += __shfl_xor_sync(0xffffffffu, g, off);
+                u += __shfl_xor_sync(0xffffffffu, u, off);
+            }
+            if (lane == 0) {
+                const size_t r = static_cast<size_t>(rbeg + m);
+                h[r * I + n] = g / (1.0f + expf(-g)) * u;
+                if (gu_out) { gu_out[r * (2 * I) + n] = g; gu_out[r * (2 * I) + I + n] = u; }
+            }
+        }
+    }
+}
+
+// yp[r, n] = h[r, :] . Wd[e][n, :]  (Wd [H, I] per expert).
+__global__ void __launch_bounds__(256) moe_down_gemv_kernel(
+    const float* __restrict__ hin, const uint8_t* __restrict__ dw, const float* __restrict__ ds,
+    long long w_estride, long long s_estride, int H, int I,
+    const int* __restrict__ offsets, const int* __restrict__ tile_offsets, int E, float* __restrict__ yp
+) {
+    HSF_MMA_DYN_SMEM(ql_smem);
+    float* lut = reinterpret_cast<float*>(ql_smem);
+    if (threadIdx.x < 16) lut[threadIdx.x] = ql_nf4_code_value(threadIdx.x);
+    __syncthreads();
+    int e, rbeg, nr;
+    if (!ql_moe_tile(offsets, tile_offsets, E, QL_MOE_GEMV_BM, e, rbeg, nr)) return;  // block-uniform
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (n >= H) return;  // warp-uniform
+    const uint8_t* wr = dw + e * w_estride + static_cast<size_t>(n) * (I / 2);
+    const float* sr = ds + e * s_estride + static_cast<size_t>(n) * (I / 64);
+    float acc[QL_MOE_GEMV_BM];
+    #pragma unroll
+    for (int m = 0; m < QL_MOE_GEMV_BM; ++m) acc[m] = 0.0f;
+    for (int c = lane * 8; c < I; c += 256) {  // coalesced: lane owns 8 consecutive codes per step (I % 256 lanes tail ok)
+        const uint32_t qw = *reinterpret_cast<const uint32_t*>(wr + c / 2);
+        const float sc = sr[c / 64];
+        float wv[8];
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) wv[b] = lut[(qw >> (4 * b)) & 15u] * sc;
+        #pragma unroll
+        for (int m = 0; m < QL_MOE_GEMV_BM; ++m) {
+            if (m < nr) {
+                const float* xr = hin + static_cast<size_t>(rbeg + m) * I + c;
+                const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                acc[m] += x0.x * wv[0] + x0.y * wv[1] + x0.z * wv[2] + x0.w * wv[3] + x1.x * wv[4] + x1.y * wv[5] + x1.z * wv[6] + x1.w * wv[7];
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < QL_MOE_GEMV_BM; ++m) {
+        if (m < nr) {
+            float a = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+            if (lane == 0) yp[static_cast<size_t>(rbeg + m) * H + n] = a;
         }
     }
 }
@@ -441,13 +673,10 @@ __global__ void __launch_bounds__(256) ql_sgemm_kernel(
 
 // One warp per token: probs = softmax(logits) over all E (fp32), top-k by repeated warp argmax
 // (descending, ties -> lower expert id), optional renormalization of the selected probs.
-__global__ void moe_router_topk_kernel(
+__device__ __forceinline__ void moe_topk_warp(
     const float* __restrict__ logits, float* __restrict__ probs, int* __restrict__ topk_idx,
-    float* __restrict__ topk_w, int T, int E, int k, int norm
+    float* __restrict__ topk_w, int tok, int lane, int E, int k, int norm
 ) {
-    const int tok = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-    const int lane = threadIdx.x & 31;
-    if (tok >= T) return;  // warp-uniform
     const float* lr = logits + static_cast<size_t>(tok) * E;
     float v[QL_MAX_EPL];
     float mx = -INFINITY;
@@ -502,6 +731,60 @@ __global__ void moe_router_topk_kernel(
     if (norm && lane == 0) {
         const float r = 1.0f / ssel;
         for (int j = 0; j < k; ++j) topk_w[static_cast<size_t>(tok) * k + j] *= r;
+    }
+}
+
+__global__ void moe_router_topk_kernel(
+    const float* __restrict__ logits, float* __restrict__ probs, int* __restrict__ topk_idx,
+    float* __restrict__ topk_w, int T, int E, int k, int norm
+) {
+    const int tok = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    if (tok >= T) return;  // warp-uniform
+    moe_topk_warp(logits, probs, topk_idx, topk_w, tok, lane, E, k, norm);
+}
+
+// Decode-sized routing in ONE block (replaces topk + count + offsets + scatter launches): top-k per token
+// (warp per token), per-expert counts, offsets / tile_offsets (row tiles of bm), stable scatter. Same results
+// as the multi-kernel path. blockDim 256; dyn smem (E + 1) ints.
+__global__ void __launch_bounds__(256) moe_route_small_kernel(
+    const float* __restrict__ logits, float* __restrict__ probs, int* __restrict__ topk_idx, float* __restrict__ topk_w,
+    int T, int E, int k, int norm, int bm, int* __restrict__ counts, int* __restrict__ offsets, int* __restrict__ tile_offsets,
+    int* __restrict__ perm_token, float* __restrict__ perm_w, int* __restrict__ inv
+) {
+    HSF_MMA_DYN_SMEM(ql_smem);
+    int* soff = reinterpret_cast<int*>(ql_smem);  // [E + 1]
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = static_cast<int>(blockDim.x >> 5);
+    for (int tok = warp; tok < T; tok += nw) moe_topk_warp(logits, probs, topk_idx, topk_w, tok, lane, E, k, norm);
+    __syncthreads();  // topk_idx (global, written by lane 0s) visible block-wide
+    const int P = T * k;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        int c = 0;
+        for (int id = 0; id < P; ++id) c += topk_idx[id] == e;
+        counts[e] = c;
+        soff[e] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int o = 0, to = 0;
+        for (int e = 0; e < E; ++e) {
+            const int c = soff[e];
+            offsets[e] = o; tile_offsets[e] = to; soff[e] = o;
+            o += c; to += (c + bm - 1) / bm;
+        }
+        offsets[E] = o; tile_offsets[E] = to;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        int pos = soff[e];
+        for (int id = 0; id < P; ++id) {
+            if (topk_idx[id] == e) {
+                perm_token[pos] = id / k;
+                perm_w[pos] = topk_w[id];
+                inv[id] = pos;
+                ++pos;
+            }
+        }
     }
 }
 
@@ -693,7 +976,7 @@ inline QlGemmArgs ql_dense_args(const float* A, int lda, const uint8_t* w, const
 // Y[M, out] (+)= X W^T. bm: 0 = auto (GEMV for M <= 8), -1 = force GEMV, 64 / 128 = force tile.
 inline void ql_nf4_fwd(const float* X, const uint8_t* w, const float* s, float* Y, int M, int in, int out, int accumulate, int bm = 0) {
     if (M <= 0) return;
-    if (bm == -1 || (bm == 0 && M <= QL_GEMV_MAX_M)) {
+    if (bm == -1 || (bm == 0 && M <= QL_GEMV_AUTO_M)) {
         QL_LAUNCH(ql_nf4_gemv_kernel, dim3((out + 7) / 8), 256, 16 * sizeof(float), X, w, s, Y, M, in, out, accumulate);
         return;
     }
@@ -720,6 +1003,13 @@ inline void ql_sgemm(int M, int N, int K, float alpha, const float* A, int lda, 
 }
 
 inline void ql_lora_fwd(const float* x, const float* A, const float* B, float* tmp, float* y, int M, int in, int out, int r, float s) {
+    if (M <= 0) return;
+    if (M <= QL_GEMV_MAX_M && in % 4 == 0) {  // decode: warp-per-rank GEMV + one thread per output
+        QL_LAUNCH(ql_lora_a_small_kernel, dim3(r), 256, 8 * QL_GEMV_MAX_M * sizeof(float), x, A, tmp, M, in, r);
+        const long long n = static_cast<long long>(M) * out;
+        QL_LAUNCH(ql_lora_b_small_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), 256, 0, tmp, B, y, M, out, r, s);
+        return;
+    }
     ql_sgemm<false, true, float>(M, r, in, 1.0f, x, in, A, in, 0.0f, tmp, r);
     ql_sgemm<false, true, float>(M, out, r, s, tmp, r, B, r, 1.0f, y, out);
 }
@@ -773,50 +1063,87 @@ inline QlGemmArgs ql_moe_args(const HsfMoeWeights& w, const HsfMoeWorkspace& ws)
     return a;
 }
 
-inline void ql_moe_forward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* x, float* y, int T, int accumulate) {
+// Grouped-GEMM row tile: 128 rows once experts average >= ~2 tiles of 64 (training-sized batches).
+inline int ql_moe_bm(int P) { return P >= 8192 ? 128 : QL_GROUP_BM; }
+
+// Router logits [T, E] = x W_r^T (fp32 accumulate; warp-per-expert GEMV for decode-sized T).
+inline void ql_moe_router_logits(const HsfMoeWeights& w, const float* x, float* logits, int T) {
+    const int H = w.hidden, E = w.n_experts;
+    if (T <= QL_GEMV_AUTO_M && H % 256 == 0) {
+        QL_LAUNCH(moe_router_small_kernel, dim3((E + 7) / 8), 256, 0, x, w.router_w, logits, T, E, H);
+        return;
+    }
+    ql_sgemm<false, true, uint16_t>(T, E, H, 1.0f, x, H, w.router_w, H, 0.0f, logits, E);
+}
+
+// path: 0 = auto (fp32 expert GEMVs when T * k <= QL_MOE_GEMV_MAX_P), 1 = force the bf16 grouped GEMMs,
+// 2 = force the GEMVs (P <= QL_MOE_GEMV_MAX_P is not required for correctness, only for speed).
+inline void ql_moe_forward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* x, float* y, int T, int accumulate, int path = 0) {
     const int H = w.hidden, I = w.inter, E = w.n_experts, k = w.top_k, P = T * k;
     if (T <= 0) return;
-    ql_sgemm<false, true, uint16_t>(T, E, H, 1.0f, x, H, w.router_w, H, 0.0f, ws.logits, E);
-    QL_LAUNCH(moe_router_topk_kernel, dim3((T + 7) / 8), 256, 0, ws.logits, ws.probs, ws.topk_idx, ws.topk_w, T, E, k, w.norm_topk);
-    QL_LAUNCH(moe_count_kernel, dim3(E), 256, 8 * sizeof(int), ws.topk_idx, P, ws.counts);
-    QL_LAUNCH(moe_offsets_kernel, dim3(1), 32, 0, ws.counts, E, QL_GROUP_BM, ws.offsets, ws.tile_offsets);
-    QL_LAUNCH(moe_scatter_kernel, dim3(E), 256, 8 * sizeof(int), ws.topk_idx, ws.topk_w, P, k, ws.offsets, ws.perm_token, ws.perm_w, ws.inv);
-    const int tiles = (P + QL_GROUP_BM - 1) / QL_GROUP_BM + E;  // upper bound on sum_e ceil(n_e / 64)
+    const bool gemv = path == 2 || (path == 0 && P <= QL_MOE_GEMV_MAX_P);
+    const int bm = path == 3 ? 128 : ql_moe_bm(P);
+    ql_moe_router_logits(w, x, ws.logits, T);
+    if (gemv) {
+        QL_LAUNCH(moe_route_small_kernel, dim3(1), 256, (E + 1) * sizeof(int), ws.logits, ws.probs, ws.topk_idx, ws.topk_w, T, E, k, w.norm_topk,
+                  QL_MOE_GEMV_BM, ws.counts, ws.offsets, ws.tile_offsets, ws.perm_token, ws.perm_w, ws.inv);
+    } else {
+        QL_LAUNCH(moe_router_topk_kernel, dim3((T + 7) / 8), 256, 0, ws.logits, ws.probs, ws.topk_idx, ws.topk_w, T, E, k, w.norm_topk);
+        QL_LAUNCH(moe_count_kernel, dim3(E), 256, 8 * sizeof(int), ws.topk_idx, P, ws.counts);
+        QL_LAUNCH(moe_offsets_kernel, dim3(1), 32, 0, ws.counts, E, bm, ws.offsets, ws.tile_offsets);
+        QL_LAUNCH(moe_scatter_kernel, dim3(E), 256, 8 * sizeof(int), ws.topk_idx, ws.topk_w, P, k, ws.offsets, ws.perm_token, ws.perm_w, ws.inv);
+    }
+    if (gemv) {
+        const int gt = (P + QL_MOE_GEMV_BM - 1) / QL_MOE_GEMV_BM + (E < P ? E : P);  // >= sum_e ceil(n_e / bm)
+        QL_LAUNCH(moe_gu_gemv_kernel, dim3(static_cast<unsigned>(gt), static_cast<unsigned>((I + 7) / 8)), 256, 16 * sizeof(float),
+                  x, ws.perm_token, w.gate_codes, w.gate_scales, w.up_codes, w.up_scales,
+                  static_cast<long long>(I) * H / 2, static_cast<long long>(I) * H / 64, H, I, ws.offsets, ws.tile_offsets, E, ws.h, ws.gu);
+        QL_LAUNCH(moe_down_gemv_kernel, dim3(static_cast<unsigned>(gt), static_cast<unsigned>((H + 7) / 8)), 256, 16 * sizeof(float),
+                  ws.h, w.down_codes, w.down_scales, static_cast<long long>(H) * I / 2, static_cast<long long>(H) * I / 64, H, I,
+                  ws.offsets, ws.tile_offsets, E, ws.yp);
+        const long long n4 = static_cast<long long>(T) * (H / 4);
+        QL_LAUNCH(moe_combine_kernel, dim3(static_cast<unsigned>((n4 + 255) / 256)), 256, 0, ws.yp, ws.inv, ws.topk_w, y, T, H, k, accumulate);
+        return;
+    }
+    const int tiles = (P + bm - 1) / bm + E;  // upper bound on sum_e ceil(n_e / bm)
     QlGemmArgs a = ql_moe_args(w, ws);
     a.A = x; a.lda = H; a.a_rows = ws.perm_token;
     a.w0 = w.gate_codes; a.s0 = w.gate_scales; a.w1 = w.up_codes; a.s1 = w.up_scales;
     a.w_estride = static_cast<long long>(I) * H / 2; a.s_estride = static_cast<long long>(I) * H / 64;
     a.w_in = H; a.Kr = H; a.Nc = I; a.C = ws.h; a.ldc = I; a.gu_out = ws.gu;
-    ql_gemm_launch_t<QL_GROUP_BM, QL_FWD_SWIGLU, true>(a, tiles);
+    if (bm == 128) ql_gemm_launch_t<128, QL_FWD_SWIGLU, true>(a, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_FWD_SWIGLU, true>(a, tiles);
     QlGemmArgs d = ql_moe_args(w, ws);
     d.A = ws.h; d.lda = I;
     d.w0 = w.down_codes; d.s0 = w.down_scales;
     d.w_estride = static_cast<long long>(H) * I / 2; d.s_estride = static_cast<long long>(H) * I / 64;
     d.w_in = I; d.Kr = I; d.Nc = H; d.C = ws.yp; d.ldc = H;
-    ql_gemm_launch_t<QL_GROUP_BM, QL_FWD, true>(d, tiles);
+    if (bm == 128) ql_gemm_launch_t<128, QL_FWD, true>(d, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_FWD, true>(d, tiles);
     const long long n4 = static_cast<long long>(T) * (H / 4);
     QL_LAUNCH(moe_combine_kernel, dim3(static_cast<unsigned>((n4 + 255) / 256)), 256, 0, ws.yp, ws.inv, ws.topk_w, y, T, H, k, accumulate);
 }
 
-inline void ql_moe_backward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* dy, float* dx, int T, int accumulate) {
+inline void ql_moe_backward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* dy, float* dx, int T, int accumulate, int bm = 0) {
     const int H = w.hidden, I = w.inter, E = w.n_experts, k = w.top_k, P = T * k;
     if (T <= 0) return;
+    // Row-tile offsets for this pass (the forward may have used GEMV tiles or another bm).
+    if (bm <= 0) bm = ql_moe_bm(P);
+    QL_LAUNCH(moe_offsets_kernel, dim3(1), 32, 0, ws.counts, E, bm, ws.offsets, ws.tile_offsets);
     QL_LAUNCH(moe_dweight_kernel, dim3((P + 7) / 8), 256, 0, dy, ws.yp, ws.inv, ws.dw, P, H, k);
-    const int tiles = (P + QL_GROUP_BM - 1) / QL_GROUP_BM + E;
+    const int tiles = (P + bm - 1) / bm + E;
     // dh = (w * dy[token]) Wd, fused with the SwiGLU backward: gu (g|u) -> (dg|du) in place.
     QlGemmArgs a = ql_moe_args(w, ws);
     a.A = dy; a.lda = H; a.a_rows = ws.perm_token; a.a_scale = ws.perm_w;
     a.w0 = w.down_codes; a.s0 = w.down_scales;
     a.w_estride = static_cast<long long>(H) * I / 2; a.s_estride = static_cast<long long>(H) * I / 64;
     a.w_in = I; a.Kr = H; a.Nc = I; a.C = ws.gu; a.ldc = 2 * I; a.gu_in = ws.gu;
-    ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_DSWIGLU, true>(a, tiles);
+    if (bm == 128) ql_gemm_launch_t<128, QL_BWD_DSWIGLU, true>(a, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_DSWIGLU, true>(a, tiles);
     // dxp = dg Wg + du Wu (reduction over the stacked [Wg; Wu] rows).
     QlGemmArgs b = ql_moe_args(w, ws);
     b.A = ws.gu; b.lda = 2 * I;
     b.w0 = w.gate_codes; b.s0 = w.gate_scales; b.w1 = w.up_codes; b.s1 = w.up_scales;
     b.w_estride = static_cast<long long>(I) * H / 2; b.s_estride = static_cast<long long>(I) * H / 64;
     b.w_in = H; b.Kr = 2 * I; b.Nc = H; b.C = ws.dxp; b.ldc = H;
-    ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_GU, true>(b, tiles);
+    if (bm == 128) ql_gemm_launch_t<128, QL_BWD_GU, true>(b, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_GU, true>(b, tiles);
     const long long n4 = static_cast<long long>(T) * (H / 4);
     QL_LAUNCH(moe_combine_kernel, dim3(static_cast<unsigned>((n4 + 255) / 256)), 256, 0, ws.dxp, ws.inv, static_cast<const float*>(nullptr), dx, T, H, k, accumulate);
     QL_LAUNCH(moe_router_bwd_kernel, dim3((T + 7) / 8), 256, 0, ws.probs, ws.topk_idx, ws.topk_w, ws.dw, ws.dlogits, T, E, k, w.norm_topk);
@@ -855,7 +1182,7 @@ struct QlNf4Host {
 
 // One MoE configuration: returns false on allocation failure. errs: y_bf, dx_bf, y_fp32, dx_fp32,
 // router abs err, topk bad, perm bad.
-inline bool ql_selftest_moe(uint64_t seed, int T, int H, int I, int E, int k, int norm, int accumulate, double* out7) {
+inline bool ql_selftest_moe(uint64_t seed, int T, int H, int I, int E, int k, int norm, int accumulate, double* out7, int path = 0) {
     using namespace hsfq_ref;
     Rng rng(seed);
     std::vector<float> x = rng.vec(static_cast<size_t>(T) * H, 1.0f);
@@ -887,7 +1214,7 @@ inline bool ql_selftest_moe(uint64_t seed, int T, int H, int I, int E, int k, in
         !dxv || !ddy || !dyout || !ddx || !wsbase) return false;
     HsfMoeWorkspace ws{};
     ql_moe_ws_layout(w, T, wsbase, &ws);
-    ql_moe_forward(w, ws, dxv, dyout, T, accumulate);
+    ql_moe_forward(w, ws, dxv, dyout, T, accumulate, path);
     if (!ql_sync()) return false;
     // Download routing state before the backward (which overwrites gu only).
     const int P = T * k;
@@ -899,7 +1226,7 @@ inline bool ql_selftest_moe(uint64_t seed, int T, int H, int I, int E, int k, in
     std::vector<float> pw = ql_down(ws.perm_w, static_cast<size_t>(P));
     std::vector<int> inv = ql_down(ws.inv, static_cast<size_t>(P));
     std::vector<float> yk = ql_down(dyout, static_cast<size_t>(T) * H);
-    ql_moe_backward(w, ws, ddy, ddx, T, accumulate);
+    ql_moe_backward(w, ws, ddy, ddx, T, accumulate, path == 3 ? 128 : 0);
     if (!ql_sync()) return false;
     std::vector<float> dxk = ql_down(ddx, static_cast<size_t>(T) * H);
 
@@ -982,8 +1309,8 @@ inline bool ql_selftest_body(uint64_t seed, float* errs) {
         std::vector<float> y = ql_down(dYo, Y0.size());
         errs[HSF_QL_ST_FWD_ACCUM] = static_cast<float>(rel_err(y.data(), Y0.data(), yb));
     }
-    {   // GEMV (M = 5, fp32)
-        const int Mg = 5;
+    {   // GEMV (M = 13, fp32)
+        const int Mg = 13;  // two 8-row chunks
         std::vector<float> Xg(X.begin(), X.begin() + static_cast<size_t>(Mg) * in);
         const std::vector<double> ygr = gemm_fwd(Xg, W.deq, Mg, in, out);
         ql_nf4_fwd(dX, dc, ds, dYo, Mg, in, out, 0, -1);
@@ -1016,19 +1343,32 @@ inline bool ql_selftest_body(uint64_t seed, float* errs) {
         errs[HSF_QL_ST_LORA_DX] = static_cast<float>(rel_err(dx.data(), dX0.data(), L.dx));
         errs[HSF_QL_ST_LORA_DA] = static_cast<float>(rel_err(ga.data(), dA0.data(), L.dA));
         errs[HSF_QL_ST_LORA_DB] = static_cast<float>(rel_err(gb.data(), dB0.data(), L.dB));
+        {   // decode-sized forward (M = 5: GEMV kernels), rows are independent -> prefix of the reference
+            const int Ms = 5;
+            ql_h2d(dYo, Y0.data(), static_cast<size_t>(Ms) * out * 4);
+            ql_lora_fwd(dX, dA, dB, dtmp, dYo, Ms, in, out, r, sc);
+            if (!ql_sync()) return false;
+            std::vector<float> ys = ql_down(dYo, static_cast<size_t>(Ms) * out);
+            std::vector<double> refs(L.y_delta.begin(), L.y_delta.begin() + static_cast<size_t>(Ms) * out);
+            errs[HSF_QL_ST_LORA_Y] = std::max(errs[HSF_QL_ST_LORA_Y], static_cast<float>(rel_err(ys.data(), Y0.data(), refs)));
+        }
     }
     // ---- MoE: (1) multi-tile experts, renorm, accumulate, H half tile; (2) k=3, no renorm,
     // empty experts, I half tile (DSWIGLU), overwrite ----
-    double m1[7], m2[7];
-    if (!ql_selftest_moe(seed + 1, 300, 192, 128, 4, 2, 1, 1, m1)) return false;
-    if (!ql_selftest_moe(seed + 2, 7, 128, 192, 8, 3, 0, 0, m2)) return false;
+    double m1[7], m2[7], m3[7];
+    if (!ql_selftest_moe(seed + 1, 300, 192, 128, 4, 2, 1, 1, m1, 3)) return false;
+    if (!ql_selftest_moe(seed + 2, 7, 128, 192, 8, 3, 0, 0, m2, 1)) return false;
+    // (3) decode-sized fp32 expert-GEMV forward (k=3, renorm, accumulate, multi-row experts), checked against the
+    // fp32 reference (folded into the GEMV / MOE_DX_FP32 / routing slots); its backward rebuilds the 64-row tiles.
+    if (!ql_selftest_moe(seed + 3, 8, 256, 192, 8, 6, 1, 1, m3, 2)) return false;
+    errs[HSF_QL_ST_GEMV] = static_cast<float>(std::max(static_cast<double>(errs[HSF_QL_ST_GEMV]), m3[2]));
     errs[HSF_QL_ST_MOE_Y] = static_cast<float>(m1[0]);
     errs[HSF_QL_ST_MOE_DX] = static_cast<float>(m1[1]);
     errs[HSF_QL_ST_MOE_Y_FP32] = static_cast<float>(m1[2]);
-    errs[HSF_QL_ST_MOE_DX_FP32] = static_cast<float>(m1[3]);
-    errs[HSF_QL_ST_ROUTER_P] = static_cast<float>(std::max(m1[4], m2[4]));
-    errs[HSF_QL_ST_TOPK_BAD] = static_cast<float>(m1[5] + m2[5]);
-    errs[HSF_QL_ST_PERM_BAD] = static_cast<float>(m1[6] + m2[6]);
+    errs[HSF_QL_ST_MOE_DX_FP32] = static_cast<float>(std::max(m1[3], m3[3]));
+    errs[HSF_QL_ST_ROUTER_P] = static_cast<float>(std::max(std::max(m1[4], m2[4]), m3[4]));
+    errs[HSF_QL_ST_TOPK_BAD] = static_cast<float>(m1[5] + m2[5] + m3[5]);
+    errs[HSF_QL_ST_PERM_BAD] = static_cast<float>(m1[6] + m2[6] + m3[6]);
     errs[HSF_QL_ST_MOE2_Y] = static_cast<float>(m2[0]);
     errs[HSF_QL_ST_MOE2_DX] = static_cast<float>(m2[1]);
     static const float tol[HSF_QL_ST_ALL_PASS] = {1e-4f, 1e-4f, 1e-4f, 2e-2f, 1e-4f, 1e-4f, 1e-4f, 1e-4f, 1e-4f, 1e-4f,

@@ -936,8 +936,8 @@ inline MoGl mo_gl_of(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const Hs
 }
 
 inline void mo_moe_route(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* x, int T) {
-    const int H = w.hidden, E = w.n_experts, k = w.top_k, P = T * k;
-    ql_sgemm<false, true, uint16_t>(T, E, H, 1.0f, x, H, w.router_w, H, 0.0f, ws.logits, E);
+    const int E = w.n_experts, k = w.top_k, P = T * k;
+    ql_moe_router_logits(w, x, ws.logits, T);
     QL_LAUNCH(moe_router_topk_kernel, dim3((T + 7) / 8), 256, 0, ws.logits, ws.probs, ws.topk_idx, ws.topk_w, T, E, k, w.norm_topk);
     QL_LAUNCH(moe_count_kernel, dim3(E), 256, 8 * sizeof(int), ws.topk_idx, P, ws.counts);
     QL_LAUNCH(moe_offsets_kernel, dim3(1), 32, 0, ws.counts, E, QL_GROUP_BM, ws.offsets, ws.tile_offsets);
@@ -1157,7 +1157,7 @@ inline bool mo_moe_lora_selftest_body(uint64_t seed, float* errs) {
             for (int j = 0; j < 3; ++j) L0.b[j] = dzero;
             mo_moe_lora_forward(w, ws, L0, lw, dxp, dyo0, T, 0);
             std::vector<float> yl0 = ql_down(dyo0, (size_t)T * H);
-            ql_moe_forward(w, ws, dxp, dyo0, T, 0);
+            ql_moe_forward(w, ws, dxp, dyo0, T, 0, 1);  // same grouped-GEMM path as the LoRA forward
             std::vector<float> yb = ql_down(dyo0, (size_t)T * H);
             e[MO_LST_ZERO_B] = mo_rel(yl0, std::vector<double>(yb.begin(), yb.end()));
             // full forward / backward

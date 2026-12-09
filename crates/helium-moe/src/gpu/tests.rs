@@ -46,7 +46,7 @@ fn estimator_matches_allocations() {
         let est = plan::estimate(&w.config, &lora.config, &geo, &devices, &split).unwrap();
         for d in 0..ndev {
             let want: u64 = est.iter().filter(|p| p.device == d).map(|p| p.total()).sum();
-            assert_eq!(g.backend().used_bytes(d), want, "variant {variant} devices {devices:?} split {split:?} device {d}");
+            assert_eq!(g.backend().used_bytes(d) - g.moe_cache_bytes(d), want, "variant {variant} devices {devices:?} split {split:?} device {d}");
         }
     }
 }

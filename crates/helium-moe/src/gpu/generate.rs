@@ -253,7 +253,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
         let n = b.n_q;
         let (h, nh, hd, eps) = (c.hidden_size, c.num_attention_heads, c.head_dim, c.rms_norm_eps);
         let (qd, kd) = (c.q_dim(), c.kv_dim());
-        let (x, xo) = (self.slot(pi, j), self.slot(pi, j + 1));
+        // Generation keeps no per-layer activations: the residual stream lives in slot 0 and is updated in place
+        // (saves two device copies per layer and step).
+        let x = self.slot(pi, 0);
+        let _ = j;
         be.rmsnorm_fwd(x, l.in_ln, w.h1, n, h, eps)?;
         self.lin_fwd(w, l, 0, w.h1, w.q, n, false)?;
         self.lin_fwd(w, l, 1, w.h1, w.k_raw, n, false)?;
@@ -268,11 +271,28 @@ impl<B: Backend> GpuQwen3Moe<B> {
         } else {
             be.attn_prefill(&kv, b, w.q, qd, w.attn, qd, nh, scale)?;
         }
-        self.layer_tail(w, l, x, xo, n)
+        // x += o_proj(attn); h2 = rmsnorm(x); x += FFN(h2)
+        self.lin_fwd(w, l, 3, w.attn, x, n, true)?;
+        be.rmsnorm_fwd(x, l.post_ln, w.h2, n, h, eps)?;
+        match &l.ffn {
+            DFfn::Dense(_) => {
+                self.lin_fwd(w, l, 4, w.h2, w.g, n, false)?;
+                self.lin_fwd(w, l, 5, w.h2, w.u, n, false)?;
+                be.swiglu_fwd(w.g, w.u, w.act, n * c.intermediate_size)?;
+                self.lin_fwd(w, l, 6, w.act, x, n, true)?;
+            }
+            DFfn::Moe(m) => {
+                be.moe_fwd(m, w.moe_ws, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, x, n, true)?;
+                if let Some(tr) = self.route_trace.borrow_mut().as_mut() {
+                    tr[l.li] = Some(be.moe_topk(m, w.moe_ws, n)?.into_iter().map(|e| e as usize).collect());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Forward of `tokens` (rows of the sequences `ids`, already grown in `table`) through all partitions.
-    /// `q_lens = None` = decode (one row per sequence). Final hidden rows end in the last partition's last slot.
+    /// `q_lens = None` = decode (one row per sequence). Final hidden rows end in slot 0 of the last partition (in-place residual stream).
     fn gen_forward(&mut self, table: &KvPageTable, ids: &[usize], tokens: &[i32], q_lens: Option<&[usize]>) -> BResult {
         let n = tokens.len();
         let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
@@ -310,7 +330,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.be.embed(self.embed_table, self.tokens, self.slot(0, 0), n, h, v)?;
         for pi in 0..self.parts.len() {
             if pi > 0 {
-                let src = self.slot(pi - 1, self.parts[pi - 1].dl.len());
+                let src = self.slot(pi - 1, 0);
                 self.be.copy_peer(self.slot(pi, 0), self.parts[pi].dev, src, self.parts[pi - 1].dev, n * h * 4)?;
             }
             self.be.set_device(self.parts[pi].dev)?;
@@ -326,7 +346,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
     fn gen_sample(&mut self, rows: &[usize], seqs: &[(i32, i32, &[i32])], sp: &SampleArgs, n_rows_total: usize) -> BResult<(Vec<i32>, Vec<f32>)> {
         let (h, v, eps) = (self.cfg.hidden_size, self.cfg.vocab_size, self.cfg.rms_norm_eps);
         let nr = rows.len();
-        let fin = self.final_hidden();
+        let fin = self.slot(self.parts.len() - 1, 0); // gen_forward's in-place residual stream
         self.be.set_device(self.parts.last().unwrap().dev)?;
         let contiguous = nr == n_rows_total && rows.iter().enumerate().all(|(i, &r)| i == r);
         let src = if contiguous {
@@ -470,7 +490,12 @@ impl<B: Backend> GpuQwen3Moe<B> {
             return Ok(prompts.iter().map(|_| GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false }).collect());
         }
         let max_len = prompts.iter().map(|p| p.len()).max().unwrap() + max_new;
-        self.gen_ensure(prompts.len(), max_len)?;
+        if let Err(e) = self.gen_ensure(prompts.len(), max_len) {
+            if !self.drop_caches() {
+                return Err(e);
+            }
+            self.gen_ensure(prompts.len(), max_len)?; // the training caches gave their memory to the KV cache
+        }
         let (np, ps) = {
             let g = self.genst.as_ref().unwrap();
             (g.num_pages, g.opts.page_size)
@@ -498,7 +523,12 @@ impl<B: Backend> GpuQwen3Moe<B> {
         if n == 0 || max_new == 0 {
             return Ok((0..n).map(|_| GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false }).collect());
         }
-        self.gen_ensure(n, prompt.len() + max_new)?;
+        if let Err(e) = self.gen_ensure(n, prompt.len() + max_new) {
+            if !self.drop_caches() {
+                return Err(e);
+            }
+            self.gen_ensure(n, prompt.len() + max_new)?; // the training caches gave their memory to the KV cache
+        }
         let (np, ps) = {
             let g = self.genst.as_ref().unwrap();
             (g.num_pages, g.opts.page_size)

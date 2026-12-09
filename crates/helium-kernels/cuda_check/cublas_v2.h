@@ -2,6 +2,7 @@
 #pragma once
 typedef struct cublasContext* cublasHandle_t;
 typedef int cublasStatus_t;
+#define CUBLAS_STATUS_SUCCESS 0
 typedef enum { CUBLAS_OP_N, CUBLAS_OP_T } cublasOperation_t;
 typedef enum { CUBLAS_DEFAULT_MATH, CUBLAS_TF32_TENSOR_OP_MATH } cublasMath_t;
 typedef enum { CUDA_R_32F, CUDA_R_16BF } cudaDataType;

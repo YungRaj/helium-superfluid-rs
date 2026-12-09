@@ -181,7 +181,7 @@ struct DLayer {
     moe_lora: Option<MoeLoraDev>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Work {
     h1: DPtr,
     x_mid: DPtr,
@@ -237,6 +237,19 @@ struct Part {
     arena: Arena,
     /// The work buffers still hold the forward state of this partition's last layer.
     fresh: bool,
+    /// Per-layer MoE workspaces (0 = use the shared `w.moe_ws`): the forward state of every sparse layer is
+    /// kept, so the backward's activation recomputation skips the MoE (the most expensive part of a layer).
+    moe_cache: Vec<DPtr>,
+    /// Per-layer copies of the work buffers whose activation fields (h1, q/k/v, attention out + lse, x_mid,
+    /// h2, LoRA tmp) are private to the layer: with the MoE state also cached, the backward skips the layer's
+    /// recomputation entirely.
+    act_cache: Vec<Option<Work>>,
+    /// Bytes of the `moe_cache` + `act_cache` allocations (0 if none).
+    moe_cache_bytes: u64,
+    /// Caches are allocated lazily by the first `forward_backward` (inference-only use never pays for them)
+    /// and dropped when generation needs the memory for its KV cache.
+    cache_tried: bool,
+    cache_allocs: Vec<DPtr>,
 }
 
 #[derive(Default)]
@@ -678,7 +691,158 @@ impl<B: Backend> GpuQwen3Moe<B> {
                 }
             }
         }
-        Ok(Part { dev, layers, dl, xs, w: wk, arena: ar, fresh: false })
+        let nl = dl.len();
+        Ok(Part { dev, layers, dl, xs, w: wk, arena: ar, fresh: false, moe_cache: vec![0; nl], act_cache: vec![None; nl], moe_cache_bytes: 0, cache_tried: false, cache_allocs: Vec::new() })
+    }
+
+    /// Per-layer MoE workspaces of a partition (see `Part::moe_cache`), allocated only when they fit with
+    /// `HSF_MOE_CACHE_RESERVE_GB` GiB to spare (default min(6 GiB, device memory / 8)); `HSF_MOE_CACHE=0` disables. Not used with expert
+    /// LoRA (its extra workspace is shared). The workspaces are laid out with a stride that omits the trailing
+    /// backward-only `dxp` scratch: layer i's `dxp` overlaps layer i+1's region, which is dead by then (the
+    /// backward runs layers in reverse order); the last layer gets the full size.
+    fn alloc_moe_cache(&mut self, dev: usize, dl: &[DLayer], n: usize) -> BResult<(Vec<DPtr>, u64)> {
+        let mut out = vec![0; dl.len()];
+        if std::env::var("HSF_MOE_CACHE").map(|v| v == "0").unwrap_or(false) || dl.iter().any(|l| l.moe_lora.is_some()) {
+            return Ok((out, 0));
+        }
+        let sparse: Vec<(usize, MoeDev)> = dl.iter().enumerate().filter_map(|(j, l)| if let DFfn::Moe(m) = &l.ffn { Some((j, *m)) } else { None }).collect();
+        let Some(&(_, m)) = sparse.first() else { return Ok((out, 0)) };
+        if sparse.len() < 2 {
+            return Ok((out, 0));
+        }
+        let full = self.be.moe_ws_bytes(&m, n);
+        let dxp = (n * m.top_k * m.hidden * 4 + 255) / 256 * 256;
+        if full == usize::MAX || full <= dxp {
+            return Ok((out, 0));
+        }
+        let stride = full - dxp;
+        let need = stride * (sparse.len() - 1) + full;
+        let Ok((free, total)) = self.be.mem_info(dev) else { return Ok((out, 0)) };
+        let reserve = match std::env::var("HSF_MOE_CACHE_RESERVE_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
+            Some(gb) => gb * (1u64 << 30) as f64,
+            None => (6.0 * (1u64 << 30) as f64).min(total as f64 / 8.0),
+        };
+        if (need as f64) + reserve > free as f64 {
+            return Ok((out, 0));
+        }
+        let base = match self.alloc(need) {
+            Ok(b) => b,
+            Err(_) => return Ok((out, 0)),
+        };
+        for (i, &(j, _)) in sparse.iter().enumerate() {
+            out[j] = base + (i * stride) as u64;
+        }
+        Ok((out, need as u64))
+    }
+
+    /// Per-layer activation buffers (see `Part::act_cache`) for sparse layers whose MoE state is cached, while
+    /// free memory stays above the same reserve as `alloc_moe_cache`. `HSF_ACT_CACHE=0` disables.
+    fn alloc_act_cache(&mut self, dev: usize, dl: &[DLayer], wk: &Work, moe_cache: &[DPtr], n: usize) -> (Vec<Option<Work>>, u64) {
+        let mut out: Vec<Option<Work>> = vec![None; dl.len()];
+        if std::env::var("HSF_ACT_CACHE").map(|v| v == "0").unwrap_or(false) {
+            return (out, 0);
+        }
+        let c = &self.cfg;
+        let (h, qd, kd, nh, r) = (c.hidden_size, c.q_dim(), c.kv_dim(), c.num_attention_heads, self.template.config.r);
+        let a = |b: usize| (b + 255) / 256 * 256;
+        let ntmp = wk.tmp.iter().filter(|&&t| t != 0).count();
+        let per = 3 * a(n * h * 4) + 3 * a(n * qd * 4) + 3 * a(n * kd * 4) + a(n * nh * 4) + ntmp * a(n * r * 4);
+        let mut total = 0u64;
+        for j in 0..dl.len() {
+            if moe_cache[j] == 0 {
+                continue;
+            }
+            let Ok((free, cap)) = self.be.mem_info(dev) else { break };
+            let reserve = match std::env::var("HSF_MOE_CACHE_RESERVE_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
+                Some(gb) => gb * (1u64 << 30) as f64,
+                None => (6.0 * (1u64 << 30) as f64).min(cap as f64 / 8.0),
+            };
+            if per as f64 + reserve > free as f64 {
+                break;
+            }
+            let Ok(base) = self.alloc(per) else { break };
+            total += per as u64;
+            let mut off = base;
+            let mut take = |bytes: usize| {
+                let p = off;
+                off += a(bytes) as u64;
+                p
+            };
+            let mut w = wk.clone();
+            w.h1 = take(n * h * 4);
+            w.x_mid = take(n * h * 4);
+            w.h2 = take(n * h * 4);
+            w.q_raw = take(n * qd * 4);
+            w.q = take(n * qd * 4);
+            w.attn = take(n * qd * 4);
+            w.k_raw = take(n * kd * 4);
+            w.k = take(n * kd * 4);
+            w.v = take(n * kd * 4);
+            w.lse = take(n * nh * 4);
+            for t in w.tmp.iter_mut() {
+                if *t != 0 {
+                    *t = take(n * r * 4);
+                }
+            }
+            out[j] = Some(w);
+        }
+        (out, total)
+    }
+
+    /// Allocate the per-layer MoE / activation caches of every partition (once; see `Part::moe_cache`).
+    fn ensure_caches(&mut self) -> BResult {
+        let n = self.geo.max_tokens();
+        for pi in 0..self.parts.len() {
+            if self.parts[pi].cache_tried {
+                continue;
+            }
+            self.parts[pi].cache_tried = true;
+            let dev = self.parts[pi].dev;
+            self.be.set_device(dev)?;
+            let dl = std::mem::take(&mut self.parts[pi].dl);
+            let wk = self.parts[pi].w.clone();
+            let r = self.alloc_moe_cache(dev, &dl, n);
+            let (mc, mb) = match r {
+                Ok(x) => x,
+                Err(e) => {
+                    self.parts[pi].dl = dl;
+                    return Err(e);
+                }
+            };
+            let (ac, ab) = self.alloc_act_cache(dev, &dl, &wk, &mc, n);
+            let mut bases: Vec<DPtr> = Vec::new();
+            if let Some(&b) = mc.iter().filter(|&&p| p != 0).min() {
+                bases.push(b);
+            }
+            bases.extend(ac.iter().flatten().map(|w| w.h1));
+            let p = &mut self.parts[pi];
+            p.dl = dl;
+            p.moe_cache = mc;
+            p.act_cache = ac;
+            p.moe_cache_bytes = mb + ab;
+            p.cache_allocs = bases;
+        }
+        Ok(())
+    }
+
+    /// Free the per-layer caches (re-allocated, memory permitting, by the next `forward_backward`).
+    pub(super) fn drop_caches(&mut self) -> bool {
+        let mut any = false;
+        for pi in 0..self.parts.len() {
+            let bases = std::mem::take(&mut self.parts[pi].cache_allocs);
+            for b in bases {
+                self.be.free(b);
+                self.allocs.retain(|&x| x != b);
+                any = true;
+            }
+            let p = &mut self.parts[pi];
+            let nl = p.dl.len();
+            p.moe_cache = vec![0; nl];
+            p.act_cache = vec![None; nl];
+            p.moe_cache_bytes = 0;
+            p.cache_tried = false;
+        }
+        any
     }
 
     fn build_embed_head<Fd: WeightFeed>(&mut self, feed: &mut Fd) -> BResult {
@@ -761,6 +925,12 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.adam_step
     }
 
+    /// Bytes of the optional per-layer MoE forward-state cache on device `dev` (not part of the
+    /// `plan::estimate` footprint: allocated only from memory left over after loading).
+    pub fn moe_cache_bytes(&self, dev: usize) -> u64 {
+        self.parts.iter().filter(|p| p.dev == dev).map(|p| p.moe_cache_bytes).sum()
+    }
+
     // ------------------------------------------------------------------------------- layer math
 
     fn slot(&self, pi: usize, j: usize) -> DPtr {
@@ -801,10 +971,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
 
     /// Forward of layer `j` of partition `pi`: slot j -> slot j+1, leaving everything the backward needs in
     /// the partition's work buffers.
-    fn layer_fwd(&self, pi: usize, j: usize, b: usize, t: usize) -> BResult {
+    fn layer_fwd(&self, pi: usize, j: usize, b: usize, t: usize, recompute: bool) -> BResult {
         let c = &self.cfg;
         let (be, p) = (&self.be, &self.parts[pi]);
-        let (l, w) = (&p.dl[j], &p.w);
+        let (l, w) = (&p.dl[j], p.act_cache[j].as_ref().unwrap_or(&p.w));
         let n = b * t;
         let (h, nh, nkv, hd, eps) = (c.hidden_size, c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps);
         let (x, xo) = (self.slot(pi, j), self.slot(pi, j + 1));
@@ -815,17 +985,23 @@ impl<B: Backend> GpuQwen3Moe<B> {
         be.headnorm_rope_fwd(w.q_raw, l.q_norm, w.cos, w.sin, w.q, n, nh, hd, t, eps)?;
         be.headnorm_rope_fwd(w.k_raw, l.k_norm, w.cos, w.sin, w.k, n, nkv, hd, t, eps)?;
         be.attn_fwd(w.q, w.k, w.v, w.attn, w.lse, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt())?;
-        self.layer_tail(w, l, x, xo, n)
+        let cws = p.moe_cache[j];
+        self.layer_tail(w, l, x, xo, n, if cws != 0 { cws } else { w.moe_ws }, recompute && cws != 0)
     }
 
     /// Shared by training and generation: x_mid = x + o_proj(w.attn); xo = x_mid + FFN(rmsnorm(x_mid)).
-    fn layer_tail(&self, w: &Work, l: &DLayer, x: DPtr, xo: DPtr, n: usize) -> BResult {
+    /// `ws`: MoE workspace; `skip_moe`: recomputation with a cached MoE forward state (only x_mid / h2 are needed).
+    #[allow(clippy::too_many_arguments)]
+    fn layer_tail(&self, w: &Work, l: &DLayer, x: DPtr, xo: DPtr, n: usize, ws: DPtr, skip_moe: bool) -> BResult {
         let c = &self.cfg;
         let be = &self.be;
         let (h, eps) = (c.hidden_size, c.rms_norm_eps);
         be.copy_d2d(w.x_mid, x, n * h * 4)?;
         self.lin_fwd(w, l, 3, w.attn, w.x_mid, n, true)?;
         be.rmsnorm_fwd(w.x_mid, l.post_ln, w.h2, n, h, eps)?;
+        if skip_moe {
+            return Ok(());
+        }
         be.copy_d2d(xo, w.x_mid, n * h * 4)?;
         match &l.ffn {
             DFfn::Dense(_) => {
@@ -835,9 +1011,9 @@ impl<B: Backend> GpuQwen3Moe<B> {
                 self.lin_fwd(w, l, 6, w.act, xo, n, true)?;
             }
             DFfn::Moe(m) => {
-                be.moe_fwd(m, w.moe_ws, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, xo, n, true)?;
+                be.moe_fwd(m, ws, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, xo, n, true)?;
                 if let Some(tr) = self.route_trace.borrow_mut().as_mut() {
-                    tr[l.li] = Some(be.moe_topk(m, w.moe_ws, n)?.into_iter().map(|e| e as usize).collect());
+                    tr[l.li] = Some(be.moe_topk(m, ws, n)?.into_iter().map(|e| e as usize).collect());
                 }
             }
         }
@@ -848,7 +1024,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
     fn layer_bwd(&self, pi: usize, j: usize, b: usize, t: usize) -> BResult {
         let c = &self.cfg;
         let (be, p) = (&self.be, &self.parts[pi]);
-        let (l, w) = (&p.dl[j], &p.w);
+        let (l, w) = (&p.dl[j], p.act_cache[j].as_ref().unwrap_or(&p.w));
         let n = b * t;
         let (h, nh, nkv, hd, eps) = (c.hidden_size, c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps);
         let x = self.slot(pi, j);
@@ -859,7 +1035,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
                 self.lin_bwd(w, l, 4, w.h2, w.dg, w.dh2, n, false)?;
                 self.lin_bwd(w, l, 5, w.h2, w.du, w.dh2, n, true)?;
             }
-            DFfn::Moe(m) => be.moe_bwd(m, w.moe_ws, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, w.grad, w.dh2, n, false)?,
+            DFfn::Moe(m) => be.moe_bwd(m, if p.moe_cache[j] != 0 { p.moe_cache[j] } else { w.moe_ws }, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, w.grad, w.dh2, n, false)?,
         }
         be.copy_d2d(w.dx_mid, w.grad, n * h * 4)?;
         be.rmsnorm_bwd(w.x_mid, l.post_ln, w.dh2, w.dx_mid, n, h, eps, true)?;
@@ -925,7 +1101,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
             self.be.set_device(self.parts[pi].dev)?;
             for j in 0..self.parts[pi].dl.len() {
-                self.layer_fwd(pi, j, b, t)?;
+                self.layer_fwd(pi, j, b, t, false)?;
             }
             self.parts[pi].fresh = true;
         }
@@ -1012,8 +1188,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
             for j in (0..nl).rev() {
                 let fresh = j + 1 == nl && self.parts[pi].fresh;
                 self.parts[pi].fresh = false;
-                if !fresh {
-                    self.layer_fwd(pi, j, b, t)?; // activation recomputation from the stored layer input
+                // fully cached layer (activations + MoE state from this forward): no recomputation
+                let cached = self.parts[pi].act_cache[j].is_some();
+                if !fresh && !cached {
+                    self.layer_fwd(pi, j, b, t, true)?; // activation recomputation from the stored layer input
                 }
                 self.layer_bwd(pi, j, b, t)?;
             }
@@ -1043,6 +1221,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         &mut self, input: Input, targets: Option<&[i32]>, batch: usize, seq: usize, loss: TokenLoss, want_d_embeds: bool,
     ) -> BResult<FbOut> {
         let n = self.check_shape(batch, seq)?;
+        self.ensure_caches()?;
         self.run_forward(input, batch, seq)?;
         let (loss_v, n_valid, logp) = match loss {
             TokenLoss::CrossEntropy | TokenLoss::CrossEntropyDenom(_) => {

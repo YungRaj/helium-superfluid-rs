@@ -33,6 +33,45 @@ bool ql_supported() {
 }
 
 int32_t ql_status() { return cudaGetLastError() == cudaSuccess ? 1 : -1; }
+
+// cuBLAS handle of the current device (lazily created; nullptr if unavailable -> SIMT fallback).
+cublasHandle_t ql_blas() {
+    constexpr int MAXD = 64;
+    static cublasHandle_t h[MAXD];
+    static bool failed[MAXD];
+    int d = -1;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= MAXD || failed[d]) return nullptr;
+    if (!h[d] && cublasCreate(&h[d]) != CUBLAS_STATUS_SUCCESS) { failed[d] = true; h[d] = nullptr; }
+    return h[d];
+}
+
+// LoRA GEMMs through cuBLAS FP32 SGEMM (row-major problems as column-major GEMMs). The SIMT 64x64 tiles
+// of ql_sgemm leave most SMs idle for the skinny rank-r shapes (e.g. 32 blocks for M = 2048, r = 16).
+bool ql_lora_fwd_blas(const float* x, const float* A, const float* B, float* tmp, float* y, int M, int in, int out, int r, float s) {
+    cublasHandle_t h = ql_blas();
+    if (!h) return false;
+    const float one = 1.0f, zero = 0.0f;
+    // tmp^T [r, M] = A^T(col-major [in, r] -> op T) * x^T [in, M]
+    if (cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, r, M, in, &one, A, in, x, in, &zero, tmp, r) != CUBLAS_STATUS_SUCCESS) return false;
+    // y^T [out, M] += s * B^T(col-major [r, out] -> op T) * tmp^T [r, M]
+    return cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, out, M, r, &s, B, r, tmp, r, &one, y, out) == CUBLAS_STATUS_SUCCESS;
+}
+
+bool ql_lora_bwd_blas(const float* x, const float* A, const float* B, const float* tmp, const float* dy, float* dtmp,
+                      float* dx, float* dA, float* dB, int M, int in, int out, int r, float s) {
+    cublasHandle_t h = ql_blas();
+    if (!h) return false;
+    const float one = 1.0f, zero = 0.0f;
+    // dtmp = s dy B:      dtmp^T [r, M] = B(col-major [r, out]) * dy^T [out, M]
+    if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, r, M, out, &s, B, r, dy, out, &zero, dtmp, r) != CUBLAS_STATUS_SUCCESS) return false;
+    // dB += s dy^T tmp:   dB^T [r, out] += tmp^T [r, M] * dy [M, out] (dy col-major [out, M] -> op T)
+    if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_T, r, out, M, &s, tmp, r, dy, out, &one, dB, r) != CUBLAS_STATUS_SUCCESS) return false;
+    // dA += dtmp^T x:     dA^T [in, r] += x^T [in, M] * dtmp [M, r] (dtmp col-major [r, M] -> op T)
+    if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_T, in, r, M, &one, x, in, dtmp, r, &one, dA, in) != CUBLAS_STATUS_SUCCESS) return false;
+    // dx += dtmp A:       dx^T [in, M] += A^T(col-major [in, r]) * dtmp^T [r, M]
+    if (dx && cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, in, M, r, &one, A, in, dtmp, r, &one, dx, in) != CUBLAS_STATUS_SUCCESS) return false;
+    return true;
+}
 }  // namespace
 
 extern "C" {
@@ -57,7 +96,9 @@ int32_t hsf_lora_fwd(const float* x, const float* a, const float* b, float* tmp,
                      int32_t m, int32_t in_features, int32_t out_features, int32_t rank, float scale) {
     if (m < 0 || in_features <= 0 || out_features <= 0 || rank <= 0) return -1;
     if (!ql_supported()) return 0;
-    ql_lora_fwd(x, a, b, tmp, y, m, in_features, out_features, rank, scale);
+    if (m == 0) return 1;
+    if (m <= QL_GEMV_MAX_M || !ql_blas()) ql_lora_fwd(x, a, b, tmp, y, m, in_features, out_features, rank, scale);
+    else if (!ql_lora_fwd_blas(x, a, b, tmp, y, m, in_features, out_features, rank, scale)) return -1;
     return ql_status();
 }
 
@@ -66,7 +107,9 @@ int32_t hsf_lora_bwd(const float* x, const float* a, const float* b, const float
                      int32_t m, int32_t in_features, int32_t out_features, int32_t rank, float scale) {
     if (m < 0 || in_features <= 0 || out_features <= 0 || rank <= 0) return -1;
     if (!ql_supported()) return 0;
-    ql_lora_bwd(x, a, b, tmp, dy, dtmp, dx, da, db, m, in_features, out_features, rank, scale);
+    if (m == 0) return 1;
+    if (!ql_blas()) ql_lora_bwd(x, a, b, tmp, dy, dtmp, dx, da, db, m, in_features, out_features, rank, scale);
+    else if (!ql_lora_bwd_blas(x, a, b, tmp, dy, dtmp, dx, da, db, m, in_features, out_features, rank, scale)) return -1;
     return ql_status();
 }
 

@@ -184,9 +184,20 @@ static bool run_case(int B, int T, int H, int KVH, float amp) {
     launch(B * H * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>(), [&] {
         attn_bwd_dq_mma_kernel<HD>(q.data(), k.data(), v.data(), lse.data(), dout.data(), D.data(), dq.data(), B, T, H, KVH, scale);
     });
-    launch(B * KVH * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>(), [&] {
-        attn_bwd_dkv_mma_kernel<HD>(q.data(), k.data(), v.data(), lse.data(), dout.data(), D.data(), dk.data(), dv.data(), B, T, H, KVH, scale);
-    });
+    if (H / KVH > 1) {  // GQA: exercise the head-split partial path (as launch_attn_bwd_mma does for small batches)
+        const int hs = H / KVH;
+        std::vector<float> pk(static_cast<size_t>(hs) * nk, 0.0f), pv(static_cast<size_t>(hs) * nk, 0.0f);
+        launch(B * KVH * ntiles * hs, MMA_THREADS, attn_mma_bwd_smem<HD>(), [&] {
+            attn_bwd_dkv_mma_kernel<HD>(q.data(), k.data(), v.data(), lse.data(), dout.data(), D.data(), dk.data(), dv.data(), B, T, H, KVH, scale,
+                                        hs, pk.data(), pv.data());
+        });
+        for (size_t i = 0; i < static_cast<size_t>(nk); ++i)
+            for (int s = 0; s < hs; ++s) { dk[i] += pk[s * nk + i]; dv[i] += pv[s * nk + i]; }
+    } else {
+        launch(B * KVH * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>(), [&] {
+            attn_bwd_dkv_mma_kernel<HD>(q.data(), k.data(), v.data(), lse.data(), dout.data(), D.data(), dk.data(), dv.data(), B, T, H, KVH, scale);
+        });
+    }
 
     // Reference on bf16-rounded inputs (logic check) and on fp32 inputs (end-to-end bf16 error).
     auto rnd = [](std::vector<float> x) { for (auto& e : x) e = bfr(e); return x; };

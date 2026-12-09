@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ lse, const float* __restrict__ dout, const float* __restrict__ Dbuf,
     float* __restrict__ dk, float* __restrict__ dv,
-    int batch, int seq, int n_heads, int n_kv_heads, float scale
+    int batch, int seq, int n_heads, int n_kv_heads, float scale, int hsplit = 1, float* __restrict__ pk = nullptr, float* __restrict__ pv = nullptr
 ) {
     constexpr int LD = HD + MMA_PAD, KC = HD / 16, ND = HD / 8;
     HSF_MMA_DYN_SMEM(mma_smem);
@@ -399,12 +399,17 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
     float* Ds = Ls + MMA_TILE;                                   // [64] D (0 for padded queries)
 
     const int ntiles = (seq + MMA_TILE - 1) / MMA_TILE;
-    const int nbk = batch * n_kv_heads;
-    const int bk = blockIdx.x % nbk;
+    const int nbk = batch * n_kv_heads * hsplit;
+    int bk = blockIdx.x % nbk;
     const int kt = static_cast<int>(blockIdx.x) / nbk;  // low key tiles see the most queries: run them first
     if (kt >= ntiles) return;
+    // hsplit > 1: this block covers q heads [slice * group / hsplit, (slice + 1) * group / hsplit) of the GQA group
+    // and stores its partial dK / dV (=) into slice `slice` of pk / pv (summed in a fixed order afterwards).
+    const int slice = bk % hsplit;
+    bk /= hsplit;
     const int kvh = bk % n_kv_heads, b = bk / n_kv_heads;
     const int group = n_heads / n_kv_heads;
+    const int gi0 = slice * group / hsplit, gi1 = (slice + 1) * group / hsplit;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const size_t qstride = static_cast<size_t>(n_heads) * HD, kstride = static_cast<size_t>(n_kv_heads) * HD;
     const size_t koff = (static_cast<size_t>(b) * seq * n_kv_heads + kvh) * HD;
@@ -422,7 +427,7 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
         dva[nd][0] = dva[nd][1] = dva[nd][2] = dva[nd][3] = 0.0f;
     }
 
-    for (int gi = 0; gi < group; ++gi) {
+    for (int gi = gi0; gi < gi1; ++gi) {
         const int h = kvh * group + gi;
         const size_t qoff = (static_cast<size_t>(b) * seq * n_heads + h) * HD;
         const int lrow = (b * n_heads + h) * seq;
@@ -487,12 +492,18 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
         }
     }
 
+    if (hsplit > 1) {
+        const size_t sl = static_cast<size_t>(slice) * batch * seq * n_kv_heads * HD;
+        dk = pk + sl;
+        dv = pv + sl;
+    }
     if (key0 < seq) {
         const size_t off = (static_cast<size_t>(b) * seq + key0) * n_kv_heads * HD + static_cast<size_t>(kvh) * HD + 2 * t;
         #pragma unroll
         for (int nd = 0; nd < ND; ++nd) {
-            float2 wk = *reinterpret_cast<float2*>(dk + off + nd * 8);
-            float2 wv = *reinterpret_cast<float2*>(dv + off + nd * 8);
+            float2 wk, wv;
+            if (hsplit > 1) { wk.x = wk.y = wv.x = wv.y = 0.0f; }
+            else { wk = *reinterpret_cast<float2*>(dk + off + nd * 8); wv = *reinterpret_cast<float2*>(dv + off + nd * 8); }
             wk.x += dka[nd][0] * scale; wk.y += dka[nd][1] * scale;
             wv.x += dva[nd][0]; wv.y += dva[nd][1];
             *reinterpret_cast<float2*>(dk + off + nd * 8) = wk;
@@ -503,8 +514,9 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
         const size_t off = (static_cast<size_t>(b) * seq + key1) * n_kv_heads * HD + static_cast<size_t>(kvh) * HD + 2 * t;
         #pragma unroll
         for (int nd = 0; nd < ND; ++nd) {
-            float2 wk = *reinterpret_cast<float2*>(dk + off + nd * 8);
-            float2 wv = *reinterpret_cast<float2*>(dv + off + nd * 8);
+            float2 wk, wv;
+            if (hsplit > 1) { wk.x = wk.y = wv.x = wv.y = 0.0f; }
+            else { wk = *reinterpret_cast<float2*>(dk + off + nd * 8); wv = *reinterpret_cast<float2*>(dv + off + nd * 8); }
             wk.x += dka[nd][2] * scale; wk.y += dka[nd][3] * scale;
             wv.x += dva[nd][2]; wv.y += dva[nd][3];
             *reinterpret_cast<float2*>(dk + off + nd * 8) = wk;
@@ -514,6 +526,17 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
 }
 
 #ifndef HSF_ATTN_SIM
+// dk += sum_s pk[s], dv += sum_s pv[s] (fixed slice order: deterministic).
+__global__ void attn_dkv_reduce_kernel(const float* __restrict__ pk, const float* __restrict__ pv, float* __restrict__ dk, float* __restrict__ dv,
+                                       long long n, int hsplit) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = dk[i], c = dv[i];
+    for (int s = 0; s < hsplit; ++s) { a += pk[s * n + i]; c += pv[s * n + i]; }
+    dk[i] = a;
+    dv[i] = c;
+}
+
 // ------------------------------- host launchers -------------------------------
 
 // True if the current device can run the mma kernels (sm_80+) and head_dim is 64 or 128.
@@ -560,8 +583,35 @@ inline void launch_attn_bwd_mma_t(const float* q, const float* k, const float* v
     attn_rowdot_kernel<<<(warps + 7) / 8, 256>>>(out, dout, d_buf, batch, seq, n_heads, HD);
     attn_bwd_dq_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>()>>>(
         q, k, v, lse, dout, d_buf, dq, batch, seq, n_heads, n_kv_heads, scale);
-    attn_bwd_dkv_mma_kernel<HD><<<batch * n_kv_heads * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>()>>>(
-        q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, scale);
+    // One block per (key tile, kv head) leaves most SMs idle for small batches (128 blocks for B=1, T=2048,
+    // 4 kv heads): split the GQA group over blocks into per-slice partials, then sum them in a fixed order.
+    const int group = n_heads / n_kv_heads;
+    const int base = batch * n_kv_heads * ntiles;
+    int hsplit = 1;
+    if (base < 512) for (int s = group; s > 1; --s) if (group % s == 0 && base * s <= 2048) { hsplit = s; break; }
+    float* part = nullptr;
+    const size_t n = static_cast<size_t>(batch) * seq * n_kv_heads * HD;
+    if (hsplit > 1) {
+        static void* buf[64];
+        static size_t cap[64];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const size_t need = 2 * hsplit * n * sizeof(float);
+        if (dev >= 0 && dev < 64) {
+            if (cap[dev] < need) {
+                if (buf[dev]) cudaFree(buf[dev]);
+                buf[dev] = nullptr; cap[dev] = 0;
+                if (cudaMalloc(&buf[dev], need) == cudaSuccess) cap[dev] = need;
+                else { buf[dev] = nullptr; cudaGetLastError(); }
+            }
+            part = static_cast<float*>(buf[dev]);
+        }
+        if (!part) hsplit = 1;
+    }
+    attn_bwd_dkv_mma_kernel<HD><<<base * hsplit, MMA_THREADS, attn_mma_bwd_smem<HD>()>>>(
+        q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, scale, hsplit, part, part ? part + hsplit * n : nullptr);
+    if (hsplit > 1)
+        attn_dkv_reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(part, part + hsplit * n, dk, dv, static_cast<long long>(n), hsplit);
 }
 
 // Forward: out/lse. Caller must have checked attn_mma_supported(head_dim).

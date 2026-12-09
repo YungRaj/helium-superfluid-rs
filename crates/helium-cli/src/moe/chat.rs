@@ -1,0 +1,722 @@
+//! Tokenization + Qwen chat template for the Qwen3-MoE CLI.
+//!
+//! * [`MoeTokenizer`] wraps `helium_tokenizer::Tokenizer`. For HF byte-level BPE (`tokenizer.json`) it adds
+//!   the two pieces the generic loader lacks, matching HF `tokenizers` for Qwen2/Qwen3: special/added tokens
+//!   are split out first (one linear scan), then the Qwen2 pre-tokenizer regex
+//!   `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+//!   (hand-coded, see [`qwen_pretokenize`]) splits text before BPE. Besides correctness this keeps BPE
+//!   linear in the text length (the loader's merge loop is quadratic per segment).
+//! * [`ChatTemplate`] renders ChatML the way Qwen3's `tokenizer_config.json` `chat_template` does
+//!   (`<|im_start|>{role}\n{content}<|im_end|>\n`), including the Qwen3 thinking rules: reasoning is stripped
+//!   from assistant turns before the last user query; the final assistant turn always carries a
+//!   `<think>\n{reasoning}\n</think>\n\n` block (empty when there is no reasoning); `enable_thinking=false`
+//!   appends `<think>\n\n</think>\n\n` to the generation prompt. Rendering returns segments tagged
+//!   trainable / not trainable for assistant-only SFT loss.
+
+use helium_core::json::{parse_json, JsonValue};
+use helium_tokenizer::Tokenizer;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+// ------------------------------------------------------------------------------------------------ tokenizer
+
+/// Split text like the Qwen2/Qwen3 `Split` pre-tokenizer regex (see module docs).
+pub fn qwen_pretokenize(text: &str) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| -> char { cs[i].1 };
+    let off = |i: usize| -> usize { if i < n { cs[i].0 } else { text.len() } };
+    let is_l = |c: char| c.is_alphabetic();
+    let is_n = |c: char| c.is_numeric();
+    let is_s = |c: char| c.is_whitespace();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = at(i);
+        let mut end = None;
+        // 1. contractions (case-insensitive), alternatives in regex order
+        if c == '\'' {
+            for suf in ["s", "t", "re", "ve", "m", "ll", "d"] {
+                let k = suf.len();
+                let ok = (0..k).all(|j| i + 1 + j < n && at(i + 1 + j).to_ascii_lowercase() == suf.as_bytes()[j] as char);
+                if ok {
+                    end = Some(i + 1 + k);
+                    break;
+                }
+            }
+        }
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if end.is_none() {
+            let start_letters = if is_l(c) {
+                Some(i)
+            } else if !is_nl(c) && !is_n(c) && i + 1 < n && is_l(at(i + 1)) {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(mut j) = start_letters {
+                while j < n && is_l(at(j)) {
+                    j += 1;
+                }
+                end = Some(j);
+            }
+        }
+        // 3. \p{N}
+        if end.is_none() && is_n(c) {
+            end = Some(i + 1);
+        }
+        // 4. ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+        if end.is_none() {
+            let p = |ch: char| !is_s(ch) && !is_l(ch) && !is_n(ch);
+            let j0 = if c == ' ' && i + 1 < n && p(at(i + 1)) { i + 1 } else { i };
+            if p(at(j0)) {
+                let mut j = j0;
+                while j < n && p(at(j)) {
+                    j += 1;
+                }
+                while j < n && is_nl(at(j)) {
+                    j += 1;
+                }
+                end = Some(j);
+            }
+        }
+        // whitespace alternatives
+        if end.is_none() && is_s(c) {
+            let mut run_end = i;
+            while run_end < n && is_s(at(run_end)) {
+                run_end += 1;
+            }
+            // 5. \s*[\r\n]+ : longest whitespace prefix ending with a newline char
+            if let Some(last_nl) = (i..run_end).rev().find(|&j| is_nl(at(j))) {
+                end = Some(last_nl + 1);
+            } else if run_end == n {
+                // 6. \s+(?!\S) at end of text: whole run
+                end = Some(run_end);
+            } else if run_end - i >= 2 {
+                // 6. followed by \S: leave the last whitespace char for the next token
+                end = Some(run_end - 1);
+            } else {
+                // 7. \s+
+                end = Some(run_end);
+            }
+        }
+        let e = end.unwrap_or(i + 1).max(i + 1);
+        out.push(&text[off(i)..off(e)]);
+        i = e;
+    }
+    out
+}
+
+/// Tokenizer wrapper used by every `helium moe` command.
+#[derive(Clone, Debug)]
+pub struct MoeTokenizer {
+    pub inner: Tokenizer,
+    /// Added/special tokens (content, id), longest first.
+    specials: Vec<(String, i32)>,
+    all_specials_start_with_lt: bool,
+    byte_level_hf: bool,
+}
+
+impl MoeTokenizer {
+    pub fn new(inner: Tokenizer) -> Self {
+        let (specials, byte_level_hf) = match &inner {
+            Tokenizer::Hf(h) => (h.added_tokens.clone(), !h.is_metaspace),
+            Tokenizer::Helium(_) => (
+                helium_tokenizer::SPECIAL_TOKENS.iter().enumerate().map(|(i, s)| (s.to_string(), i as i32)).collect(),
+                false,
+            ),
+        };
+        let all_lt = specials.iter().all(|(s, _)| s.starts_with('<'));
+        Self { inner, specials, all_specials_start_with_lt: all_lt, byte_level_hf }
+    }
+
+    /// Load from a `tokenizer.json`, an HF model dir, or a `.hsftok`.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Ok(Self::new(Tokenizer::load_auto(path)?))
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    /// Id of a single (special) token string.
+    pub fn token_id(&self, s: &str) -> Option<i32> {
+        if let Some((_, id)) = self.specials.iter().find(|(t, _)| t == s) {
+            return Some(*id);
+        }
+        match &self.inner {
+            Tokenizer::Hf(h) => h.token_to_id.get(s).copied(),
+            Tokenizer::Helium(_) => None,
+        }
+    }
+
+    fn split_specials<'a>(&self, text: &'a str) -> Vec<(&'a str, Option<i32>)> {
+        let mut out = Vec::new();
+        let mut seg = 0usize;
+        let mut i = 0usize;
+        let bytes = text.as_bytes();
+        while i < text.len() {
+            let candidate = if self.all_specials_start_with_lt { bytes[i] == b'<' } else { true };
+            if candidate && text.is_char_boundary(i) {
+                if let Some((s, id)) = self.specials.iter().find(|(s, _)| !s.is_empty() && text[i..].starts_with(s.as_str())) {
+                    if seg < i {
+                        out.push((&text[seg..i], None));
+                    }
+                    out.push((&text[i..i + s.len()], Some(*id)));
+                    i += s.len();
+                    seg = i;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if seg < text.len() {
+            out.push((&text[seg..], None));
+        }
+        out
+    }
+
+    /// Encode text (special tokens in the text are recognized).
+    pub fn encode(&self, text: &str) -> Vec<i32> {
+        if !self.byte_level_hf {
+            return self.inner.encode(text);
+        }
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
+        let mut cache: HashMap<&str, Vec<i32>> = HashMap::new();
+        for (seg, sp) in self.split_specials(text) {
+            if let Some(id) = sp {
+                out.push(id);
+                continue;
+            }
+            for piece in qwen_pretokenize(seg) {
+                if let Some(v) = cache.get(piece) {
+                    out.extend_from_slice(v);
+                } else {
+                    let v = self.inner.encode(piece);
+                    out.extend_from_slice(&v);
+                    cache.insert(piece, v);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(&self, ids: &[i32]) -> String {
+        self.inner.decode(ids)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ template
+
+/// How the model's template handles `<think>` blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkMode {
+    /// Qwen3 hybrid template (`enable_thinking` switch).
+    Hybrid,
+    /// Thinking-only template (generation prompt already opens `<think>\n`, e.g. Qwen3-*-Thinking-2507).
+    Always,
+    /// No thinking (e.g. Qwen3-*-Instruct-2507, base models / plain ChatML).
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Msg {
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+}
+
+impl Msg {
+    pub fn new(role: &str, content: &str) -> Self {
+        Self { role: role.into(), content: content.into(), reasoning: None }
+    }
+}
+
+/// Split `<think>...</think>` out of an assistant message: `(reasoning, content)` per the Qwen3 template
+/// (`content.split('</think>')[-1].lstrip('\n')`, reasoning = text between the last `<think>` and the first
+/// `</think>`, newline-trimmed).
+pub fn split_think(content: &str) -> (Option<String>, String) {
+    if let Some(p) = content.find("</think>") {
+        let before = &content[..p];
+        let after = content.rsplit("</think>").next().unwrap_or("");
+        let reasoning = before.rsplit("<think>").next().unwrap_or(before).trim_start_matches('\n').trim_end_matches('\n');
+        (Some(reasoning.to_string()), after.trim_start_matches('\n').to_string())
+    } else {
+        (None, content.to_string())
+    }
+}
+
+/// Chat template (Qwen ChatML family).
+#[derive(Clone, Debug)]
+pub struct ChatTemplate {
+    pub mode: ThinkMode,
+    /// Where the template came from (for logs).
+    pub source: String,
+}
+
+impl Default for ChatTemplate {
+    fn default() -> Self {
+        Self { mode: ThinkMode::Hybrid, source: "builtin qwen3".into() }
+    }
+}
+
+impl ChatTemplate {
+    /// Detect from a `chat_template` Jinja string (as found in `tokenizer_config.json` or `chat_template.jinja`).
+    pub fn from_jinja(t: &str, source: &str) -> Result<Self, String> {
+        if !t.contains("<|im_start|>") || !t.contains("<|im_end|>") {
+            return Err(format!("{source}: chat_template is not ChatML (<|im_start|>/<|im_end|>); only Qwen ChatML templates are supported"));
+        }
+        // the Jinja source contains the escape `\n` (backslash-n) inside string literals
+        let opens_think = t.contains("assistant\\n<think>\\n'") || t.contains("assistant\n<think>\n'");
+        let mode = if t.contains("enable_thinking") {
+            ThinkMode::Hybrid
+        } else if opens_think {
+            ThinkMode::Always
+        } else {
+            ThinkMode::Off
+        };
+        Ok(Self { mode, source: source.into() })
+    }
+
+    /// Look for `chat_template.jinja` or `tokenizer_config.json` (`chat_template`) in `dir`; fall back to the
+    /// built-in Qwen3 hybrid template.
+    pub fn from_dir(dir: &Path) -> Result<Self, String> {
+        let jinja = dir.join("chat_template.jinja");
+        if jinja.is_file() {
+            let t = std::fs::read_to_string(&jinja).map_err(|e| e.to_string())?;
+            return Self::from_jinja(&t, &jinja.display().to_string());
+        }
+        let tc = dir.join("tokenizer_config.json");
+        if tc.is_file() {
+            let raw = std::fs::read_to_string(&tc).map_err(|e| e.to_string())?;
+            let j = parse_json(&raw).map_err(|e| format!("{}: {e}", tc.display()))?;
+            match j.get("chat_template") {
+                Some(JsonValue::Str(t)) => return Self::from_jinja(t, &tc.display().to_string()),
+                Some(JsonValue::Array(list)) => {
+                    // [{name, template}, ...] -> "default"
+                    for e in list {
+                        if e.get("name").and_then(JsonValue::as_str) == Some("default") {
+                            if let Some(t) = e.get("template").and_then(JsonValue::as_str) {
+                                return Self::from_jinja(t, &tc.display().to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self::default())
+    }
+
+    /// Render a conversation to `(text, trainable)` segments.
+    ///
+    /// * `train_all_assistant`: every assistant turn is trainable (else only the last message if it is an
+    ///   assistant turn).
+    /// * `add_generation_prompt`: append the assistant header (+ empty think block when
+    ///   `enable_thinking == false` on a hybrid template, or `<think>\n` on a thinking-only template).
+    pub fn render(&self, msgs: &[Msg], add_generation_prompt: bool, enable_thinking: bool, train_all_assistant: bool) -> Vec<(String, bool)> {
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        // index of the last real user query (not a tool response)
+        let last_query = msgs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "user" && !(m.content.starts_with("<tool_response>") && m.content.ends_with("</tool_response>")))
+            .map(|(i, _)| i);
+        let n = msgs.len();
+        for (i, m) in msgs.iter().enumerate() {
+            match m.role.as_str() {
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    let (mut reasoning, mut content) = (m.reasoning.clone(), m.content.clone());
+                    if reasoning.is_none() && self.mode != ThinkMode::Off {
+                        let (r, c) = split_think(&m.content);
+                        if r.is_some() {
+                            reasoning = r;
+                            content = c;
+                        }
+                    }
+                    let after_query = last_query.is_none_or(|q| i > q);
+                    let r = reasoning.unwrap_or_default();
+                    push("<|im_start|>assistant\n".into(), false);
+                    match self.mode {
+                        ThinkMode::Off => push(m.content.clone(), trainable),
+                        ThinkMode::Always if after_query => {
+                            // generation prompt opens the block; the model writes reasoning + close tag
+                            push("<think>\n".into(), false);
+                            push(format!("{}\n</think>\n\n{}", r.trim_matches('\n'), content.trim_start_matches('\n')), trainable);
+                        }
+                        ThinkMode::Hybrid if after_query && (i + 1 == n || !r.is_empty()) => {
+                            if r.trim_matches('\n').is_empty() {
+                                // empty block == the no-think generation prompt -> context, not a target
+                                push("<think>\n\n</think>\n\n".into(), false);
+                                push(content.trim_start_matches('\n').to_string(), trainable);
+                            } else {
+                                push(format!("<think>\n{}\n</think>\n\n{}", r.trim_matches('\n'), content.trim_start_matches('\n')), trainable);
+                            }
+                        }
+                        _ => push(content, trainable),
+                    }
+                    push("<|im_end|>".into(), trainable);
+                    push("\n".into(), false);
+                }
+                "tool" => {
+                    let first = i == 0 || msgs[i - 1].role != "tool";
+                    let last = i + 1 == n || msgs[i + 1].role != "tool";
+                    if first {
+                        push("<|im_start|>user".into(), false);
+                    }
+                    push(format!("\n<tool_response>\n{}\n</tool_response>", m.content), false);
+                    if last {
+                        push("<|im_end|>\n".into(), false);
+                    }
+                }
+                role => push(format!("<|im_start|>{role}\n{}<|im_end|>\n", m.content), false),
+            }
+        }
+        if add_generation_prompt {
+            push("<|im_start|>assistant\n".into(), false);
+            match self.mode {
+                ThinkMode::Hybrid if !enable_thinking => push("<think>\n\n</think>\n\n".into(), false),
+                ThinkMode::Always => push("<think>\n".into(), false),
+                _ => {}
+            }
+        }
+        seg
+    }
+
+    /// Prompt string for generation.
+    pub fn prompt(&self, msgs: &[Msg], enable_thinking: bool) -> String {
+        self.render(msgs, true, enable_thinking, false).into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// Whether generated text for this prompt starts inside a think block (reasoning first).
+    pub fn starts_in_think(&self) -> bool {
+        // hybrid templates: the model itself opens `<think>` (or the prompt already closed an empty block)
+        self.mode == ThinkMode::Always
+    }
+}
+
+/// Incremental splitter of generated text into reasoning / content (handles `<think>` / `</think>` tags that
+/// arrive split across chunks).
+#[derive(Clone, Debug)]
+pub struct ThinkSplitter {
+    in_think: bool,
+    seen_any: bool,
+    enabled: bool,
+    buf: String,
+}
+
+impl ThinkSplitter {
+    /// `starts_in_think`: the prompt already opened `<think>`; `enabled`: parse tags at all.
+    pub fn new(starts_in_think: bool, enabled: bool) -> Self {
+        Self { in_think: starts_in_think && enabled, seen_any: false, enabled, buf: String::new() }
+    }
+
+    /// Feed newly generated text; returns `(is_reasoning, text)` pieces ready to emit.
+    pub fn feed(&mut self, s: &str) -> Vec<(bool, String)> {
+        if !self.enabled {
+            return vec![(false, s.to_string())];
+        }
+        self.buf.push_str(s);
+        let mut out: Vec<(bool, String)> = Vec::new();
+        loop {
+            let tag = if self.in_think { "</think>" } else { "<think>" };
+            if let Some(p) = self.buf.find(tag) {
+                let before = self.buf[..p].to_string();
+                // `<think>` only opens a block at the very start of the output
+                if !self.in_think && (self.seen_any || !before.trim().is_empty()) {
+                    // stray tag inside content: emit literally
+                    out.push((false, self.buf[..p + tag.len()].to_string()));
+                    self.buf.drain(..p + tag.len());
+                    self.seen_any = true;
+                    continue;
+                }
+                if !before.is_empty() && self.in_think {
+                    out.push((true, before));
+                }
+                self.buf.drain(..p + tag.len());
+                self.in_think = !self.in_think;
+                if !self.in_think {
+                    // drop the blank lines after </think>
+                    let t = self.buf.trim_start_matches('\n').to_string();
+                    self.buf = t;
+                }
+                self.seen_any = true;
+                continue;
+            }
+            // keep a possible partial tag at the end
+            let keep = (1..tag.len()).rev().find(|&k| self.buf.len() >= k && self.buf.is_char_boundary(self.buf.len() - k) && tag.starts_with(&self.buf[self.buf.len() - k..])).unwrap_or(0);
+            let emit_len = self.buf.len() - keep;
+            if emit_len > 0 {
+                let piece: String = self.buf[..emit_len].to_string();
+                if !self.in_think && !self.seen_any && piece.trim().is_empty() {
+                    // leading whitespace before a possible <think>: hold it
+                    break;
+                }
+                out.push((self.in_think, piece));
+                self.buf.drain(..emit_len);
+                self.seen_any = true;
+            }
+            break;
+        }
+        out
+    }
+
+    /// Flush the remaining buffer at the end of generation.
+    pub fn finish(&mut self) -> Vec<(bool, String)> {
+        let b = std::mem::take(&mut self.buf);
+        if b.is_empty() { vec![] } else { vec![(self.in_think, b)] }
+    }
+}
+
+/// Parse a JSON chat message array into [`Msg`]s.
+pub fn parse_messages(v: &JsonValue) -> Result<Vec<Msg>, String> {
+    let arr = v.as_arr().ok_or("messages must be an array")?;
+    let mut out = Vec::new();
+    for m in arr {
+        let role = m.get("role").and_then(JsonValue::as_str).ok_or("message without role")?;
+        let content = match m.get("content") {
+            Some(JsonValue::Str(s)) => s.clone(),
+            Some(JsonValue::Array(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(JsonValue::as_str)).collect::<Vec<_>>().join(""),
+            Some(JsonValue::Null) | None => String::new(),
+            _ => return Err("message content must be a string".into()),
+        };
+        let reasoning = m.get("reasoning_content").or_else(|| m.get("reasoning")).and_then(JsonValue::as_str).map(|s| s.to_string());
+        out.push(Msg { role: role.to_string(), content, reasoning });
+    }
+    Ok(out)
+}
+
+/// Stop token ids: `<|im_end|>`, `<|endoftext|>`, and `eos_token_id` from `generation_config.json` / the
+/// model config.
+pub fn stop_ids(tok: &MoeTokenizer, model_dir: Option<&Path>, cfg_eos: &[u32]) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    for s in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = tok.token_id(s) {
+            v.push(id);
+        }
+    }
+    if let Tokenizer::Helium(_) = tok.inner {
+        v.push(helium_tokenizer::EOS_ID);
+        v.push(helium_tokenizer::IM_END_ID);
+    }
+    if let Some(d) = model_dir {
+        if let Ok(raw) = std::fs::read_to_string(d.join("generation_config.json")) {
+            if let Ok(j) = parse_json(&raw) {
+                match j.get("eos_token_id") {
+                    Some(JsonValue::Number(x)) => v.push(*x as i32),
+                    Some(JsonValue::Array(a)) => v.extend(a.iter().filter_map(|x| x.as_f64()).map(|x| x as i32)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    v.extend(cfg_eos.iter().map(|&x| x as i32));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Directory holding tokenizer / template files for a model path (`.hsfq` file -> its parent dir).
+pub fn model_aux_dir(model: &Path) -> PathBuf {
+    if model.is_dir() { model.to_path_buf() } else { model.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")) }
+}
+
+// ------------------------------------------------------------------------------------------------ fixture
+
+/// Special tokens of the tiny fixture tokenizer (ids follow the 256 byte tokens and 26 `Ġ<letter>` merges).
+pub const TINY_SPECIALS: [&str; 7] = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"];
+
+fn gpt2_byte_chars() -> Vec<char> {
+    let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32).collect();
+    bs.extend(0xa1..=0xac);
+    bs.extend(0xae..=0xff);
+    let mut cs = bs.clone();
+    let mut n = 0;
+    for b in 0..256u32 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut map = vec!['\0'; 256];
+    for (b, c) in bs.into_iter().zip(cs) {
+        map[b as usize] = char::from_u32(c).unwrap();
+    }
+    map
+}
+
+fn jstr(s: &str) -> String {
+    let mut o = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// A tiny byte-level HF `tokenizer.json` (Qwen-style): 256 byte tokens, 26 merges `Ġ`+lowercase letter,
+/// then [`TINY_SPECIALS`] (289 tokens total; fits the GPU fixture's 384-token vocab).
+pub fn tiny_tokenizer_json() -> String {
+    let map = gpt2_byte_chars();
+    let mut vocab: Vec<(String, usize)> = (0..256).map(|b| (map[b].to_string(), b)).collect();
+    let mut merges = Vec::new();
+    for (k, l) in (b'a'..=b'z').enumerate() {
+        let t = format!("\u{0120}{}", l as char);
+        vocab.push((t, 256 + k));
+        merges.push(format!("\u{0120} {}", l as char));
+    }
+    let base = 256 + 26;
+    let added: Vec<String> = TINY_SPECIALS
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("{{\"id\":{},\"content\":{},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}}", base + i, jstr(s)))
+        .collect();
+    let v: Vec<String> = vocab.iter().map(|(t, i)| format!("{}:{i}", jstr(t))).collect();
+    let m: Vec<String> = merges.iter().map(|s| jstr(s)).collect();
+    format!(
+        "{{\"version\":\"1.0\",\"added_tokens\":[{}],\"normalizer\":null,\"pre_tokenizer\":{{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}},\"decoder\":{{\"type\":\"ByteLevel\"}},\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[{}]}}}}",
+        added.join(","),
+        v.join(","),
+        m.join(",")
+    )
+}
+
+/// The Qwen3 hybrid-thinking chat template (abridged to the parts the CLI implements; enough for detection).
+pub const QWEN3_TEMPLATE_SNIPPET: &str = "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>' + '\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}{%- endif %}";
+
+/// Write `tokenizer.json`, `tokenizer_config.json` (chat template) and `generation_config.json` for the
+/// tiny fixture into `dir`.
+pub fn write_tiny_tokenizer(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("tokenizer.json"), tiny_tokenizer_json()).map_err(|e| e.to_string())?;
+    let tc = format!(
+        "{{\"eos_token\":\"<|im_end|>\",\"pad_token\":\"<|endoftext|>\",\"chat_template\":{}}}",
+        jstr(QWEN3_TEMPLATE_SNIPPET)
+    );
+    std::fs::write(dir.join("tokenizer_config.json"), tc).map_err(|e| e.to_string())?;
+    let base = 256 + 26;
+    std::fs::write(dir.join("generation_config.json"), format!("{{\"eos_token_id\":[{},{}]}}", base + 2, base)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pretokenizer_matches_qwen_regex() {
+        assert_eq!(qwen_pretokenize("Hello world"), vec!["Hello", " world"]);
+        assert_eq!(qwen_pretokenize("I'm don't"), vec!["I", "'m", " don", "'t"]);
+        assert_eq!(qwen_pretokenize("a  b"), vec!["a", " ", " b"]);
+        assert_eq!(qwen_pretokenize("x 123"), vec!["x", " ", "1", "2", "3"]);
+        assert_eq!(qwen_pretokenize("hi!!\n\nok"), vec!["hi", "!!\n\n", "ok"]);
+        assert_eq!(qwen_pretokenize("a\n\n  b"), vec!["a", "\n\n", " ", " b"]);
+        assert_eq!(qwen_pretokenize("end  "), vec!["end", "  "]);
+        assert_eq!(qwen_pretokenize(" (x)"), vec![" (", "x", ")"]);
+        assert_eq!(qwen_pretokenize("über café"), vec!["über", " café"]);
+        assert_eq!(qwen_pretokenize("a\tb"), vec!["a", "\tb"]);
+        assert_eq!(qwen_pretokenize("'S"), vec!["'S"]);
+        assert_eq!(qwen_pretokenize("'x"), vec!["'x"]);
+        assert_eq!(qwen_pretokenize(""), Vec::<&str>::new());
+        let s = "fn main() {\n    println!(\"hi\");\n}\n";
+        assert_eq!(qwen_pretokenize(s).concat(), s);
+    }
+
+    #[test]
+    fn tiny_tokenizer_roundtrip_and_specials() {
+        let t = MoeTokenizer::new(Tokenizer::Hf(helium_tokenizer::HfTokenizer::from_json_str(&tiny_tokenizer_json()).unwrap()));
+        assert_eq!(t.vocab_size(), 289);
+        let im_start = t.token_id("<|im_start|>").unwrap();
+        let ids = t.encode("<|im_start|>user\nhi there<|im_end|>");
+        assert_eq!(ids[0], im_start);
+        assert_eq!(*ids.last().unwrap(), t.token_id("<|im_end|>").unwrap());
+        // " t" merged into one token
+        assert!(ids.contains(&(256 + (b't' - b'a') as i32)));
+        assert_eq!(t.decode(&ids), "<|im_start|>user\nhi there<|im_end|>");
+        let s = "Ünïcödé text — with 'quotes' and 42 numbers\n\n";
+        assert_eq!(t.decode(&t.encode(s)), s);
+    }
+
+    #[test]
+    fn qwen3_template_rendering() {
+        let t = ChatTemplate::default();
+        let msgs = vec![Msg::new("system", "S"), Msg::new("user", "Q1"), Msg::new("assistant", "<think>\nr1\n</think>\n\nA1"), Msg::new("user", "Q2"), Msg::new("assistant", "A2")];
+        let segs = t.render(&msgs, false, true, true);
+        let full: String = segs.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            full,
+            "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\nA1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nA2<|im_end|>\n"
+        );
+        let trained: String = segs.iter().filter(|(_, t)| *t).map(|(s, _)| s.as_str()).collect();
+        assert_eq!(trained, "A1<|im_end|>A2<|im_end|>");
+        // only-last training
+        let trained_last: String = t.render(&msgs, false, true, false).iter().filter(|(_, t)| *t).map(|(s, _)| s.as_str()).collect();
+        assert_eq!(trained_last, "A2<|im_end|>");
+        // reasoning on the final turn is kept and trained
+        let m2 = vec![Msg::new("user", "Q"), Msg { role: "assistant".into(), content: "A".into(), reasoning: Some("why".into()) }];
+        let tr: String = t.render(&m2, false, true, true).iter().filter(|(_, t)| *t).map(|(s, _)| s.as_str()).collect();
+        assert_eq!(tr, "<think>\nwhy\n</think>\n\nA<|im_end|>");
+        // generation prompts
+        assert_eq!(t.prompt(&[Msg::new("user", "hi")], true), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+        assert_eq!(t.prompt(&[Msg::new("user", "hi")], false), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        // template detection
+        assert_eq!(ChatTemplate::from_jinja(QWEN3_TEMPLATE_SNIPPET, "x").unwrap().mode, ThinkMode::Hybrid);
+        assert_eq!(ChatTemplate::from_jinja("<|im_start|>{{x}}<|im_end|>{{- '<|im_start|>assistant\\n<think>\\n' }}", "x").unwrap().mode, ThinkMode::Always);
+        assert_eq!(ChatTemplate::from_jinja("<|im_start|>{{x}}<|im_end|>", "x").unwrap().mode, ThinkMode::Off);
+        assert!(ChatTemplate::from_jinja("[INST]", "x").is_err());
+        // tool turns
+        let m3 = vec![Msg::new("user", "q"), Msg::new("tool", "r1"), Msg::new("tool", "r2")];
+        let s: String = ChatTemplate { mode: ThinkMode::Off, source: String::new() }.render(&m3, false, true, true).into_iter().map(|x| x.0).collect();
+        assert_eq!(s, "<|im_start|>user\nq<|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response><|im_end|>\n");
+    }
+
+    #[test]
+    fn think_splitter_streams() {
+        let collect = |chunks: &[&str], start: bool| {
+            let mut sp = ThinkSplitter::new(start, true);
+            let mut r = String::new();
+            let mut c = String::new();
+            for ch in chunks {
+                for (is_r, t) in sp.feed(ch) {
+                    if is_r { r.push_str(&t) } else { c.push_str(&t) }
+                }
+            }
+            for (is_r, t) in sp.finish() {
+                if is_r { r.push_str(&t) } else { c.push_str(&t) }
+            }
+            (r, c)
+        };
+        assert_eq!(collect(&["<thi", "nk>\nab", "c\n</th", "ink>\n\nHel", "lo"], false), ("\nabc\n".into(), "Hello".into()));
+        assert_eq!(collect(&["Hello <think> x"], false), ("".into(), "Hello <think> x".into()));
+        assert_eq!(collect(&["reason", "ing</think>\n\nans"], true), ("reasoning".into(), "ans".into()));
+        assert_eq!(collect(&["plain answer"], false), ("".into(), "plain answer".into()));
+        let (r, c) = collect(&["<think>\n\n</think>\n\nX"], false);
+        assert_eq!(c, "X");
+        assert!(r.trim().is_empty());
+    }
+
+    #[test]
+    fn split_think_rules() {
+        assert_eq!(split_think("<think>\nab\n</think>\n\nC"), (Some("ab".into()), "C".into()));
+        assert_eq!(split_think("C"), (None, "C".into()));
+    }
+}

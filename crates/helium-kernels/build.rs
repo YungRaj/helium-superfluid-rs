@@ -22,7 +22,16 @@ fn main() {
     for f in ["helium_qlora.cu", "helium_qlora.cuh", "helium_qlora_api.h", "helium_qlora_ref.h"] {
         println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
     }
+    // Qwen3-MoE GPU training runtime (helium_moe_ops.*).
+    for f in ["helium_moe_ops.cu", "helium_moe_ops.cuh", "helium_moe_ops_api.h"] {
+        println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
+    }
+    // GPU inference kernels (paged KV cache, decode/prefill attention, sampling: helium_decode.*).
+    for f in ["helium_decode.cu", "helium_decode_attn.cuh", "helium_decode_api.h"] {
+        println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
+    }
     println!("cargo:rerun-if-env-changed=HSF_CUDA_ARCH_FLAGS");
+    println!("cargo:rerun-if-env-changed=HSF_CUDA_STUBS");
 
     let compiler = env::var("CXX").unwrap_or_else(|_| {
         for cand in [
@@ -42,7 +51,9 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let use_accelerate = env::var("CARGO_FEATURE_ACCELERATE").is_ok() && target_os == "macos";
     let use_metal = env::var("CARGO_FEATURE_METAL").is_ok() && target_os == "macos";
-    let use_cuda = env::var("CARGO_FEATURE_CUDA").is_ok();
+    // HSF_CUDA_STUBS=1: type-check / build a `cuda`-feature crate graph on a machine without nvcc (the
+    // CUDA entry points then link against the C++ stubs and report "unsupported").
+    let use_cuda = env::var("CARGO_FEATURE_CUDA").is_ok() && env::var("HSF_CUDA_STUBS").map_or(true, |v| v != "1");
     let use_tpu = env::var("CARGO_FEATURE_TPU").is_ok();
 
     let mut objs = Vec::new();
@@ -172,6 +183,26 @@ fn main() {
             .arg(&obj_qlora);
         assert!(qcmd.status().expect("Failed to invoke nvcc").success());
         objs.push(obj_qlora);
+
+        // Qwen3-MoE GPU training runtime (device selection, norms/RoPE/CE/AdamW kernels, attention and
+        // cuBLAS lm_head with per-device state): separate translation unit, same arch flags.
+        let obj_mo = out_dir.join("helium_moe_ops.o");
+        let mut mcmd = Command::new(&nvcc);
+        mcmd.args(&arch_flags);
+        mcmd.arg("-O3").arg("-std=c++17").arg("-Xcompiler").arg("-fPIC").arg("-I").arg(&cpp_dir).arg("-c");
+        mcmd.arg(cpp_dir.join("helium_moe_ops.cu")).arg("-o").arg(&obj_mo);
+        assert!(mcmd.status().expect("Failed to invoke nvcc").success());
+        objs.push(obj_mo);
+
+        // GPU inference kernels (paged KV cache, decode/prefill attention, sampling): separate
+        // translation unit, same arch flags.
+        let obj_dec = out_dir.join("helium_decode.o");
+        let mut dcmd = Command::new(&nvcc);
+        dcmd.args(&arch_flags);
+        dcmd.arg("-O3").arg("-std=c++17").arg("-Xcompiler").arg("-fPIC").arg("-I").arg(&cpp_dir).arg("-c");
+        dcmd.arg(cpp_dir.join("helium_decode.cu")).arg("-o").arg(&obj_dec);
+        assert!(dcmd.status().expect("Failed to invoke nvcc").success());
+        objs.push(obj_dec);
     }
 
     let lib = out_dir.join("libhelium_kernels.a");

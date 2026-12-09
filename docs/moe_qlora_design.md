@@ -155,3 +155,54 @@ Python) before any RunPod time is spent. RunPod budget for the whole project is 
 - Known gaps: CPU path is a reference (single-threaded attention, stores all activations, no recompute); no
   aux load-balancing loss in backward; no YaRN / sliding window; KV cache single-sequence; padding masks not
   supported (equal-length batches; use -100 targets for padding positions at the end).
+
+## GPU QLoRA training runtime (`helium_moe::gpu`, `cpp/helium_moe_ops.*`)
+- API: `GpuQwen3Moe::load(&weights, &lora, &GpuOptions)` / `load_hsfq(path, ..)` (feature `cuda`; the
+  generic `with_backend` / `with_feed` work with any `gpu::Backend`), `forward_backward(Input, targets, b, t,
+  TokenLoss, want_d_embeds)` with `TokenLoss::{CrossEntropy, CrossEntropyDenom(n), Logprob(hook), Logits(hook)}`,
+  `train_step(&[Batch], &AdamWConfig)` (grad accumulation over micro-batches, global-mean CE, clip, AdamW),
+  `zero_grad / grad_norm / optimizer_step`, `lm_loss`, `forward_logprobs`, `forward_logits`, `hidden_states`,
+  `set_lora_enabled(false)` (frozen reference model for DPO/GRPO), `lora / lora_grads / adam_state / set_lora /
+  set_adam_state / save_adapter / export_peft`.
+- Device memory: NF4 linears as codes + f32 absmax (experts contiguous per projection, the `HsfMoeWeights`
+  layout), bf16 embedding / lm_head / routers, f32 norms / biases; nothing is expanded to f32. Per partition:
+  LoRA arena (params, grads, AdamW m, v; f32, adapters padded to 64 floats; one AdamW / sum-of-squares launch
+  per device), stored layer inputs (`(layers+1) x tokens x hidden` f32), one per-layer working set (attention
+  activations, MoE workspace or dense SwiGLU buffers, LoRA `x A^T` tmps, backward buffers). Last partition:
+  final norm, lm_head, chunked logits `[lm_chunk, vocab]` f32 + bf16 scratch, per-token targets / weights /
+  lse / logp. Tied lm_head shares the embedding when first and last partitions share a device.
+- Schedule: forward stores only layer inputs; backward walks layers in reverse, recomputing each layer's forward
+  from its stored input (skipped for the last layer of each partition, whose state is still resident) and then
+  running its backward. LoRA grads accumulate across calls. Router frozen; gradients flow through the routing weights into x (kernel semantics).
+- Loss head: rmsnorm -> per chunk: logits = hn W^T (cuBLAS GemmEx bf16 x bf16 -> f32, SIMT fallback) ->
+  `ce_rows` (lse, logp[t], in-place dlogits = w_row (onehot - softmax)) -> dhn = dlogits W. Mean CE uses
+  w_row = -1/n_valid (single pass); `Logprob` hooks run a logp pass, call the hook on the host (n floats), then
+  a gradient pass with w_row = dL/dlogp.
+- Multi-GPU: contiguous layer partitions on `GpuOptions.devices` (`[0, 0]` = forced 2-way split on one GPU),
+  explicit `cudaSetDevice` before every partition's work, activations / grads handed over with
+  `cudaMemcpyPeer` (peer access enabled when available, host staging fallback); per-device cuBLAS handles and
+  attention shared-memory attributes. Automatic split (`gpu::plan::auto_split`) minimizes the max fill ratio;
+  `gpu::plan::estimate` gives exact per-device bytes (+1 GiB runtime overhead), callable without CUDA.
+- Verification: `scripts/check_cuda.sh` (sm_80/sm_75), `scripts/sim_moe_ops.sh` (warp simulator: every new
+  kernel + chunked lm_head/CE pipeline vs fp64), `cargo test -p helium-moe gpu::` runs the whole trainer on
+  `HostBackend` (CPU emulation with virtual devices that rejects pointers from the wrong device) against the CPU
+  reference model on GPU-shaped tiny models (logits/hidden/loss/LoRA grads/d_embeds ~1e-6 rel, 1-3 partitions,
+  same-device split, hsfq streaming, estimator == actual allocations). On a pod: `qwen3moe_gpu kernels` and
+  `qwen3moe_gpu selftest [--devices 0,0 --split 2,2]` (CUDA vs CPU reference, bf16 tolerances).
+- Expert LoRA (`LoraTargets.experts`): per-expert A/B for gate/up/down stored per projection as contiguous
+  `[E][pad64(r*in)]` / `[E][pad64(out*r)]` blocks in the partition arena. CUDA path (`hsf_mo_moe_lora_forward /
+  backward`, `helium_moe_ops.cuh`) composes the grouped NF4 kernels with FP32 grouped-LoRA kernels over the
+  expert-contiguous permuted rows: g|u += s (x A^T) B^T after the fused gate/up GEMM, h recomputed, yp += LoRA-down;
+  backward saves g|u, runs the fused dSwiGLU, adds the LoRA-down dh through dSwiGLU, then LoRA gate/up dx and
+  per-expert dA/dB reductions (deterministic, no atomics). Extra workspace `P x (4r + 3I)` f32 per partition.
+  Simulator: grouped kernels vs fp64 ~1e-7; B = 0 reproduces the plain MoE kernels bit-exactly; full path vs fp64
+  ~2-3e-3 (bf16 GEMMs).
+- Generation (`gpu/generate.rs`): `generate_batch(prompts, max_new, &SamplerConfig, seed, stop) -> Vec<GenOut {
+  tokens, logprobs, finished }>` and `generate_n(prompt, n, ..)` (GRPO group: prompt prefilled once, KV pages shared
+  via `KvPageTable::fork`, partial last page copied with `kv_copy_pages` on every layer). Paged KV pools per layer
+  on the layer's device (`GenOptions { page_size, kv_f32, max_seqs, max_len }`, bf16 default), chunked prefill
+  (`attn_prefill`, chunks <= max_batch*max_seq rows), batched decode (`attn_decode`, split-K workspace) with
+  per-sequence retirement on stop / max_new, GPU sampling (`hsf_sample`, Philox stream = sequence index / completion
+  index, step = tokens generated) returning `log softmax(logits/T)[tok]`. Reuses the training work buffers and NF4
+  GEMMs (GEMV path for <= 8 rows), respects `set_lora_enabled` and expert LoRA. Host emulation reproduces the CPU
+  `generate` greedy tokens exactly (f32 KV) incl. 2-partition placements, chunked prefill and forks.

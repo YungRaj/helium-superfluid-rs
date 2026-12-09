@@ -4,6 +4,7 @@
 //! HuggingFace export, OpenAI-compatible serving, agentic execution, and preflight checks.
 
 mod bench;
+mod moe;
 
 use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
@@ -55,6 +56,7 @@ USAGE:
   helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
   helium chat      (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--workspace .]
   helium bench     [--preset nano|small|qwen-0.5b|gemma-small] [--steps 5] [--backend auto|cpu|metal|cuda|tpu]
+  helium moe       <fixture|convert|plan|eval|generate|chat|sft|dpo|grpo|serve> ...  (Qwen3-MoE QLoRA; `helium moe help`)
 
 OPTIONS:
   --backend <auto|cpu|metal|cuda|tpu>     Compute backend (default: auto)
@@ -143,7 +145,9 @@ fn main() {
             helium_kernels::set_num_threads(n);
         }
     }
-    configure_backend(&args);
+    if args[1] != "moe" {
+        configure_backend(&args);
+    }
 
     let cmd = args[1].as_str();
     let res: Result<(), String> = match cmd {
@@ -173,6 +177,7 @@ fn main() {
         "cuda-attn-bench" => cmd_cuda_attn_bench(&args[2..]),
         "preflight" => cmd_preflight(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
+        "moe" => moe::cmd_moe(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())

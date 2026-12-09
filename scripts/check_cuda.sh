@@ -17,3 +17,18 @@ for ARCH in sm_80 sm_75; do
     "$ROOT/crates/helium-kernels/cpp/helium_qlora.cu"
 done
 echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh + helium_attn_mma.cuh + helium_qlora.cu/.cuh (sm_80, sm_75): OK"
+# ---- GPU training runtime kernels (helium_moe_ops.cu/.cuh: device plumbing, norms, RoPE, CE, AdamW) ----
+for ARCH in sm_80 sm_75; do
+  "$CLANG" -x cuda --cuda-gpu-arch=$ARCH -nocudainc -nocudalib -std=c++17 -fsyntax-only -Wall -Wno-unknown-cuda-version \
+    -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
+    "$ROOT/crates/helium-kernels/cpp/helium_moe_ops.cu"
+done
+echo "[check_cuda] helium_moe_ops.cu + helium_moe_ops.cuh (sm_80, sm_75): OK"
+# ---- GPU inference kernels (helium_decode.cu/.cuh: paged KV cache, decode/prefill attention, sampling) ----
+for ARCH in sm_80 sm_75; do
+  "$CLANG" -x cuda --cuda-gpu-arch=$ARCH -nocudainc -nocudalib -std=c++17 -fsyntax-only -Wall -Wno-unknown-cuda-version \
+    -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
+    -include "$ROOT/crates/helium-kernels/cuda_check/decode_stubs.h" \
+    "$ROOT/crates/helium-kernels/cpp/helium_decode.cu"
+done
+echo "[check_cuda] helium_decode.cu + helium_decode_attn.cuh (sm_80, sm_75): OK"

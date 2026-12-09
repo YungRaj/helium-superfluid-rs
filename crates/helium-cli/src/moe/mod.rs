@@ -1,0 +1,690 @@
+//! `helium moe <command>`: Qwen3-MoE QLoRA workflow (convert, plan, eval, generate, chat, sft, dpo, grpo,
+//! serve) on the `helium_moe::gpu` runtime. `--backend cpu` runs the same code on the host emulation of the
+//! device kernels (tiny models / tests); `--backend cuda` needs a build with `--features cuda`.
+
+pub mod algo;
+pub mod chat;
+pub mod data;
+pub mod engine;
+pub mod reward;
+pub mod serve;
+pub mod train;
+#[cfg(test)]
+mod tests;
+
+use chat::{model_aux_dir, Msg, ThinkMode, ThinkSplitter};
+use data::FormatOpts;
+use engine::{model_config, Engine, ModelOpts};
+use helium_core::{RagIndex, SamplerConfig};
+use helium_moe::gpu::plan::{self, Geometry};
+use helium_moe::gpu::{Backend, HostBackend};
+use helium_moe::{convert_hf_to_hsfq, LinearFormat};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const USAGE: &str = r#"helium moe — Qwen3-MoE QLoRA (Qwen3-30B-A3B .. Qwen3-235B-A22B, 1-2 GPUs)
+
+USAGE: helium moe <command> [flags]
+
+COMMANDS
+  fixture   --out <dir> [--variant 0|1] [--seed N]          tiny random Qwen3-MoE + tokenizer (tests / smoke runs)
+  convert   --model <hf_dir> --out <model.hsfq> [--format nf4|bf16|f32]   HF safetensors -> Helium NF4 file
+  plan      --model <hf_dir|config.json|model.hsfq|30b|235b> [--batch 1] [--seq 2048] [--devices 0,1]
+            [--split a,b] [--gpu-mem-gb 80[,80]]               per-device memory estimate (no GPU needed)
+  eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
+  generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
+  chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
+  sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
+            [--batch 4] [--grad-accum 4] [--seq 2048] [--pack] [--train-on all|last] [--eval-every 50] [--save-every 100]
+  dpo       --data <pairs.jsonl> --out <dir> [--steps 100] [--pairs 2] [--grad-accum 4] [--seq 2048] [--beta 0.1]
+            [--label-smoothing 0] [--ref init|base]
+  grpo      --prompts <prompts.jsonl> --out <dir> --reward <exact | regex:<pat> | cmd:<program args>>
+            [--steps 100] [--prompts-per-step 4] [--group 8] [--max-new 512] [--temperature 1.0] [--top-p 1.0]
+            [--ppo-epochs 1] [--micro 8] [--beta 0.04] [--clip 0.2] [--clip-high 0.2] [--loss-norm seq|token]
+            [--adv std|mean] [--reward-timeout 60] [--reward-fail 0] [--reward-jobs 8] [--ref init|base] [--show-every 10]
+            (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
+  serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
+
+MODEL FLAGS (all commands except fixture/convert/plan)
+  --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)
+  --backend cpu|cuda (default: cuda if built with --features cuda)   --devices 0[,1]   --split <layers,layers>
+  --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o[,mlp,experts]   --adapter <adapter.safetensors|peft_dir>
+  --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --max-seq N --max-batch N (work-buffer geometry)
+CHAT / DATA FLAGS
+  --no-think (Qwen3 enable_thinking=false)   --raw (no chat template)   --system <text>
+  --rag <index.hsfrag> [--rag-top-k 3] [--rag-max-chars 1500]   (chat / generate / serve / sft / dpo / grpo data)
+SAMPLING  --temperature 0.7 --top-p 0.95 --top-k 0 --min-p 0 --repetition-penalty 1.0 (greedy: --temperature 0)
+OPTIMIZER --lr 1e-4 --min-lr 1e-5 --warmup 10 --weight-decay 0 --max-grad-norm 1.0 --log-every 1
+"#;
+
+/// Minimal flag parser (`--key value`, `--flag`).
+#[derive(Clone, Debug)]
+pub struct Args(pub Vec<String>);
+
+impl Args {
+    pub fn get(&self, k: &str) -> Option<String> {
+        self.0.windows(2).find(|w| w[0] == k).map(|w| w[1].clone())
+    }
+    pub fn has(&self, k: &str) -> bool {
+        self.0.iter().any(|a| a == k)
+    }
+    pub fn num<T: std::str::FromStr>(&self, k: &str, d: T) -> Result<T, String> {
+        match self.get(k) {
+            Some(s) => s.parse().map_err(|_| format!("{k}: cannot parse '{s}'")),
+            None => Ok(d),
+        }
+    }
+    pub fn list(&self, k: &str) -> Result<Option<Vec<usize>>, String> {
+        match self.get(k) {
+            Some(s) => Ok(Some(s.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| format!("{k}: bad list '{s}'"))).collect::<Result<_, _>>()?)),
+            None => Ok(None),
+        }
+    }
+    pub fn path(&self, k: &str) -> Result<PathBuf, String> {
+        self.get(k).map(PathBuf::from).ok_or_else(|| format!("missing {k}"))
+    }
+}
+
+/// A command body that runs on a loaded engine, whatever the backend.
+pub trait WithEngine {
+    type Out;
+    fn run<B: Backend>(self, eng: Engine<B>) -> Result<Self::Out, String>;
+}
+
+/// Construct the backend named by `--backend`, load the model and run `c`.
+pub fn dispatch<C: WithEngine>(o: &ModelOpts, max_batch: usize, max_seq: usize, c: C) -> Result<C::Out, String> {
+    match o.backend.as_str() {
+        "cpu" | "host" => {
+            let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
+            c.run(Engine::load(HostBackend::new(nd), o, max_batch, max_seq)?)
+        }
+        "cuda" => dispatch_cuda(o, max_batch, max_seq, c),
+        b => Err(format!("unknown --backend '{b}' (cpu | cuda)")),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn dispatch_cuda<C: WithEngine>(o: &ModelOpts, max_batch: usize, max_seq: usize, c: C) -> Result<C::Out, String> {
+    let be = helium_moe::gpu::cuda::CudaBackend::new()?;
+    c.run(Engine::load(be, o, max_batch, max_seq)?)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn dispatch_cuda<C: WithEngine>(_: &ModelOpts, _: usize, _: usize, _: C) -> Result<C::Out, String> {
+    Err("this helium binary was built without CUDA; rebuild with `cargo build --release --features cuda` or use --backend cpu".into())
+}
+
+pub fn sampler_from(a: &Args, default_temp: f32) -> Result<SamplerConfig, String> {
+    Ok(SamplerConfig {
+        temperature: a.num("--temperature", default_temp)?,
+        top_k: a.num("--top-k", 0)?,
+        top_p: a.num("--top-p", if default_temp > 0.0 { 0.95 } else { 1.0 })?,
+        min_p: a.num("--min-p", 0.0)?,
+        repetition_penalty: a.num("--repetition-penalty", 1.0)?,
+    })
+}
+
+fn load_rag(a: &Args) -> Result<Option<RagIndex>, String> {
+    match a.get("--rag") {
+        Some(p) => {
+            let idx = RagIndex::load(Path::new(&p))?;
+            println!("[moe] RAG index {p} loaded");
+            Ok(Some(idx))
+        }
+        None => Ok(None),
+    }
+}
+
+fn opt_cfg(a: &Args, default_lr: f32, default_steps: usize, mo: &ModelOpts) -> Result<train::OptCfg, String> {
+    Ok(train::OptCfg {
+        steps: a.num("--steps", default_steps)?,
+        lr: a.num("--lr", default_lr)?,
+        min_lr: a.num("--min-lr", default_lr / 10.0)?,
+        warmup: a.num("--warmup", 10)?,
+        weight_decay: a.num("--weight-decay", 0.0)?,
+        max_grad_norm: a.num("--max-grad-norm", 1.0)?,
+        beta1: a.num("--adam-beta1", 0.9)?,
+        beta2: a.num("--adam-beta2", 0.999)?,
+        log_every: a.num("--log-every", 1)?,
+        save_every: a.num("--save-every", 0)?,
+        out_dir: a.get("--out").map(PathBuf::from),
+        base_model_name: a.get("--base-model-name").unwrap_or_else(|| mo.base_model_name()),
+        seed: mo.seed,
+    })
+}
+
+/// Entry point for `helium moe ...`.
+pub fn cmd_moe(argv: &[String]) -> Result<(), String> {
+    let Some(cmd) = argv.first() else {
+        print!("{USAGE}");
+        return Ok(());
+    };
+    let a = Args(argv[1..].to_vec());
+    match cmd.as_str() {
+        "fixture" => cmd_fixture(&a),
+        "convert" => cmd_convert(&a),
+        "plan" => cmd_plan(&a),
+        "eval" => cmd_eval(&a),
+        "generate" => cmd_generate(&a),
+        "chat" => cmd_chat(&a),
+        "sft" => cmd_sft(&a),
+        "dpo" => cmd_dpo(&a),
+        "grpo" => cmd_grpo(&a),
+        "serve" => cmd_serve(&a),
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        o => Err(format!("unknown moe command '{o}'\n{USAGE}")),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ fixture / convert / plan
+
+/// Write the tiny GPU-compatible fixture model + tokenizer into `dir`.
+pub fn write_fixture(dir: &Path, variant: u32, seed: u64) -> Result<(), String> {
+    let json = helium_moe::gpu::selftest::gpu_tiny_config_json(variant);
+    helium_moe::fixture::write_tiny_checkpoint(dir, &json, &helium_moe::fixture::TinyCheckpointOpts { seed, ..Default::default() })?;
+    chat::write_tiny_tokenizer(dir)
+}
+
+fn cmd_fixture(a: &Args) -> Result<(), String> {
+    let dir = a.path("--out")?;
+    write_fixture(&dir, a.num("--variant", 0)?, a.num("--seed", 7)?)?;
+    println!("wrote tiny Qwen3-MoE fixture (model + tokenizer + chat template) to {}", dir.display());
+    Ok(())
+}
+
+fn cmd_convert(a: &Args) -> Result<(), String> {
+    let src = a.path("--model")?;
+    let out = a.path("--out")?;
+    let fmt = LinearFormat::parse(&a.get("--format").unwrap_or_else(|| "nf4".into()))?;
+    let t = Instant::now();
+    let n = convert_hf_to_hsfq(&src, &out, fmt)?;
+    println!("[moe convert] wrote {} ({:.2} GB, {}) in {:.1}s", out.display(), n as f64 / 1e9, fmt.name(), t.elapsed().as_secs_f64());
+    if !a.has("--no-copy-tokenizer") {
+        let od = model_aux_dir(&out);
+        for f in ["tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"] {
+            let (s, d) = (src.join(f), od.join(f));
+            if s.is_file() && !d.exists() {
+                std::fs::copy(&s, &d).map_err(|e| format!("copy {f}: {e}"))?;
+                println!("[moe convert] copied {f} -> {}", d.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_plan(a: &Args) -> Result<(), String> {
+    let cfg = model_config(Path::new(&a.get("--model").unwrap_or_else(|| "30b".into())))?;
+    let r: usize = a.num("--lora-r", 16)?;
+    let lc = helium_moe::LoraConfig {
+        r,
+        alpha: a.num("--lora-alpha", 2.0 * r as f32)?,
+        targets: helium_moe::LoraTargets::from_list(&a.get("--lora-targets").unwrap_or_else(|| "q,k,v,o".into()))?,
+    };
+    let g = Geometry::new(&cfg, a.num("--batch", 1)?, a.num("--seq", 2048)?, a.num("--lm-chunk", 0)?);
+    let devices = a.list("--devices")?.unwrap_or_else(|| vec![0]);
+    let mems: Vec<f64> = a
+        .get("--gpu-mem-gb")
+        .unwrap_or_else(|| "80".into())
+        .split(',')
+        .map(|s| s.trim().parse::<f64>().map_err(|_| format!("--gpu-mem-gb: bad value '{s}'")))
+        .collect::<Result<_, _>>()?;
+    let caps: Vec<u64> = (0..devices.len()).map(|i| (mems[i.min(mems.len() - 1)] * (1u64 << 30) as f64) as u64).collect();
+    let split = match a.list("--split")? {
+        Some(s) => s,
+        None => match plan::auto_split(&cfg, &lc, &g, &caps) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("auto split failed: {e}");
+                let l = cfg.num_hidden_layers;
+                let n = devices.len();
+                (0..n).map(|i| l / n + usize::from(i < l % n)).collect()
+            }
+        },
+    };
+    let est = plan::estimate(&cfg, &lc, &g, &devices, &split)?;
+    print!("{}", plan::format_report(&cfg, &g, &est));
+    let mut fits = true;
+    for (d, t) in plan::per_device_totals(&est) {
+        let cap = caps[devices.iter().position(|&x| x == d).unwrap_or(0)];
+        let ok = t <= cap;
+        fits &= ok;
+        println!("device {d}: {:.2} GiB of {:.0} GiB {}", t as f64 / (1u64 << 30) as f64, cap as f64 / (1u64 << 30) as f64, if ok { "OK" } else { "DOES NOT FIT" });
+    }
+    let dl: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
+    let sl: Vec<String> = split.iter().map(|d| d.to_string()).collect();
+    println!("flags: --devices {} --split {}  ({})", dl.join(","), sl.join(","), if fits { "fits" } else { "over budget" });
+    println!("note: generation adds a KV cache (bf16) of 2 * layers * kv_heads * head_dim * 2 B per token per sequence.");
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------ eval / generate / chat
+
+struct EvalCmd {
+    a: Args,
+}
+
+impl WithEngine for EvalCmd {
+    type Out = ();
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
+        let a = &self.a;
+        if let Some(t) = a.get("--text") {
+            let text = std::fs::read_to_string(&t).map_err(|e| format!("{t}: {e}"))?;
+            let t0 = Instant::now();
+            let ids = eng.tok.encode(&text);
+            println!("[eval] {t}: {} chars -> {} tokens ({:.1}s)", text.len(), ids.len(), t0.elapsed().as_secs_f64());
+            let ctx = a.num("--ctx", eng.max_seq)?;
+            let t1 = Instant::now();
+            let (nll, n, w) = eng.stream_nll(&ids, ctx, a.num("--max-windows", 0)?, a.num("--batch", eng.max_batch)?)?;
+            let el = t1.elapsed().as_secs_f64();
+            println!(
+                "[eval] perplexity {:.4} (nll/token {:.4}) over {n} tokens in {w} windows of {ctx} | {:.1}s, {:.0} tok/s",
+                algo::perplexity(nll, n),
+                nll / n.max(1) as f64,
+                el,
+                n as f64 / el.max(1e-9)
+            );
+        }
+        if let Some(d) = a.get("--data") {
+            let rag = load_rag(a)?;
+            let fo = format_opts(a, &eng, rag.as_ref());
+            let (exs, skipped) = data::load_sft(Path::new(&d), &fo, eng.max_seq)?;
+            let rows = train::rows_of(&exs, eng.max_seq, false);
+            let bs = a.num("--batch", eng.max_batch)?;
+            let l = train::eval_rows(&mut eng, &rows, bs, 0)?;
+            println!("[eval] {d}: {} examples ({skipped} skipped), assistant-token loss {l:.4}, ppl {:.3}", exs.len(), l.exp());
+        }
+        if let Some(p) = a.get("--prompt") {
+            let sampler = sampler_from(a, 0.0)?;
+            let rag = load_rag(a)?;
+            let ids = prompt_ids(a, &eng, &p, None, rag.as_ref())?;
+            let t0 = Instant::now();
+            let out = eng.generate(&[ids], a.num("--max-new", 64)?, &sampler, eng_seed(a))?;
+            let el = t0.elapsed().as_secs_f64();
+            println!("[eval] prompt: {p:?}\n[eval] completion ({} tokens, {:.1} tok/s): {}", out[0].tokens.len(), out[0].tokens.len() as f64 / el.max(1e-9), eng.decode_completion(&out[0].tokens));
+        }
+        Ok(())
+    }
+}
+
+fn eng_seed(a: &Args) -> u64 {
+    a.num("--seed", 1234u64).unwrap_or(1234)
+}
+
+fn format_opts<'a, B: Backend>(a: &'a Args, eng: &'a Engine<B>, rag: Option<&'a RagIndex>) -> FormatOpts<'a> {
+    FormatOpts {
+        tok: &eng.tok,
+        tmpl: &eng.tmpl,
+        train_all_assistant: a.get("--train-on").as_deref() != Some("last"),
+        raw: a.has("--raw"),
+        rag,
+        rag_top_k: a.num("--rag-top-k", 3).unwrap_or(3),
+        rag_max_chars: a.num("--rag-max-chars", 1500).unwrap_or(1500),
+        system: None,
+    }
+}
+
+/// Encode a user prompt with the chat template (or raw), optional system prompt / RAG / history.
+fn prompt_ids<B: Backend>(a: &Args, eng: &Engine<B>, user: &str, history: Option<&[Msg]>, rag: Option<&RagIndex>) -> Result<Vec<i32>, String> {
+    if a.has("--raw") {
+        return Ok(eng.tok.encode(user));
+    }
+    let mut msgs: Vec<Msg> = Vec::new();
+    if let Some(s) = a.get("--system") {
+        msgs.push(Msg::new("system", &s));
+    }
+    if let Some(h) = history {
+        msgs.extend_from_slice(h);
+    }
+    msgs.push(Msg::new("user", user));
+    data::augment_with_rag(&mut msgs, rag, a.num("--rag-top-k", 3)?, a.num("--rag-max-chars", 1500)?);
+    Ok(eng.tok.encode(&eng.tmpl.prompt(&msgs, !a.has("--no-think"))))
+}
+
+fn print_split(eng_mode: ThinkMode, show_think: bool, text: &str) -> String {
+    let mut sp = ThinkSplitter::new(eng_mode == ThinkMode::Always, eng_mode != ThinkMode::Off);
+    let mut pieces = sp.feed(text);
+    pieces.extend(sp.finish());
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    for (r, t) in pieces {
+        if r { reasoning.push_str(&t) } else { content.push_str(&t) }
+    }
+    if show_think && !reasoning.trim().is_empty() {
+        println!("<think>\n{}\n</think>", reasoning.trim_matches('\n'));
+    }
+    content
+}
+
+struct GenerateCmd {
+    a: Args,
+}
+
+impl WithEngine for GenerateCmd {
+    type Out = ();
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
+        let a = &self.a;
+        let p = a.get("--prompt").ok_or("missing --prompt")?;
+        let rag = load_rag(a)?;
+        let ids = prompt_ids(a, &eng, &p, None, rag.as_ref())?;
+        let sampler = sampler_from(a, 0.7)?;
+        let n: usize = a.num("--n", 1)?;
+        let t0 = Instant::now();
+        let outs = if n > 1 { eng.generate_n(&ids, n, a.num("--max-new", 256)?, &sampler, eng_seed(a))? } else { eng.generate(&[ids.clone()], a.num("--max-new", 256)?, &sampler, eng_seed(a))? };
+        let el = t0.elapsed().as_secs_f64();
+        let total: usize = outs.iter().map(|o| o.tokens.len()).sum();
+        for (i, o) in outs.iter().enumerate() {
+            if n > 1 {
+                println!("--- sample {i} ({} tokens, {}):", o.tokens.len(), if o.finished { "stop" } else { "length" });
+            }
+            let text = eng.decode_completion(&o.tokens);
+            let content = if a.has("--raw") { text } else { print_split(eng.tmpl.mode, a.has("--show-think"), &text) };
+            println!("{content}");
+        }
+        eprintln!("[moe] prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s)", ids.len(), total as f64 / el.max(1e-9));
+        Ok(())
+    }
+}
+
+struct ChatCmd {
+    a: Args,
+}
+
+impl WithEngine for ChatCmd {
+    type Out = ();
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
+        let a = &self.a;
+        let sampler = sampler_from(a, 0.7)?;
+        let max_new: usize = a.num("--max-new", 1024)?;
+        let mut history: Vec<Msg> = Vec::new();
+        let rag = load_rag(a)?;
+        println!("[moe chat] template {:?}; thinking {}. /reset clears history, /exit quits.", eng.tmpl.mode, if a.has("--no-think") { "off" } else { "on" });
+        let stdin = std::io::stdin();
+        let mut turn = 0u64;
+        loop {
+            print!("\nuser> ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                break;
+            }
+            let line = line.trim_end_matches(['\n', '\r']);
+            match line.trim() {
+                "" => continue,
+                "/exit" | "/quit" => break,
+                "/reset" => {
+                    history.clear();
+                    println!("(history cleared)");
+                    continue;
+                }
+                _ => {}
+            }
+            let ids = prompt_ids(a, &eng, line, Some(&history), rag.as_ref())?;
+            let t0 = Instant::now();
+            let out = eng.generate(&[ids], max_new, &sampler, eng_seed(a).wrapping_add(turn))?;
+            turn += 1;
+            let text = eng.decode_completion(&out[0].tokens);
+            print!("assistant> ");
+            let content = print_split(eng.tmpl.mode, a.has("--show-think"), &text);
+            println!("{content}");
+            eprintln!("({} tokens, {:.1} tok/s)", out[0].tokens.len(), out[0].tokens.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9));
+            history.push(Msg::new("user", line));
+            // the Qwen3 template drops reasoning from past assistant turns
+            history.push(Msg::new("assistant", &content));
+        }
+        Ok(())
+    }
+}
+
+fn cmd_eval(a: &Args) -> Result<(), String> {
+    let o = ModelOpts::parse(a)?;
+    let ctx: usize = a.num("--ctx", 1024)?;
+    dispatch(&o, a.num("--max-batch", a.num("--batch", 4)?)?, a.num("--max-seq", ctx)?, EvalCmd { a: a.clone() })
+}
+
+fn cmd_generate(a: &Args) -> Result<(), String> {
+    let o = ModelOpts::parse(a)?;
+    dispatch(&o, a.num("--max-batch", 1)?, a.num("--max-seq", 1024)?, GenerateCmd { a: a.clone() })
+}
+
+fn cmd_chat(a: &Args) -> Result<(), String> {
+    let o = ModelOpts::parse(a)?;
+    dispatch(&o, a.num("--max-batch", 1)?, a.num("--max-seq", 1024)?, ChatCmd { a: a.clone() })
+}
+
+// ------------------------------------------------------------------------------------------------ training commands
+
+struct SftCmd {
+    a: Args,
+}
+
+impl WithEngine for SftCmd {
+    type Out = train::SftReport;
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<train::SftReport, String> {
+        let a = &self.a;
+        let seq = eng.max_seq;
+        let rag = load_rag(a)?;
+        let sys = a.get("--system");
+        let (mut exs, eval) = {
+            let mut fo = format_opts(a, &eng, rag.as_ref());
+            fo.system = sys.as_deref();
+            let (mut exs, skipped) = data::load_sft(&a.path("--data")?, &fo, seq + 1)?;
+            println!("[sft] loaded {} examples ({skipped} skipped)", exs.len());
+            let eval = match a.get("--eval-data") {
+                Some(p) => data::load_sft(Path::new(&p), &fo, seq + 1)?.0,
+                None => {
+                    let frac: f64 = a.num("--eval-frac", 0.0)?;
+                    let n_eval = ((exs.len() as f64) * frac).round() as usize;
+                    let mut r = algo::SplitMix(eng_seed(a) ^ 0xE7A1);
+                    r.shuffle(&mut exs);
+                    exs.split_off(exs.len() - n_eval.min(exs.len().saturating_sub(1)))
+                }
+            };
+            (exs, eval)
+        };
+        if exs.is_empty() {
+            return Err("no training examples".into());
+        }
+        let o = ModelOpts::parse(a)?;
+        let batch: usize = a.num("--batch", eng.max_batch)?;
+        let accum: usize = a.num("--grad-accum", 1)?;
+        let mut opt = opt_cfg(a, 1e-4, 0, &o)?;
+        if opt.steps == 0 {
+            let epochs: f64 = a.num("--epochs", 1.0)?;
+            let rows = train::rows_of(&exs, seq, a.has("--pack")).len();
+            opt.steps = ((rows as f64 * epochs) / (batch * accum) as f64).ceil().max(1.0) as usize;
+        }
+        exs.retain(|e| e.n_targets() > 0);
+        let c = train::SftCfg { opt, batch, grad_accum: accum, seq, pack: a.has("--pack"), eval_every: a.num("--eval-every", 50)?, eval_max_batches: a.num("--eval-batches", 0)? };
+        train::sft(&mut eng, &c, &exs, &eval)
+    }
+}
+
+fn cmd_sft(a: &Args) -> Result<(), String> {
+    let o = ModelOpts::parse(a)?;
+    let r = dispatch(&o, a.num("--max-batch", a.num("--batch", 4)?)?, a.num("--max-seq", a.num("--seq", 2048)?)?, SftCmd { a: a.clone() })?;
+    if let (Some(f), Some(l)) = (r.losses.first(), r.losses.last()) {
+        println!("[sft] done: loss {f:.4} -> {l:.4}");
+    }
+    Ok(())
+}
+
+struct DpoCmd {
+    a: Args,
+}
+
+impl WithEngine for DpoCmd {
+    type Out = train::DpoReport;
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<train::DpoReport, String> {
+        let a = &self.a;
+        let rag = load_rag(a)?;
+        let pairs = {
+            let mut fo = format_opts(a, &eng, rag.as_ref());
+            let sys = a.get("--system");
+            fo.system = sys.as_deref();
+            data::load_jsonl(&a.path("--data")?, |l| data::encode_dpo_record(&fo, l))?
+        };
+        let o = ModelOpts::parse(a)?;
+        let c = train::DpoCfg {
+            opt: opt_cfg(a, 5e-6, 100, &o)?,
+            pairs: a.num("--pairs", (eng.max_batch / 2).max(1))?,
+            grad_accum: a.num("--grad-accum", 1)?,
+            seq: eng.max_seq,
+            beta: a.num("--beta", 0.1)?,
+            label_smoothing: a.num("--label-smoothing", 0.0)?,
+            ref_base: a.get("--ref").as_deref() == Some("base"),
+        };
+        train::dpo(&mut eng, &c, &pairs)
+    }
+}
+
+fn cmd_dpo(a: &Args) -> Result<(), String> {
+    let o = ModelOpts::parse(a)?;
+    let pairs: usize = a.num("--pairs", 2)?;
+    let r = dispatch(&o, a.num("--max-batch", 2 * pairs)?, a.num("--max-seq", a.num("--seq", 2048)?)?, DpoCmd { a: a.clone() })?;
+    if let (Some(f), Some(l)) = (r.margins.first(), r.margins.last()) {
+        println!("[dpo] done: reward margin {f:.4} -> {l:.4}");
+    }
+    Ok(())
+}
+
+pub fn reward_from(a: &Args) -> Result<reward::Reward, String> {
+    let spec = if let Some(r) = a.get("--reward-cmd") {
+        format!("cmd:{r}")
+    } else if let Some(r) = a.get("--reward-regex") {
+        format!("regex:{r}")
+    } else {
+        a.get("--reward").unwrap_or_else(|| "exact".into())
+    };
+    reward::Reward::parse(&spec, a.num("--reward-timeout", 60.0)?, a.num("--reward-fail", 0.0)?)
+}
+
+pub fn grpo_cfg(a: &Args, mo: &ModelOpts) -> Result<train::GrpoCfg, String> {
+    let clip: f64 = a.num("--clip", 0.2)?;
+    Ok(train::GrpoCfg {
+        opt: opt_cfg(a, 1e-5, 100, mo)?,
+        prompts_per_step: a.num("--prompts-per-step", 4)?,
+        group: a.num("--group", 8)?,
+        max_new: a.num("--max-new", 512)?,
+        sampler: sampler_from(a, 1.0).map(|mut s| {
+            s.top_p = a.num("--top-p", 1.0).unwrap_or(1.0);
+            s
+        })?,
+        ppo_epochs: a.num("--ppo-epochs", 1)?,
+        micro: a.num("--micro", 8)?,
+        algo: algo::GrpoConfig {
+            eps_lo: clip,
+            eps_hi: a.num("--clip-high", clip)?,
+            beta: a.num("--beta", 0.04)?,
+            norm: match a.get("--loss-norm").as_deref() {
+                None | Some("seq") => algo::LossNorm::Seq,
+                Some("token") => algo::LossNorm::Token,
+                Some(x) => return Err(format!("--loss-norm: '{x}' (seq | token)")),
+            },
+        },
+        scale_std: a.get("--adv").as_deref() != Some("mean"),
+        reward_jobs: a.num("--reward-jobs", 8)?,
+        ref_base: a.get("--ref").as_deref() == Some("base"),
+        show_every: a.num("--show-every", 10)?,
+    })
+}
+
+struct GrpoCmd {
+    a: Args,
+}
+
+impl WithEngine for GrpoCmd {
+    type Out = train::GrpoReport;
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<train::GrpoReport, String> {
+        let a = &self.a;
+        let rag = load_rag(a)?;
+        let prompts = {
+            let mut fo = format_opts(a, &eng, rag.as_ref());
+            let sys = a.get("--system");
+            fo.system = sys.as_deref();
+            let think = !a.has("--no-think");
+            data::load_jsonl(&a.path("--prompts")?, |l| data::encode_grpo_record(&fo, l, think))?
+        };
+        let o = ModelOpts::parse(a)?;
+        let c = grpo_cfg(a, &o)?;
+        let reward = reward_from(a)?;
+        let too_long = prompts.iter().filter(|p| p.tokens.len() + c.max_new > eng.max_seq + 1).count();
+        if too_long > 0 {
+            println!("[grpo] warning: {too_long} prompts + max_new exceed --max-seq {}; their completions are truncated for training", eng.max_seq);
+        }
+        train::grpo(&mut eng, &c, &prompts, &reward)
+    }
+}
+
+fn cmd_grpo(a: &Args) -> Result<(), String> {
+    let o = ModelOpts::parse(a)?;
+    let max_new: usize = a.num("--max-new", 512)?;
+    let micro: usize = a.num("--micro", 8)?;
+    let max_seq = a.num("--max-seq", a.num("--max-prompt", 1024)? + max_new)?;
+    let r = dispatch(&o, a.num("--max-batch", micro)?, max_seq, GrpoCmd { a: a.clone() })?;
+    if let (Some(f), Some(l)) = (r.mean_rewards.first(), r.mean_rewards.last()) {
+        println!("[grpo] done: mean reward {f:.4} -> {l:.4}");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------ serve
+
+struct ServeWorker {
+    stream_chunk: usize,
+    jobs: std::sync::mpsc::Receiver<serve::Job>,
+    ready: std::sync::mpsc::Sender<Result<(chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String>>,
+}
+
+impl WithEngine for ServeWorker {
+    type Out = ();
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
+        let _ = self.ready.send(Ok((eng.tok.clone(), eng.tmpl.clone(), eng.stops.clone())));
+        serve::worker_loop(&mut eng, self.jobs, self.stream_chunk);
+        Ok(())
+    }
+}
+
+/// Start the model worker thread and build the HTTP-side engine handle.
+pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread::JoinHandle<()>), String> {
+    let o = ModelOpts::parse(a)?;
+    let (jtx, jrx) = std::sync::mpsc::channel();
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    let stream_chunk: usize = a.num("--stream-chunk", 16)?;
+    let mb: usize = a.num("--max-batch", 1)?;
+    let ms: usize = a.num("--max-seq", 1024)?;
+    let o2 = o.clone();
+    let h = std::thread::spawn(move || {
+        let ready = rtx.clone();
+        if let Err(e) = dispatch(&o2, mb, ms, ServeWorker { stream_chunk, jobs: jrx, ready: rtx }) {
+            let _ = ready.send(Err(e.clone()));
+            eprintln!("[moe serve] worker error: {e}");
+        }
+    });
+    let (tok, tmpl, stops) = rrx.recv().map_err(|_| "model worker exited during load")??;
+    let cfg = o.config()?;
+    let engine = serve::MoeChat {
+        tx: std::sync::Mutex::new(jtx),
+        tok,
+        tmpl,
+        stops,
+        model_id: a.get("--model-id").unwrap_or_else(|| o.base_model_name()),
+        backend: o.backend.clone(),
+        max_ctx: a.num("--max-ctx", cfg.max_position_embeddings.min(32768))?,
+        default_think: !a.has("--no-think"),
+        rag: load_rag(a)?,
+        rag_top_k: a.num("--rag-top-k", 3)?,
+        system: a.get("--system"),
+    };
+    Ok((Arc::new(engine), h))
+}
+
+fn cmd_serve(a: &Args) -> Result<(), String> {
+    let (engine, _h) = start_serve_engine(a)?;
+    let addr = format!("{}:{}", a.get("--host").unwrap_or_else(|| "127.0.0.1".into()), a.num("--port", 8080u16)?);
+    helium_serve::serve_engine(&addr, engine)
+}

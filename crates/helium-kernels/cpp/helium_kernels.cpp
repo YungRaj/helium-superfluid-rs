@@ -972,3 +972,71 @@ int32_t hsf_qlora_selftest(uint64_t, float*) { return 0; }
 int32_t hsf_qlora_bench(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float*) { return 0; }
 }
 #endif
+
+// ---- Qwen3-MoE GPU training runtime (helium_moe_ops.cu, C ABI helium_moe_ops_api.h): stubs without
+// the `cuda` feature (no devices; compute calls report 0 = "unsupported").
+#if !defined(HELIUM_USE_CUDA)
+#include "helium_moe_ops_api.h"
+extern "C" {
+int32_t hsf_mo_device_count(void) { return 0; }
+int32_t hsf_mo_set_device(int32_t) { return -1; }
+int32_t hsf_mo_get_device(void) { return -1; }
+int32_t hsf_mo_device_info(int32_t, int32_t*, int32_t*, uint64_t*, uint64_t*) { return -1; }
+int32_t hsf_mo_copy_d2d(void*, const void*, uint64_t) { return -1; }
+int32_t hsf_mo_copy_peer(void*, int32_t, const void*, int32_t, uint64_t) { return -1; }
+int32_t hsf_mo_embed(const uint16_t*, const int32_t*, float*, int32_t, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_rmsnorm_fwd(const float*, const float*, float*, int32_t, int32_t, float) { return 0; }
+int32_t hsf_mo_rmsnorm_bwd(const float*, const float*, const float*, float*, int32_t, int32_t, float, int32_t) { return 0; }
+int32_t hsf_mo_headnorm_rope_fwd(const float*, const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t hsf_mo_headnorm_rope_bwd(const float*, const float*, const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t hsf_mo_add_bias(float*, const float*, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_swiglu_fwd(const float*, const float*, float*, int64_t) { return 0; }
+int32_t hsf_mo_swiglu_bwd(const float*, const float*, const float*, float*, float*, int64_t) { return 0; }
+int32_t hsf_mo_attn_fwd(const float*, const float*, const float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t hsf_mo_attn_bwd(const float*, const float*, const float*, const float*, const float*, const float*, float*, float*, float*, float*,
+                        int32_t, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t hsf_mo_lm_logits(const float*, const uint16_t*, float*, uint16_t*, int32_t, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_lm_dx(const float*, const uint16_t*, float*, uint16_t*, int32_t, int32_t, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_ce_rows(float*, const int32_t*, const float*, float*, float*, int32_t, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_sumsq(const float*, int64_t, double*, double*) { return 0; }
+int32_t hsf_mo_adamw(float*, const float*, float*, float*, int64_t, float, float, float, float, float, float, float, float) { return 0; }
+int32_t hsf_mo_selftest(uint64_t, float*) { return 0; }
+}
+#endif
+
+// ---- GPU inference kernels (helium_decode.cu, C ABI helium_decode_api.h): paged KV cache, decode /
+// prefill attention, sampling. Stubs without the `cuda` feature (compute calls report 0 = unsupported).
+#if !defined(HELIUM_USE_CUDA)
+#include "helium_decode_api.h"
+extern "C" {
+int32_t hsf_rope_norm_inplace(float*, int64_t, const HsfAttnBatch*, int32_t, int32_t, const float*, float, const float*) { return 0; }
+int32_t hsf_kv_append(const HsfKvCache*, const HsfAttnBatch*, const float*, int64_t, const float*, int64_t, const float*, float, const float*) { return 0; }
+int32_t hsf_kv_copy_pages(const HsfKvCache*, const int32_t*, const int32_t*, int32_t) { return 0; }
+int32_t hsf_attn_pick_splits(int32_t, int32_t, int32_t, int32_t) { return 1; }
+uint64_t hsf_attn_workspace_bytes(int32_t n_q, int32_t n_heads, int32_t head_dim, int32_t num_splits) {
+    if (n_q < 0 || n_heads <= 0 || head_dim <= 0 || num_splits <= 1) return 0;
+    return static_cast<uint64_t>(n_q) * n_heads * num_splits * (head_dim + 2) * sizeof(float);
+}
+int32_t hsf_attn_decode(const HsfKvCache*, const HsfAttnBatch*, const float*, int64_t, float*, int64_t, float*, int32_t, float, int32_t, void*, uint64_t) { return 0; }
+int32_t hsf_attn_prefill(const HsfKvCache*, const HsfAttnBatch*, const float*, int64_t, float*, int64_t, float*, int32_t, float) { return 0; }
+int32_t hsf_sample(const float*, int64_t, int32_t, int32_t, const HsfSampleParams*, const int32_t*, int32_t, const int32_t*, const int32_t*,
+                   const int32_t*, int32_t*, float*, float*, int32_t*, int32_t) { return 0; }
+int32_t hsf_token_logprobs(const float*, int64_t, int32_t, int32_t, const int32_t*, float, float*) { return 0; }
+int32_t hsf_decode_selftest(uint64_t, float*) { return 0; }
+int32_t hsf_decode_bench(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float* ms_out) {
+    if (ms_out) for (int i = 0; i < 8; ++i) ms_out[i] = -1.0f;
+    return 0;
+}
+}
+#endif
+// ---- expert LoRA on the MoE path (helium_moe_ops.cu): stubs without the `cuda` feature.
+#if !defined(HELIUM_USE_CUDA)
+extern "C" {
+uint64_t hsf_mo_moe_lora_ws_bytes(const HsfMoeWeights*, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_moe_lora_forward(const HsfMoeWeights*, const HsfMoeWorkspace*, const HsfMoeLora*, void*, const float*, float*, int32_t, int32_t) { return 0; }
+int32_t hsf_mo_moe_lora_backward(const HsfMoeWeights*, const HsfMoeWorkspace*, const HsfMoeLora*, void*, const float*, const float*, float*, int32_t, int32_t) {
+    return 0;
+}
+int32_t hsf_mo_moe_lora_selftest(uint64_t, float*) { return 0; }
+}
+#endif

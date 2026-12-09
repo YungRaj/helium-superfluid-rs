@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod fixture;
+pub mod gpu;
 pub mod lora;
 pub mod model;
 pub mod nf4;

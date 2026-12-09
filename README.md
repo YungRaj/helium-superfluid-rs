@@ -11,6 +11,7 @@ A **zero-external-crate, pure Rust + C++20** full-stack LLM pretraining, post-tr
 - [Compute Backends](#compute-backends)
 - [Model Presets & Quantization](#model-presets--quantization)
 - [End-to-End Training & Post-Training Pipeline](#end-to-end-training--post-training-pipeline)
+- [Qwen3-MoE QLoRA Workflow (`helium moe`)](#qwen3-moe-qlora-workflow-helium-moe)
 - [Corpus Sourcing & RunPod GPU Orchestration](#corpus-sourcing--runpod-gpu-orchestration)
 - [Autonomous Agent Runtime & OpenAI Server](#autonomous-agent-runtime--openai-server)
 - [CLI Reference](#cli-reference)
@@ -89,7 +90,8 @@ flowchart LR
 | **`crates/helium-train`** | Training & alignment algorithms | `TokenDataset`, `MmapTokenDataset`, `ShardedMmapDataset` (with held-out validation shard), `SftDataset` (strictly masks system/user/`<|tool_result|>` tokens), `train_pretrain` (`.metrics.jsonl` + `.best.hsf`), `train_sft`, `train_lora`, `train_dpo` (SimPO preference optimization), `train_grpo` / `train_grpo_agent` (verifiable RL with `--sft-anchor` KL penalty) |
 | **`crates/helium-serve`** | OpenAI-compatible HTTP/1.1 server | `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (streaming SSE + non-streaming JSON), `format_chatml_with_tools` schema injection, resilient `extract_serve_tool_call` (`tool_calls` JSON extraction), and `ServeModel` (`Fp32` / `Q8`) |
 | **`crates/helium-agent`** | Autonomous coding & REPL runtime | `InferModel` generic `generate_text` / `run_agent` / `run_repl`, KV-cache context compaction, `load_skills` (`SKILL.md` directory loader), resilient `<|tool_call|>` parser, and workspace-jailed tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_search`, `find_files`, `run_command`) |
-| **`crates/helium-cli`** | Unified CLI binary (`helium`) | Subcommands for tokenization, shard preparation, pretraining, SFT, LoRA, DPO, GRPO, serving, generation, agent execution, interactive chat, eval, and benchmarking |
+| **`crates/helium-cli`** | Unified CLI binary (`helium`) | Subcommands for tokenization, shard preparation, pretraining, SFT, LoRA, DPO, GRPO, serving, generation, agent execution, interactive chat, eval, and benchmarking; `helium moe ...` for Qwen3-MoE QLoRA |
+| **`crates/helium-moe`** | Qwen3-MoE QLoRA runtime | HF config / streaming safetensors loader, NF4 quantization, `.hsfq` format, CPU reference + f64 autodiff check, LoRA + PEFT export, GPU trainer (`GpuQwen3Moe`: multi-GPU layer split, batched paged-KV generation) with a CPU host-emulation backend |
 
 ---
 
@@ -236,6 +238,96 @@ rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft
   --tok artifacts/tok.hsftok \
   --steps 40 --lr 3e-5 \
   --out artifacts/helium_small_rl.hsf
+```
+
+---
+
+## Qwen3-MoE QLoRA Workflow (`helium moe`)
+
+QLoRA fine-tuning, evaluation and serving of HuggingFace **Qwen3-MoE** checkpoints (dev: `Qwen/Qwen3-30B-A3B`,
+target: `Qwen/Qwen3-235B-A22B`) on 1–2 GPUs, built on `crates/helium-moe` (NF4 frozen base, f32 LoRA + AdamW on
+the device, per-layer recomputation, pipeline layer split across GPUs; spec in
+[`docs/moe_qlora_design.md`](docs/moe_qlora_design.md)). Every command takes `--backend cpu|cuda`: `cpu` runs
+the *same* code on the host emulation of the device kernels (tiny models, tests, macOS), `cuda` needs a
+`--features cuda` build. `helium moe help` prints every flag.
+
+```bash
+# GPU build (pod): the default macOS build has no CUDA and still compiles / runs --backend cpu
+cargo build --release --no-default-features --features cuda -p helium-cli
+
+# 0. tiny random Qwen3-MoE + byte-level tokenizer + Qwen3 chat template: try everything on a laptop
+helium moe fixture --out /tmp/tiny && helium moe generate --backend cpu --model /tmp/tiny --prompt hi --max-new 8
+
+# 1. memory plan per device (no GPU needed): auto layer split for 2 x 80 GB, seq 2048, LoRA r16 on q,k,v,o
+helium moe plan --model 235b --seq 2048 --devices 0,1 --gpu-mem-gb 80
+
+# 2. HF safetensors -> one NF4 .hsfq file (streaming, ~one tensor of extra RAM; tokenizer files copied alongside)
+helium moe convert --model models/Qwen3-30B-A3B --out models/qwen3-30b-a3b.hsfq
+
+# 3. sanity: perplexity on a text file + a greedy completion
+helium moe eval --model models/qwen3-30b-a3b.hsfq --text docs/moe_qlora_design.md --ctx 2048 --max-windows 16 \
+  --prompt "The capital of France is" --raw
+
+# 4. chat / generate (Qwen ChatML; --no-think = enable_thinking=false; --show-think prints the reasoning)
+helium moe chat --model models/qwen3-30b-a3b.hsfq --no-think --rag artifacts/helium_rag.hsfrag
+
+# 5. SFT: JSONL {"messages":[...]} (loss on assistant tokens only), {"prompt","completion"}, {"text"} or plain text
+helium moe sft --model models/qwen3-30b-a3b.hsfq --data sft.jsonl --eval-frac 0.02 --out runs/sft \
+  --seq 2048 --batch 1 --grad-accum 16 --epochs 2 --lr 1e-4 --warmup 20 --save-every 200 --lora-r 16 --lora-alpha 32
+
+# 6. DPO (sigmoid, beta 0.1): JSONL {prompt|messages, chosen, rejected}; reference = initial policy (or --ref base)
+helium moe dpo --model models/qwen3-30b-a3b.hsfq --adapter runs/sft/adapter.safetensors --data pairs.jsonl \
+  --out runs/dpo --pairs 1 --grad-accum 8 --beta 0.1 --lr 5e-6 --steps 200
+
+# 7. GRPO with a verifiable reward: exact | regex:<pattern> | cmd:<program> (completion on stdin, prints a float)
+helium moe grpo --model models/qwen3-30b-a3b.hsfq --adapter runs/sft/adapter.safetensors --prompts tasks.jsonl \
+  --reward-cmd "./checker --timeout 20" --group 8 --prompts-per-step 4 --max-new 1024 --beta 0.04 --out runs/grpo
+
+# 8. OpenAI-compatible server (/v1/chat/completions with SSE streaming, /v1/completions, /v1/models, /health)
+helium moe serve --model models/qwen3-30b-a3b.hsfq --adapter runs/grpo/adapter.safetensors --port 8080
+```
+
+**Model flags (all model commands):** `--model <hf_dir|.hsfq>`, `--tokenizer <tokenizer.json|dir>` (default: next to
+the model), `--devices 0,1` + `--split 24,24` (layers per partition; default: automatic by free memory),
+`--lora-r/--lora-alpha/--lora-targets q,k,v,o[,mlp,experts]`, `--adapter` (Helium adapter file incl. AdamW
+state to resume, or a PEFT dir), `--max-batch/--max-seq` (work-buffer geometry), `--kv-page/--kv-f32` (KV cache).
+
+**Outputs:** every trainer writes `metrics.jsonl`, `checkpoint-<step>.safetensors` (`--save-every`) and, at the
+end, `adapter.safetensors` (Helium format, resumable) + `peft/` (`adapter_model.safetensors` +
+`adapter_config.json`, loadable by HF PEFT / vLLM).
+
+**Chat template.** The CLI renders Qwen ChatML exactly like Qwen3's `chat_template` (read from
+`tokenizer_config.json` / `chat_template.jinja` to pick the variant: hybrid `enable_thinking`, thinking-only,
+or no-thinking): reasoning is stripped from assistant turns before the last user query, the final assistant
+turn carries `<think>\n…\n</think>\n\n` (empty block = no-think, treated as prompt, not trained), tool turns
+become `<tool_response>` blocks. HF `tokenizer.json` encoding adds the Qwen2 pre-tokenizer regex and
+special-token splitting. `--rag <index.hsfrag>` (see `helium rag index`) injects retrieved context into the
+system prompt for chat / generate / serve and for SFT / DPO / GRPO data.
+
+**Algorithms** (pure functions with unit + finite-difference tests in `crates/helium-cli/src/moe/algo.rs`):
+
+| | Definition |
+| :--- | :--- |
+| LR | linear warmup to `--lr`, cosine to `--min-lr` at the last step; AdamW with global-norm clipping (`--max-grad-norm`) |
+| SFT | mean token cross-entropy over assistant targets of all micro-batches of a step (`--grad-accum`); right padding or `--pack` |
+| DPO | $z=\beta[(\log\pi_c-\log r_c)-(\log\pi_r-\log r_r)]$ on response-token sums, $L=-(1-\epsilon)\log\sigma(z)-\epsilon\log\sigma(-z)$ (`--label-smoothing`) |
+| GRPO advantage | $A_i=(r_i-\bar r_g)/(\mathrm{std}_g+10^{-4})$ per group of `--group` samples (`--adv mean`: no std); zero-variance groups → 0 |
+| GRPO objective | per token $\min(\rho A,\ \mathrm{clip}(\rho,1-\epsilon_{lo},1+\epsilon_{hi})A)-\beta\,k_3$, $\rho=e^{\log\pi-\log\pi_{old}}$, $k_3=e^{\log r-\log\pi}-(\log r-\log\pi)-1$; averaged per sequence then over sequences (`--loss-norm seq`) or over all tokens (`token`); `--ppo-epochs` > 1 reuses rollouts |
+
+**Reward programs** (`--reward-cmd`): run once per completion with the completion on stdin and
+`HELIUM_PROMPT`, `HELIUM_ANSWER`, `HELIUM_SAMPLE` (the raw JSONL line) in the environment; the last stdout line
+must be a float. Timeouts (`--reward-timeout`), non-zero exits or garbage give `--reward-fail`; up to
+`--reward-jobs` run in parallel.
+
+**Pod validation** ([`scripts/run_pod_validate.rs`](scripts/run_pod_validate.rs)) deploys exactly one RunPod pod
+with a hard wall-clock limit, builds with CUDA, runs the kernel / runtime self-tests, the CLI smoke test on the
+tiny model and (with `--hf-model`) download → convert → eval → generate → SFT → GRPO → serve on real weights, then
+always terminates the pod and appends the cost to a ledger:
+
+```bash
+rustc --edition 2021 -O scripts/run_pod_validate.rs -o target/run_pod_validate
+./target/run_pod_validate --gpu-filter "RTX 4090" --max-cost 0.80 --container-disk-gb 60 --max-minutes 40 \
+  --ledger artifacts/pod_ledger.csv --dry-run      # prints the remote script; drop --dry-run to launch
 ```
 
 ---

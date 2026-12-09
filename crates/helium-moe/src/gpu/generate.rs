@@ -1,0 +1,543 @@
+//! Batched autoregressive generation on the device (child module of the trainer): paged KV cache per layer on
+//! each partition's device, chunked prefill, batched decode with per-sequence retirement, GPU sampling with
+//! policy log-probs, and prompt-prefix sharing for GRPO groups (`generate_n`, `KvPageTable::fork`).
+//! Kernels: `helium_decode_api.h` (rope_norm_inplace, kv_append, attn_prefill / attn_decode, sample,
+//! kv_copy_pages) + the NF4 GEMMs (GEMV path automatically for <= 8 rows) and MoE kernels of training.
+
+use super::*;
+use crate::gpu::backend::{AttnBatchDev, KvDev, SampleArgs};
+use helium_core::SamplerConfig;
+use helium_kernels::decode_gpu::KvPageTable;
+
+/// One generated sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenOut {
+    /// Generated tokens (the stop token, if hit, is included).
+    pub tokens: Vec<i32>,
+    /// Policy log-prob `log softmax(logits / T)[tok]` of every generated token (raw logits when greedy).
+    pub logprobs: Vec<f32>,
+    /// True if a stop token ended the sequence (false: `max_new` reached).
+    pub finished: bool,
+}
+
+/// KV-cache configuration for generation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenOptions {
+    /// Tokens per KV page (power of two <= 1024).
+    pub page_size: usize,
+    /// f32 KV cache (exact; default bf16 halves the memory).
+    pub kv_f32: bool,
+    /// Pre-size for at least this many concurrent sequences / tokens per sequence (0 = size per request; the
+    /// pools are re-allocated when a request does not fit).
+    pub max_seqs: usize,
+    pub max_len: usize,
+}
+
+impl Default for GenOptions {
+    fn default() -> Self {
+        Self { page_size: 16, kv_f32: false, max_seqs: 0, max_len: 0 }
+    }
+}
+
+/// Maximum flash-decoding splits (workspace is sized for it).
+const MAX_SPLITS: usize = 16;
+/// Repetition-penalty history window (same as the CPU sampler).
+const HIST: usize = 128;
+
+pub(super) struct GenPart {
+    k: Vec<DPtr>,
+    v: Vec<DPtr>,
+    bt: DPtr,
+    kv_len: DPtr,
+    cu_q: DPtr,
+    inv_freq: DPtr,
+    ws: DPtr,
+    ws_bytes: usize,
+    pages: DPtr,
+}
+
+pub(super) struct GenState {
+    opts: GenOptions,
+    num_pages: usize,
+    max_seqs: usize,
+    bt_stride: usize,
+    parts: Vec<GenPart>,
+    hist: DPtr,
+    hist_len: DPtr,
+    stream: DPtr,
+    step: DPtr,
+    tok: DPtr,
+    lp: DPtr,
+    pub(super) allocs: Vec<DPtr>,
+}
+
+/// Host-side state of one sequence during a generate call.
+struct Seq {
+    id: usize,
+    stream: i32,
+    hist: Vec<i32>,
+    out: GenOut,
+}
+
+fn sargs(s: &SamplerConfig, seed: u64) -> SampleArgs {
+    SampleArgs { temperature: s.temperature, top_k: s.top_k, top_p: s.top_p, min_p: s.min_p, repetition_penalty: s.repetition_penalty, seed }
+}
+
+impl<B: Backend> GpuQwen3Moe<B> {
+    /// Set the KV-cache options (drops any existing generation state).
+    pub fn set_gen_options(&mut self, o: GenOptions) -> BResult {
+        if !o.page_size.is_power_of_two() || o.page_size > 1024 {
+            return Err("page_size must be a power of two <= 1024".into());
+        }
+        self.free_gen();
+        self.genst = Some(GenState {
+            opts: o,
+            num_pages: 0,
+            max_seqs: 0,
+            bt_stride: 0,
+            parts: Vec::new(),
+            hist: 0,
+            hist_len: 0,
+            stream: 0,
+            step: 0,
+            tok: 0,
+            lp: 0,
+            allocs: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn free_gen(&mut self) {
+        if let Some(g) = self.genst.take() {
+            for p in g.allocs {
+                self.be.free(p);
+            }
+        }
+    }
+
+    /// Bytes of the paged KV pools currently allocated (all devices).
+    pub fn kv_cache_bytes(&self) -> usize {
+        let Some(g) = &self.genst else { return 0 };
+        let c = &self.cfg;
+        let elt = if g.opts.kv_f32 { 4 } else { 2 };
+        2 * c.num_hidden_layers * g.num_pages * c.num_key_value_heads * g.opts.page_size * c.head_dim * elt
+    }
+
+    /// Make sure the KV pools / buffers can hold `n_seqs` sequences of up to `max_len` tokens.
+    fn gen_ensure(&mut self, n_seqs: usize, max_len: usize) -> BResult {
+        let opts = self.genst.as_ref().map(|g| g.opts).unwrap_or_default();
+        let ps = opts.page_size;
+        let want_seqs = n_seqs.max(opts.max_seqs);
+        let want_len = max_len.max(opts.max_len);
+        let bt_stride = want_len.div_ceil(ps) + 1;
+        let pages = want_seqs * bt_stride + want_seqs;
+        if let Some(g) = &self.genst {
+            if !g.parts.is_empty() && g.max_seqs >= want_seqs && g.bt_stride >= bt_stride && g.num_pages >= pages {
+                return Ok(());
+            }
+        }
+        if n_seqs > self.geo.max_tokens() {
+            return Err(format!("{n_seqs} sequences exceed the work buffers ({} rows; raise max_batch * max_seq)", self.geo.max_tokens()));
+        }
+        self.set_gen_options(opts)?;
+        let c = self.cfg.clone();
+        let (nkv, hd, nh) = (c.num_key_value_heads, c.head_dim, c.num_attention_heads);
+        let elt = if opts.kv_f32 { 4 } else { 2 };
+        let pool = pages * nkv * ps * hd * elt;
+        let inv = rope_inv_freq(&c);
+        let mut allocs = Vec::new();
+        let mut parts = Vec::new();
+        let ws_bytes = self.be.attn_ws_bytes(want_seqs, nh, hd, MAX_SPLITS);
+        let mut res: BResult = Ok(());
+        for p in &self.parts {
+            if let Err(e) = self.be.set_device(p.dev) {
+                res = Err(e);
+                break;
+            }
+            let mut al = |bytes: usize| -> BResult<DPtr> {
+                let x = self.be.alloc(bytes)?;
+                allocs.push(x);
+                Ok(x)
+            };
+            let mut mk = || -> BResult<GenPart> {
+                let mut k = Vec::new();
+                let mut v = Vec::new();
+                for _ in p.layers.clone() {
+                    k.push(al(pool)?);
+                    v.push(al(pool)?);
+                }
+                Ok(GenPart {
+                    k,
+                    v,
+                    bt: al(want_seqs * bt_stride * 4)?,
+                    kv_len: al(want_seqs * 4)?,
+                    cu_q: al((want_seqs + 1) * 4)?,
+                    inv_freq: al(hd / 2 * 4)?,
+                    ws: al(ws_bytes.max(4))?,
+                    ws_bytes,
+                    pages: al(2 * want_seqs * 4)?,
+                })
+            };
+            match mk() {
+                Ok(gp) => {
+                    if let Err(e) = upload(&self.be, gp.inv_freq, &inv) {
+                        res = Err(e);
+                        break;
+                    }
+                    parts.push(gp);
+                }
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        let mut tail = [0u64; 6];
+        if res.is_ok() {
+            let lastdev = self.parts.last().unwrap().dev;
+            res = (|| {
+                self.be.set_device(lastdev)?;
+                for (i, t) in tail.iter_mut().enumerate() {
+                    let bytes = if i == 0 { want_seqs * HIST * 4 } else { want_seqs * 4 };
+                    *t = self.be.alloc(bytes)?;
+                    allocs.push(*t);
+                }
+                Ok(())
+            })();
+        }
+        if let Err(e) = res {
+            for a in allocs {
+                self.be.free(a);
+            }
+            return Err(format!("allocating the generation KV cache ({:.2} GiB per layer pair): {e}", 2.0 * pool as f64 / (1u64 << 30) as f64));
+        }
+        self.genst = Some(GenState {
+            opts,
+            num_pages: pages,
+            max_seqs: want_seqs,
+            bt_stride,
+            parts,
+            hist: tail[0],
+            hist_len: tail[1],
+            stream: tail[2],
+            step: tail[3],
+            tok: tail[4],
+            lp: tail[5],
+            allocs,
+        });
+        Ok(())
+    }
+
+    fn kv_dev(&self, pi: usize, j: usize) -> KvDev {
+        let g = self.genst.as_ref().unwrap();
+        let c = &self.cfg;
+        KvDev {
+            k: g.parts[pi].k[j],
+            v: g.parts[pi].v[j],
+            block_table: g.parts[pi].bt,
+            bt_stride: g.bt_stride,
+            page_size: g.opts.page_size,
+            n_kv_heads: c.num_key_value_heads,
+            head_dim: c.head_dim,
+            f32: g.opts.kv_f32,
+        }
+    }
+
+    /// One layer for generation rows: projections, q rope/norm, KV append, paged attention, o_proj + FFN.
+    fn gen_layer(&self, pi: usize, j: usize, b: &AttnBatchDev, decode: bool, max_kv: usize) -> BResult {
+        let c = &self.cfg;
+        let (be, p) = (&self.be, &self.parts[pi]);
+        let (l, w) = (&p.dl[j], &p.w);
+        let g = self.genst.as_ref().unwrap();
+        let gp = &g.parts[pi];
+        let n = b.n_q;
+        let (h, nh, hd, eps) = (c.hidden_size, c.num_attention_heads, c.head_dim, c.rms_norm_eps);
+        let (qd, kd) = (c.q_dim(), c.kv_dim());
+        let (x, xo) = (self.slot(pi, j), self.slot(pi, j + 1));
+        be.rmsnorm_fwd(x, l.in_ln, w.h1, n, h, eps)?;
+        self.lin_fwd(w, l, 0, w.h1, w.q, n, false)?;
+        self.lin_fwd(w, l, 1, w.h1, w.k_raw, n, false)?;
+        self.lin_fwd(w, l, 2, w.h1, w.v, n, false)?;
+        be.rope_norm_q(w.q, qd, b, nh, hd, l.q_norm, eps, gp.inv_freq)?;
+        let kv = self.kv_dev(pi, j);
+        be.kv_append(&kv, b, w.k_raw, kd, w.v, kd, l.k_norm, eps, gp.inv_freq)?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        if decode {
+            let s = be.attn_splits(n, nh, c.num_key_value_heads, max_kv).clamp(1, MAX_SPLITS);
+            be.attn_decode(&kv, b, w.q, qd, w.attn, qd, nh, scale, s, gp.ws, gp.ws_bytes)?;
+        } else {
+            be.attn_prefill(&kv, b, w.q, qd, w.attn, qd, nh, scale)?;
+        }
+        self.layer_tail(w, l, x, xo, n)
+    }
+
+    /// Forward of `tokens` (rows of the sequences `ids`, already grown in `table`) through all partitions.
+    /// `q_lens = None` = decode (one row per sequence). Final hidden rows end in the last partition's last slot.
+    fn gen_forward(&mut self, table: &KvPageTable, ids: &[usize], tokens: &[i32], q_lens: Option<&[usize]>) -> BResult {
+        let n = tokens.len();
+        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        let kv_len = table.kv_lens(ids)?;
+        let max_kv = kv_len.iter().copied().max().unwrap_or(0) as usize;
+        let (bt_stride, cu) = {
+            let g = self.genst.as_ref().unwrap();
+            let cu: Option<Vec<i32>> = q_lens.map(|q| {
+                let mut c = vec![0i32];
+                for &x in q {
+                    c.push(c.last().unwrap() + x as i32);
+                }
+                c
+            });
+            (g.bt_stride, cu)
+        };
+        let bt = table.block_table(ids, bt_stride)?;
+        let max_q = q_lens.map_or(1, |q| q.iter().copied().max().unwrap_or(0));
+        for p in self.parts.iter_mut() {
+            p.fresh = false;
+        }
+        let mut batches = Vec::new();
+        for (pi, p) in self.parts.iter().enumerate() {
+            let gp = &self.genst.as_ref().unwrap().parts[pi];
+            self.be.set_device(p.dev)?;
+            upload(&self.be, gp.bt, &bt)?;
+            upload(&self.be, gp.kv_len, &kv_len)?;
+            if let Some(c) = &cu {
+                upload(&self.be, gp.cu_q, c)?;
+            }
+            batches.push(AttnBatchDev { n_seqs: ids.len(), n_q: n, max_q, kv_len: gp.kv_len, cu_q: if cu.is_some() { gp.cu_q } else { 0 } });
+        }
+        self.be.set_device(self.parts[0].dev)?;
+        upload(&self.be, self.tokens, tokens)?;
+        self.be.embed(self.embed_table, self.tokens, self.slot(0, 0), n, h, v)?;
+        for pi in 0..self.parts.len() {
+            if pi > 0 {
+                let src = self.slot(pi - 1, self.parts[pi - 1].dl.len());
+                self.be.copy_peer(self.slot(pi, 0), self.parts[pi].dev, src, self.parts[pi - 1].dev, n * h * 4)?;
+            }
+            self.be.set_device(self.parts[pi].dev)?;
+            for j in 0..self.parts[pi].dl.len() {
+                self.gen_layer(pi, j, &batches[pi], q_lens.is_none(), max_kv)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// lm_head + sampling for final-hidden `rows` (may repeat a row); `seqs[i]` gives stream / step / history of
+    /// output i. Returns (tokens, logprobs).
+    fn gen_sample(&mut self, rows: &[usize], seqs: &[(i32, i32, &[i32])], sp: &SampleArgs, n_rows_total: usize) -> BResult<(Vec<i32>, Vec<f32>)> {
+        let (h, v, eps) = (self.cfg.hidden_size, self.cfg.vocab_size, self.cfg.rms_norm_eps);
+        let nr = rows.len();
+        let fin = self.final_hidden();
+        self.be.set_device(self.parts.last().unwrap().dev)?;
+        let contiguous = nr == n_rows_total && rows.iter().enumerate().all(|(i, &r)| i == r);
+        let src = if contiguous {
+            fin
+        } else {
+            for (i, &r) in rows.iter().enumerate() {
+                self.be.copy_d2d(self.head.dhn + (i * h * 4) as u64, fin + (r * h * 4) as u64, h * 4)?;
+            }
+            self.head.dhn
+        };
+        self.be.rmsnorm_fwd(src, self.head.norm, self.head.hn, nr, h, eps)?;
+        let g = self.genst.as_ref().unwrap();
+        let streams: Vec<i32> = seqs.iter().map(|s| s.0).collect();
+        let steps: Vec<i32> = seqs.iter().map(|s| s.1).collect();
+        upload(&self.be, g.stream, &streams)?;
+        upload(&self.be, g.step, &steps)?;
+        let use_hist = (sp.repetition_penalty - 1.0).abs() > 1e-6 && sp.temperature > 0.0;
+        if use_hist {
+            let mut hb = vec![0i32; nr * HIST];
+            let mut hl = vec![0i32; nr];
+            for (i, s) in seqs.iter().enumerate() {
+                let w = &s.2[s.2.len().saturating_sub(HIST)..];
+                hb[i * HIST..i * HIST + w.len()].copy_from_slice(w);
+                hl[i] = w.len() as i32;
+            }
+            upload(&self.be, g.hist, &hb)?;
+            upload(&self.be, g.hist_len, &hl)?;
+        }
+        let mut c0 = 0;
+        while c0 < nr {
+            let cr = self.geo.lm_chunk.min(nr - c0);
+            let o4 = (c0 * 4) as u64;
+            self.be.lm_logits(self.head.hn + (c0 * h * 4) as u64, self.head.lm, self.head.logits, self.head.scratch, cr, h, v)?;
+            let (hist, hl) = if use_hist { (g.hist + (c0 * HIST * 4) as u64, g.hist_len + o4) } else { (0, 0) };
+            self.be.sample(self.head.logits, v, cr, v, sp, hist, HIST, hl, g.stream + o4, g.step + o4, g.tok + o4, g.lp + o4)?;
+            c0 += cr;
+        }
+        Ok((download(&self.be, g.tok, nr)?, download(&self.be, g.lp, nr)?))
+    }
+
+    /// Chunked prefill of `seqs` (prompts in `hist`); for every sequence whose prompt completes, samples
+    /// `replicate` first tokens (streams `stream + k`). Returns, per sequence, the sampled (tokens, logprobs).
+    fn gen_prefill(&mut self, table: &mut KvPageTable, seqs: &[Seq], replicate: usize, sp: &SampleArgs) -> BResult<Vec<(Vec<i32>, Vec<f32>)>> {
+        let cap = self.geo.max_tokens();
+        let mut off = vec![0usize; seqs.len()];
+        let mut first = vec![(Vec::new(), Vec::new()); seqs.len()];
+        while off.iter().zip(seqs).any(|(&o, s)| o < s.hist.len()) {
+            let (mut ids, mut qls, mut toks, mut done) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (si, s) in seqs.iter().enumerate() {
+                let rem = s.hist.len() - off[si];
+                let take = rem.min(cap - toks.len());
+                if rem == 0 {
+                    continue;
+                }
+                if take == 0 {
+                    break;
+                }
+                table.grow(s.id, off[si] + take)?;
+                ids.push(s.id);
+                qls.push(take);
+                toks.extend_from_slice(&s.hist[off[si]..off[si] + take]);
+                off[si] += take;
+                if off[si] == s.hist.len() {
+                    done.push((si, toks.len() - 1));
+                }
+            }
+            self.gen_forward(table, &ids, &toks, Some(&qls))?;
+            if !done.is_empty() {
+                let mut rows = Vec::new();
+                let mut meta = Vec::new();
+                for &(si, row) in &done {
+                    for k in 0..replicate {
+                        rows.push(row);
+                        meta.push((seqs[si].stream + k as i32, 0, seqs[si].hist.as_slice()));
+                    }
+                }
+                let (t, l) = self.gen_sample(&rows, &meta, sp, toks.len())?;
+                for (i, &(si, _)) in done.iter().enumerate() {
+                    first[si] = (t[i * replicate..(i + 1) * replicate].to_vec(), l[i * replicate..(i + 1) * replicate].to_vec());
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    fn push_token(s: &mut Seq, t: i32, lp: f32, stop: &[i32]) {
+        s.out.tokens.push(t);
+        s.out.logprobs.push(lp);
+        s.hist.push(t);
+        if stop.contains(&t) {
+            s.out.finished = true;
+        }
+    }
+
+    /// Batched decode until every sequence hit a stop token or `max_new`.
+    fn gen_decode(&mut self, table: &mut KvPageTable, seqs: &mut [Seq], max_new: usize, sp: &SampleArgs, stop: &[i32]) -> BResult {
+        loop {
+            let active: Vec<usize> = (0..seqs.len()).filter(|&i| !seqs[i].out.finished && seqs[i].out.tokens.len() < max_new).collect();
+            if active.is_empty() {
+                return Ok(());
+            }
+            let mut ids = Vec::with_capacity(active.len());
+            let mut toks = Vec::with_capacity(active.len());
+            for &i in &active {
+                let s = &seqs[i];
+                table.grow(s.id, table.len(s.id)? + 1)?;
+                ids.push(s.id);
+                toks.push(*s.out.tokens.last().unwrap());
+            }
+            self.gen_forward(table, &ids, &toks, None)?;
+            let rows: Vec<usize> = (0..active.len()).collect();
+            let meta: Vec<(i32, i32, &[i32])> =
+                active.iter().map(|&i| (seqs[i].stream, seqs[i].out.tokens.len() as i32, seqs[i].hist.as_slice())).collect();
+            let (t, l) = self.gen_sample(&rows, &meta, sp, active.len())?;
+            for (k, &i) in active.iter().enumerate() {
+                Self::push_token(&mut seqs[i], t[k], l[k], stop);
+            }
+        }
+    }
+
+    fn check_prompt(&self, p: &[i32]) -> BResult {
+        if p.is_empty() {
+            return Err("empty prompt".into());
+        }
+        let v = self.cfg.vocab_size as i32;
+        if let Some(&bad) = p.iter().find(|&&t| t < 0 || t >= v) {
+            return Err(format!("prompt token {bad} out of range (vocab {v})"));
+        }
+        Ok(())
+    }
+
+    /// Batched generation: every prompt is prefilled (chunked) and decoded together; sequences retire on a stop
+    /// token (included in the output) or after `max_new` tokens. Sampling follows `sampler` (`temperature <= 0`
+    /// = greedy) with a per-sequence random stream (`seed`, stream = prompt index), so results do not depend on
+    /// the batch composition. Respects [`Self::set_lora_enabled`].
+    pub fn generate_batch(&mut self, prompts: &[Vec<i32>], max_new: usize, sampler: &SamplerConfig, seed: u64, stop: &[i32]) -> BResult<Vec<GenOut>> {
+        for p in prompts {
+            self.check_prompt(p)?;
+        }
+        if prompts.is_empty() || max_new == 0 {
+            return Ok(prompts.iter().map(|_| GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false }).collect());
+        }
+        let max_len = prompts.iter().map(|p| p.len()).max().unwrap() + max_new;
+        self.gen_ensure(prompts.len(), max_len)?;
+        let (np, ps) = {
+            let g = self.genst.as_ref().unwrap();
+            (g.num_pages, g.opts.page_size)
+        };
+        let mut table = KvPageTable::new(np, ps)?;
+        let sp = sargs(sampler, seed);
+        let mut seqs: Vec<Seq> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Seq { id: table.add_seq(), stream: i as i32, hist: p.clone(), out: GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false } })
+            .collect();
+        let first = self.gen_prefill(&mut table, &seqs, 1, &sp)?;
+        for (s, (t, l)) in seqs.iter_mut().zip(first) {
+            Self::push_token(s, t[0], l[0], stop);
+        }
+        self.gen_decode(&mut table, &mut seqs, max_new, &sp, stop)?;
+        self.be.sync()?;
+        Ok(seqs.into_iter().map(|s| s.out).collect())
+    }
+
+    /// `n` completions of one prompt (a GRPO group): the prompt is prefilled ONCE, its KV pages are shared by
+    /// all completions (copy-on-fork of the partial last page), completion k uses random stream k.
+    pub fn generate_n(&mut self, prompt: &[i32], n: usize, max_new: usize, sampler: &SamplerConfig, seed: u64, stop: &[i32]) -> BResult<Vec<GenOut>> {
+        self.check_prompt(prompt)?;
+        if n == 0 || max_new == 0 {
+            return Ok((0..n).map(|_| GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false }).collect());
+        }
+        self.gen_ensure(n, prompt.len() + max_new)?;
+        let (np, ps) = {
+            let g = self.genst.as_ref().unwrap();
+            (g.num_pages, g.opts.page_size)
+        };
+        let mut table = KvPageTable::new(np, ps)?;
+        let sp = sargs(sampler, seed);
+        let root = Seq { id: table.add_seq(), stream: 0, hist: prompt.to_vec(), out: GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false } };
+        let first = self.gen_prefill(&mut table, std::slice::from_ref(&root), n, &sp)?;
+        let (t0, l0) = &first[0];
+        let mut seqs = Vec::with_capacity(n);
+        let mut copies = Vec::new();
+        for k in 0..n {
+            let id = if k == 0 {
+                root.id
+            } else {
+                let (id, c) = table.fork(root.id, prompt.len())?;
+                copies.extend(c);
+                id
+            };
+            let mut s = Seq { id, stream: k as i32, hist: prompt.to_vec(), out: GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false } };
+            Self::push_token(&mut s, t0[k], l0[k], stop);
+            seqs.push(s);
+        }
+        if !copies.is_empty() {
+            let src: Vec<i32> = copies.iter().map(|c| c.0).collect();
+            let dst: Vec<i32> = copies.iter().map(|c| c.1).collect();
+            for pi in 0..self.parts.len() {
+                self.be.set_device(self.parts[pi].dev)?;
+                let pages = self.genst.as_ref().unwrap().parts[pi].pages;
+                upload(&self.be, pages, &src)?;
+                upload(&self.be, pages + (src.len() * 4) as u64, &dst)?;
+                for j in 0..self.parts[pi].dl.len() {
+                    let kv = self.kv_dev(pi, j);
+                    self.be.kv_copy_pages(&kv, pages, pages + (src.len() * 4) as u64, src.len())?;
+                }
+            }
+        }
+        self.gen_decode(&mut table, &mut seqs, max_new, &sp, stop)?;
+        self.be.sync()?;
+        Ok(seqs.into_iter().map(|s| s.out).collect())
+    }
+}

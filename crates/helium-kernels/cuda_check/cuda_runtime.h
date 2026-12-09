@@ -74,3 +74,12 @@ __device__ int __shfl_xor_sync(unsigned, int, int, int = 32);
 __device__ int __shfl_sync(unsigned, int, int, int = 32);
 __device__ unsigned __ballot_sync(unsigned, int);
 __device__ int __popc(unsigned);
+// ---- helium_moe_ops.cu (GPU training runtime: device selection / peer copies) ----
+enum { cudaErrorPeerAccessAlreadyEnabled = 704 };
+extern "C" {
+cudaError_t cudaSetDevice(int d);
+cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b);
+cudaError_t cudaMemcpyPeer(void* dst, int dst_dev, const void* src, int src_dev, size_t n);
+cudaError_t cudaDeviceCanAccessPeer(int* can, int dev, int peer);
+cudaError_t cudaDeviceEnablePeerAccess(int peer, unsigned flags);
+}

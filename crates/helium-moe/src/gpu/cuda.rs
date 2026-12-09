@@ -1,0 +1,424 @@
+//! CUDA implementation of [`Backend`] over the C ABI of `helium_qlora.cu` and `helium_moe_ops.cu`.
+//! Requires the `cuda` feature (otherwise the C++ stubs report "unsupported" and [`CudaBackend::new`]
+//! fails because no device is visible).
+
+use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, KvDev, MoeDev, MoeLoraDev, SampleArgs};
+use helium_kernels as hk;
+use helium_kernels::decode_gpu as dg;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+/// Real GPU backend. Not `Send`: CUDA's current device is per host thread, so keep a backend (and the
+/// trainer owning it) on one thread.
+pub struct CudaBackend {
+    n: usize,
+    allocs: RefCell<HashMap<u64, usize>>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+fn rc(code: i32, what: &str) -> BResult {
+    match code {
+        1 => Ok(()),
+        0 => Err(format!("{what}: unsupported (no CUDA build, no device, or compute capability < 8.0 / unsupported shape)")),
+        _ => Err(format!("{what}: invalid arguments or CUDA error")),
+    }
+}
+
+fn i(x: usize, what: &str) -> BResult<i32> {
+    i32::try_from(x).map_err(|_| format!("{what}: {x} exceeds i32"))
+}
+
+fn p<T>(x: DPtr) -> *mut T {
+    x as usize as *mut T
+}
+
+impl CudaBackend {
+    /// Fails if no CUDA device is visible (or the crate was built without the `cuda` feature).
+    pub fn new() -> BResult<Self> {
+        let n = unsafe { hk::hsf_mo_device_count() };
+        if n <= 0 {
+            return Err("no CUDA device (build with --features cuda on a GPU machine)".into());
+        }
+        Ok(Self { n: n as usize, allocs: RefCell::new(HashMap::new()), _not_send: std::marker::PhantomData })
+    }
+
+    fn moe_w(w: &MoeDev) -> BResult<hk::HsfMoeWeights> {
+        Ok(hk::HsfMoeWeights {
+            hidden: i(w.hidden, "moe hidden")?,
+            inter: i(w.inter, "moe inter")?,
+            n_experts: i(w.n_experts, "moe experts")?,
+            top_k: i(w.top_k, "moe top_k")?,
+            norm_topk: w.norm_topk as i32,
+            router_w: p::<u16>(w.router),
+            gate_codes: p::<u8>(w.gate_codes),
+            gate_scales: p::<f32>(w.gate_scales),
+            up_codes: p::<u8>(w.up_codes),
+            up_scales: p::<f32>(w.up_scales),
+            down_codes: p::<u8>(w.down_codes),
+            down_scales: p::<f32>(w.down_scales),
+        })
+    }
+
+    fn carve(w: &hk::HsfMoeWeights, ws: DPtr, tokens: i32) -> BResult<hk::HsfMoeWorkspace> {
+        let mut out = std::mem::MaybeUninit::<hk::HsfMoeWorkspace>::zeroed();
+        rc(unsafe { hk::hsf_moe_workspace_carve(w, tokens, p::<c_void>(ws), out.as_mut_ptr()) }, "hsf_moe_workspace_carve")?;
+        // SAFETY: filled by the carve call (all-pointer POD, zero-initialized before).
+        Ok(unsafe { out.assume_init() })
+    }
+}
+
+impl Drop for CudaBackend {
+    fn drop(&mut self) {
+        let all: Vec<u64> = self.allocs.borrow().keys().copied().collect();
+        for a in all {
+            self.free(a);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl Backend for CudaBackend {
+    fn name(&self) -> String {
+        format!("CUDA ({} devices)", self.n)
+    }
+    fn is_exact(&self) -> bool {
+        false
+    }
+    fn device_count(&self) -> usize {
+        self.n
+    }
+    fn set_device(&self, dev: usize) -> BResult {
+        rc(unsafe { hk::hsf_mo_set_device(i(dev, "device")?) }, "cudaSetDevice")
+    }
+    fn mem_info(&self, dev: usize) -> BResult<(u64, u64)> {
+        let (mut a, mut b, mut f, mut t) = (0i32, 0i32, 0u64, 0u64);
+        rc(unsafe { hk::hsf_mo_device_info(i(dev, "device")?, &mut a, &mut b, &mut f, &mut t) }, "cudaMemGetInfo")?;
+        Ok((f, t))
+    }
+    fn alloc(&self, bytes: usize) -> BResult<DPtr> {
+        let dev = unsafe { hk::hsf_mo_get_device() };
+        let ptr = unsafe { hk::hsf_ql_dev_alloc(bytes.max(4) as u64) };
+        if ptr.is_null() {
+            return Err(format!("cudaMalloc of {bytes} bytes failed on device {dev} (out of memory?)"));
+        }
+        self.allocs.borrow_mut().insert(ptr as u64, dev.max(0) as usize);
+        Ok(ptr as u64)
+    }
+    fn free(&self, ptr: DPtr) {
+        let Some(dev) = self.allocs.borrow_mut().remove(&ptr) else { return };
+        unsafe {
+            let prev = hk::hsf_mo_get_device();
+            hk::hsf_mo_set_device(dev as i32);
+            hk::hsf_ql_dev_free(p::<c_void>(ptr));
+            if prev >= 0 {
+                hk::hsf_mo_set_device(prev);
+            }
+        }
+    }
+    fn h2d(&self, dst: DPtr, src: &[u8]) -> BResult {
+        if src.is_empty() {
+            return Ok(());
+        }
+        rc(unsafe { hk::hsf_ql_h2d(p::<c_void>(dst), src.as_ptr() as *const c_void, src.len() as u64) }, "cudaMemcpy H2D")
+    }
+    fn d2h(&self, dst: &mut [u8], src: DPtr) -> BResult {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        rc(unsafe { hk::hsf_ql_d2h(dst.as_mut_ptr() as *mut c_void, p::<c_void>(src), dst.len() as u64) }, "cudaMemcpy D2H")
+    }
+    fn memset0(&self, ptr: DPtr, bytes: usize) -> BResult {
+        if bytes == 0 {
+            return Ok(());
+        }
+        rc(unsafe { hk::hsf_ql_memset(p::<c_void>(ptr), 0, bytes as u64) }, "cudaMemset")
+    }
+    fn copy_d2d(&self, dst: DPtr, src: DPtr, bytes: usize) -> BResult {
+        rc(unsafe { hk::hsf_mo_copy_d2d(p::<c_void>(dst), p::<c_void>(src), bytes as u64) }, "cudaMemcpy D2D")
+    }
+    fn copy_peer(&self, dst: DPtr, dst_dev: usize, src: DPtr, src_dev: usize, bytes: usize) -> BResult {
+        let r = unsafe { hk::hsf_mo_copy_peer(p::<c_void>(dst), dst_dev as i32, p::<c_void>(src), src_dev as i32, bytes as u64) };
+        if r == 1 {
+            return Ok(());
+        }
+        // Fallback: stage through host memory.
+        let prev = unsafe { hk::hsf_mo_get_device() };
+        let mut tmp = vec![0u8; bytes];
+        self.set_device(src_dev)?;
+        self.d2h(&mut tmp, src)?;
+        self.set_device(dst_dev)?;
+        self.h2d(dst, &tmp)?;
+        if prev >= 0 {
+            self.set_device(prev as usize)?;
+        }
+        Ok(())
+    }
+    fn sync(&self) -> BResult {
+        rc(unsafe { hk::hsf_ql_sync() }, "cudaDeviceSynchronize")
+    }
+
+    fn nf4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        rc(
+            unsafe { hk::hsf_nf4_linear_fwd(p(x), p(codes), p(scales), p(y), i(m, "m")?, i(inp, "in")?, i(out, "out")?, acc as i32) },
+            "hsf_nf4_linear_fwd",
+        )
+    }
+    fn nf4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        rc(
+            unsafe { hk::hsf_nf4_linear_bwd(p(dy), p(codes), p(scales), p(dx), i(m, "m")?, i(inp, "in")?, i(out, "out")?, acc as i32) },
+            "hsf_nf4_linear_bwd",
+        )
+    }
+    fn lora_fwd(&self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, y: DPtr, m: usize, inp: usize, out: usize, r: usize, scale: f32) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        rc(
+            unsafe { hk::hsf_lora_fwd(p(x), p(a), p(b), p(tmp), p(y), i(m, "m")?, i(inp, "in")?, i(out, "out")?, i(r, "r")?, scale) },
+            "hsf_lora_fwd",
+        )
+    }
+    fn lora_bwd(
+        &self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, dy: DPtr, dtmp: DPtr, dx: DPtr, da: DPtr, db: DPtr, m: usize, inp: usize, out: usize, r: usize,
+        scale: f32,
+    ) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        rc(
+            unsafe {
+                hk::hsf_lora_bwd(p(x), p(a), p(b), p(tmp), p(dy), p(dtmp), p(dx), p(da), p(db), i(m, "m")?, i(inp, "in")?, i(out, "out")?, i(r, "r")?, scale)
+            },
+            "hsf_lora_bwd",
+        )
+    }
+    fn moe_ws_bytes(&self, w: &MoeDev, tokens: usize) -> usize {
+        match (Self::moe_w(w), i32::try_from(tokens)) {
+            (Ok(hw), Ok(t)) => {
+                let b = unsafe { hk::hsf_moe_workspace_bytes(&hw, t) } as usize;
+                if b == 0 { super::plan::moe_ws_bytes(w.hidden, w.inter, w.n_experts, w.top_k, tokens) } else { b }
+            }
+            _ => usize::MAX,
+        }
+    }
+    fn moe_lora_ws_bytes(&self, w: &MoeDev, r: usize, tokens: usize) -> usize {
+        match Self::moe_w(w) {
+            Ok(hw) => {
+                let b = unsafe { hk::hsf_mo_moe_lora_ws_bytes(&hw, r as i32, tokens as i32) } as usize;
+                if b == 0 { super::plan::moe_lora_ws_bytes(tokens * w.top_k, w.inter, r) } else { b }
+            }
+            Err(_) => usize::MAX,
+        }
+    }
+    fn moe_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult {
+        let hw = Self::moe_w(w)?;
+        let t = i(tokens, "tokens")?;
+        let wsp = Self::carve(&hw, ws, t)?;
+        if let Some(l) = lora {
+            let hl = hlora(l)?;
+            return rc(unsafe { hk::hsf_mo_moe_lora_forward(&hw, &wsp, &hl, p::<c_void>(l.ws), p(x), p(y), t, acc as i32) }, "hsf_mo_moe_lora_forward");
+        }
+        rc(unsafe { hk::hsf_moe_forward(&hw, &wsp, p(x), p(y), t, acc as i32) }, "hsf_moe_forward")
+    }
+    fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
+        let hw = Self::moe_w(w)?;
+        let t = i(tokens, "tokens")?;
+        let wsp = Self::carve(&hw, ws, t)?;
+        if let Some(l) = lora {
+            let hl = hlora(l)?;
+            return rc(
+                unsafe { hk::hsf_mo_moe_lora_backward(&hw, &wsp, &hl, p::<c_void>(l.ws), p(x), p(dy), p(dx), t, acc as i32) },
+                "hsf_mo_moe_lora_backward",
+            );
+        }
+        rc(unsafe { hk::hsf_moe_backward(&hw, &wsp, p(dy), p(dx), t, acc as i32) }, "hsf_moe_backward")
+    }
+
+    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult {
+        rc(
+            unsafe { hk::hsf_mo_attn_fwd(p(q), p(k), p(v), p(out), p(lse), i(b, "b")?, i(t, "t")?, i(nh, "nh")?, i(nkv, "nkv")?, i(hd, "hd")?, scale) },
+            "hsf_mo_attn_fwd",
+        )
+    }
+    fn attn_bwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, dq: DPtr, dk: DPtr, dv: DPtr, dbuf: DPtr, b: usize, t: usize, nh: usize,
+        nkv: usize, hd: usize, scale: f32,
+    ) -> BResult {
+        rc(
+            unsafe {
+                hk::hsf_mo_attn_bwd(
+                    p(q), p(k), p(v), p(out), p(lse), p(dout), p(dq), p(dk), p(dv), p(dbuf), i(b, "b")?, i(t, "t")?, i(nh, "nh")?, i(nkv, "nkv")?,
+                    i(hd, "hd")?, scale,
+                )
+            },
+            "hsf_mo_attn_bwd",
+        )
+    }
+    fn embed(&self, table: DPtr, tokens: DPtr, x: DPtr, n: usize, hidden: usize, vocab: usize) -> BResult {
+        rc(unsafe { hk::hsf_mo_embed(p(table), p(tokens), p(x), i(n, "n")?, i(hidden, "hidden")?, i(vocab, "vocab")?) }, "hsf_mo_embed")
+    }
+    fn rmsnorm_fwd(&self, x: DPtr, w: DPtr, y: DPtr, rows: usize, dim: usize, eps: f32) -> BResult {
+        rc(unsafe { hk::hsf_mo_rmsnorm_fwd(p(x), p(w), p(y), i(rows, "rows")?, i(dim, "dim")?, eps) }, "hsf_mo_rmsnorm_fwd")
+    }
+    fn rmsnorm_bwd(&self, x: DPtr, w: DPtr, dy: DPtr, dx: DPtr, rows: usize, dim: usize, eps: f32, acc: bool) -> BResult {
+        rc(unsafe { hk::hsf_mo_rmsnorm_bwd(p(x), p(w), p(dy), p(dx), i(rows, "rows")?, i(dim, "dim")?, eps, acc as i32) }, "hsf_mo_rmsnorm_bwd")
+    }
+    fn headnorm_rope_fwd(
+        &self, raw: DPtr, w: DPtr, cos: DPtr, sin: DPtr, out: DPtr, tokens: usize, heads: usize, hd: usize, seq: usize, eps: f32,
+    ) -> BResult {
+        rc(
+            unsafe {
+                hk::hsf_mo_headnorm_rope_fwd(p(raw), p(w), p(cos), p(sin), p(out), i(tokens, "tokens")?, i(heads, "heads")?, i(hd, "hd")?, i(seq, "seq")?, eps)
+            },
+            "hsf_mo_headnorm_rope_fwd",
+        )
+    }
+    fn headnorm_rope_bwd(
+        &self, raw: DPtr, w: DPtr, cos: DPtr, sin: DPtr, dout: DPtr, draw: DPtr, tokens: usize, heads: usize, hd: usize, seq: usize, eps: f32,
+    ) -> BResult {
+        rc(
+            unsafe {
+                hk::hsf_mo_headnorm_rope_bwd(
+                    p(raw), p(w), p(cos), p(sin), p(dout), p(draw), i(tokens, "tokens")?, i(heads, "heads")?, i(hd, "hd")?, i(seq, "seq")?, eps,
+                )
+            },
+            "hsf_mo_headnorm_rope_bwd",
+        )
+    }
+    fn add_bias(&self, y: DPtr, b: DPtr, rows: usize, dim: usize) -> BResult {
+        rc(unsafe { hk::hsf_mo_add_bias(p(y), p(b), i(rows, "rows")?, i(dim, "dim")?) }, "hsf_mo_add_bias")
+    }
+    fn swiglu_fwd(&self, g: DPtr, u: DPtr, act: DPtr, n: usize) -> BResult {
+        rc(unsafe { hk::hsf_mo_swiglu_fwd(p(g), p(u), p(act), n as i64) }, "hsf_mo_swiglu_fwd")
+    }
+    fn swiglu_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize) -> BResult {
+        rc(unsafe { hk::hsf_mo_swiglu_bwd(p(dact), p(g), p(u), p(dg), p(du), n as i64) }, "hsf_mo_swiglu_bwd")
+    }
+    fn lm_logits(&self, hn: DPtr, w: DPtr, logits: DPtr, scratch: DPtr, rows: usize, hidden: usize, vocab: usize) -> BResult {
+        rc(
+            unsafe { hk::hsf_mo_lm_logits(p(hn), p(w), p(logits), p(scratch), i(rows, "rows")?, i(hidden, "hidden")?, i(vocab, "vocab")?) },
+            "hsf_mo_lm_logits",
+        )
+    }
+    fn lm_dx(&self, dlogits: DPtr, w: DPtr, dhn: DPtr, scratch: DPtr, rows: usize, hidden: usize, vocab: usize, acc: bool) -> BResult {
+        rc(
+            unsafe { hk::hsf_mo_lm_dx(p(dlogits), p(w), p(dhn), p(scratch), i(rows, "rows")?, i(hidden, "hidden")?, i(vocab, "vocab")?, acc as i32) },
+            "hsf_mo_lm_dx",
+        )
+    }
+    fn ce_rows(&self, logits: DPtr, targets: DPtr, weights: DPtr, lse: DPtr, logp: DPtr, rows: usize, vocab: usize, write_grad: bool) -> BResult {
+        rc(
+            unsafe { hk::hsf_mo_ce_rows(p(logits), p(targets), p(weights), p(lse), p(logp), i(rows, "rows")?, i(vocab, "vocab")?, write_grad as i32) },
+            "hsf_mo_ce_rows",
+        )
+    }
+    fn sumsq(&self, x: DPtr, n: usize, scratch: DPtr) -> BResult<f64> {
+        let mut out = 0.0f64;
+        rc(unsafe { hk::hsf_mo_sumsq(p(x), n as i64, p(scratch), &mut out) }, "hsf_mo_sumsq")?;
+        Ok(out)
+    }
+    fn adamw(&self, pp: DPtr, g: DPtr, m: DPtr, v: DPtr, n: usize, a: &AdamArgs) -> BResult {
+        rc(
+            unsafe { hk::hsf_mo_adamw(p(pp), p(g), p(m), p(v), n as i64, a.lr, a.beta1, a.beta2, a.eps, a.weight_decay, a.bc1, a.bc2, a.gscale) },
+            "hsf_mo_adamw",
+        )
+    }
+
+    fn rope_norm_q(&self, x: DPtr, stride: usize, b: &AttnBatchDev, nh: usize, hd: usize, w: DPtr, eps: f32, inv_freq: DPtr) -> BResult {
+        let hb = hbatch(b)?;
+        rc(unsafe { dg::hsf_rope_norm_inplace(p(x), stride as i64, &hb, i(nh, "nh")?, i(hd, "hd")?, p(w), eps, p(inv_freq)) }, "hsf_rope_norm_inplace")
+    }
+    fn kv_append(&self, c: &KvDev, b: &AttnBatchDev, k: DPtr, ks: usize, v: DPtr, vs: usize, w: DPtr, eps: f32, inv_freq: DPtr) -> BResult {
+        let (hc, hb) = (hkv(c)?, hbatch(b)?);
+        rc(unsafe { dg::hsf_kv_append(&hc, &hb, p(k), ks as i64, p(v), vs as i64, p(w), eps, p(inv_freq)) }, "hsf_kv_append")
+    }
+    fn kv_copy_pages(&self, c: &KvDev, src: DPtr, dst: DPtr, n: usize) -> BResult {
+        let hc = hkv(c)?;
+        rc(unsafe { dg::hsf_kv_copy_pages(&hc, p(src), p(dst), i(n, "n")?) }, "hsf_kv_copy_pages")
+    }
+    fn attn_splits(&self, n_q: usize, nh: usize, nkv: usize, max_kv: usize) -> usize {
+        let s = unsafe { dg::hsf_attn_pick_splits(n_q as i32, nh as i32, nkv as i32, max_kv.min(i32::MAX as usize) as i32) };
+        s.max(1) as usize
+    }
+    fn attn_ws_bytes(&self, n_q: usize, nh: usize, hd: usize, splits: usize) -> usize {
+        unsafe { dg::hsf_attn_workspace_bytes(n_q as i32, nh as i32, hd as i32, splits as i32) as usize }
+    }
+    fn attn_decode(
+        &self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32, splits: usize, ws: DPtr, ws_bytes: usize,
+    ) -> BResult {
+        let (hc, hb) = (hkv(c)?, hbatch(b)?);
+        rc(
+            unsafe {
+                dg::hsf_attn_decode(&hc, &hb, p(q), qs as i64, p(out), os as i64, std::ptr::null_mut(), i(nh, "nh")?, scale, i(splits, "splits")?, p(ws), ws_bytes as u64)
+            },
+            "hsf_attn_decode",
+        )
+    }
+    fn attn_prefill(&self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32) -> BResult {
+        let (hc, hb) = (hkv(c)?, hbatch(b)?);
+        rc(
+            unsafe { dg::hsf_attn_prefill(&hc, &hb, p(q), qs as i64, p(out), os as i64, std::ptr::null_mut(), i(nh, "nh")?, scale) },
+            "hsf_attn_prefill",
+        )
+    }
+    fn sample(
+        &self, logits: DPtr, stride: usize, rows: usize, vocab: usize, sp: &SampleArgs, hist: DPtr, hstride: usize, hist_len: DPtr, stream: DPtr,
+        step: DPtr, tok: DPtr, lp: DPtr,
+    ) -> BResult {
+        let hp = dg::HsfSampleParams::new(sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.repetition_penalty, sp.seed);
+        rc(
+            unsafe {
+                dg::hsf_sample(
+                    p(logits), stride as i64, i(rows, "rows")?, i(vocab, "vocab")?, &hp, p(hist), i(hstride, "hstride")?, p(hist_len), p(stream), p(step),
+                    p(tok), p(lp), std::ptr::null_mut(), std::ptr::null_mut(), 1024,
+                )
+            },
+            "hsf_sample",
+        )
+    }
+}
+
+fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {
+    Ok(hk::HsfMoeLora {
+        rank: i(l.r, "rank")?,
+        scale: l.scale,
+        a: l.a.map(|x| p::<f32>(x) as *const f32),
+        b: l.b.map(|x| p::<f32>(x) as *const f32),
+        ga: l.ga.map(p::<f32>),
+        gb: l.gb.map(p::<f32>),
+        a_stride: l.astride.map(|x| x as i64),
+        b_stride: l.bstride.map(|x| x as i64),
+    })
+}
+
+fn hkv(c: &KvDev) -> BResult<dg::HsfKvCache> {
+    Ok(dg::HsfKvCache {
+        k: p(c.k),
+        v: p(c.v),
+        block_table: p(c.block_table),
+        bt_stride: i(c.bt_stride, "bt_stride")?,
+        page_size: i(c.page_size, "page_size")?,
+        n_kv_heads: i(c.n_kv_heads, "n_kv_heads")?,
+        head_dim: i(c.head_dim, "head_dim")?,
+        dtype: if c.f32 { dg::HSF_KV_F32 } else { dg::HSF_KV_BF16 },
+        reserved: 0,
+    })
+}
+
+fn hbatch(b: &AttnBatchDev) -> BResult<dg::HsfAttnBatch> {
+    Ok(dg::HsfAttnBatch {
+        n_seqs: i(b.n_seqs, "n_seqs")?,
+        n_q: i(b.n_q, "n_q")?,
+        max_q: i(b.max_q, "max_q")?,
+        reserved: 0,
+        kv_len: p(b.kv_len),
+        cu_q: p(b.cu_q),
+    })
+}

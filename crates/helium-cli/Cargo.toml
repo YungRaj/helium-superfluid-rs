@@ -7,6 +7,10 @@ edition.workspace = true
 name = "helium"
 path = "src/main.rs"
 
+[features]
+# Real CUDA kernels for `helium moe --backend cuda` (Qwen3-MoE GPU runtime).
+cuda = ["helium-moe/cuda", "helium-kernels/cuda"]
+
 [dependencies]
 helium-kernels = { path = "../helium-kernels" }
 helium-tokenizer = { path = "../helium-tokenizer" }
@@ -14,3 +18,4 @@ helium-core = { path = "../helium-core" }
 helium-train = { path = "../helium-train" }
 helium-agent = { path = "../helium-agent" }
 helium-serve = { path = "../helium-serve" }
+helium-moe = { path = "../helium-moe" }

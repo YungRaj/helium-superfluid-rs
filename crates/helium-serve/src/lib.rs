@@ -15,6 +15,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+pub mod engine;
+pub use engine::{serve_engine, serve_engine_listener, ChatEngine, ChatMessage, ChatRequest, ChatResult, Delta, GenParams};
+
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Model backend wrapper supporting both full-precision FP32 and quantized Q8_0 inference.
@@ -65,7 +68,7 @@ pub struct ServeState {
     pub rag_top_k: usize,
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
@@ -217,7 +220,7 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
     prompt
 }
 
-fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+pub(crate) fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
     // TODO(security): Local inference server binds to 127.0.0.1 by default; add bearer auth/rate-limiting if exposed beyond localhost.
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -227,19 +230,18 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
+/// Read one HTTP/1.1 request: `(method, path, body)`. Writes the error response itself and returns `None`
+/// for bad / oversized / unsupported requests (and answers CORS preflight `OPTIONS`).
+pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
 
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
+        return None;
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return;
+        return None;
     }
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
@@ -262,28 +264,34 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
     }
 
     if !matches!(method, "GET" | "POST" | "OPTIONS") {
-        write_http_json(&mut stream, "405 Method Not Allowed", "{\"error\":\"method not allowed\"}");
-        return;
+        write_http_json(stream, "405 Method Not Allowed", "{\"error\":\"method not allowed\"}");
+        return None;
     }
     if content_len > MAX_HTTP_BODY_BYTES {
-        write_http_json(&mut stream, "413 Payload Too Large", "{\"error\":\"request body exceeds 4MB limit\"}");
-        return;
+        write_http_json(stream, "413 Payload Too Large", "{\"error\":\"request body exceeds 4MB limit\"}");
+        return None;
     }
 
     let mut body_bytes = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
-        write_http_json(&mut stream, "400 Bad Request", "{\"error\":\"incomplete body\"}");
-        return;
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"incomplete body\"}");
+        return None;
     }
-    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
-        return;
+        return None;
     }
+    Some((method.to_string(), path.to_string(), body_str))
+}
 
-    match (method, path) {
+fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
+    let Some((method, path, body_str)) = read_http_request(&mut stream) else {
+        return;
+    };
+    match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
             let b = format!(
                 "{{\"status\":\"ok\",\"backend\":\"{}\",\"params\":{}}}",

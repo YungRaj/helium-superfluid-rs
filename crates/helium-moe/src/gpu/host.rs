@@ -1,0 +1,1015 @@
+//! CPU emulation of the device kernels with virtual devices (see [`super::backend`]).
+//!
+//! Semantics follow the CUDA kernels' contracts in full f32 (no bf16 rounding), reusing the CPU reference
+//! helpers of [`crate::model`] where possible, so a trainer running on this backend must reproduce the
+//! CPU reference model to f32 rounding. Strictness: every pointer argument must be inside a live
+//! allocation of the current device (or of the stated device for peer copies); optional per-device
+//! capacities emulate out-of-memory.
+
+use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, KvDev, MoeDev, MoeLoraDev, Pod, SampleArgs};
+use crate::model::{rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd, route};
+use crate::nf4::dequant_range;
+use crate::st::bf16_to_f32;
+use helium_kernels::sgemm;
+use std::alloc::Layout;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+
+struct Alloc {
+    len: usize,
+    dev: usize,
+    layout: Layout,
+}
+
+/// Saved MoE forward state (stands in for the device workspace contents).
+struct MoeCache {
+    probs: Vec<f32>,
+    sel: Vec<usize>,
+    wts: Vec<f32>,
+    /// per expert: (tokens, slots, g, u, act, y)
+    experts: Vec<Option<(Vec<usize>, Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)>>,
+    x: Vec<f32>,
+}
+
+/// Host emulation backend with `n` virtual devices.
+pub struct HostBackend {
+    cur: Cell<usize>,
+    caps: Vec<u64>,
+    used: RefCell<Vec<u64>>,
+    peak: RefCell<Vec<u64>>,
+    allocs: RefCell<BTreeMap<u64, Alloc>>,
+    moe: RefCell<HashMap<u64, MoeCache>>,
+    /// Number of cross-device copies performed (for tests).
+    pub peer_copies: Cell<usize>,
+}
+
+impl HostBackend {
+    /// `n_devices` virtual devices with unlimited memory.
+    pub fn new(n_devices: usize) -> Self {
+        Self::with_capacities(vec![u64::MAX / 4; n_devices.max(1)])
+    }
+
+    /// Virtual devices with the given capacities (bytes); allocations beyond them fail like cudaMalloc.
+    pub fn with_capacities(caps: Vec<u64>) -> Self {
+        let n = caps.len();
+        Self {
+            cur: Cell::new(0),
+            caps,
+            used: RefCell::new(vec![0; n]),
+            peak: RefCell::new(vec![0; n]),
+            allocs: RefCell::new(BTreeMap::new()),
+            moe: RefCell::new(HashMap::new()),
+            peer_copies: Cell::new(0),
+        }
+    }
+
+    /// Bytes currently allocated on `dev`.
+    pub fn used_bytes(&self, dev: usize) -> u64 {
+        self.used.borrow()[dev]
+    }
+
+    /// Peak bytes allocated on `dev`.
+    pub fn peak_bytes(&self, dev: usize) -> u64 {
+        self.peak.borrow()[dev]
+    }
+
+    /// Number of live allocations.
+    pub fn live_allocations(&self) -> usize {
+        self.allocs.borrow().len()
+    }
+
+    fn locate(&self, p: DPtr, bytes: usize) -> BResult<usize> {
+        if p == 0 {
+            return Err("null device pointer".into());
+        }
+        let a = self.allocs.borrow();
+        let (base, al) = a.range(..=p).next_back().ok_or_else(|| format!("pointer {p:#x} is not a device allocation"))?;
+        if p + bytes as u64 > base + al.len as u64 {
+            return Err(format!("access [{p:#x}, +{bytes}) overruns allocation [{base:#x}, +{})", al.len));
+        }
+        Ok(al.dev)
+    }
+
+    fn check(&self, p: DPtr, bytes: usize) -> BResult {
+        let d = self.locate(p, bytes)?;
+        if d != self.cur.get() {
+            return Err(format!("pointer {p:#x} lives on device {d} but the current device is {}", self.cur.get()));
+        }
+        Ok(())
+    }
+
+    fn rd<T: Pod>(&self, p: DPtr, n: usize) -> BResult<Vec<T>> {
+        let bytes = n * std::mem::size_of::<T>();
+        let mut v = vec![T::default(); n];
+        if n == 0 {
+            return Ok(v);
+        }
+        self.check(p, bytes)?;
+        // SAFETY: range checked against a live allocation; v has exactly `bytes` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(p as *const u8, v.as_mut_ptr() as *mut u8, bytes) };
+        Ok(v)
+    }
+
+    fn wr<T: Pod>(&self, p: DPtr, v: &[T]) -> BResult {
+        if v.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::size_of_val(v);
+        self.check(p, bytes)?;
+        // SAFETY: as in rd.
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, p as *mut u8, bytes) };
+        Ok(())
+    }
+
+    /// dst (+)= v.
+    fn put(&self, p: DPtr, v: &[f32], acc: bool) -> BResult {
+        if acc {
+            let mut o = self.rd::<f32>(p, v.len())?;
+            for (a, b) in o.iter_mut().zip(v) {
+                *a += b;
+            }
+            self.wr(p, &o)
+        } else {
+            self.wr(p, v)
+        }
+    }
+
+    fn deq(&self, codes: DPtr, scales: DPtr, out: usize, inp: usize) -> BResult<Vec<f32>> {
+        if inp % 64 != 0 || out % 64 != 0 {
+            return Err(format!("nf4: dims [{out}, {inp}] must be multiples of 64"));
+        }
+        let c = self.rd::<u8>(codes, out * inp / 2)?;
+        let s = self.rd::<f32>(scales, out * inp / 64)?;
+        let mut w = vec![0.0f32; out * inp];
+        dequant_range(&c, &s, 0, out * inp, &mut w);
+        Ok(w)
+    }
+
+    fn bf16_mat(&self, p: DPtr, n: usize) -> BResult<Vec<f32>> {
+        Ok(self.rd::<u16>(p, n)?.into_iter().map(bf16_to_f32).collect())
+    }
+
+    fn expert_w(&self, w: &MoeDev, e: usize) -> BResult<[Vec<f32>; 3]> {
+        let (h, i) = (w.hidden as u64, w.inter as u64);
+        let (cb, sb) = (i * h / 2, i * h / 64 * 4);
+        let e = e as u64;
+        Ok([
+            self.deq(w.gate_codes + e * cb, w.gate_scales + e * sb, w.inter, w.hidden)?,
+            self.deq(w.up_codes + e * cb, w.up_scales + e * sb, w.inter, w.hidden)?,
+            self.deq(w.down_codes + e * cb, w.down_scales + e * sb, w.hidden, w.inter)?,
+        ])
+    }
+
+    fn rope_tables(&self, cos: DPtr, sin: DPtr, seq: usize, half: usize) -> BResult<Option<(Vec<f32>, Vec<f32>)>> {
+        if cos == 0 {
+            return Ok(None);
+        }
+        Ok(Some((self.rd::<f32>(cos, seq * half)?, self.rd::<f32>(sin, seq * half)?)))
+    }
+}
+
+impl Drop for HostBackend {
+    fn drop(&mut self) {
+        for (base, a) in std::mem::take(&mut *self.allocs.borrow_mut()) {
+            // SAFETY: allocated in `alloc` with this layout.
+            unsafe { std::alloc::dealloc(base as *mut u8, a.layout) };
+        }
+    }
+}
+
+fn mm(trans_a: bool, trans_b: bool, m: usize, n: usize, k: usize, alpha: f32, a: &[f32], b: &[f32], beta: f32, c: &mut [f32]) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for v in c.iter_mut() {
+            *v *= beta;
+        }
+        return;
+    }
+    sgemm(trans_a, trans_b, m, n, k, alpha, a, b, beta, c);
+}
+
+#[allow(clippy::too_many_arguments)]
+impl Backend for HostBackend {
+    fn name(&self) -> String {
+        format!("host emulation ({} virtual devices)", self.caps.len())
+    }
+    fn is_exact(&self) -> bool {
+        true
+    }
+    fn device_count(&self) -> usize {
+        self.caps.len()
+    }
+    fn set_device(&self, dev: usize) -> BResult {
+        if dev >= self.caps.len() {
+            return Err(format!("set_device({dev}): only {} devices", self.caps.len()));
+        }
+        self.cur.set(dev);
+        Ok(())
+    }
+    fn mem_info(&self, dev: usize) -> BResult<(u64, u64)> {
+        let cap = *self.caps.get(dev).ok_or("mem_info: bad device")?;
+        Ok((cap - self.used.borrow()[dev], cap))
+    }
+    fn alloc(&self, bytes: usize) -> BResult<DPtr> {
+        let dev = self.cur.get();
+        let len = bytes.max(4);
+        if self.used.borrow()[dev] + len as u64 > self.caps[dev] {
+            return Err(format!("out of memory on virtual device {dev}: {} + {len} > {}", self.used.borrow()[dev], self.caps[dev]));
+        }
+        let layout = Layout::from_size_align(len, 256).map_err(|e| e.to_string())?;
+        // SAFETY: non-zero size layout.
+        let p = unsafe { std::alloc::alloc(layout) };
+        if p.is_null() {
+            return Err("host allocation failed".into());
+        }
+        // garbage fill (like cudaMalloc) so tests catch reads of uninitialized buffers
+        unsafe { std::ptr::write_bytes(p, 0xCD, len) };
+        self.allocs.borrow_mut().insert(p as u64, Alloc { len, dev, layout });
+        let mut u = self.used.borrow_mut();
+        u[dev] += len as u64;
+        let mut pk = self.peak.borrow_mut();
+        pk[dev] = pk[dev].max(u[dev]);
+        Ok(p as u64)
+    }
+    fn free(&self, p: DPtr) {
+        if let Some(a) = self.allocs.borrow_mut().remove(&p) {
+            self.used.borrow_mut()[a.dev] -= a.len as u64;
+            self.moe.borrow_mut().remove(&p);
+            // SAFETY: allocated in `alloc` with this layout.
+            unsafe { std::alloc::dealloc(p as *mut u8, a.layout) };
+        }
+    }
+    fn h2d(&self, dst: DPtr, src: &[u8]) -> BResult {
+        self.wr(dst, src)
+    }
+    fn d2h(&self, dst: &mut [u8], src: DPtr) -> BResult {
+        let v = self.rd::<u8>(src, dst.len())?;
+        dst.copy_from_slice(&v);
+        Ok(())
+    }
+    fn memset0(&self, p: DPtr, bytes: usize) -> BResult {
+        self.wr(p, &vec![0u8; bytes])
+    }
+    fn copy_d2d(&self, dst: DPtr, src: DPtr, bytes: usize) -> BResult {
+        let v = self.rd::<u8>(src, bytes)?;
+        self.wr(dst, &v)
+    }
+    fn copy_peer(&self, dst: DPtr, dst_dev: usize, src: DPtr, src_dev: usize, bytes: usize) -> BResult {
+        if self.locate(src, bytes)? != src_dev {
+            return Err(format!("copy_peer: source {src:#x} is not on device {src_dev}"));
+        }
+        if self.locate(dst, bytes)? != dst_dev {
+            return Err(format!("copy_peer: destination {dst:#x} is not on device {dst_dev}"));
+        }
+        if dst_dev != src_dev {
+            self.peer_copies.set(self.peer_copies.get() + 1);
+        }
+        // SAFETY: both ranges checked against live allocations; distinct allocations or identical ranges.
+        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes) };
+        Ok(())
+    }
+    fn sync(&self) -> BResult {
+        Ok(())
+    }
+
+    fn nf4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        let w = self.deq(codes, scales, out, inp)?;
+        let xv = self.rd::<f32>(x, m * inp)?;
+        let mut yv = vec![0.0f32; m * out];
+        mm(false, true, m, out, inp, 1.0, &xv, &w, 0.0, &mut yv);
+        self.put(y, &yv, acc)
+    }
+    fn nf4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        let w = self.deq(codes, scales, out, inp)?;
+        let dyv = self.rd::<f32>(dy, m * out)?;
+        let mut dxv = vec![0.0f32; m * inp];
+        mm(false, false, m, inp, out, 1.0, &dyv, &w, 0.0, &mut dxv);
+        self.put(dx, &dxv, acc)
+    }
+    fn lora_fwd(&self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, y: DPtr, m: usize, inp: usize, out: usize, r: usize, scale: f32) -> BResult {
+        let (xv, av, bv) = (self.rd::<f32>(x, m * inp)?, self.rd::<f32>(a, r * inp)?, self.rd::<f32>(b, out * r)?);
+        let mut t = vec![0.0f32; m * r];
+        mm(false, true, m, r, inp, 1.0, &xv, &av, 0.0, &mut t);
+        let mut yv = self.rd::<f32>(y, m * out)?;
+        mm(false, true, m, out, r, scale, &t, &bv, 1.0, &mut yv);
+        self.wr(tmp, &t)?;
+        self.wr(y, &yv)
+    }
+    fn lora_bwd(
+        &self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, dy: DPtr, dtmp: DPtr, dx: DPtr, da: DPtr, db: DPtr, m: usize, inp: usize, out: usize, r: usize,
+        scale: f32,
+    ) -> BResult {
+        let (xv, av, bv) = (self.rd::<f32>(x, m * inp)?, self.rd::<f32>(a, r * inp)?, self.rd::<f32>(b, out * r)?);
+        let (tv, dyv) = (self.rd::<f32>(tmp, m * r)?, self.rd::<f32>(dy, m * out)?);
+        let mut dt = vec![0.0f32; m * r];
+        mm(false, false, m, r, out, scale, &dyv, &bv, 0.0, &mut dt);
+        let mut dbv = self.rd::<f32>(db, out * r)?;
+        mm(true, false, out, r, m, scale, &dyv, &tv, 1.0, &mut dbv);
+        let mut dav = self.rd::<f32>(da, r * inp)?;
+        mm(true, false, r, inp, m, 1.0, &dt, &xv, 1.0, &mut dav);
+        if dx != 0 {
+            let mut dxv = self.rd::<f32>(dx, m * inp)?;
+            mm(false, false, m, inp, r, 1.0, &dt, &av, 1.0, &mut dxv);
+            self.wr(dx, &dxv)?;
+        }
+        self.wr(dtmp, &dt)?;
+        self.wr(db, &dbv)?;
+        self.wr(da, &dav)
+    }
+    fn moe_ws_bytes(&self, w: &MoeDev, tokens: usize) -> usize {
+        super::plan::moe_ws_bytes(w.hidden, w.inter, w.n_experts, w.top_k, tokens)
+    }
+    fn moe_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult {
+        if let Some(l) = lora {
+            self.check(l.ws, self.moe_lora_ws_bytes(w, l.r, tokens))?;
+        }
+        let (h, ne, k, n) = (w.hidden, w.n_experts, w.top_k, tokens);
+        self.check(ws, self.moe_ws_bytes(w, tokens))?;
+        let xv = self.rd::<f32>(x, n * h)?;
+        let wr = self.bf16_mat(w.router, ne * h)?;
+        let mut logits = vec![0.0f32; n * ne];
+        mm(false, true, n, ne, h, 1.0, &xv, &wr, 0.0, &mut logits);
+        let (probs, sel, wts) = route(&logits, n, ne, k, w.norm_topk);
+        let mut out = vec![0.0f32; n * h];
+        let mut experts = Vec::with_capacity(ne);
+        for e in 0..ne {
+            let (mut toks, mut slots) = (Vec::new(), Vec::new());
+            for t in 0..n {
+                for j in 0..k {
+                    if sel[t * k + j] == e {
+                        toks.push(t);
+                        slots.push(j);
+                    }
+                }
+            }
+            if toks.is_empty() {
+                experts.push(None);
+                continue;
+            }
+            let nt = toks.len();
+            let [wg, wu, wd] = self.expert_w(w, e)?;
+            let mut xs = vec![0.0f32; nt * h];
+            for (r, &t) in toks.iter().enumerate() {
+                xs[r * h..(r + 1) * h].copy_from_slice(&xv[t * h..(t + 1) * h]);
+            }
+            let im = w.inter;
+            let (mut g, mut u) = (vec![0.0f32; nt * im], vec![0.0f32; nt * im]);
+            mm(false, true, nt, im, h, 1.0, &xs, &wg, 0.0, &mut g);
+            mm(false, true, nt, im, h, 1.0, &xs, &wu, 0.0, &mut u);
+            if let Some(l) = lora {
+                self.lora_fwd_add(l, e, 0, &xs, nt, h, im, &mut g)?;
+                self.lora_fwd_add(l, e, 1, &xs, nt, h, im, &mut u)?;
+            }
+            let act: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| a / (1.0 + (-a).exp()) * b).collect();
+            let mut ye = vec![0.0f32; nt * h];
+            mm(false, true, nt, h, im, 1.0, &act, &wd, 0.0, &mut ye);
+            if let Some(l) = lora {
+                self.lora_fwd_add(l, e, 2, &act, nt, im, h, &mut ye)?;
+            }
+            for (r, (&t, &j)) in toks.iter().zip(&slots).enumerate() {
+                let wv = wts[t * k + j];
+                for (o, &v) in out[t * h..(t + 1) * h].iter_mut().zip(&ye[r * h..(r + 1) * h]) {
+                    *o += wv * v;
+                }
+            }
+            experts.push(Some((toks, slots, g, u, act, ye)));
+        }
+        self.moe.borrow_mut().insert(ws, MoeCache { probs, sel, wts, experts, x: xv });
+        self.put(y, &out, acc)
+    }
+    fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
+        if let Some(l) = lora {
+            self.check(l.ws, self.moe_lora_ws_bytes(w, l.r, tokens))?;
+        }
+        self.check(x, tokens * w.hidden * 4)?;
+        let (h, ne, k, n, im) = (w.hidden, w.n_experts, w.top_k, tokens, w.inter);
+        self.check(ws, self.moe_ws_bytes(w, tokens))?;
+        let cache = self.moe.borrow_mut().remove(&ws).ok_or("moe_bwd: workspace holds no forward state")?;
+        if cache.x.len() != n * h {
+            return Err("moe_bwd: token count differs from the forward".into());
+        }
+        let dout = self.rd::<f32>(dy, n * h)?;
+        let mut dxv = vec![0.0f32; n * h];
+        let mut dw = vec![0.0f32; n * k];
+        for (e, ec) in cache.experts.iter().enumerate() {
+            let Some((toks, slots, g, u, act, ye)) = ec else { continue };
+            let nt = toks.len();
+            let [wg, wu, wd] = self.expert_w(w, e)?;
+            let mut dye = vec![0.0f32; nt * h];
+            for (r, (&t, &j)) in toks.iter().zip(slots).enumerate() {
+                let wv = cache.wts[t * k + j];
+                let dor = &dout[t * h..(t + 1) * h];
+                dw[t * k + j] = dor.iter().zip(&ye[r * h..(r + 1) * h]).map(|(a, b)| a * b).sum();
+                for (d, &v) in dye[r * h..(r + 1) * h].iter_mut().zip(dor) {
+                    *d = wv * v;
+                }
+            }
+            let mut dact = vec![0.0f32; nt * im];
+            mm(false, false, nt, im, h, 1.0, &dye, &wd, 0.0, &mut dact);
+            if let Some(l) = lora {
+                self.lora_bwd_add(l, e, 2, act, &dye, nt, im, h, &mut dact)?;
+            }
+            let (mut dg, mut du) = (vec![0.0f32; nt * im], vec![0.0f32; nt * im]);
+            for i in 0..nt * im {
+                let sg = 1.0 / (1.0 + (-g[i]).exp());
+                du[i] = dact[i] * g[i] * sg;
+                dg[i] = dact[i] * u[i] * sg * (1.0 + g[i] * (1.0 - sg));
+            }
+            let mut dxs = vec![0.0f32; nt * h];
+            mm(false, false, nt, h, im, 1.0, &dg, &wg, 0.0, &mut dxs);
+            mm(false, false, nt, h, im, 1.0, &du, &wu, 1.0, &mut dxs);
+            if let Some(l) = lora {
+                let mut xs = vec![0.0f32; nt * h];
+                for (r, &t) in toks.iter().enumerate() {
+                    xs[r * h..(r + 1) * h].copy_from_slice(&cache.x[t * h..(t + 1) * h]);
+                }
+                self.lora_bwd_add(l, e, 0, &xs, &dg, nt, h, im, &mut dxs)?;
+                self.lora_bwd_add(l, e, 1, &xs, &du, nt, h, im, &mut dxs)?;
+            }
+            for (r, &t) in toks.iter().enumerate() {
+                for (d, &v) in dxv[t * h..(t + 1) * h].iter_mut().zip(&dxs[r * h..(r + 1) * h]) {
+                    *d += v;
+                }
+            }
+        }
+        let mut dlogits = vec![0.0f32; n * ne];
+        for t in 0..n {
+            let p = &cache.probs[t * ne..(t + 1) * ne];
+            let mut dp = vec![0.0f32; ne];
+            if w.norm_topk {
+                let ssum: f32 = (0..k).map(|j| p[cache.sel[t * k + j]]).sum();
+                let dot: f32 = (0..k).map(|j| dw[t * k + j] * cache.wts[t * k + j]).sum();
+                for j in 0..k {
+                    dp[cache.sel[t * k + j]] += (dw[t * k + j] - dot) / ssum;
+                }
+            } else {
+                for j in 0..k {
+                    dp[cache.sel[t * k + j]] += dw[t * k + j];
+                }
+            }
+            let dot: f32 = (0..ne).map(|i| dp[i] * p[i]).sum();
+            for i in 0..ne {
+                dlogits[t * ne + i] = p[i] * (dp[i] - dot);
+            }
+        }
+        let wr = self.bf16_mat(w.router, ne * h)?;
+        mm(false, false, n, h, ne, 1.0, &dlogits, &wr, 1.0, &mut dxv);
+        self.put(dx, &dxv, acc)
+    }
+
+    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult {
+        let (qd, kd) = (nh * hd, nkv * hd);
+        let (qv, kv, vv) = (self.rd::<f32>(q, b * t * qd)?, self.rd::<f32>(k, b * t * kd)?, self.rd::<f32>(v, b * t * kd)?);
+        self.check(lse, b * nh * t * 4)?;
+        let rep = nh / nkv;
+        let mut o = vec![0.0f32; b * t * qd];
+        let mut l = vec![0.0f32; b * nh * t];
+        let mut sc = vec![0.0f32; t];
+        for bi in 0..b {
+            for h in 0..nh {
+                let g = h / rep;
+                for i in 0..t {
+                    let qi = &qv[(bi * t + i) * qd + h * hd..][..hd];
+                    let mut m = f32::NEG_INFINITY;
+                    for j in 0..=i {
+                        let kj = &kv[(bi * t + j) * kd + g * hd..][..hd];
+                        sc[j] = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        m = m.max(sc[j]);
+                    }
+                    let s: f32 = (0..=i).map(|j| (sc[j] - m).exp()).sum();
+                    let oi = &mut o[(bi * t + i) * qd + h * hd..][..hd];
+                    for j in 0..=i {
+                        let p = (sc[j] - m).exp() / s;
+                        let vj = &vv[(bi * t + j) * kd + g * hd..][..hd];
+                        for (a, &bv) in oi.iter_mut().zip(vj) {
+                            *a += p * bv;
+                        }
+                    }
+                    l[(bi * nh + h) * t + i] = m + s.ln();
+                }
+            }
+        }
+        self.wr(out, &o)?;
+        self.wr(lse, &l)
+    }
+    fn attn_bwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, dq: DPtr, dk: DPtr, dv: DPtr, dbuf: DPtr, b: usize, t: usize, nh: usize,
+        nkv: usize, hd: usize, scale: f32,
+    ) -> BResult {
+        let (qd, kd) = (nh * hd, nkv * hd);
+        let (qv, kv, vv) = (self.rd::<f32>(q, b * t * qd)?, self.rd::<f32>(k, b * t * kd)?, self.rd::<f32>(v, b * t * kd)?);
+        let (ov, lv, dov) = (self.rd::<f32>(out, b * t * qd)?, self.rd::<f32>(lse, b * nh * t)?, self.rd::<f32>(dout, b * t * qd)?);
+        self.check(dbuf, b * nh * t * 4)?;
+        let (mut dqv, mut dkv, mut dvv) = (self.rd::<f32>(dq, b * t * qd)?, self.rd::<f32>(dk, b * t * kd)?, self.rd::<f32>(dv, b * t * kd)?);
+        let rep = nh / nkv;
+        for bi in 0..b {
+            for h in 0..nh {
+                let g = h / rep;
+                for i in 0..t {
+                    let r = (bi * t + i) * qd + h * hd;
+                    let (qi, doi) = (&qv[r..r + hd], &dov[r..r + hd]);
+                    let dsum: f32 = doi.iter().zip(&ov[r..r + hd]).map(|(a, b)| a * b).sum();
+                    let li = lv[(bi * nh + h) * t + i];
+                    for j in 0..=i {
+                        let c = (bi * t + j) * kd + g * hd;
+                        let (kj, vj) = (&kv[c..c + hd], &vv[c..c + hd]);
+                        let p = (qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale - li).exp();
+                        let dp: f32 = doi.iter().zip(vj).map(|(a, b)| a * b).sum();
+                        let ds = p * (dp - dsum) * scale;
+                        for x in 0..hd {
+                            dvv[c + x] += p * doi[x];
+                            dqv[r + x] += ds * kj[x];
+                            dkv[c + x] += ds * qi[x];
+                        }
+                    }
+                }
+            }
+        }
+        self.wr(dq, &dqv)?;
+        self.wr(dk, &dkv)?;
+        self.wr(dv, &dvv)
+    }
+    fn embed(&self, table: DPtr, tokens: DPtr, x: DPtr, n: usize, hidden: usize, vocab: usize) -> BResult {
+        let tk = self.rd::<i32>(tokens, n)?;
+        self.check(table, vocab * hidden * 2)?;
+        let mut xv = vec![0.0f32; n * hidden];
+        for (r, &t) in tk.iter().enumerate() {
+            if t >= 0 && (t as usize) < vocab {
+                let row = self.bf16_mat(table + (t as u64) * (hidden as u64) * 2, hidden)?;
+                xv[r * hidden..(r + 1) * hidden].copy_from_slice(&row);
+            }
+        }
+        self.wr(x, &xv)
+    }
+    fn rmsnorm_fwd(&self, x: DPtr, w: DPtr, y: DPtr, rows: usize, dim: usize, eps: f32) -> BResult {
+        let (xv, wv) = (self.rd::<f32>(x, rows * dim)?, self.rd::<f32>(w, dim)?);
+        let (mut yv, mut inv) = (vec![0.0f32; rows * dim], vec![0.0f32; rows]);
+        rmsnorm_rows(&xv, &wv, rows, dim, eps, &mut yv, &mut inv);
+        self.wr(y, &yv)
+    }
+    fn rmsnorm_bwd(&self, x: DPtr, w: DPtr, dy: DPtr, dx: DPtr, rows: usize, dim: usize, eps: f32, acc: bool) -> BResult {
+        let (xv, wv, dyv) = (self.rd::<f32>(x, rows * dim)?, self.rd::<f32>(w, dim)?, self.rd::<f32>(dy, rows * dim)?);
+        let (mut yv, mut inv) = (vec![0.0f32; rows * dim], vec![0.0f32; rows]);
+        rmsnorm_rows(&xv, &wv, rows, dim, eps, &mut yv, &mut inv);
+        let mut dxv = if acc { self.rd::<f32>(dx, rows * dim)? } else { vec![0.0f32; rows * dim] };
+        rmsnorm_rows_bwd(&xv, &wv, &inv, &dyv, rows, dim, &mut dxv);
+        self.wr(dx, &dxv)
+    }
+    fn headnorm_rope_fwd(
+        &self, raw: DPtr, w: DPtr, cos: DPtr, sin: DPtr, out: DPtr, tokens: usize, heads: usize, hd: usize, seq: usize, eps: f32,
+    ) -> BResult {
+        let rows = tokens * heads;
+        let xv = self.rd::<f32>(raw, rows * hd)?;
+        let mut o = xv.clone();
+        if w != 0 {
+            let wv = self.rd::<f32>(w, hd)?;
+            let mut inv = vec![0.0f32; rows];
+            rmsnorm_rows(&xv, &wv, rows, hd, eps, &mut o, &mut inv);
+        }
+        if let Some((c, s)) = self.rope_tables(cos, sin, seq, hd / 2)? {
+            for r in 0..rows {
+                let pos = (r / heads) % seq;
+                rope_apply(&mut o[r * hd..(r + 1) * hd], &c[pos * hd / 2..(pos + 1) * hd / 2], &s[pos * hd / 2..(pos + 1) * hd / 2]);
+            }
+        }
+        self.wr(out, &o)
+    }
+    fn headnorm_rope_bwd(
+        &self, raw: DPtr, w: DPtr, cos: DPtr, sin: DPtr, dout: DPtr, draw: DPtr, tokens: usize, heads: usize, hd: usize, seq: usize, eps: f32,
+    ) -> BResult {
+        let rows = tokens * heads;
+        let xv = self.rd::<f32>(raw, rows * hd)?;
+        let mut d = self.rd::<f32>(dout, rows * hd)?;
+        if let Some((c, s)) = self.rope_tables(cos, sin, seq, hd / 2)? {
+            for r in 0..rows {
+                let pos = (r / heads) % seq;
+                rope_apply_bwd(&mut d[r * hd..(r + 1) * hd], &c[pos * hd / 2..(pos + 1) * hd / 2], &s[pos * hd / 2..(pos + 1) * hd / 2]);
+            }
+        }
+        if w != 0 {
+            let wv = self.rd::<f32>(w, hd)?;
+            let (mut tmp, mut inv) = (vec![0.0f32; rows * hd], vec![0.0f32; rows]);
+            rmsnorm_rows(&xv, &wv, rows, hd, eps, &mut tmp, &mut inv);
+            let mut dx = vec![0.0f32; rows * hd];
+            rmsnorm_rows_bwd(&xv, &wv, &inv, &d, rows, hd, &mut dx);
+            d = dx;
+        }
+        self.wr(draw, &d)
+    }
+    fn add_bias(&self, y: DPtr, b: DPtr, rows: usize, dim: usize) -> BResult {
+        let (mut yv, bv) = (self.rd::<f32>(y, rows * dim)?, self.rd::<f32>(b, dim)?);
+        for r in 0..rows {
+            for (a, &c) in yv[r * dim..(r + 1) * dim].iter_mut().zip(&bv) {
+                *a += c;
+            }
+        }
+        self.wr(y, &yv)
+    }
+    fn swiglu_fwd(&self, g: DPtr, u: DPtr, act: DPtr, n: usize) -> BResult {
+        let (gv, uv) = (self.rd::<f32>(g, n)?, self.rd::<f32>(u, n)?);
+        let a: Vec<f32> = gv.iter().zip(&uv).map(|(&x, &y)| x / (1.0 + (-x).exp()) * y).collect();
+        self.wr(act, &a)
+    }
+    fn swiglu_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize) -> BResult {
+        let (dv, gv, uv) = (self.rd::<f32>(dact, n)?, self.rd::<f32>(g, n)?, self.rd::<f32>(u, n)?);
+        let (mut dgv, mut duv) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for i in 0..n {
+            let sg = 1.0 / (1.0 + (-gv[i]).exp());
+            duv[i] = dv[i] * gv[i] * sg;
+            dgv[i] = dv[i] * uv[i] * sg * (1.0 + gv[i] * (1.0 - sg));
+        }
+        self.wr(dg, &dgv)?;
+        self.wr(du, &duv)
+    }
+    fn lm_logits(&self, hn: DPtr, w: DPtr, logits: DPtr, scratch: DPtr, rows: usize, hidden: usize, vocab: usize) -> BResult {
+        if scratch != 0 {
+            self.check(scratch, rows * hidden.max(vocab) * 2)?;
+        }
+        let (hv, wv) = (self.rd::<f32>(hn, rows * hidden)?, self.bf16_mat(w, vocab * hidden)?);
+        let mut l = vec![0.0f32; rows * vocab];
+        mm(false, true, rows, vocab, hidden, 1.0, &hv, &wv, 0.0, &mut l);
+        self.wr(logits, &l)
+    }
+    fn lm_dx(&self, dlogits: DPtr, w: DPtr, dhn: DPtr, scratch: DPtr, rows: usize, hidden: usize, vocab: usize, acc: bool) -> BResult {
+        if scratch != 0 {
+            self.check(scratch, rows * hidden.max(vocab) * 2)?;
+        }
+        let (dl, wv) = (self.rd::<f32>(dlogits, rows * vocab)?, self.bf16_mat(w, vocab * hidden)?);
+        let mut d = vec![0.0f32; rows * hidden];
+        mm(false, false, rows, hidden, vocab, 1.0, &dl, &wv, 0.0, &mut d);
+        self.put(dhn, &d, acc)
+    }
+    fn ce_rows(&self, logits: DPtr, targets: DPtr, weights: DPtr, lse: DPtr, logp: DPtr, rows: usize, vocab: usize, write_grad: bool) -> BResult {
+        let mut l = self.rd::<f32>(logits, rows * vocab)?;
+        let tg = self.rd::<i32>(targets, rows)?;
+        let wts = if weights != 0 { Some(self.rd::<f32>(weights, rows)?) } else { None };
+        let (mut lo, mut lp) = (vec![0.0f32; rows], vec![0.0f32; rows]);
+        for r in 0..rows {
+            let row = &mut l[r * vocab..(r + 1) * vocab];
+            let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let s: f64 = row.iter().map(|&v| ((v - m) as f64).exp()).sum();
+            let ls = m as f64 + s.ln();
+            let t = tg[r];
+            let valid = t >= 0 && (t as usize) < vocab;
+            lo[r] = ls as f32;
+            lp[r] = if valid { (row[t as usize] as f64 - ls) as f32 } else { 0.0 };
+            if write_grad {
+                let g = match (&wts, valid) {
+                    (Some(w), true) => w[r],
+                    _ => 0.0,
+                };
+                for (j, v) in row.iter_mut().enumerate() {
+                    let p = ((*v as f64 - ls).exp()) as f32;
+                    *v = g * ((if j as i32 == t { 1.0 } else { 0.0 }) - p);
+                }
+            }
+        }
+        if lse != 0 {
+            self.wr(lse, &lo)?;
+        }
+        if logp != 0 {
+            self.wr(logp, &lp)?;
+        }
+        if write_grad {
+            self.wr(logits, &l)?;
+        }
+        Ok(())
+    }
+    fn sumsq(&self, x: DPtr, n: usize, scratch: DPtr) -> BResult<f64> {
+        self.check(scratch, super::backend::SUMSQ_SCRATCH_BYTES)?;
+        Ok(self.rd::<f32>(x, n)?.iter().map(|&v| (v as f64) * (v as f64)).sum())
+    }
+    fn adamw(&self, p: DPtr, g: DPtr, m: DPtr, v: DPtr, n: usize, a: &AdamArgs) -> BResult {
+        let (mut pv, gv, mut mv, mut vv) = (self.rd::<f32>(p, n)?, self.rd::<f32>(g, n)?, self.rd::<f32>(m, n)?, self.rd::<f32>(v, n)?);
+        for j in 0..n {
+            let gg = gv[j] * a.gscale;
+            mv[j] = a.beta1 * mv[j] + (1.0 - a.beta1) * gg;
+            vv[j] = a.beta2 * vv[j] + (1.0 - a.beta2) * gg * gg;
+            let upd = (mv[j] / a.bc1) / ((vv[j] / a.bc2).sqrt() + a.eps);
+            pv[j] -= a.lr * (upd + a.weight_decay * pv[j]);
+        }
+        self.wr(p, &pv)?;
+        self.wr(m, &mv)?;
+        self.wr(v, &vv)
+    }
+
+    fn rope_norm_q(&self, x: DPtr, stride: usize, b: &AttnBatchDev, nh: usize, hd: usize, w: DPtr, eps: f32, inv_freq: DPtr) -> BResult {
+        let rows = self.batch_rows(b)?;
+        let inv = self.rd::<f32>(inv_freq, hd / 2)?;
+        let wv = if w != 0 { Some(self.rd::<f32>(w, hd)?) } else { None };
+        for (r, &(_, pos)) in rows.iter().enumerate() {
+            let p = x + (r * stride * 4) as u64;
+            let mut v = self.rd::<f32>(p, nh * hd)?;
+            for h in 0..nh {
+                head_norm_rope(&mut v[h * hd..(h + 1) * hd], wv.as_deref(), eps, &inv, pos);
+            }
+            self.wr(p, &v)?;
+        }
+        Ok(())
+    }
+    fn kv_append(&self, c: &KvDev, b: &AttnBatchDev, k: DPtr, ks: usize, v: DPtr, vs: usize, w: DPtr, eps: f32, inv_freq: DPtr) -> BResult {
+        let rows = self.batch_rows(b)?;
+        let (hd, nkv) = (c.head_dim, c.n_kv_heads);
+        let inv = self.rd::<f32>(inv_freq, hd / 2)?;
+        let wv = if w != 0 { Some(self.rd::<f32>(w, hd)?) } else { None };
+        for (r, &(q, pos)) in rows.iter().enumerate() {
+            let mut kr = self.rd::<f32>(k + (r * ks * 4) as u64, nkv * hd)?;
+            let vr = self.rd::<f32>(v + (r * vs * 4) as u64, nkv * hd)?;
+            for h in 0..nkv {
+                head_norm_rope(&mut kr[h * hd..(h + 1) * hd], wv.as_deref(), eps, &inv, pos);
+                self.kv_write(c, q, pos, h, c.k, &kr[h * hd..(h + 1) * hd])?;
+                self.kv_write(c, q, pos, h, c.v, &vr[h * hd..(h + 1) * hd])?;
+            }
+        }
+        Ok(())
+    }
+    fn kv_copy_pages(&self, c: &KvDev, src: DPtr, dst: DPtr, n: usize) -> BResult {
+        let (s, d) = (self.rd::<i32>(src, n)?, self.rd::<i32>(dst, n)?);
+        let page = c.n_kv_heads * c.page_size * c.head_dim * if c.f32 { 4 } else { 2 };
+        for i in 0..n {
+            for pool in [c.k, c.v] {
+                let data = self.rd::<u8>(pool + (s[i] as usize * page) as u64, page)?;
+                self.wr(pool + (d[i] as usize * page) as u64, &data)?;
+            }
+        }
+        Ok(())
+    }
+    fn attn_splits(&self, _n_q: usize, _nh: usize, _nkv: usize, max_kv: usize) -> usize {
+        (max_kv / 256).clamp(1, 4)
+    }
+    fn attn_ws_bytes(&self, n_q: usize, nh: usize, hd: usize, splits: usize) -> usize {
+        if splits <= 1 { 0 } else { n_q * nh * splits * (hd + 2) * 4 }
+    }
+    fn attn_decode(
+        &self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32, splits: usize, ws: DPtr, ws_bytes: usize,
+    ) -> BResult {
+        if b.cu_q != 0 {
+            return Err("attn_decode: expects a decode batch (cu_q = null)".into());
+        }
+        let need = self.attn_ws_bytes(b.n_q, nh, c.head_dim, splits);
+        if need > ws_bytes {
+            return Err(format!("attn_decode: workspace {ws_bytes} < {need}"));
+        }
+        if need > 0 {
+            self.check(ws, need)?;
+        }
+        self.attn_rows(c, b, q, qs, out, os, nh, scale)
+    }
+    fn attn_prefill(&self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32) -> BResult {
+        self.attn_rows(c, b, q, qs, out, os, nh, scale)
+    }
+    fn sample(
+        &self, logits: DPtr, stride: usize, rows: usize, vocab: usize, p: &SampleArgs, hist: DPtr, hstride: usize, hist_len: DPtr, stream: DPtr,
+        step: DPtr, tok: DPtr, lp: DPtr,
+    ) -> BResult {
+        let streams = if stream != 0 { self.rd::<i32>(stream, rows)? } else { (0..rows as i32).collect() };
+        let steps = if step != 0 { self.rd::<i32>(step, rows)? } else { vec![0; rows] };
+        let hl = if hist != 0 && hist_len != 0 { Some(self.rd::<i32>(hist_len, rows)?) } else { None };
+        let (mut toks, mut lps) = (vec![0i32; rows], vec![0.0f32; rows]);
+        for r in 0..rows {
+            let raw = self.rd::<f32>(logits + (r * stride * 4) as u64, vocab)?;
+            let h = match &hl {
+                Some(l) => self.rd::<i32>(hist + (r * hstride * 4) as u64, l[r].max(0) as usize)?,
+                None => Vec::new(),
+            };
+            let t = host_sample(&raw, &h, p, streams[r], steps[r]);
+            let tt = if p.temperature > 0.0 { p.temperature } else { 1.0 };
+            let m = raw.iter().map(|&x| x / tt).fold(f32::NEG_INFINITY, f32::max);
+            let s: f64 = raw.iter().map(|&x| ((x / tt - m) as f64).exp()).sum();
+            toks[r] = t as i32;
+            lps[r] = ((raw[t] / tt - m) as f64 - s.ln()) as f32;
+        }
+        self.wr(tok, &toks)?;
+        if lp != 0 {
+            self.wr(lp, &lps)?;
+        }
+        Ok(())
+    }
+}
+
+/// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).
+fn head_norm_rope(x: &mut [f32], w: Option<&[f32]>, eps: f32, inv: &[f32], pos: usize) {
+    let hd = x.len();
+    if let Some(w) = w {
+        let src = x.to_vec();
+        let mut inv_rms = [0.0f32];
+        rmsnorm_rows(&src, w, 1, hd, eps, x, &mut inv_rms);
+    }
+    let (cs, sn): (Vec<f32>, Vec<f32>) = inv
+        .iter()
+        .map(|&f| {
+            let a = (pos as f32) * f;
+            ((a as f64).cos() as f32, (a as f64).sin() as f32)
+        })
+        .unzip();
+    rope_apply(x, &cs, &sn);
+}
+
+/// Host stand-in for `hsf_sample`: greedy = argmax of the raw logits (ties -> lowest id); otherwise the GPU
+/// filter order (penalty once per distinct history token, temperature, top-k, min-p, top-p over the top-k
+/// mass) and a Gumbel-max draw from a hash of (seed, stream, step, token). Distributionally equivalent to the
+/// GPU sampler, not bit-identical (Philox is not reproduced).
+fn host_sample(raw: &[f32], hist: &[i32], p: &SampleArgs, stream: i32, step: i32) -> usize {
+    let v = raw.len();
+    if p.temperature <= 0.0 {
+        let mut best = 0;
+        for i in 1..v {
+            if raw[i] > raw[best] {
+                best = i;
+            }
+        }
+        return best;
+    }
+    let mut l = raw.to_vec();
+    if (p.repetition_penalty - 1.0).abs() > 1e-6 {
+        let mut seen = std::collections::HashSet::new();
+        for &t in hist {
+            if t >= 0 && (t as usize) < v && seen.insert(t) {
+                let x = &mut l[t as usize];
+                *x = if *x > 0.0 { *x / p.repetition_penalty } else { *x * p.repetition_penalty };
+            }
+        }
+    }
+    let z: Vec<f32> = l.iter().map(|&x| if x.is_nan() { f32::NEG_INFINITY } else { x / p.temperature }).collect();
+    let mut order: Vec<usize> = (0..v).collect();
+    order.sort_by(|&a, &b| z[b].partial_cmp(&z[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    if p.top_k > 0 && p.top_k < v {
+        order.truncate(p.top_k);
+    }
+    let zmax = z[order[0]];
+    let mass: Vec<f64> = order.iter().map(|&i| ((z[i] - zmax) as f64).exp()).collect();
+    let total: f64 = mass.iter().sum();
+    let mut kept: Vec<usize> = Vec::new();
+    let mut acc = 0.0;
+    for (j, &i) in order.iter().enumerate() {
+        if p.min_p > 0.0 && ((z[i] - zmax) as f64) < (p.min_p as f64).ln() {
+            continue;
+        }
+        kept.push(i);
+        acc += mass[j];
+        if p.top_p < 1.0 && acc >= p.top_p as f64 * total {
+            break;
+        }
+    }
+    let mut best = (f64::NEG_INFINITY, kept[0]);
+    for &i in &kept {
+        let mut hsh = p.seed ^ (stream as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (step as u64).wrapping_mul(0xC2B2AE3D27D4EB4F) ^ (i as u64).wrapping_mul(0x165667B19E3779F9);
+        hsh ^= hsh >> 33;
+        hsh = hsh.wrapping_mul(0xff51afd7ed558ccd);
+        hsh ^= hsh >> 33;
+        hsh = hsh.wrapping_mul(0xc4ceb9fe1a85ec53);
+        hsh ^= hsh >> 33;
+        let u = ((hsh >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        let g = (z[i] - zmax) as f64 - (-u.ln()).ln();
+        if g > best.0 {
+            best = (g, i);
+        }
+    }
+    best.1
+}
+
+impl HostBackend {
+    fn lora_ab(&self, l: &MoeLoraDev, e: usize, j: usize, inp: usize, out: usize) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let a = self.rd::<f32>(l.a[j] + (e * l.astride[j] * 4) as u64, l.r * inp)?;
+        let b = self.rd::<f32>(l.b[j] + (e * l.bstride[j] * 4) as u64, out * l.r)?;
+        Ok((a, b))
+    }
+
+    /// y += s (x A^T) B^T for expert e, projection j.
+    #[allow(clippy::too_many_arguments)]
+    fn lora_fwd_add(&self, l: &MoeLoraDev, e: usize, j: usize, x: &[f32], nt: usize, inp: usize, out: usize, y: &mut [f32]) -> BResult {
+        let (a, b) = self.lora_ab(l, e, j, inp, out)?;
+        let mut t = vec![0.0f32; nt * l.r];
+        mm(false, true, nt, l.r, inp, 1.0, x, &a, 0.0, &mut t);
+        mm(false, true, nt, out, l.r, l.scale, &t, &b, 1.0, y);
+        Ok(())
+    }
+
+    /// dx += s (dy B) A and the LoRA grads (+=) of expert e, projection j (same math as the CPU reference).
+    #[allow(clippy::too_many_arguments)]
+    fn lora_bwd_add(&self, l: &MoeLoraDev, e: usize, j: usize, x: &[f32], dy: &[f32], nt: usize, inp: usize, out: usize, dx: &mut [f32]) -> BResult {
+        let (a, b) = self.lora_ab(l, e, j, inp, out)?;
+        let r = l.r;
+        let mut du = vec![0.0f32; nt * r];
+        mm(false, false, nt, r, out, l.scale, dy, &b, 0.0, &mut du);
+        mm(false, false, nt, inp, r, 1.0, &du, &a, 1.0, dx);
+        if l.ga[j] != 0 && l.gb[j] != 0 {
+            let mut u = vec![0.0f32; nt * r];
+            mm(false, true, nt, r, inp, 1.0, x, &a, 0.0, &mut u);
+            let (pa, pb) = (l.ga[j] + (e * l.astride[j] * 4) as u64, l.gb[j] + (e * l.bstride[j] * 4) as u64);
+            let mut gb = self.rd::<f32>(pb, out * r)?;
+            mm(true, false, out, r, nt, l.scale, dy, &u, 1.0, &mut gb);
+            let mut ga = self.rd::<f32>(pa, r * inp)?;
+            mm(true, false, r, inp, nt, 1.0, &du, x, 1.0, &mut ga);
+            self.wr(pb, &gb)?;
+            self.wr(pa, &ga)?;
+        }
+        Ok(())
+    }
+
+    /// (sequence, position) of every query row of a batch descriptor.
+    fn batch_rows(&self, b: &AttnBatchDev) -> BResult<Vec<(usize, usize)>> {
+        let kv = self.rd::<i32>(b.kv_len, b.n_seqs)?;
+        let mut rows = Vec::with_capacity(b.n_q);
+        if b.cu_q == 0 {
+            if b.n_q != b.n_seqs {
+                return Err("decode batch: n_q != n_seqs".into());
+            }
+            for (q, &l) in kv.iter().enumerate() {
+                if l < 1 {
+                    return Err("decode batch: kv_len < 1".into());
+                }
+                rows.push((q, l as usize - 1));
+            }
+        } else {
+            let cu = self.rd::<i32>(b.cu_q, b.n_seqs + 1)?;
+            for q in 0..b.n_seqs {
+                let n = (cu[q + 1] - cu[q]) as i64;
+                if n > b.max_q as i64 || kv[q] as i64 - n < 0 {
+                    return Err("chunk batch: bad cu_q / kv_len / max_q".into());
+                }
+                for r in 0..n {
+                    rows.push((q, (kv[q] as i64 - n + r) as usize));
+                }
+            }
+            if rows.len() != b.n_q {
+                return Err("chunk batch: n_q != cu_q[n_seqs]".into());
+            }
+        }
+        Ok(rows)
+    }
+
+    fn kv_addr(&self, c: &KvDev, pool: DPtr, q: usize, pos: usize, h: usize) -> BResult<DPtr> {
+        let page = self.rd::<i32>(c.block_table + ((q * c.bt_stride + pos / c.page_size) * 4) as u64, 1)?[0];
+        if page < 0 {
+            return Err("negative page id".into());
+        }
+        let e = ((page as usize * c.n_kv_heads + h) * c.page_size + pos % c.page_size) * c.head_dim;
+        Ok(pool + (e * if c.f32 { 4 } else { 2 }) as u64)
+    }
+
+    fn kv_write(&self, c: &KvDev, q: usize, pos: usize, h: usize, pool: DPtr, x: &[f32]) -> BResult {
+        let a = self.kv_addr(c, pool, q, pos, h)?;
+        if c.f32 {
+            self.wr(a, x)
+        } else {
+            self.wr(a, &x.iter().map(|&v| crate::st::f32_to_bf16(v)).collect::<Vec<u16>>())
+        }
+    }
+
+    fn kv_read(&self, c: &KvDev, q: usize, pos: usize, h: usize, pool: DPtr) -> BResult<Vec<f32>> {
+        let a = self.kv_addr(c, pool, q, pos, h)?;
+        if c.f32 { self.rd::<f32>(a, c.head_dim) } else { self.bf16_mat(a, c.head_dim) }
+    }
+
+    /// Causal attention of every batch row over its sequence's cached keys (same arithmetic as the CPU
+    /// reference `attn_fwd`).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_rows(&self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32) -> BResult {
+        let rows = self.batch_rows(b)?;
+        let (hd, nkv) = (c.head_dim, c.n_kv_heads);
+        let rep = nh / nkv;
+        for (r, &(sq, pos)) in rows.iter().enumerate() {
+            let qv = self.rd::<f32>(q + (r * qs * 4) as u64, nh * hd)?;
+            let mut keys = Vec::with_capacity(nkv);
+            let mut vals = Vec::with_capacity(nkv);
+            for g in 0..nkv {
+                let (mut kk, mut vv) = (Vec::with_capacity(pos + 1), Vec::with_capacity(pos + 1));
+                for j in 0..=pos {
+                    kk.push(self.kv_read(c, sq, j, g, c.k)?);
+                    vv.push(self.kv_read(c, sq, j, g, c.v)?);
+                }
+                keys.push(kk);
+                vals.push(vv);
+            }
+            let mut o = vec![0.0f32; nh * hd];
+            let mut sc = vec![0.0f32; pos + 1];
+            for h in 0..nh {
+                let g = h / rep;
+                let qi = &qv[h * hd..(h + 1) * hd];
+                let mut m = f32::NEG_INFINITY;
+                for j in 0..=pos {
+                    let d: f32 = qi.iter().zip(&keys[g][j]).map(|(x, y)| x * y).sum();
+                    sc[j] = d * scale;
+                    m = m.max(sc[j]);
+                }
+                let mut ssum = 0.0f32;
+                for s in sc.iter_mut() {
+                    *s = (*s - m).exp();
+                    ssum += *s;
+                }
+                let oh = &mut o[h * hd..(h + 1) * hd];
+                for j in 0..=pos {
+                    let pr = sc[j] / ssum;
+                    for (a, &vv) in oh.iter_mut().zip(&vals[g][j]) {
+                        *a += pr * vv;
+                    }
+                }
+            }
+            self.wr(out + (r * os * 4) as u64, &o)?;
+        }
+        Ok(())
+    }
+}

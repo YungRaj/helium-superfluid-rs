@@ -1,0 +1,387 @@
+//! Dataset loading + batching for `helium moe sft|dpo|grpo|eval`.
+//!
+//! Every training example becomes a token sequence plus a per-token "is target" mask. Model rows use the usual
+//! shift: input `tokens[0..n-1]`, target `tokens[i+1]` at position `i` (or -100 when not trained). Batches
+//! are right-padded (padding sits after every real token, so causal attention never sees it) with -100
+//! targets, which the GPU runtime ignores.
+
+use super::chat::{parse_messages, ChatTemplate, Msg, MoeTokenizer};
+use helium_core::json::{parse_json, JsonValue};
+use helium_core::RagIndex;
+
+/// Tokenized example: `tokens` and `train[i]` = token `i` is a prediction target.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Example {
+    pub tokens: Vec<i32>,
+    pub train: Vec<bool>,
+}
+
+impl Example {
+    pub fn n_targets(&self) -> usize {
+        self.train.iter().skip(1).filter(|&&t| t).count()
+    }
+    fn push(&mut self, ids: &[i32], train: bool) {
+        self.tokens.extend_from_slice(ids);
+        self.train.extend(std::iter::repeat_n(train, ids.len()));
+    }
+}
+
+/// Options shared by the chat-formatted datasets.
+#[derive(Clone)]
+pub struct FormatOpts<'a> {
+    pub tok: &'a MoeTokenizer,
+    pub tmpl: &'a ChatTemplate,
+    /// Train on every assistant turn (else only the final one).
+    pub train_all_assistant: bool,
+    /// Treat `prompt`/`completion` text as raw (no chat template), e.g. for base models.
+    pub raw: bool,
+    pub rag: Option<&'a RagIndex>,
+    pub rag_top_k: usize,
+    pub rag_max_chars: usize,
+    pub system: Option<&'a str>,
+}
+
+/// Inject RAG context for the last user query into the system prompt (`--rag`).
+pub fn augment_with_rag(msgs: &mut Vec<Msg>, rag: Option<&RagIndex>, top_k: usize, max_chars: usize) {
+    let Some(idx) = rag else { return };
+    let Some(q) = msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()) else { return };
+    let ctx = idx.format_context(&q, top_k.max(1), max_chars);
+    if ctx.is_empty() {
+        return;
+    }
+    if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
+        sys.content = format!("{}\n\n{ctx}", sys.content);
+    } else {
+        msgs.insert(0, Msg::new("system", &ctx));
+    }
+}
+
+fn with_system(mut msgs: Vec<Msg>, system: Option<&str>) -> Vec<Msg> {
+    if let Some(s) = system {
+        if msgs.first().is_none_or(|m| m.role != "system") {
+            msgs.insert(0, Msg::new("system", s));
+        }
+    }
+    msgs
+}
+
+/// Tokenize a chat conversation (assistant-only targets).
+pub fn encode_chat(o: &FormatOpts, msgs: &[Msg]) -> Example {
+    let mut m = with_system(msgs.to_vec(), o.system);
+    augment_with_rag(&mut m, o.rag, o.rag_top_k, o.rag_max_chars);
+    let mut ex = Example::default();
+    for (s, t) in o.tmpl.render(&m, false, true, o.train_all_assistant) {
+        ex.push(&o.tok.encode(&s), t);
+    }
+    ex
+}
+
+fn message_or_text(v: &JsonValue) -> Option<String> {
+    match v {
+        JsonValue::Str(s) => Some(s.clone()),
+        JsonValue::Object(_) => v.get("content").and_then(JsonValue::as_str).map(|s| s.to_string()),
+        JsonValue::Array(a) => a.last().and_then(|m| m.get("content")).and_then(JsonValue::as_str).map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+/// Prompt messages of a `{prompt|messages, ...}` record.
+pub fn prompt_messages(j: &JsonValue) -> Result<Vec<Msg>, String> {
+    if let Some(m) = j.get("messages") {
+        let mut msgs = parse_messages(m)?;
+        // a trailing assistant turn is the target, not part of the prompt
+        if msgs.last().is_some_and(|m| m.role == "assistant") {
+            msgs.pop();
+        }
+        return Ok(msgs);
+    }
+    if let Some(p) = j.get("prompt") {
+        return match p {
+            JsonValue::Str(s) => Ok(vec![Msg::new("user", s)]),
+            JsonValue::Array(_) => parse_messages(p),
+            _ => Err("prompt must be a string or a message list".into()),
+        };
+    }
+    Err("record needs \"prompt\" or \"messages\"".into())
+}
+
+/// Parse one SFT JSONL record: `{"messages": [...]}`, `{"prompt", "completion"|"response"}` or `{"text"}`.
+pub fn encode_sft_record(o: &FormatOpts, line: &str) -> Result<Example, String> {
+    let j = parse_json(line).map_err(|e| format!("bad JSON: {e}"))?;
+    if let Some(m) = j.get("messages") {
+        let msgs = parse_messages(m)?;
+        if !msgs.iter().any(|m| m.role == "assistant") {
+            return Err("conversation has no assistant turn".into());
+        }
+        return Ok(encode_chat(o, &msgs));
+    }
+    if let Some(t) = j.get("text").and_then(JsonValue::as_str) {
+        let ids = o.tok.encode(t);
+        return Ok(Example { train: vec![true; ids.len()], tokens: ids });
+    }
+    let p = j.get("prompt").and_then(JsonValue::as_str).ok_or("record needs messages, text, or prompt+completion")?;
+    let c = j.get("completion").or_else(|| j.get("response")).and_then(JsonValue::as_str).ok_or("missing completion/response")?;
+    if o.raw {
+        let mut ex = Example::default();
+        ex.push(&o.tok.encode(p), false);
+        ex.push(&o.tok.encode(c), true);
+        return Ok(ex);
+    }
+    Ok(encode_chat(o, &[Msg::new("user", p), Msg::new("assistant", c)]))
+}
+
+/// Load an SFT dataset: `.jsonl` records, or any other file as plain text (every token trained, split into
+/// windows of `window` tokens).
+pub fn load_sft(path: &std::path::Path, o: &FormatOpts, window: usize) -> Result<(Vec<Example>, usize), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    let is_jsonl = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "jsonl" || e == "json") || raw.trim_start().starts_with('{');
+    if is_jsonl {
+        for (ln, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match encode_sft_record(o, line) {
+                Ok(ex) if ex.n_targets() > 0 => out.push(ex),
+                Ok(_) => skipped += 1,
+                Err(e) => {
+                    skipped += 1;
+                    if skipped <= 5 {
+                        eprintln!("[moe] {}:{}: skipped ({e})", path.display(), ln + 1);
+                    }
+                }
+            }
+        }
+    } else {
+        let ids = o.tok.encode(&raw);
+        for c in ids.chunks(window.max(2)) {
+            if c.len() >= 2 {
+                out.push(Example { tokens: c.to_vec(), train: vec![true; c.len()] });
+            }
+        }
+    }
+    Ok((out, skipped))
+}
+
+/// A DPO pair: prompt + chosen / rejected full sequences (only response tokens are targets).
+#[derive(Clone, Debug)]
+pub struct DpoPair {
+    pub chosen: Example,
+    pub rejected: Example,
+}
+
+/// Parse `{prompt|messages, chosen, rejected}` (chosen / rejected: string, message, or message list whose
+/// last message is the assistant answer).
+pub fn encode_dpo_record(o: &FormatOpts, line: &str) -> Result<DpoPair, String> {
+    let j = parse_json(line).map_err(|e| format!("bad JSON: {e}"))?;
+    let c = j.get("chosen").and_then(message_or_text).ok_or("missing chosen")?;
+    let r = j.get("rejected").and_then(message_or_text).ok_or("missing rejected")?;
+    if o.raw {
+        let p = j.get("prompt").and_then(JsonValue::as_str).ok_or("raw mode needs a string prompt")?;
+        let pi = o.tok.encode(p);
+        let mk = |resp: &str| {
+            let mut ex = Example::default();
+            ex.push(&pi, false);
+            ex.push(&o.tok.encode(resp), true);
+            ex
+        };
+        return Ok(DpoPair { chosen: mk(&c), rejected: mk(&r) });
+    }
+    let prompt = prompt_messages(&j)?;
+    let fo = FormatOpts { train_all_assistant: false, ..o.clone() };
+    let mk = |resp: &str| {
+        let mut m = prompt.clone();
+        m.push(Msg::new("assistant", resp));
+        encode_chat(&fo, &m)
+    };
+    Ok(DpoPair { chosen: mk(&c), rejected: mk(&r) })
+}
+
+pub fn load_jsonl<T>(path: &std::path::Path, mut f: impl FnMut(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let mut bad = 0;
+    for (ln, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match f(line) {
+            Ok(x) => out.push(x),
+            Err(e) => {
+                bad += 1;
+                if bad <= 5 {
+                    eprintln!("[moe] {}:{}: skipped ({e})", path.display(), ln + 1);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{}: no usable records", path.display()));
+    }
+    Ok(out)
+}
+
+/// A GRPO prompt.
+#[derive(Clone, Debug)]
+pub struct GrpoPrompt {
+    pub tokens: Vec<i32>,
+    pub sample: super::reward::RewardSample,
+}
+
+pub fn encode_grpo_record(o: &FormatOpts, line: &str, enable_thinking: bool) -> Result<GrpoPrompt, String> {
+    let j = parse_json(line).map_err(|e| format!("bad JSON: {e}"))?;
+    let answers = match j.get("answer").or_else(|| j.get("answers")) {
+        Some(JsonValue::Str(s)) => vec![s.clone()],
+        Some(JsonValue::Number(x)) => vec![format!("{x}")],
+        Some(JsonValue::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_f64().map(|x| format!("{x}")))).collect(),
+        _ => Vec::new(),
+    };
+    let (text, prompt_text) = if o.raw {
+        let p = j.get("prompt").and_then(JsonValue::as_str).ok_or("raw mode needs a string prompt")?;
+        (p.to_string(), p.to_string())
+    } else {
+        let mut msgs = with_system(prompt_messages(&j)?, o.system);
+        let user = msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
+        augment_with_rag(&mut msgs, o.rag, o.rag_top_k, o.rag_max_chars);
+        (o.tmpl.prompt(&msgs, enable_thinking), user)
+    };
+    let tokens = o.tok.encode(&text);
+    if tokens.is_empty() {
+        return Err("empty prompt".into());
+    }
+    Ok(GrpoPrompt { tokens, sample: super::reward::RewardSample { prompt_text, answers, raw_json: line.to_string() } })
+}
+
+// ------------------------------------------------------------------------------------------------ batching
+
+/// A padded `[rows, seq]` model batch.
+#[derive(Clone, Debug, Default)]
+pub struct RowBatch {
+    pub tokens: Vec<u32>,
+    pub targets: Vec<i32>,
+    pub rows: usize,
+    pub seq: usize,
+}
+
+/// Model input/target row of one example, truncated to `max_seq` positions.
+pub fn example_row(ex: &Example, max_seq: usize) -> (Vec<u32>, Vec<i32>) {
+    let n = ex.tokens.len().min(max_seq + 1);
+    let mut inp = Vec::with_capacity(n.saturating_sub(1));
+    let mut tg = Vec::with_capacity(n.saturating_sub(1));
+    for i in 0..n.saturating_sub(1) {
+        inp.push(ex.tokens[i] as u32);
+        tg.push(if ex.train[i + 1] { ex.tokens[i + 1] } else { -100 });
+    }
+    (inp, tg)
+}
+
+/// Pad rows to a common length (the longest row; or exactly `fixed` when given).
+pub fn pad_rows(rows: &[(Vec<u32>, Vec<i32>)], pad: u32, fixed: Option<usize>) -> RowBatch {
+    let seq = fixed.unwrap_or_else(|| rows.iter().map(|r| r.0.len()).max().unwrap_or(1)).max(1);
+    let mut b = RowBatch { rows: rows.len(), seq, ..Default::default() };
+    for (inp, tg) in rows {
+        let n = inp.len().min(seq);
+        b.tokens.extend_from_slice(&inp[..n]);
+        b.targets.extend_from_slice(&tg[..n]);
+        b.tokens.extend(std::iter::repeat_n(pad, seq - n));
+        b.targets.extend(std::iter::repeat_n(-100, seq - n));
+    }
+    b
+}
+
+/// Packing: concatenate examples into a stream and cut fixed rows of `seq` positions (examples may straddle
+/// rows; attention is not masked between packed examples, as in standard HF packing).
+pub fn pack_examples(exs: &[Example], seq: usize) -> Vec<(Vec<u32>, Vec<i32>)> {
+    let mut stream = Example::default();
+    for e in exs {
+        stream.tokens.extend_from_slice(&e.tokens);
+        // the first token of each example is never a target of the previous example's last token
+        stream.train.push(false);
+        stream.train.extend_from_slice(&e.train[1..]);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < stream.tokens.len() {
+        let end = (i + seq + 1).min(stream.tokens.len());
+        let ex = Example { tokens: stream.tokens[i..end].to_vec(), train: stream.train[i..end].to_vec() };
+        let row = example_row(&ex, seq);
+        if row.1.iter().any(|&t| t != -100) {
+            out.push(row);
+        }
+        i = end - 1;
+        if end == stream.tokens.len() {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moe::chat::tiny_tokenizer_json;
+    use helium_tokenizer::{HfTokenizer, Tokenizer};
+
+    fn tok() -> MoeTokenizer {
+        MoeTokenizer::new(Tokenizer::Hf(HfTokenizer::from_json_str(&tiny_tokenizer_json()).unwrap()))
+    }
+
+    #[test]
+    fn sft_targets_only_assistant() {
+        let t = tok();
+        let tm = ChatTemplate::default();
+        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, system: None };
+        let ex = encode_sft_record(&o, r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}"#).unwrap();
+        let trained: Vec<i32> = ex.tokens.iter().zip(&ex.train).filter(|(_, t)| **t).map(|(x, _)| *x).collect();
+        assert_eq!(t.decode(&trained), "yo<|im_end|>");
+        let (inp, tg) = example_row(&ex, 1000);
+        assert_eq!(inp.len(), ex.tokens.len() - 1);
+        let tgt: Vec<i32> = tg.iter().copied().filter(|&x| x != -100).collect();
+        assert_eq!(t.decode(&tgt), "yo<|im_end|>");
+        // prompt/completion + raw
+        let o2 = FormatOpts { raw: true, ..o.clone() };
+        let ex2 = encode_sft_record(&o2, r#"{"prompt":"a","completion":"b"}"#).unwrap();
+        assert_eq!(ex2.n_targets(), 1);
+        // system prompt injection
+        let o3 = FormatOpts { system: Some("SYS"), ..o.clone() };
+        let ex3 = encode_sft_record(&o3, r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}"#).unwrap();
+        assert!(t.decode(&ex3.tokens).starts_with("<|im_start|>system\nSYS<|im_end|>"));
+    }
+
+    #[test]
+    fn dpo_and_grpo_records() {
+        let t = tok();
+        let tm = ChatTemplate::default();
+        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, system: None };
+        let p = encode_dpo_record(&o, r#"{"prompt":"q","chosen":"good","rejected":[{"role":"user","content":"q"},{"role":"assistant","content":"bad"}]}"#).unwrap();
+        let tr = |e: &Example| t.decode(&e.tokens.iter().zip(&e.train).filter(|(_, x)| **x).map(|(a, _)| *a).collect::<Vec<_>>());
+        assert_eq!(tr(&p.chosen), "good<|im_end|>");
+        assert_eq!(tr(&p.rejected), "bad<|im_end|>");
+        // the shared prompt prefix is identical
+        let n = p.chosen.train.iter().position(|&x| x).unwrap();
+        assert_eq!(&p.chosen.tokens[..n], &p.rejected.tokens[..n]);
+        let g = encode_grpo_record(&o, r#"{"prompt":"2+2?","answer":4}"#, false).unwrap();
+        assert_eq!(g.sample.answers, vec!["4".to_string()]);
+        assert!(t.decode(&g.tokens).ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    }
+
+    #[test]
+    fn padding_and_packing() {
+        let a = Example { tokens: vec![1, 2, 3], train: vec![false, true, true] };
+        let b = Example { tokens: vec![4, 5, 6, 7, 8], train: vec![false, false, true, true, true] };
+        let rows = vec![example_row(&a, 10), example_row(&b, 10)];
+        let pb = pad_rows(&rows, 0, None);
+        assert_eq!(pb.seq, 4);
+        assert_eq!(pb.tokens, vec![1, 2, 0, 0, 4, 5, 6, 7]);
+        assert_eq!(pb.targets, vec![2, 3, -100, -100, -100, 6, 7, 8]);
+        assert_eq!(pb.targets.iter().filter(|&&t| t != -100).count(), 5);
+        let packed = pack_examples(&[a.clone(), b.clone()], 3);
+        // stream: 1 2 3 4 5 6 7 8, train: f t t f f t t t
+        assert_eq!(packed[0], (vec![1, 2, 3], vec![2, 3, -100]));
+        assert_eq!(packed[1], (vec![4, 5, 6], vec![-100, 6, 7]));
+        assert_eq!(packed[2], (vec![7], vec![8]));
+        // truncation
+        assert_eq!(example_row(&b, 2), (vec![4, 5], vec![-100, 6]));
+    }
+}

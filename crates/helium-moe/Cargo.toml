@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 description = "Qwen3-MoE config, NF4 quantization, streaming safetensors loader, CPU reference forward/backward (LoRA) and adapters"
 
+[features]
+# Real CUDA kernels for the GPU trainer (`gpu::cuda`, `GpuQwen3Moe::load`). Without it the trainer still
+# builds and runs on the host-emulation backend. On a machine without nvcc, `HSF_CUDA_STUBS=1 cargo check
+# --features cuda` type-checks everything against the C++ stubs.
+cuda = ["helium-kernels/cuda"]
+
 [dependencies]
 helium-core = { path = "../helium-core" }
 helium-kernels = { path = "../helium-kernels" }

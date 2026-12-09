@@ -392,6 +392,15 @@ bool mo_streams_enabled() {
 // Per-device pinned bounce buffer for device-to-host reads (grow-only).
 struct MoPinned { void* p = nullptr; size_t cap = 0; };
 MoPinned g_pinned[MO_MAX_DEV];
+cudaStream_t g_dev_streams[MO_MAX_DEV];
+
+int mo_stream_device(void* s) {
+    if (!s) return -1;
+    for (int d = 0; d < MO_MAX_DEV; ++d) {
+        if (g_dev_streams[d] == static_cast<cudaStream_t>(s)) return d;
+    }
+    return -1;
+}
 }  // namespace
 
 extern "C" {
@@ -400,15 +409,14 @@ void* hsf_get_stream(void) { return g_cur_stream; }
 void hsf_set_stream(void* stream) { g_cur_stream = static_cast<cudaStream_t>(stream); }
 
 void* hsf_device_stream(int32_t dev) {
-    static cudaStream_t streams[MO_MAX_DEV];
     if (!mo_streams_enabled() || dev < 0 || dev >= MO_MAX_DEV) return nullptr;
-    if (!streams[dev]) {
+    if (!g_dev_streams[dev]) {
         const int prev = mo_cur_dev();
         if (cudaSetDevice(dev) != cudaSuccess) return nullptr;
-        if (cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) streams[dev] = nullptr;
+        if (cudaStreamCreateWithFlags(&g_dev_streams[dev], cudaStreamNonBlocking) != cudaSuccess) g_dev_streams[dev] = nullptr;
         if (prev >= 0) cudaSetDevice(prev);
     }
-    return streams[dev];
+    return g_dev_streams[dev];
 }
 
 int32_t hsf_stream_sync(void* stream) {
@@ -419,11 +427,26 @@ int32_t hsf_stream_sync(void* stream) {
 int32_t hsf_stream_wait(void* waiter, void* signaler) {
     if (!mo_has_device()) return 0;
     if (waiter == signaler) return 1;
+    const int prev = mo_cur_dev();
+    const int sig_dev = mo_stream_device(signaler);
+    const int wait_dev = mo_stream_device(waiter);
+    if (sig_dev >= 0 && sig_dev != prev) {
+        if (cudaSetDevice(sig_dev) != cudaSuccess) return -1;
+    }
     cudaEvent_t ev;
-    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return -1;
-    const bool ok = cudaEventRecord(ev, static_cast<cudaStream_t>(signaler)) == cudaSuccess &&
-                    cudaStreamWaitEvent(static_cast<cudaStream_t>(waiter), ev, 0) == cudaSuccess;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        if (prev >= 0) cudaSetDevice(prev);
+        return -1;
+    }
+    bool ok = cudaEventRecord(ev, static_cast<cudaStream_t>(signaler)) == cudaSuccess;
+    if (ok && wait_dev >= 0 && wait_dev != (sig_dev >= 0 ? sig_dev : prev)) {
+        ok = cudaSetDevice(wait_dev) == cudaSuccess;
+    }
+    if (ok) {
+        ok = cudaStreamWaitEvent(static_cast<cudaStream_t>(waiter), ev, 0) == cudaSuccess;
+    }
     cudaEventDestroy(ev);  // released once the wait is satisfied
+    if (prev >= 0) cudaSetDevice(prev);
     return ok ? 1 : -1;
 }
 

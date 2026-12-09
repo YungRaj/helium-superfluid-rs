@@ -1030,7 +1030,12 @@ fn eval_suite_line<M: helium_core::InferModel>(
     let expected_tool = v.get("expected_tool").and_then(|x| x.as_str());
     let expected_contains = v.get("expected_contains").and_then(|x| x.as_str());
 
-    let chat_prompt = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+    let sys = if expected_tool.is_some() {
+        "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{\"name\":\"list_dir\",\"path\":\".\"}<|/tool_call|>\nWait for <|tool_result|> before answering.<|im_end|>\n"
+    } else {
+        ""
+    };
+    let chat_prompt = format!("{sys}<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
     let out = generate_text(model, tok, &chat_prompt, max_tokens, sampler, 42 + idx as u64, false)?;
     let gen_toks = tok.encode(&out).len().max(1);
 

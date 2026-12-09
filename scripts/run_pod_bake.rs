@@ -339,9 +339,22 @@ fn main() {
 
         let train_or_resume = if !hf_model.is_empty() {
             let cpt_steps = get_arg(&args, "--cpt-steps", "20");
-            let lora_steps = get_arg(&args, "--lora-steps", "80");
-            let dpo_n = if dpo_steps > 0 { dpo_steps } else { 15 };
-            let grpo_n = if grpo_steps > 0 { grpo_steps } else { 15 };
+            let lora_steps = get_arg(&args, "--lora-steps", "300");
+            let hf_dpo_cmd = if dpo_steps > 0 {
+                format!(
+                    " && ./target/release/helium dpo --backend cuda --ckpt artifacts/hf_merged.hsf --data artifacts/dpo_pairs.jsonl --tok models/hf_base --steps {dpo_steps} --lr 1e-5 --beta 0.1 --out artifacts/hf_dpo.hsf"
+                )
+            } else {
+                String::new()
+            };
+            let rl_in = if dpo_steps > 0 { "artifacts/hf_dpo.hsf" } else { "artifacts/hf_merged.hsf" };
+            let hf_grpo_cmd = if grpo_steps > 0 {
+                format!(
+                    " && ./target/release/helium grpo-agent --backend cuda --ckpt {rl_in} --sft-anchor artifacts/rich_sft.txt --tok models/hf_base --steps {grpo_steps} --lr 2e-5 --out artifacts/hf_rl.hsf"
+                )
+            } else {
+                format!(" && cp {rl_in} artifacts/hf_rl.hsf")
+            };
             format!(
                 "mkdir -p models/hf_base artifacts/hf_exported{tag} && \
                 for f in config.json tokenizer.json model.safetensors; do curl -sSL --fail \"https://huggingface.co/{hf_model}/resolve/main/$f\" -o \"models/hf_base/$f\"; done && \
@@ -350,10 +363,8 @@ fn main() {
                 ./target/release/helium rag index --data crates --out artifacts/helium_rag.hsfrag && \
                 ./target/release/helium pack-cpt --data crates --rag artifacts/helium_rag.hsfrag --tok models/hf_base --out artifacts/hf_cpt.bin && \
                 ./target/release/helium cpt --backend cuda --hf-dir models/hf_base --bin artifacts/hf_cpt.bin --schedule wsd --freeze-embeddings --l2sp 1e-4 --steps {cpt_steps} --batch-size 2 --seq-len 256 --log-every 5 --out artifacts/hf_cpt.hsf && \
-                ./target/release/helium lora --backend cuda --ckpt artifacts/hf_cpt.hsf --tok models/hf_base --data artifacts/rich_sft.txt --rank 16 --steps {lora_steps} --batch-size 2 --seq-len 256 --lr 2e-4 --log-every 10 --out artifacts/hf_lora.hsf --lora-out artifacts/hf_lora{tag}.hsflora && \
-                ./target/release/helium merge-lora --ckpt artifacts/hf_cpt.hsf --lora artifacts/hf_lora{tag}.hsflora --out artifacts/hf_merged.hsf && \
-                ./target/release/helium dpo --backend cuda --ckpt artifacts/hf_merged.hsf --data artifacts/dpo_pairs.jsonl --tok models/hf_base --steps {dpo_n} --lr 1e-5 --beta 0.1 --out artifacts/hf_dpo.hsf && \
-                ./target/release/helium grpo-agent --backend cuda --ckpt artifacts/hf_dpo.hsf --sft-anchor artifacts/rich_sft.txt --tok models/hf_base --steps {grpo_n} --lr 2e-5 --out artifacts/hf_rl.hsf && \
+                ./target/release/helium lora --backend cuda --ckpt artifacts/hf_cpt.hsf --tok models/hf_base --data artifacts/rich_sft.txt --rank 16 --steps {lora_steps} --batch-size {batch_size} --seq-len 512 --lr 2e-4 --log-every 25 --out artifacts/hf_lora.hsf --lora-out artifacts/hf_lora{tag}.hsflora && \
+                ./target/release/helium merge-lora --ckpt artifacts/hf_cpt.hsf --lora artifacts/hf_lora{tag}.hsflora --out artifacts/hf_merged.hsf{hf_dpo_cmd}{hf_grpo_cmd} && \
                 ./target/release/helium export-hf --ckpt artifacts/hf_rl.hsf --out artifacts/hf_exported{tag} --dtype bf16"
             )
         } else if !resume_base.is_empty() {

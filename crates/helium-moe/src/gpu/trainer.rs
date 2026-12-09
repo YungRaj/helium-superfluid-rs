@@ -1,6 +1,6 @@
 //! GPU QLoRA trainer for Qwen3-MoE (see the module docs in [`super`]).
 
-use super::backend::{as_bytes, download, upload, AdamArgs, BResult, Backend, DPtr, MoeDev, MoeLoraDev, SUMSQ_SCRATCH_BYTES};
+use super::backend::{as_bytes, download, upload, AdamArgs, BResult, Backend, DPtr, DStream, MoeDev, MoeLoraDev, SUMSQ_SCRATCH_BYTES};
 use super::plan::{self, Geometry, LORA_SLOTS};
 use crate::config::Qwen3MoeConfig;
 use crate::lora::{LoraAdamW, LoraAdapter, LoraLayer, LoraSet};
@@ -63,11 +63,16 @@ pub struct GpuOptions {
     /// Bytes available per partition for the automatic split (`None` = free device memory, divided among
     /// partitions sharing a device).
     pub capacities: Option<Vec<u64>>,
+    /// Micro-batches (each up to `max_batch * max_seq` tokens) that can be in flight in the pipelined
+    /// schedule of [`GpuQwen3Moe::train_step`] / [`GpuQwen3Moe::forward_backward_pipelined`]: with N partitions on
+    /// different GPUs, GPU p works on micro-batch m while GPU p+1 works on m-1 (GPipe). Stored layer inputs and
+    /// token / target buffers scale with it; work buffers do not. 1 = no pipelining.
+    pub micro_batches: usize,
 }
 
 impl GpuOptions {
     pub fn new(devices: Vec<usize>, max_batch: usize, max_seq: usize) -> Self {
-        Self { devices, split: None, max_batch, max_seq, lm_chunk: 0, capacities: None }
+        Self { devices, split: None, max_batch, max_seq, lm_chunk: 0, capacities: None, micro_batches: 1 }
     }
 }
 
@@ -111,6 +116,26 @@ pub enum TokenLoss<'a> {
     /// Arbitrary function of the full logits `[n, vocab]` (downloaded to the host; small vocab / debugging;
     /// mirrors the CPU model's `forward_backward_embeds`).
     Logits(&'a mut dyn FnMut(&[f32]) -> (f32, Vec<f32>)),
+}
+
+/// Loss of [`GpuQwen3Moe::forward_backward_pipelined`].
+pub enum PipeLoss<'a> {
+    /// Mean next-token cross-entropy over all valid targets of the given micro-batches.
+    CrossEntropy,
+    /// Sum of token cross-entropies divided by a caller-supplied count (accumulation across calls).
+    CrossEntropyDenom(usize),
+    /// `f(logp) -> (loss, dloss/dlogp)` over the per-token target logprobs of ALL micro-batches concatenated in
+    /// order (each `batch * seq` long; 0 at ignored targets). One device read-back per call.
+    Logprob(&'a mut dyn FnMut(&[f32]) -> (f32, Vec<f32>)),
+}
+
+/// Result of [`GpuQwen3Moe::forward_backward_pipelined`].
+#[derive(Clone, Debug)]
+pub struct PipeOut {
+    pub loss: f32,
+    pub n_valid: usize,
+    /// Per micro-batch target logprobs (`batch * seq` each).
+    pub logp: Vec<Vec<f32>>,
 }
 
 /// One micro-batch for [`GpuQwen3Moe::train_step`]. `targets` are pre-shifted labels (-100 = ignore).
@@ -284,6 +309,8 @@ pub struct GpuQwen3Moe<B: Backend> {
     genst: Option<generate::GenState>,
     /// When Some: expert selections of the last forward per layer (`set_capture_routing`).
     route_trace: std::cell::RefCell<Option<Vec<Option<Vec<usize>>>>>,
+    /// Micro-batch whose stored-activation slots / token / target buffers the layer and head code addresses.
+    mb: std::cell::Cell<usize>,
 }
 
 #[path = "generate.rs"]
@@ -384,7 +411,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         if opts.max_batch == 0 || opts.max_seq == 0 {
             return Err("max_batch and max_seq must be >= 1".into());
         }
-        let geo = Geometry::new(&cfg, opts.max_batch, opts.max_seq, opts.lm_chunk);
+        let geo = Geometry::new(&cfg, opts.max_batch, opts.max_seq, opts.lm_chunk).with_micro_batches(opts.micro_batches);
         let split = match &opts.split {
             Some(s) => {
                 if s.len() != np || s.iter().sum::<usize>() != cfg.num_hidden_layers || s.iter().any(|&c| c == 0) {
@@ -424,6 +451,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             lora_enabled: true,
             genst: None,
             route_trace: std::cell::RefCell::new(None),
+            mb: std::cell::Cell::new(0),
         };
         for (pi, r) in ranges.iter().enumerate() {
             let part = s.build_part(opts.devices[pi], r.clone(), feed)?;
@@ -571,7 +599,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             dl.push(DLayer { li, in_ln, post_ln, q_norm, k_norm, attn, ffn, lora: [None; LORA_SLOTS], moe_lora: None });
         }
         let n = self.geo.max_tokens();
-        let xs = self.alloc((layers.len() + 1) * n * h * 4)?;
+        let xs = self.alloc(self.geo.micro_batches * (layers.len() + 1) * n * h * 4)?;
         // ---- work buffers (sizes mirror plan::work_bytes)
         let (qd, kd, nh) = (c.q_dim(), c.kv_dim(), c.num_attention_heads);
         let mut wk = Work::default();
@@ -857,7 +885,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
             self.embed_table = self.up_bytes(as_bytes(&et))?;
         }
-        self.tokens = self.alloc(n * 4)?;
+        self.tokens = self.alloc(self.geo.micro_batches * n * 4)?;
         let dl = self.parts.last().unwrap().dev;
         self.be.set_device(dl)?;
         let norm = feed.norm()?.into_owned();
@@ -881,10 +909,11 @@ impl<B: Backend> GpuQwen3Moe<B> {
         hd.dhn = self.alloc(n * h * 4)?;
         hd.logits = self.alloc(ch * v * 4)?;
         hd.scratch = self.alloc(ch * v.max(h) * 2)?;
-        hd.targets = self.alloc(n * 4)?;
-        hd.weights = self.alloc(n * 4)?;
-        hd.lse = self.alloc(n * 4)?;
-        hd.logp = self.alloc(n * 4)?;
+        let mbn = self.geo.micro_batches * n;
+        hd.targets = self.alloc(mbn * 4)?;
+        hd.weights = self.alloc(mbn * 4)?;
+        hd.lse = self.alloc(mbn * 4)?;
+        hd.logp = self.alloc(mbn * 4)?;
         self.head = hd;
         Ok(())
     }
@@ -933,9 +962,17 @@ impl<B: Backend> GpuQwen3Moe<B> {
 
     // ------------------------------------------------------------------------------- layer math
 
+    /// Stored-activation slot j (input of the j-th layer; last = partition output) of partition `pi` for the
+    /// current micro-batch (`self.mb`).
     fn slot(&self, pi: usize, j: usize) -> DPtr {
         let n = self.geo.max_tokens() as u64;
-        self.parts[pi].xs + j as u64 * n * self.cfg.hidden_size as u64 * F
+        let per_mb = (self.parts[pi].dl.len() + 1) as u64;
+        self.parts[pi].xs + (self.mb.get() as u64 * per_mb + j as u64) * n * self.cfg.hidden_size as u64 * F
+    }
+
+    /// Byte offset of the current micro-batch in the per-token head / token buffers.
+    fn mb_off(&self) -> u64 {
+        (self.mb.get() * self.geo.max_tokens()) as u64 * F
     }
 
     fn lin_of(l: &DLayer, s: usize) -> DLin {
@@ -1122,12 +1159,19 @@ impl<B: Backend> GpuQwen3Moe<B> {
     /// Chunked lm_head + per-token logprobs (targets/weights already uploaded). With `grad`, also d hn and the
     /// final-norm backward into the last partition's grad buffer.
     fn head_ce(&self, n: usize, use_weights: bool, grad: bool) -> BResult<Vec<f32>> {
+        self.head_ce_dev(n, use_weights, grad)?;
+        download(&self.be, self.head.logp + self.mb_off(), n)
+    }
+
+    /// [`Self::head_ce`] without the host read-back (logprobs stay in `head.logp` at the micro-batch offset).
+    fn head_ce_dev(&self, n: usize, use_weights: bool, grad: bool) -> BResult {
         let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
         let hd = &self.head;
+        let mbo = self.mb_off();
         let mut c0 = 0;
         while c0 < n {
             let rows = self.geo.lm_chunk.min(n - c0);
-            let (o4, oh) = (c0 as u64 * F, (c0 * h) as u64 * F);
+            let (o4, oh) = (mbo + c0 as u64 * F, (c0 * h) as u64 * F);
             self.be.lm_logits(hd.hn + oh, hd.lm, hd.logits, hd.scratch, rows, h, v)?;
             let wts = if use_weights { hd.weights + o4 } else { 0 };
             self.be.ce_rows(hd.logits, hd.targets + o4, wts, hd.lse + o4, hd.logp + o4, rows, v, grad)?;
@@ -1139,7 +1183,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         if grad {
             self.head_norm_bwd(n)?;
         }
-        download(&self.be, hd.logp, n)
+        Ok(())
     }
 
     fn head_norm_bwd(&self, n: usize) -> BResult {
@@ -1208,7 +1252,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             return Err(format!("target {bad} out of range (vocab {v}, ignore index -100)"));
         }
         self.be.set_device(self.parts.last().unwrap().dev)?;
-        upload(&self.be, self.head.targets, targets)?;
+        upload(&self.be, self.head.targets + self.mb_off(), targets)?;
         Ok(targets.iter().filter(|&&x| x != -100).count())
     }
 
@@ -1220,6 +1264,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
     pub fn forward_backward(
         &mut self, input: Input, targets: Option<&[i32]>, batch: usize, seq: usize, loss: TokenLoss, want_d_embeds: bool,
     ) -> BResult<FbOut> {
+        let is_ce = matches!(loss, TokenLoss::CrossEntropy | TokenLoss::CrossEntropyDenom(_));
         let n = self.check_shape(batch, seq)?;
         self.ensure_caches()?;
         self.run_forward(input, batch, seq)?;
@@ -1234,9 +1279,9 @@ impl<B: Backend> GpuQwen3Moe<B> {
                 let wv: Vec<f32> = tg.iter().map(|&x| if x != -100 && denom > 0 { -1.0 / denom as f32 } else { 0.0 }).collect();
                 upload(&self.be, self.head.weights, &wv)?;
                 self.head_norm(n)?;
-                let logp = self.head_ce(n, true, true)?;
-                let s: f64 = logp.iter().zip(tg).filter(|(_, t)| **t != -100).map(|(l, _)| -(*l as f64)).sum();
-                ((if denom > 0 { s / denom as f64 } else { 0.0 }) as f32, valid, logp)
+                // logprobs are read back after the backward has been queued (no host sync mid-step)
+                self.head_ce_dev(n, true, true)?;
+                (denom as f32, valid, Vec::new())
             }
             TokenLoss::Logprob(f) => {
                 let tg = targets.ok_or("logprob loss needs targets")?;
@@ -1265,13 +1310,22 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
         };
         self.run_backward(batch, seq)?;
+        let (loss_v, logp) = if let (true, Some(tg)) = (is_ce, targets) {
+            self.be.set_device(self.parts.last().unwrap().dev)?;
+            let logp: Vec<f32> = download(&self.be, self.head.logp, n)?;
+            let denom = loss_v as f64;
+            let s: f64 = logp.iter().zip(tg).filter(|(_, t)| **t != -100).map(|(l, _)| -(*l as f64)).sum();
+            ((if denom > 0.0 { s / denom } else { 0.0 }) as f32, logp)
+        } else {
+            (loss_v, logp)
+        };
         let d_embeds = if want_d_embeds {
             self.be.set_device(self.parts[0].dev)?;
             Some(download(&self.be, self.parts[0].w.grad, n * self.cfg.hidden_size)?)
         } else {
             None
         };
-        self.be.sync()?;
+        self.sync_all()?;
         Ok(FbOut { loss: loss_v, n_valid, logp, d_embeds })
     }
 
@@ -1397,12 +1451,182 @@ impl<B: Backend> GpuQwen3Moe<B> {
         let total: usize = micro.iter().map(|m| m.targets.iter().filter(|&&t| t != -100).count()).sum();
         self.zero_grad()?;
         let mut loss = 0.0f32;
-        for m in micro {
-            let o = self.forward_backward(Input::Tokens(m.tokens), Some(m.targets), m.batch, m.seq, TokenLoss::CrossEntropyDenom(total), false)?;
-            loss += o.loss;
+        // pipelined groups of up to `micro_batches` micro-batches (no host syncs inside a group)
+        for group in micro.chunks(self.geo.micro_batches.max(1)) {
+            loss += self.forward_backward_pipelined(group, PipeLoss::CrossEntropyDenom(total))?.loss;
         }
         let grad_norm = self.optimizer_step(c)?;
         Ok(StepOut { loss, n_valid: total, grad_norm })
+    }
+
+    /// Wait for the streams of every partition device (end of a public call; HostBackend: drain the emulation).
+    fn sync_all(&self) -> BResult {
+        let mut seen: Vec<usize> = Vec::new();
+        for p in &self.parts {
+            if seen.contains(&p.dev) {
+                continue;
+            }
+            seen.push(p.dev);
+            self.be.set_device(p.dev)?;
+            let s = self.be.device_stream(p.dev)?;
+            self.be.stream_sync(s)?;
+        }
+        Ok(())
+    }
+
+    /// Forward + backward of several micro-batches with a GPipe pipeline schedule across the partitions: every
+    /// micro-batch's forward is queued through all partitions (GPU p runs micro-batch m while GPU p+1 runs m-1;
+    /// hand-offs are async peer copies on the producer's stream + a device-side stream wait), then the lm_head
+    /// loss and the backward run micro-batch by micro-batch in REVERSE order (the last micro-batch reuses the
+    /// still-resident forward state / activation caches; GPU p+1 backpropagates m-1 while GPU p does m). The host
+    /// never blocks until the end of the call (plus one read-back for [`PipeLoss::Logprob`]). LoRA gradients
+    /// ACCUMULATE (same values as calling [`Self::forward_backward`] on the micro-batches in reverse order).
+    /// Each micro-batch holds whole sequences (`batch * seq <= max_batch * max_seq`); at most
+    /// [`GpuOptions::micro_batches`] per call.
+    pub fn forward_backward_pipelined(&mut self, micro: &[Batch], loss: PipeLoss) -> BResult<PipeOut> {
+        let nm = micro.len();
+        if nm == 0 {
+            return Err("forward_backward_pipelined: no micro-batches".into());
+        }
+        if nm > self.geo.micro_batches {
+            return Err(format!("{nm} micro-batches exceed GpuOptions.micro_batches = {}", self.geo.micro_batches));
+        }
+        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        let nmax = self.geo.max_tokens();
+        let np = self.parts.len();
+        let mut total = 0usize;
+        for (m, mb) in micro.iter().enumerate() {
+            let n = self.check_shape(mb.batch, mb.seq)?;
+            if mb.tokens.len() != n || mb.targets.len() != n {
+                return Err(format!("micro-batch {m}: tokens/targets length != batch*seq {n}"));
+            }
+            if let Some(&bad) = mb.tokens.iter().find(|&&x| x as usize >= v) {
+                return Err(format!("micro-batch {m}: token id {bad} >= vocab_size {v}"));
+            }
+            if let Some(&bad) = mb.targets.iter().find(|&&x| x != -100 && (x < 0 || x as usize >= v)) {
+                return Err(format!("micro-batch {m}: target {bad} out of range"));
+            }
+            total += mb.targets.iter().filter(|&&t| t != -100).count();
+        }
+        let denom = match &loss {
+            PipeLoss::CrossEntropy => total,
+            PipeLoss::CrossEntropyDenom(d) => *d,
+            PipeLoss::Logprob(_) => 0,
+        };
+        self.ensure_caches()?;
+        // ---- uploads for the whole call (streams idle here, so the pageable copies cost no overlap)
+        self.be.set_device(self.parts[0].dev)?;
+        for (m, mb) in micro.iter().enumerate() {
+            let ids: Vec<i32> = mb.tokens.iter().map(|&x| x as i32).collect();
+            upload(&self.be, self.tokens + (m * nmax * 4) as u64, &ids)?;
+        }
+        self.be.set_device(self.parts[np - 1].dev)?;
+        for (m, mb) in micro.iter().enumerate() {
+            let o = (m * nmax * 4) as u64;
+            upload(&self.be, self.head.targets + o, mb.targets)?;
+            if denom > 0 {
+                let wv: Vec<f32> = mb.targets.iter().map(|&x| if x != -100 { -1.0 / denom as f32 } else { 0.0 }).collect();
+                upload(&self.be, self.head.weights + o, &wv)?;
+            }
+        }
+        let streams: Vec<DStream> = self.parts.iter().map(|p| self.be.device_stream(p.dev)).collect::<BResult<_>>()?;
+        // ---- forward of every micro-batch through every partition
+        for (m, mb) in micro.iter().enumerate() {
+            self.mb.set(m);
+            let (b, t) = (mb.batch, mb.seq);
+            let n = b * t;
+            self.be.set_device(self.parts[0].dev)?;
+            self.be.embed(self.embed_table, self.tokens + self.mb_off(), self.slot(0, 0), n, h, v)?;
+            for pi in 0..np {
+                if pi > 0 {
+                    let src = self.slot(pi - 1, self.parts[pi - 1].dl.len());
+                    self.be.set_device(self.parts[pi - 1].dev)?;
+                    self.be.copy_peer_async(self.slot(pi, 0), self.parts[pi].dev, src, self.parts[pi - 1].dev, n * h * 4)?;
+                    self.be.stream_wait(streams[pi], streams[pi - 1])?;
+                }
+                self.be.set_device(self.parts[pi].dev)?;
+                for j in 0..self.parts[pi].dl.len() {
+                    self.layer_fwd(pi, j, b, t, false)?;
+                }
+            }
+        }
+        for p in self.parts.iter_mut() {
+            p.fresh = true; // the work buffers / caches hold micro-batch nm-1
+        }
+        // ---- arbitrary per-token loss: one read-back of all logprobs, host hook, gradient weights
+        let mut hook_loss = None;
+        if let PipeLoss::Logprob(f) = loss {
+            for (m, mb) in micro.iter().enumerate() {
+                self.mb.set(m);
+                let n = mb.batch * mb.seq;
+                self.head_norm(n)?;
+                self.head_ce_dev(n, false, false)?;
+            }
+            self.be.set_device(self.parts[np - 1].dev)?;
+            let all: Vec<f32> = download(&self.be, self.head.logp, nm * nmax)?;
+            let mut cat = Vec::with_capacity(micro.iter().map(|m| m.batch * m.seq).sum());
+            for (m, mb) in micro.iter().enumerate() {
+                cat.extend_from_slice(&all[m * nmax..m * nmax + mb.batch * mb.seq]);
+            }
+            let (lv, dl) = f(&cat);
+            if dl.len() != cat.len() {
+                return Err(format!("logprob hook returned {} gradients, expected {}", dl.len(), cat.len()));
+            }
+            let mut off = 0;
+            for (m, mb) in micro.iter().enumerate() {
+                let n = mb.batch * mb.seq;
+                let w: Vec<f32> = dl[off..off + n].iter().zip(mb.targets).map(|(&d, &t)| if t == -100 { 0.0 } else { d }).collect();
+                upload(&self.be, self.head.weights + (m * nmax * 4) as u64, &w)?;
+                off += n;
+            }
+            hook_loss = Some(lv);
+        }
+        // ---- loss head + backward, last micro-batch first
+        for m in (0..nm).rev() {
+            self.mb.set(m);
+            let (b, t) = (micro[m].batch, micro[m].seq);
+            let n = b * t;
+            self.head_norm(n)?;
+            self.head_ce_dev(n, true, true)?;
+            let last_mb = m + 1 == nm;
+            for pi in (0..np).rev() {
+                if pi + 1 < np {
+                    // incoming gradient lands in this partition's (dead) output slot of micro-batch m, copied by
+                    // the producer's stream; then into the grad buffer on our own stream
+                    let recv = self.slot(pi, self.parts[pi].dl.len());
+                    self.be.set_device(self.parts[pi + 1].dev)?;
+                    self.be.copy_peer_async(recv, self.parts[pi].dev, self.parts[pi + 1].w.grad, self.parts[pi + 1].dev, n * h * 4)?;
+                    self.be.stream_wait(streams[pi], streams[pi + 1])?;
+                    self.be.set_device(self.parts[pi].dev)?;
+                    self.be.copy_d2d(self.parts[pi].w.grad, recv, n * h * 4)?;
+                }
+                self.be.set_device(self.parts[pi].dev)?;
+                let nl = self.parts[pi].dl.len();
+                for j in (0..nl).rev() {
+                    // forward state of micro-batch nm-1 is still resident (last layer + activation / MoE caches)
+                    let fresh = last_mb && j + 1 == nl && self.parts[pi].fresh;
+                    let cached = last_mb && self.parts[pi].act_cache[j].is_some();
+                    if !fresh && !cached {
+                        self.layer_fwd(pi, j, b, t, last_mb)?;
+                    }
+                    self.layer_bwd(pi, j, b, t)?;
+                }
+                self.parts[pi].fresh = false;
+            }
+        }
+        self.mb.set(0);
+        self.sync_all()?;
+        self.be.set_device(self.parts[np - 1].dev)?;
+        let all: Vec<f32> = download(&self.be, self.head.logp, nm * nmax)?;
+        let logp: Vec<Vec<f32>> = micro.iter().enumerate().map(|(m, mb)| all[m * nmax..m * nmax + mb.batch * mb.seq].to_vec()).collect();
+        let loss_v = match hook_loss {
+            Some(l) => l,
+            None => {
+                let s: f64 = logp.iter().zip(micro).flat_map(|(l, mb)| l.iter().zip(mb.targets)).filter(|(_, t)| **t != -100).map(|(l, _)| -(*l as f64)).sum();
+                (if denom > 0 { s / denom as f64 } else { 0.0 }) as f32
+            }
+        };
+        Ok(PipeOut { loss: loss_v, n_valid: total, logp })
     }
 
     // ------------------------------------------------------------------------------- adapters

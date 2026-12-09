@@ -313,7 +313,8 @@ fn cmd_plan(a: &Args) -> Result<(), String> {
         alpha: a.num("--lora-alpha", 2.0 * r as f32)?,
         targets: helium_moe::LoraTargets::from_list(&a.get("--lora-targets").unwrap_or_else(|| "q,k,v,o".into()))?,
     };
-    let g = Geometry::new(&cfg, a.num("--batch", 1)?, a.num("--seq", 2048)?, a.num("--lm-chunk", 0)?);
+    let g = Geometry::new(&cfg, a.num("--batch", 1)?, a.num("--seq", 2048)?, a.num("--lm-chunk", 0)?)
+        .with_micro_batches(a.num("--micro-batches", 1)?);
     let devices = a.list("--devices")?.unwrap_or_else(|| vec![0]);
     let mems: Vec<f64> = a
         .get("--gpu-mem-gb")

@@ -538,6 +538,10 @@ __global__ void attn_dkv_reduce_kernel(const float* __restrict__ pk, const float
 }
 
 // ------------------------------- host launchers -------------------------------
+// Launch stream: the including TU may define HSF_ATTN_STREAM (helium_moe_ops.cu: the thread's current stream).
+#ifndef HSF_ATTN_STREAM
+#define HSF_ATTN_STREAM 0
+#endif
 
 // True if the current device can run the mma kernels (sm_80+) and head_dim is 64 or 128.
 inline bool attn_mma_supported(int head_dim) {
@@ -569,7 +573,7 @@ inline void launch_attn_fwd_mma_t(const float* q, const float* k, const float* v
                                   int batch, int seq, int n_heads, int n_kv_heads, float scale) {
     attn_mma_set_smem_attrs<HD>();
     const int ntiles = (seq + MMA_TILE - 1) / MMA_TILE;
-    attn_fwd_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_fwd_smem<HD>()>>>(
+    attn_fwd_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_fwd_smem<HD>(), HSF_ATTN_STREAM>>>(
         q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale);
 }
 
@@ -580,8 +584,8 @@ inline void launch_attn_bwd_mma_t(const float* q, const float* k, const float* v
     attn_mma_set_smem_attrs<HD>();
     const int ntiles = (seq + MMA_TILE - 1) / MMA_TILE;
     const int warps = batch * seq * n_heads;
-    attn_rowdot_kernel<<<(warps + 7) / 8, 256>>>(out, dout, d_buf, batch, seq, n_heads, HD);
-    attn_bwd_dq_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>()>>>(
+    attn_rowdot_kernel<<<(warps + 7) / 8, 256, 0, HSF_ATTN_STREAM>>>(out, dout, d_buf, batch, seq, n_heads, HD);
+    attn_bwd_dq_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>(), HSF_ATTN_STREAM>>>(
         q, k, v, lse, dout, d_buf, dq, batch, seq, n_heads, n_kv_heads, scale);
     // One block per (key tile, kv head) leaves most SMs idle for small batches (128 blocks for B=1, T=2048,
     // 4 kv heads): split the GQA group over blocks into per-slice partials, then sum them in a fixed order.
@@ -608,10 +612,10 @@ inline void launch_attn_bwd_mma_t(const float* q, const float* k, const float* v
         }
         if (!part) hsplit = 1;
     }
-    attn_bwd_dkv_mma_kernel<HD><<<base * hsplit, MMA_THREADS, attn_mma_bwd_smem<HD>()>>>(
+    attn_bwd_dkv_mma_kernel<HD><<<base * hsplit, MMA_THREADS, attn_mma_bwd_smem<HD>(), HSF_ATTN_STREAM>>>(
         q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, scale, hsplit, part, part ? part + hsplit * n : nullptr);
     if (hsplit > 1)
-        attn_dkv_reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(part, part + hsplit * n, dk, dv, static_cast<long long>(n), hsplit);
+        attn_dkv_reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, HSF_ATTN_STREAM>>>(part, part + hsplit * n, dk, dv, static_cast<long long>(n), hsplit);
 }
 
 // Forward: out/lse. Caller must have checked attn_mma_supported(head_dim).

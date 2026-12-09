@@ -1728,6 +1728,17 @@ pub mod decode_gpu {
             inv_freq: *const f32,
         ) -> i32;
         pub fn hsf_kv_copy_pages(c: *const HsfKvCache, src_pages: *const i32, dst_pages: *const i32, n_pages: i32) -> i32;
+        /// `hsf_rope_norm_inplace(q)` + `hsf_kv_append(k, v)` in one launch (identical results).
+        pub fn hsf_rope_append(
+            q: *mut f32, q_row_stride: i64, n_heads: i32, q_norm_w: *const f32, c: *const HsfKvCache, b: *const HsfAttnBatch, k: *const f32, k_row_stride: i64,
+            v: *const f32, v_row_stride: i64, k_norm_w: *const f32, eps: f32, inv_freq: *const f32,
+        ) -> i32;
+        /// CUDA Graph capture of the calling thread's current stream: 1 capturing, 0 unsupported, -1 error.
+        pub fn hsf_graph_begin() -> i32;
+        /// Executable graph handle, 0 if the capture failed (nothing captured ran; re-run eagerly).
+        pub fn hsf_graph_end() -> u64;
+        pub fn hsf_graph_launch(exec: u64) -> i32;
+        pub fn hsf_graph_free(exec: u64);
         pub fn hsf_attn_pick_splits(n_q: i32, n_heads: i32, n_kv_heads: i32, max_kv_len: i32) -> i32;
         pub fn hsf_attn_workspace_bytes(n_q: i32, n_heads: i32, head_dim: i32, num_splits: i32) -> u64;
         pub fn hsf_attn_decode(
@@ -2387,5 +2398,60 @@ pub fn moe_lora_selftest(seed: u64) -> Result<Option<[f32; 7]>, String> {
         1 => Ok(Some(e)),
         0 => Ok(None),
         _ => Err("hsf_mo_moe_lora_selftest: CUDA error".into()),
+    }
+}
+
+// ---- CUDA stream infrastructure (cpp/helium_stream.h; implemented in helium_moe_ops.cu). Every Helium CUDA
+// launch, cuBLAS call and async copy uses the calling thread's current stream (`hsf_get_stream`, null = legacy).
+unsafe extern "C" {
+    pub fn hsf_get_stream() -> *mut std::ffi::c_void;
+    pub fn hsf_set_stream(stream: *mut std::ffi::c_void);
+    /// The per-device non-blocking stream (lazily created; null when CUDA is unavailable or HSF_STREAMS=0).
+    pub fn hsf_device_stream(dev: i32) -> *mut std::ffi::c_void;
+    pub fn hsf_stream_sync(stream: *mut std::ffi::c_void) -> i32;
+    /// `waiter` waits on the device for all work queued so far on `signaler` (event record + wait).
+    pub fn hsf_stream_wait(waiter: *mut std::ffi::c_void, signaler: *mut std::ffi::c_void) -> i32;
+    pub fn hsf_mo_copy_peer_async(dst: *mut std::ffi::c_void, dst_dev: i32, src: *const std::ffi::c_void, src_dev: i32, bytes: u64) -> i32;
+    pub fn hsf_mo_h2d_async(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: u64) -> i32;
+    pub fn hsf_mo_d2h(dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: u64) -> i32;
+    pub fn hsf_mo_memset_async(dst: *mut std::ffi::c_void, value: i32, bytes: u64) -> i32;
+}
+
+// ---- NF4 GEMM v2 per-mode benchmark (helium_qlora.cu: hsf_qlora_bench_moe) ----
+unsafe extern "C" {
+    /// See `hsf_qlora_bench_moe` in cpp/helium_qlora_api.h (`out[32]`).
+    pub fn hsf_qlora_bench_moe(tokens: i32, hidden: i32, inter: i32, n_experts: i32, top_k: i32, iters: i32, bm: i32, out: *mut f32) -> i32;
+}
+
+/// Grouped / dense NF4 GEMM modes reported by [`qlora_bench_moe`].
+pub const QLORA_BENCH_MODES: [&str; 6] = ["gate_up(SWIGLU)", "down(FWD)", "dswiglu(BWD)", "gate_up_bwd(GU)", "dense_fwd", "dense_bwd"];
+
+/// One mode of [`qlora_bench_moe`]: old (v1) and new (v2) kernel time / throughput and the max abs
+/// difference of their outputs (0.0 = bit-identical).
+#[derive(Clone, Copy, Debug)]
+pub struct QloraModeBench {
+    pub v1_ms: f32,
+    pub v2_ms: f32,
+    pub v1_tflops: f32,
+    pub v2_tflops: f32,
+    pub max_abs_diff: f32,
+}
+
+/// Per-mode NF4 GEMM benchmark at a MoE layer shape (`bm`: 0 = auto, 64, 128). Returns the six modes of
+/// [`QLORA_BENCH_MODES`], the row tile used and the padded/real row ratio; `Ok(None)` if unsupported.
+pub fn qlora_bench_moe(
+    tokens: usize, hidden: usize, inter: usize, n_experts: usize, top_k: usize, iters: usize, bm: usize,
+) -> Result<Option<([QloraModeBench; 6], usize, f32)>, String> {
+    let mut o = [-1.0f32; 32];
+    let rc = unsafe {
+        hsf_qlora_bench_moe(tokens as i32, hidden as i32, inter as i32, n_experts as i32, top_k as i32, iters as i32, bm as i32, o.as_mut_ptr())
+    };
+    match rc {
+        1 => {
+            let m = |i: usize| QloraModeBench { v1_ms: o[5 * i], v2_ms: o[5 * i + 1], v1_tflops: o[5 * i + 2], v2_tflops: o[5 * i + 3], max_abs_diff: o[5 * i + 4] };
+            Ok(Some(([m(0), m(1), m(2), m(3), m(4), m(5)], o[30] as usize, o[31])))
+        }
+        0 => Ok(None),
+        _ => Err("QLoRA per-mode benchmark failed (invalid shape or CUDA error)".into()),
     }
 }

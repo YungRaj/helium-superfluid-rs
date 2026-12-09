@@ -40,7 +40,7 @@ fn estimator_matches_allocations() {
         let lora = test_lora(&w.config, 4);
         let ndev = devices.iter().max().unwrap() + 1;
         let be = HostBackend::new(ndev);
-        let opts = GpuOptions { devices: devices.clone(), split: Some(split.clone()), max_batch: 2, max_seq: 48, lm_chunk: 0, capacities: None };
+        let opts = GpuOptions { devices: devices.clone(), split: Some(split.clone()), max_batch: 2, max_seq: 48, lm_chunk: 0, capacities: None, micro_batches: 1 };
         let g = GpuQwen3Moe::with_backend(be, &w, &lora, &opts).unwrap();
         let geo = Geometry::new(&w.config, 2, 48, 0);
         let est = plan::estimate(&w.config, &lora.config, &geo, &devices, &split).unwrap();
@@ -66,12 +66,12 @@ fn auto_split_respects_capacities_and_oom_is_reported() {
     assert_eq!(split.len(), 2);
     assert!(split.iter().all(|&c| c >= 1));
     let be = HostBackend::with_capacities(vec![cap - plan::RUNTIME_OVERHEAD, cap - plan::RUNTIME_OVERHEAD]);
-    let opts = GpuOptions { devices: vec![0, 1], split: None, max_batch: 1, max_seq: 32, lm_chunk: 0, capacities: Some(caps) };
+    let opts = GpuOptions { devices: vec![0, 1], split: None, max_batch: 1, max_seq: 32, lm_chunk: 0, capacities: Some(caps), micro_batches: 1 };
     let g = GpuQwen3Moe::with_backend(be, &w, &lora, &opts).unwrap();
     assert_eq!(g.partitions().iter().map(|p| p.1.len()).collect::<Vec<_>>(), split);
     // a device that is far too small fails cleanly
     let be = HostBackend::with_capacities(vec![one / 4]);
-    let opts = GpuOptions { devices: vec![0], split: Some(vec![4]), max_batch: 1, max_seq: 32, lm_chunk: 0, capacities: None };
+    let opts = GpuOptions { devices: vec![0], split: Some(vec![4]), max_batch: 1, max_seq: 32, lm_chunk: 0, capacities: None, micro_batches: 1 };
     let e = GpuQwen3Moe::with_backend(be, &w, &lora, &opts).err().expect("must fail");
     assert!(e.contains("out of memory"), "{e}");
 }
@@ -123,7 +123,7 @@ fn hsfq_streaming_feed_matches_in_memory_load() {
         convert_hf_to_hsfq(&hf, &out, LinearFormat::Nf4).unwrap();
         let w = Qwen3MoeWeights::load_hf_dir(&hf, LinearFormat::Nf4).unwrap();
         let lora = test_lora(&w.config, 2);
-        let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![2, 2]), max_batch: 1, max_seq: 24, lm_chunk: 0, capacities: None };
+        let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![2, 2]), max_batch: 1, max_seq: 24, lm_chunk: 0, capacities: None, micro_batches: 1 };
         let toks: Vec<u32> = (0..24).map(|i| (i * 37 % 384) as u32).collect();
         let mut a = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
         let mut feed = super::HsfqFeed::open(&out).unwrap();
@@ -159,7 +159,7 @@ fn gen_case(variant: u32, devices: Vec<usize>, split: Vec<usize>, max_batch: usi
     let w = gpu_tiny_weights(variant, 21).unwrap();
     let lora = test_lora(&w.config, 22);
     let ndev = devices.iter().max().unwrap() + 1;
-    let opts = GpuOptions { devices, split: Some(split), max_batch, max_seq, lm_chunk: 2, capacities: None };
+    let opts = GpuOptions { devices, split: Some(split), max_batch, max_seq, lm_chunk: 2, capacities: None, micro_batches: 1 };
     let mut g = GpuQwen3Moe::with_backend(HostBackend::new(ndev), &w, &lora, &opts).unwrap();
     g.set_gen_options(super::GenOptions { page_size: page, kv_f32: true, ..Default::default() }).unwrap();
     g.set_lora_enabled(lora_on);
@@ -227,7 +227,7 @@ fn generate_lora_disabled_same_device_split() {
 fn generate_bf16_kv_close_to_cpu() {
     let w = gpu_tiny_weights(0, 31).unwrap();
     let lora = test_lora(&w.config, 32);
-    let opts = GpuOptions { devices: vec![0], split: None, max_batch: 1, max_seq: 64, lm_chunk: 0, capacities: None };
+    let opts = GpuOptions { devices: vec![0], split: None, max_batch: 1, max_seq: 64, lm_chunk: 0, capacities: None, micro_batches: 1 };
     let mut g = GpuQwen3Moe::with_backend(HostBackend::new(1), &w, &lora, &opts).unwrap();
     let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
     let p: Vec<i32> = (0..12).map(|i| (i * 7 + 1) % 384).collect();
@@ -256,7 +256,7 @@ fn estimator_matches_allocations_expert_lora() {
     for variant in [0u32, 1] {
         let w = gpu_tiny_weights(variant, 41).unwrap();
         let lora = super::selftest::test_lora_with(&w.config, 42, true);
-        let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![1, 3]), max_batch: 2, max_seq: 24, lm_chunk: 0, capacities: None };
+        let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![1, 3]), max_batch: 2, max_seq: 24, lm_chunk: 0, capacities: None, micro_batches: 1 };
         let g = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
         let geo = Geometry::new(&w.config, 2, 24, 0);
         let est = plan::estimate(&w.config, &lora.config, &geo, &[0, 1], &[1, 3]).unwrap();
@@ -272,7 +272,7 @@ fn estimator_matches_allocations_expert_lora() {
 fn generate_with_expert_lora_matches_cpu() {
     let w = gpu_tiny_weights(0, 51).unwrap();
     let lora = super::selftest::test_lora_with(&w.config, 52, true);
-    let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![2, 2]), max_batch: 1, max_seq: 16, lm_chunk: 0, capacities: None };
+    let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![2, 2]), max_batch: 1, max_seq: 16, lm_chunk: 0, capacities: None, micro_batches: 1 };
     let mut g = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
     g.set_gen_options(super::GenOptions { kv_f32: true, ..Default::default() }).unwrap();
     let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
@@ -330,4 +330,164 @@ fn cpu_forced_routing_hook() {
         let an = ga[idx] as f64;
         assert!((fd - an).abs() <= 2e-2 * an.abs().max(1e-3), "{module}: FD {fd} vs analytic {an}");
     }
+}
+
+// ------------------------------------------------------------------------------- pipeline schedule
+
+fn pipe_model(variant: u32, experts: bool, be: HostBackend, devices: Vec<usize>, split: Vec<usize>, mb: usize) -> (crate::Qwen3MoeWeights, GpuQwen3Moe<HostBackend>) {
+    let w = gpu_tiny_weights(variant, 71).unwrap();
+    let lora = super::selftest::test_lora_with(&w.config, 72, experts);
+    let opts = GpuOptions { devices, split: Some(split), max_batch: 1, max_seq: 24, lm_chunk: 7, capacities: None, micro_batches: mb };
+    let g = GpuQwen3Moe::with_backend(be, &w, &lora, &opts).unwrap();
+    (w, g)
+}
+
+fn micro_data(nm: usize, v: usize) -> Vec<(Vec<u32>, Vec<i32>, usize)> {
+    (0..nm)
+        .map(|m| {
+            let t = 24 - 3 * (m % 3); // different lengths per micro-batch
+            let tk: Vec<u32> = (0..t).map(|i| ((i * 37 + m * 101 + 5) % v) as u32).collect();
+            let tg: Vec<i32> = (0..t).map(|i| if i + 1 < t && (i + m) % 5 != 2 { tk[i + 1] as i32 } else { -100 }).collect();
+            (tk, tg, t)
+        })
+        .collect()
+}
+
+fn batches(d: &[(Vec<u32>, Vec<i32>, usize)]) -> Vec<super::Batch<'_>> {
+    d.iter().map(|(tk, tg, t)| super::Batch { tokens: tk, targets: tg, batch: 1, seq: *t }).collect()
+}
+
+fn pipeline_vs_sequential(variant: u32, experts: bool, devices: Vec<usize>, split: Vec<usize>) {
+    let nd = devices.iter().max().unwrap() + 1;
+    let nm = 4;
+    let (w, mut seq) = pipe_model(variant, experts, HostBackend::new(nd), devices.clone(), split.clone(), 1);
+    let data = micro_data(nm, w.config.vocab_size);
+    let bs = batches(&data);
+    let total: usize = data.iter().map(|d| d.1.iter().filter(|&&t| t != -100).count()).sum();
+    // reference: sequential forward_backward per micro-batch, last micro-batch first
+    seq.zero_grad().unwrap();
+    let mut seq_loss = 0.0f64;
+    let mut seq_logp = vec![Vec::new(); nm];
+    for m in (0..nm).rev() {
+        let o = seq
+            .forward_backward(super::Input::Tokens(bs[m].tokens), Some(bs[m].targets), 1, bs[m].seq, super::TokenLoss::CrossEntropyDenom(total), false)
+            .unwrap();
+        seq_loss += o.loss as f64;
+        seq_logp[m] = o.logp;
+    }
+    let seq_grads = seq.lora_grads().unwrap().flatten();
+    // forward-order accumulation (different f32 summation order)
+    seq.zero_grad().unwrap();
+    for m in 0..nm {
+        seq.forward_backward(super::Input::Tokens(bs[m].tokens), Some(bs[m].targets), 1, bs[m].seq, super::TokenLoss::CrossEntropyDenom(total), false)
+            .unwrap();
+    }
+    let fwd_order = seq.lora_grads().unwrap().flatten();
+    // pipelined, eager host backend and the randomized stream emulation (several interleavings)
+    for emu_seed in [None, Some(1u64), Some(2), Some(3), Some(99)] {
+        let be = match emu_seed {
+            None => HostBackend::new(nd),
+            Some(s) => HostBackend::new(nd).with_stream_emulation(s),
+        };
+        let (_, mut pg) = pipe_model(variant, experts, be, devices.clone(), split.clone(), nm);
+        pg.zero_grad().unwrap();
+        let o = pg.forward_backward_pipelined(&bs, super::PipeLoss::CrossEntropy).unwrap();
+        let pgr = pg.lora_grads().unwrap().flatten();
+        assert_eq!(pgr, seq_grads, "pipelined grads must equal reverse-order accumulation bit-for-bit (emulation {emu_seed:?})");
+        assert_eq!(o.logp, seq_logp, "per-micro-batch logprobs (emulation {emu_seed:?})");
+        assert!(((o.loss as f64 - seq_loss) / seq_loss).abs() < 1e-6, "loss {} vs {}", o.loss, seq_loss);
+        assert!(super::selftest::rel_rms(&pgr, &fwd_order) < 1e-5);
+        if emu_seed.is_some() {
+            assert!(pg.backend().emulated_ops() > 100, "ops went through the stream emulation");
+        }
+        if nd > 1 {
+            assert!(pg.backend().peer_copies.get() > 0);
+        }
+        // logprob hook implementing the same mean CE gives the same gradients
+        pg.zero_grad().unwrap();
+        let mut hook = |lp: &[f32]| -> (f32, Vec<f32>) { (-(lp.iter().map(|&x| x as f64).sum::<f64>() / total as f64) as f32, vec![-1.0 / total as f32; lp.len()]) };
+        pg.forward_backward_pipelined(&bs, super::PipeLoss::Logprob(&mut hook)).unwrap();
+        assert_eq!(pg.lora_grads().unwrap().flatten(), seq_grads, "logprob hook (emulation {emu_seed:?})");
+    }
+}
+
+#[test]
+fn pipeline_two_devices_matches_sequential() {
+    pipeline_vs_sequential(0, false, vec![0, 1], vec![2, 2]);
+}
+
+#[test]
+fn pipeline_expert_lora_variant1_matches_sequential() {
+    pipeline_vs_sequential(1, true, vec![0, 1], vec![1, 3]);
+}
+
+#[test]
+fn pipeline_same_device_and_three_partitions() {
+    pipeline_vs_sequential(0, false, vec![0, 0], vec![2, 2]);
+    pipeline_vs_sequential(0, true, vec![1, 0, 1], vec![1, 2, 1]);
+}
+
+#[test]
+fn train_step_groups_and_estimator_with_micro_batches() {
+    let nd = 2;
+    let (w, mut a) = pipe_model(0, false, HostBackend::new(nd).with_stream_emulation(5), vec![0, 1], vec![2, 2], 3);
+    let (_, mut b) = pipe_model(0, false, HostBackend::new(nd), vec![0, 1], vec![2, 2], 3);
+    let geo = Geometry::new(&w.config, 1, 24, 7).with_micro_batches(3);
+    let lora = super::selftest::test_lora_with(&w.config, 72, false);
+    let est = plan::estimate(&w.config, &lora.config, &geo, &[0, 1], &[2, 2]).unwrap();
+    // caches are allocated lazily by the first step: compare before training
+    for d in 0..nd {
+        assert_eq!(b.backend().used_bytes(d), est[d].total(), "device {d}");
+    }
+    let data = micro_data(7, w.config.vocab_size); // 7 micro-batches -> groups of 3 + 3 + 1
+    let bs = batches(&data);
+    let c = super::AdamWConfig { lr: 5e-3, ..Default::default() };
+    let mut first = 0.0;
+    for step in 0..3 {
+        let oa = a.train_step(&bs, &c).unwrap();
+        let ob = b.train_step(&bs, &c).unwrap();
+        assert_eq!(oa.loss, ob.loss);
+        assert_eq!(oa.grad_norm, ob.grad_norm);
+        if step == 0 {
+            first = oa.loss;
+        } else {
+            assert!(oa.loss < first);
+        }
+    }
+    assert_eq!(a.lora().unwrap(), b.lora().unwrap());
+    assert!(b.forward_backward_pipelined(&bs[..4], super::PipeLoss::CrossEntropy).is_err(), "more micro-batches than buffers");
+}
+
+#[test]
+fn stream_emulation_detects_missing_dependency() {
+    // producer on device 0 writes a buffer and copies it to device 1; the consumer on device 1 reads it.
+    let run = |seed: u64, wait: bool| -> Vec<f32> {
+        let be = HostBackend::new(2).with_stream_emulation(seed);
+        be.set_device(0).unwrap();
+        let a = be.alloc(64 * 4).unwrap();
+        let w = be.alloc(64 * 4).unwrap();
+        super::backend::upload(&be, w, &[1.0f32; 64]).unwrap();
+        be.set_device(1).unwrap();
+        let b = be.alloc(64 * 4).unwrap();
+        let y = be.alloc(64 * 4).unwrap();
+        be.memset0(b, 64 * 4).unwrap();
+        be.sync().unwrap();
+        be.set_device(0).unwrap();
+        be.memset0(a, 64 * 4).unwrap();
+        for _ in 0..4 {
+            be.add_bias(a, w, 1, 64).unwrap(); // a = 4
+        }
+        be.copy_peer_async(b, 1, a, 0, 64 * 4).unwrap();
+        let (s0, s1) = (be.device_stream(0).unwrap(), be.device_stream(1).unwrap());
+        if wait {
+            be.stream_wait(s1, s0).unwrap();
+        }
+        be.set_device(1).unwrap();
+        be.copy_d2d(y, b, 64 * 4).unwrap();
+        super::backend::download::<HostBackend, f32>(&be, y, 64).unwrap()
+    };
+    for seed in 0..20 {
+        assert_eq!(run(seed, true), vec![4.0f32; 64], "with the wait every interleaving is correct");
+    }
+    assert!((0..40).any(|seed| run(seed, false) != vec![4.0f32; 64]), "without the wait some interleaving must expose the race");
 }

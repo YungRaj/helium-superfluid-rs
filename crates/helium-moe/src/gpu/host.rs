@@ -6,7 +6,7 @@
 //! allocation of the current device (or of the stated device for peer copies); optional per-device
 //! capacities emulate out-of-memory.
 
-use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, KvDev, MoeDev, MoeLoraDev, Pod, SampleArgs};
+use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, Pod, SampleArgs};
 use crate::model::{rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd, route};
 use crate::nf4::dequant_range;
 use crate::st::bf16_to_f32;
@@ -41,6 +41,29 @@ pub struct HostBackend {
     moe: RefCell<HashMap<u64, MoeCache>>,
     /// Number of cross-device copies performed (for tests).
     pub peer_copies: Cell<usize>,
+    /// Stream emulation (see [`HostBackend::with_stream_emulation`]).
+    sched: RefCell<Option<Sched>>,
+    cur_stream: Cell<usize>,
+    in_exec: Cell<bool>,
+}
+
+type HostOp = Box<dyn FnOnce(&HostBackend) -> BResult>;
+
+enum Item {
+    Op(HostOp),
+    /// Wait until stream `.0` has executed `.1` items.
+    Wait(usize, usize),
+}
+
+/// Deferred per-stream queues (stream s = device s - 1; 0 = legacy = immediate). Execution interleaves the
+/// runnable streams pseudo-randomly, so a missing cross-stream dependency produces wrong results in tests.
+struct Sched {
+    queues: Vec<std::collections::VecDeque<Item>>,
+    posted: Vec<usize>,
+    done: Vec<usize>,
+    rng: u64,
+    err: Option<String>,
+    ops: usize,
 }
 
 impl HostBackend {
@@ -60,7 +83,112 @@ impl HostBackend {
             allocs: RefCell::new(BTreeMap::new()),
             moe: RefCell::new(HashMap::new()),
             peer_copies: Cell::new(0),
+            sched: RefCell::new(None),
+            cur_stream: Cell::new(0),
+            in_exec: Cell::new(false),
         }
+    }
+
+    /// Emulate one asynchronous stream per virtual device: every op is queued on the current device's stream
+    /// and executed lazily in a pseudo-random interleaving (seeded) that only respects stream order and
+    /// [`Backend::stream_wait`] dependencies; host-blocking calls (d2h, sumsq, stream_sync, sync, copy_peer,
+    /// free) drain the needed queues. Results that depend on unsynchronized cross-stream ordering then differ
+    /// from a sequential run, which is what the pipeline-schedule tests check.
+    pub fn with_stream_emulation(mut self, seed: u64) -> Self {
+        let n = self.caps.len() + 1;
+        self.sched = RefCell::new(Some(Sched {
+            queues: (0..n).map(|_| std::collections::VecDeque::new()).collect(),
+            posted: vec![0; n],
+            done: vec![0; n],
+            rng: seed.wrapping_mul(0x9E3779B97F4A7C15) | 1,
+            err: None,
+            ops: 0,
+        }));
+        self
+    }
+
+    /// Number of ops executed through the stream emulation.
+    pub fn emulated_ops(&self) -> usize {
+        self.sched.borrow().as_ref().map_or(0, |s| s.ops)
+    }
+
+    fn deferring(&self) -> bool {
+        self.cur_stream.get() > 0 && !self.in_exec.get() && self.sched.borrow().is_some()
+    }
+
+    fn enqueue(&self, f: HostOp) -> BResult {
+        let s = self.cur_stream.get();
+        let mut g = self.sched.borrow_mut();
+        let sc = g.as_mut().unwrap();
+        sc.queues[s].push_back(Item::Op(f));
+        sc.posted[s] += 1;
+        Ok(())
+    }
+
+    /// Execute queued items until stream `target` is empty (None: all streams).
+    fn flush(&self, target: Option<usize>) -> BResult {
+        if self.in_exec.get() || self.sched.borrow().is_none() {
+            return Ok(());
+        }
+        loop {
+            let item = {
+                let mut g = self.sched.borrow_mut();
+                let sc = g.as_mut().unwrap();
+                if let Some(t) = target {
+                    if sc.queues[t].is_empty() {
+                        break;
+                    }
+                }
+                let runnable: Vec<usize> = (0..sc.queues.len())
+                    .filter(|&s| match sc.queues[s].front() {
+                        None => false,
+                        Some(Item::Op(_)) => true,
+                        Some(Item::Wait(o, n)) => sc.done[*o] >= *n,
+                    })
+                    .collect();
+                if runnable.is_empty() {
+                    if sc.queues.iter().any(|q| !q.is_empty()) {
+                        return Err("stream emulation: deadlock (circular stream waits)".into());
+                    }
+                    break;
+                }
+                sc.rng ^= sc.rng << 13;
+                sc.rng ^= sc.rng >> 7;
+                sc.rng ^= sc.rng << 17;
+                let s = runnable[(sc.rng % runnable.len() as u64) as usize];
+                sc.done[s] += 1;
+                (s, sc.queues[s].pop_front().unwrap())
+            };
+            let (s, item) = item;
+            if let Item::Op(f) = item {
+                // run in the issuing device's context (stream s belongs to device s - 1)
+                let prev = self.cur.get();
+                self.cur.set(s - 1);
+                self.in_exec.set(true);
+                let r = f(self);
+                self.in_exec.set(false);
+                self.cur.set(prev);
+                let mut g = self.sched.borrow_mut();
+                let sc = g.as_mut().unwrap();
+                sc.ops += 1;
+                if let (Err(e), None) = (r, &sc.err) {
+                    sc.err = Some(e);
+                }
+            }
+        }
+        match self.sched.borrow_mut().as_mut().unwrap().err.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn flush_current(&self) -> BResult {
+        let s = self.cur_stream.get();
+        self.flush(if s == 0 { None } else { Some(s) })
+    }
+
+    fn flush_all(&self) -> BResult {
+        self.flush(None)
     }
 
     /// Bytes currently allocated on `dev`.
@@ -206,6 +334,9 @@ impl Backend for HostBackend {
             return Err(format!("set_device({dev}): only {} devices", self.caps.len()));
         }
         self.cur.set(dev);
+        if self.sched.borrow().is_some() {
+            self.cur_stream.set(dev + 1);
+        }
         Ok(())
     }
     fn mem_info(&self, dev: usize) -> BResult<(u64, u64)> {
@@ -234,6 +365,7 @@ impl Backend for HostBackend {
         Ok(p as u64)
     }
     fn free(&self, p: DPtr) {
+        let _ = self.flush_all();
         if let Some(a) = self.allocs.borrow_mut().remove(&p) {
             self.used.borrow_mut()[a.dev] -= a.len as u64;
             self.moe.borrow_mut().remove(&p);
@@ -242,21 +374,26 @@ impl Backend for HostBackend {
         }
     }
     fn h2d(&self, dst: DPtr, src: &[u8]) -> BResult {
+        if self.deferring() { let v = src.to_vec(); return self.enqueue(Box::new(move |hb| hb.h2d(dst, &v))); }
         self.wr(dst, src)
     }
     fn d2h(&self, dst: &mut [u8], src: DPtr) -> BResult {
+        self.flush_current()?;
         let v = self.rd::<u8>(src, dst.len())?;
         dst.copy_from_slice(&v);
         Ok(())
     }
     fn memset0(&self, p: DPtr, bytes: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.memset0(p, bytes))); }
         self.wr(p, &vec![0u8; bytes])
     }
     fn copy_d2d(&self, dst: DPtr, src: DPtr, bytes: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.copy_d2d(dst, src, bytes))); }
         let v = self.rd::<u8>(src, bytes)?;
         self.wr(dst, &v)
     }
     fn copy_peer(&self, dst: DPtr, dst_dev: usize, src: DPtr, src_dev: usize, bytes: usize) -> BResult {
+        self.flush_all()?;
         if self.locate(src, bytes)? != src_dev {
             return Err(format!("copy_peer: source {src:#x} is not on device {src_dev}"));
         }
@@ -271,10 +408,12 @@ impl Backend for HostBackend {
         Ok(())
     }
     fn sync(&self) -> BResult {
+        self.flush_all()?;
         Ok(())
     }
 
     fn nf4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.nf4_fwd(x, codes, scales, y, m, inp, out, acc))); }
         let w = self.deq(codes, scales, out, inp)?;
         let xv = self.rd::<f32>(x, m * inp)?;
         let mut yv = vec![0.0f32; m * out];
@@ -282,6 +421,7 @@ impl Backend for HostBackend {
         self.put(y, &yv, acc)
     }
     fn nf4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.nf4_bwd(dy, codes, scales, dx, m, inp, out, acc))); }
         let w = self.deq(codes, scales, out, inp)?;
         let dyv = self.rd::<f32>(dy, m * out)?;
         let mut dxv = vec![0.0f32; m * inp];
@@ -289,6 +429,7 @@ impl Backend for HostBackend {
         self.put(dx, &dxv, acc)
     }
     fn lora_fwd(&self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, y: DPtr, m: usize, inp: usize, out: usize, r: usize, scale: f32) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.lora_fwd(x, a, b, tmp, y, m, inp, out, r, scale))); }
         let (xv, av, bv) = (self.rd::<f32>(x, m * inp)?, self.rd::<f32>(a, r * inp)?, self.rd::<f32>(b, out * r)?);
         let mut t = vec![0.0f32; m * r];
         mm(false, true, m, r, inp, 1.0, &xv, &av, 0.0, &mut t);
@@ -301,6 +442,7 @@ impl Backend for HostBackend {
         &self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, dy: DPtr, dtmp: DPtr, dx: DPtr, da: DPtr, db: DPtr, m: usize, inp: usize, out: usize, r: usize,
         scale: f32,
     ) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.lora_bwd(x, a, b, tmp, dy, dtmp, dx, da, db, m, inp, out, r, scale))); }
         let (xv, av, bv) = (self.rd::<f32>(x, m * inp)?, self.rd::<f32>(a, r * inp)?, self.rd::<f32>(b, out * r)?);
         let (tv, dyv) = (self.rd::<f32>(tmp, m * r)?, self.rd::<f32>(dy, m * out)?);
         let mut dt = vec![0.0f32; m * r];
@@ -322,6 +464,7 @@ impl Backend for HostBackend {
         super::plan::moe_ws_bytes(w.hidden, w.inter, w.n_experts, w.top_k, tokens)
     }
     fn moe_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult {
+        if self.deferring() { let (w, l) = (*w, lora.copied()); return self.enqueue(Box::new(move |hb| hb.moe_fwd(&w, ws, l.as_ref(), x, y, tokens, acc))); }
         if let Some(l) = lora {
             self.check(l.ws, self.moe_lora_ws_bytes(w, l.r, tokens))?;
         }
@@ -380,6 +523,7 @@ impl Backend for HostBackend {
         self.put(y, &out, acc)
     }
     fn moe_topk(&self, w: &MoeDev, ws: DPtr, tokens: usize) -> BResult<Vec<i32>> {
+        self.flush_current()?;
         let _ = w;
         let m = self.moe.borrow();
         let c = m.get(&ws).ok_or("moe_topk: workspace holds no forward state")?;
@@ -389,6 +533,7 @@ impl Backend for HostBackend {
         Ok(c.sel.iter().map(|&e| e as i32).collect())
     }
     fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
+        if self.deferring() { let (w, l) = (*w, lora.copied()); return self.enqueue(Box::new(move |hb| hb.moe_bwd(&w, ws, l.as_ref(), x, dy, dx, tokens, acc))); }
         if let Some(l) = lora {
             self.check(l.ws, self.moe_lora_ws_bytes(w, l.r, tokens))?;
         }
@@ -469,6 +614,7 @@ impl Backend for HostBackend {
     }
 
     fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.attn_fwd(q, k, v, out, lse, b, t, nh, nkv, hd, scale))); }
         let (qd, kd) = (nh * hd, nkv * hd);
         let (qv, kv, vv) = (self.rd::<f32>(q, b * t * qd)?, self.rd::<f32>(k, b * t * kd)?, self.rd::<f32>(v, b * t * kd)?);
         self.check(lse, b * nh * t * 4)?;
@@ -507,6 +653,7 @@ impl Backend for HostBackend {
         &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, dq: DPtr, dk: DPtr, dv: DPtr, dbuf: DPtr, b: usize, t: usize, nh: usize,
         nkv: usize, hd: usize, scale: f32,
     ) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.attn_bwd(q, k, v, out, lse, dout, dq, dk, dv, dbuf, b, t, nh, nkv, hd, scale))); }
         let (qd, kd) = (nh * hd, nkv * hd);
         let (qv, kv, vv) = (self.rd::<f32>(q, b * t * qd)?, self.rd::<f32>(k, b * t * kd)?, self.rd::<f32>(v, b * t * kd)?);
         let (ov, lv, dov) = (self.rd::<f32>(out, b * t * qd)?, self.rd::<f32>(lse, b * nh * t)?, self.rd::<f32>(dout, b * t * qd)?);
@@ -541,6 +688,7 @@ impl Backend for HostBackend {
         self.wr(dv, &dvv)
     }
     fn embed(&self, table: DPtr, tokens: DPtr, x: DPtr, n: usize, hidden: usize, vocab: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.embed(table, tokens, x, n, hidden, vocab))); }
         let tk = self.rd::<i32>(tokens, n)?;
         self.check(table, vocab * hidden * 2)?;
         let mut xv = vec![0.0f32; n * hidden];
@@ -553,12 +701,14 @@ impl Backend for HostBackend {
         self.wr(x, &xv)
     }
     fn rmsnorm_fwd(&self, x: DPtr, w: DPtr, y: DPtr, rows: usize, dim: usize, eps: f32) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.rmsnorm_fwd(x, w, y, rows, dim, eps))); }
         let (xv, wv) = (self.rd::<f32>(x, rows * dim)?, self.rd::<f32>(w, dim)?);
         let (mut yv, mut inv) = (vec![0.0f32; rows * dim], vec![0.0f32; rows]);
         rmsnorm_rows(&xv, &wv, rows, dim, eps, &mut yv, &mut inv);
         self.wr(y, &yv)
     }
     fn rmsnorm_bwd(&self, x: DPtr, w: DPtr, dy: DPtr, dx: DPtr, rows: usize, dim: usize, eps: f32, acc: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.rmsnorm_bwd(x, w, dy, dx, rows, dim, eps, acc))); }
         let (xv, wv, dyv) = (self.rd::<f32>(x, rows * dim)?, self.rd::<f32>(w, dim)?, self.rd::<f32>(dy, rows * dim)?);
         let (mut yv, mut inv) = (vec![0.0f32; rows * dim], vec![0.0f32; rows]);
         rmsnorm_rows(&xv, &wv, rows, dim, eps, &mut yv, &mut inv);
@@ -569,6 +719,7 @@ impl Backend for HostBackend {
     fn headnorm_rope_fwd(
         &self, raw: DPtr, w: DPtr, cos: DPtr, sin: DPtr, out: DPtr, tokens: usize, heads: usize, hd: usize, seq: usize, eps: f32,
     ) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.headnorm_rope_fwd(raw, w, cos, sin, out, tokens, heads, hd, seq, eps))); }
         let rows = tokens * heads;
         let xv = self.rd::<f32>(raw, rows * hd)?;
         let mut o = xv.clone();
@@ -588,6 +739,7 @@ impl Backend for HostBackend {
     fn headnorm_rope_bwd(
         &self, raw: DPtr, w: DPtr, cos: DPtr, sin: DPtr, dout: DPtr, draw: DPtr, tokens: usize, heads: usize, hd: usize, seq: usize, eps: f32,
     ) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.headnorm_rope_bwd(raw, w, cos, sin, dout, draw, tokens, heads, hd, seq, eps))); }
         let rows = tokens * heads;
         let xv = self.rd::<f32>(raw, rows * hd)?;
         let mut d = self.rd::<f32>(dout, rows * hd)?;
@@ -608,6 +760,7 @@ impl Backend for HostBackend {
         self.wr(draw, &d)
     }
     fn add_bias(&self, y: DPtr, b: DPtr, rows: usize, dim: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.add_bias(y, b, rows, dim))); }
         let (mut yv, bv) = (self.rd::<f32>(y, rows * dim)?, self.rd::<f32>(b, dim)?);
         for r in 0..rows {
             for (a, &c) in yv[r * dim..(r + 1) * dim].iter_mut().zip(&bv) {
@@ -617,11 +770,13 @@ impl Backend for HostBackend {
         self.wr(y, &yv)
     }
     fn swiglu_fwd(&self, g: DPtr, u: DPtr, act: DPtr, n: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.swiglu_fwd(g, u, act, n))); }
         let (gv, uv) = (self.rd::<f32>(g, n)?, self.rd::<f32>(u, n)?);
         let a: Vec<f32> = gv.iter().zip(&uv).map(|(&x, &y)| x / (1.0 + (-x).exp()) * y).collect();
         self.wr(act, &a)
     }
     fn swiglu_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.swiglu_bwd(dact, g, u, dg, du, n))); }
         let (dv, gv, uv) = (self.rd::<f32>(dact, n)?, self.rd::<f32>(g, n)?, self.rd::<f32>(u, n)?);
         let (mut dgv, mut duv) = (vec![0.0f32; n], vec![0.0f32; n]);
         for i in 0..n {
@@ -633,6 +788,7 @@ impl Backend for HostBackend {
         self.wr(du, &duv)
     }
     fn lm_logits(&self, hn: DPtr, w: DPtr, logits: DPtr, scratch: DPtr, rows: usize, hidden: usize, vocab: usize) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.lm_logits(hn, w, logits, scratch, rows, hidden, vocab))); }
         if scratch != 0 {
             self.check(scratch, rows * hidden.max(vocab) * 2)?;
         }
@@ -642,6 +798,7 @@ impl Backend for HostBackend {
         self.wr(logits, &l)
     }
     fn lm_dx(&self, dlogits: DPtr, w: DPtr, dhn: DPtr, scratch: DPtr, rows: usize, hidden: usize, vocab: usize, acc: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.lm_dx(dlogits, w, dhn, scratch, rows, hidden, vocab, acc))); }
         if scratch != 0 {
             self.check(scratch, rows * hidden.max(vocab) * 2)?;
         }
@@ -651,6 +808,7 @@ impl Backend for HostBackend {
         self.put(dhn, &d, acc)
     }
     fn ce_rows(&self, logits: DPtr, targets: DPtr, weights: DPtr, lse: DPtr, logp: DPtr, rows: usize, vocab: usize, write_grad: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.ce_rows(logits, targets, weights, lse, logp, rows, vocab, write_grad))); }
         let mut l = self.rd::<f32>(logits, rows * vocab)?;
         let tg = self.rd::<i32>(targets, rows)?;
         let wts = if weights != 0 { Some(self.rd::<f32>(weights, rows)?) } else { None };
@@ -687,10 +845,12 @@ impl Backend for HostBackend {
         Ok(())
     }
     fn sumsq(&self, x: DPtr, n: usize, scratch: DPtr) -> BResult<f64> {
+        self.flush_current()?;
         self.check(scratch, super::backend::SUMSQ_SCRATCH_BYTES)?;
         Ok(self.rd::<f32>(x, n)?.iter().map(|&v| (v as f64) * (v as f64)).sum())
     }
     fn adamw(&self, p: DPtr, g: DPtr, m: DPtr, v: DPtr, n: usize, a: &AdamArgs) -> BResult {
+        if self.deferring() { let a = *a; return self.enqueue(Box::new(move |hb| hb.adamw(p, g, m, v, n, &a))); }
         let (mut pv, gv, mut mv, mut vv) = (self.rd::<f32>(p, n)?, self.rd::<f32>(g, n)?, self.rd::<f32>(m, n)?, self.rd::<f32>(v, n)?);
         for j in 0..n {
             let gg = gv[j] * a.gscale;
@@ -705,6 +865,7 @@ impl Backend for HostBackend {
     }
 
     fn rope_norm_q(&self, x: DPtr, stride: usize, b: &AttnBatchDev, nh: usize, hd: usize, w: DPtr, eps: f32, inv_freq: DPtr) -> BResult {
+        if self.deferring() { let b = *b; return self.enqueue(Box::new(move |hb| hb.rope_norm_q(x, stride, &b, nh, hd, w, eps, inv_freq))); }
         let rows = self.batch_rows(b)?;
         let inv = self.rd::<f32>(inv_freq, hd / 2)?;
         let wv = if w != 0 { Some(self.rd::<f32>(w, hd)?) } else { None };
@@ -719,6 +880,7 @@ impl Backend for HostBackend {
         Ok(())
     }
     fn kv_append(&self, c: &KvDev, b: &AttnBatchDev, k: DPtr, ks: usize, v: DPtr, vs: usize, w: DPtr, eps: f32, inv_freq: DPtr) -> BResult {
+        if self.deferring() { let (c, b) = (*c, *b); return self.enqueue(Box::new(move |hb| hb.kv_append(&c, &b, k, ks, v, vs, w, eps, inv_freq))); }
         let rows = self.batch_rows(b)?;
         let (hd, nkv) = (c.head_dim, c.n_kv_heads);
         let inv = self.rd::<f32>(inv_freq, hd / 2)?;
@@ -735,6 +897,7 @@ impl Backend for HostBackend {
         Ok(())
     }
     fn kv_copy_pages(&self, c: &KvDev, src: DPtr, dst: DPtr, n: usize) -> BResult {
+        if self.deferring() { let c = *c; return self.enqueue(Box::new(move |hb| hb.kv_copy_pages(&c, src, dst, n))); }
         let (s, d) = (self.rd::<i32>(src, n)?, self.rd::<i32>(dst, n)?);
         let page = c.n_kv_heads * c.page_size * c.head_dim * if c.f32 { 4 } else { 2 };
         for i in 0..n {
@@ -754,6 +917,7 @@ impl Backend for HostBackend {
     fn attn_decode(
         &self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32, splits: usize, ws: DPtr, ws_bytes: usize,
     ) -> BResult {
+        if self.deferring() { let (c, b) = (*c, *b); return self.enqueue(Box::new(move |hb| hb.attn_decode(&c, &b, q, qs, out, os, nh, scale, splits, ws, ws_bytes))); }
         if b.cu_q != 0 {
             return Err("attn_decode: expects a decode batch (cu_q = null)".into());
         }
@@ -767,12 +931,14 @@ impl Backend for HostBackend {
         self.attn_rows(c, b, q, qs, out, os, nh, scale)
     }
     fn attn_prefill(&self, c: &KvDev, b: &AttnBatchDev, q: DPtr, qs: usize, out: DPtr, os: usize, nh: usize, scale: f32) -> BResult {
+        if self.deferring() { let (c, b) = (*c, *b); return self.enqueue(Box::new(move |hb| hb.attn_prefill(&c, &b, q, qs, out, os, nh, scale))); }
         self.attn_rows(c, b, q, qs, out, os, nh, scale)
     }
     fn sample(
         &self, logits: DPtr, stride: usize, rows: usize, vocab: usize, p: &SampleArgs, hist: DPtr, hstride: usize, hist_len: DPtr, stream: DPtr,
         step: DPtr, tok: DPtr, lp: DPtr,
     ) -> BResult {
+        if self.deferring() { let p = *p; return self.enqueue(Box::new(move |hb| hb.sample(logits, stride, rows, vocab, &p, hist, hstride, hist_len, stream, step, tok, lp))); }
         let streams = if stream != 0 { self.rd::<i32>(stream, rows)? } else { (0..rows as i32).collect() };
         let steps = if step != 0 { self.rd::<i32>(step, rows)? } else { vec![0; rows] };
         let hl = if hist != 0 && hist_len != 0 { Some(self.rd::<i32>(hist_len, rows)?) } else { None };
@@ -795,6 +961,32 @@ impl Backend for HostBackend {
             self.wr(lp, &lps)?;
         }
         Ok(())
+    }
+
+    // ---- streams (emulated when built with `with_stream_emulation`, else eager no-ops)
+    fn device_stream(&self, dev: usize) -> BResult<DStream> {
+        Ok(if self.sched.borrow().is_some() { dev as u64 + 1 } else { 0 })
+    }
+    fn stream_sync(&self, s: DStream) -> BResult {
+        self.flush(if s == 0 { None } else { Some(s as usize) })
+    }
+    fn stream_wait(&self, waiter: DStream, signaler: DStream) -> BResult {
+        let mut g = self.sched.borrow_mut();
+        let Some(sc) = g.as_mut() else { return Ok(()) };
+        let (w, s) = (waiter as usize, signaler as usize);
+        if w == s || w == 0 || w >= sc.queues.len() || s >= sc.queues.len() {
+            return Ok(());
+        }
+        let n = sc.posted[s];
+        sc.queues[w].push_back(Item::Wait(s, n));
+        sc.posted[w] += 1;
+        Ok(())
+    }
+    fn copy_peer_async(&self, dst: DPtr, dst_dev: usize, src: DPtr, src_dev: usize, bytes: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.copy_peer_async(dst, dst_dev, src, src_dev, bytes)));
+        }
+        self.copy_peer(dst, dst_dev, src, src_dev, bytes)
     }
 }
 

@@ -970,6 +970,7 @@ int32_t hsf_ql_memset(void*, int32_t, uint64_t) { return -1; }
 int32_t hsf_ql_sync(void) { return -1; }
 int32_t hsf_qlora_selftest(uint64_t, float*) { return 0; }
 int32_t hsf_qlora_bench(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float*) { return 0; }
+int32_t hsf_qlora_bench_moe(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float*) { return 0; }
 }
 #endif
 
@@ -1011,6 +1012,12 @@ int32_t hsf_mo_selftest(uint64_t, float*) { return 0; }
 extern "C" {
 int32_t hsf_rope_norm_inplace(float*, int64_t, const HsfAttnBatch*, int32_t, int32_t, const float*, float, const float*) { return 0; }
 int32_t hsf_kv_append(const HsfKvCache*, const HsfAttnBatch*, const float*, int64_t, const float*, int64_t, const float*, float, const float*) { return 0; }
+int32_t hsf_rope_append(float*, int64_t, int32_t, const float*, const HsfKvCache*, const HsfAttnBatch*, const float*, int64_t, const float*, int64_t,
+                        const float*, float, const float*) { return 0; }
+int32_t hsf_graph_begin(void) { return 0; }
+uint64_t hsf_graph_end(void) { return 0; }
+int32_t hsf_graph_launch(uint64_t) { return -1; }
+void hsf_graph_free(uint64_t) {}
 int32_t hsf_kv_copy_pages(const HsfKvCache*, const int32_t*, const int32_t*, int32_t) { return 0; }
 int32_t hsf_attn_pick_splits(int32_t, int32_t, int32_t, int32_t) { return 1; }
 uint64_t hsf_attn_workspace_bytes(int32_t n_q, int32_t n_heads, int32_t head_dim, int32_t num_splits) {
@@ -1038,5 +1045,20 @@ int32_t hsf_mo_moe_lora_backward(const HsfMoeWeights*, const HsfMoeWorkspace*, c
     return 0;
 }
 int32_t hsf_mo_moe_lora_selftest(uint64_t, float*) { return 0; }
+}
+#endif
+// ---- stream infrastructure (helium_stream.h, implemented in helium_moe_ops.cu): stubs without CUDA.
+#if !defined(HELIUM_USE_CUDA)
+#include "helium_stream.h"
+extern "C" {
+void* hsf_get_stream(void) { return nullptr; }
+void hsf_set_stream(void*) {}
+void* hsf_device_stream(int32_t) { return nullptr; }
+int32_t hsf_stream_sync(void*) { return 0; }
+int32_t hsf_stream_wait(void*, void*) { return 0; }
+int32_t hsf_mo_copy_peer_async(void*, int32_t, const void*, int32_t, uint64_t) { return -1; }
+int32_t hsf_mo_h2d_async(void*, const void*, uint64_t) { return -1; }
+int32_t hsf_mo_d2h(void*, const void*, uint64_t) { return -1; }
+int32_t hsf_mo_memset_async(void*, int32_t, uint64_t) { return -1; }
 }
 #endif

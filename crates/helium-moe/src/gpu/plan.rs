@@ -17,6 +17,9 @@ pub struct Geometry {
     pub max_seq: usize,
     /// Tokens per lm_head chunk (logits buffer `[lm_chunk, vocab]`).
     pub lm_chunk: usize,
+    /// Micro-batches of `max_batch * max_seq` tokens that can be in flight in the pipelined schedule (stored
+    /// layer inputs, token / target / logprob buffers scale with it; work buffers do not).
+    pub micro_batches: usize,
 }
 
 impl Geometry {
@@ -24,7 +27,12 @@ impl Geometry {
     pub fn new(cfg: &Qwen3MoeConfig, max_batch: usize, max_seq: usize, lm_chunk: usize) -> Self {
         let n = max_batch * max_seq;
         let c = if lm_chunk == 0 { auto_lm_chunk(cfg, n) } else { lm_chunk.min(n).max(1) };
-        Self { max_batch, max_seq, lm_chunk: c }
+        Self { max_batch, max_seq, lm_chunk: c, micro_batches: 1 }
+    }
+    /// Same geometry with `m` (>= 1) micro-batches in flight.
+    pub fn with_micro_batches(mut self, m: usize) -> Self {
+        self.micro_batches = m.max(1);
+        self
     }
     pub fn max_tokens(&self) -> usize {
         self.max_batch * self.max_seq
@@ -187,7 +195,7 @@ pub fn expert_lora_floats(cfg: &Qwen3MoeConfig, lc: &LoraConfig) -> usize {
 
 /// Embedding bytes (table + token ids) on the first partition.
 pub fn embed_bytes(cfg: &Qwen3MoeConfig, g: &Geometry) -> usize {
-    cfg.vocab_size * cfg.hidden_size * 2 + g.max_tokens() * 4
+    cfg.vocab_size * cfg.hidden_size * 2 + g.micro_batches * g.max_tokens() * 4
 }
 
 /// Head bytes on the last partition. `lm_shared`: lm_head is the (tied) embedding table already resident
@@ -195,7 +203,7 @@ pub fn embed_bytes(cfg: &Qwen3MoeConfig, g: &Geometry) -> usize {
 pub fn head_bytes(cfg: &Qwen3MoeConfig, g: &Geometry, lm_shared: bool) -> usize {
     let (n, h, v, c) = (g.max_tokens(), cfg.hidden_size, cfg.vocab_size, g.lm_chunk);
     let lm = if lm_shared { 0 } else { v * h * 2 };
-    h * 4 + lm + 2 * n * h * 4 + c * v * 4 + c * v.max(h) * 2 + 4 * n * 4
+    h * 4 + lm + 2 * n * h * 4 + c * v * 4 + c * v.max(h) * 2 + 4 * g.micro_batches * n * 4
 }
 
 /// Contiguous layer ranges from per-partition layer counts.
@@ -234,7 +242,7 @@ pub fn estimate(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, devices: &[
             layers: r.clone(),
             weights: weights as u64,
             lora: lora as u64,
-            layer_inputs: ((r.len() + 1) * n * cfg.hidden_size * 4) as u64,
+            layer_inputs: (g.micro_batches * (r.len() + 1) * n * cfg.hidden_size * 4) as u64,
             work: work_bytes(cfg, lc, g, r.clone()) as u64,
             embed: if first { embed_bytes(cfg, g) as u64 } else { 0 },
             head: if last { head_bytes(cfg, g, lm_shared) as u64 } else { 0 },
@@ -269,7 +277,7 @@ pub fn auto_split(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, capacitie
         let r = a..b;
         let n = g.max_tokens();
         let weights: usize = r.clone().map(|li| layer_weight_bytes(cfg, li)).sum();
-        let mut t = weights + 16 * lora_arena_floats(cfg, lc, r.clone()) + (r.len() + 1) * n * cfg.hidden_size * 4 + work_bytes(cfg, lc, g, r);
+        let mut t = weights + 16 * lora_arena_floats(cfg, lc, r.clone()) + g.micro_batches * (r.len() + 1) * n * cfg.hidden_size * 4 + work_bytes(cfg, lc, g, r);
         if p == 0 {
             t += embed_bytes(cfg, g);
         }
@@ -320,14 +328,15 @@ pub fn auto_split(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, capacitie
 pub fn format_report(cfg: &Qwen3MoeConfig, g: &Geometry, parts: &[PartEstimate]) -> String {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let mut s = format!(
-        "model: hidden {} layers {} experts {}x{} (top {}) vocab {} | tokens/step {} (batch {} x seq {}) lm_chunk {}\n",
+        "model: hidden {} layers {} experts {}x{} (top {}) vocab {} | tokens/step {} ({} micro-batches of batch {} x seq {}) lm_chunk {}\n",
         cfg.hidden_size,
         cfg.num_hidden_layers,
         cfg.num_experts,
         cfg.moe_intermediate_size,
         cfg.num_experts_per_tok,
         cfg.vocab_size,
-        g.max_tokens(),
+        g.micro_batches * g.max_tokens(),
+        g.micro_batches,
         g.max_batch,
         g.max_seq,
         g.lm_chunk

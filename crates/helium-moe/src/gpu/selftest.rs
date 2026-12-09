@@ -161,7 +161,7 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     let k = cfg.num_experts_per_tok;
 
     // ---- device model
-    let opts = GpuOptions { devices: o.devices.clone(), split: o.split.clone(), max_batch: b, max_seq: t, lm_chunk: o.lm_chunk, capacities: None };
+    let opts = GpuOptions { devices: o.devices.clone(), split: o.split.clone(), max_batch: b, max_seq: t, lm_chunk: o.lm_chunk, capacities: None, micro_batches: 1 };
     let mut g = GpuQwen3Moe::with_backend(be, &w, &lora, &opts)?;
     g.set_capture_routing(true);
     let partitions = g.partitions();

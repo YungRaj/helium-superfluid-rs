@@ -2,7 +2,7 @@
 //! Requires the `cuda` feature (otherwise the C++ stubs report "unsupported" and [`CudaBackend::new`]
 //! fails because no device is visible).
 
-use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, KvDev, MoeDev, MoeLoraDev, SampleArgs};
+use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, SampleArgs};
 use helium_kernels as hk;
 use helium_kernels::decode_gpu as dg;
 use std::cell::RefCell;
@@ -115,7 +115,10 @@ impl Backend for CudaBackend {
         self.n
     }
     fn set_device(&self, dev: usize) -> BResult {
-        rc(unsafe { hk::hsf_mo_set_device(i(dev, "device")?) }, "cudaSetDevice")
+        rc(unsafe { hk::hsf_mo_set_device(i(dev, "device")?) }, "cudaSetDevice")?;
+        // make the device's stream current for every subsequent launch / copy (null = legacy when HSF_STREAMS=0)
+        unsafe { hk::hsf_set_stream(hk::hsf_device_stream(dev as i32)) };
+        Ok(())
     }
     fn mem_info(&self, dev: usize) -> BResult<(u64, u64)> {
         let (mut a, mut b, mut f, mut t) = (0i32, 0i32, 0u64, 0u64);
@@ -152,7 +155,7 @@ impl Backend for CudaBackend {
         if dst.is_empty() {
             return Ok(());
         }
-        self.t("cudaMemcpy D2H", || rc(unsafe { hk::hsf_ql_d2h(dst.as_mut_ptr() as *mut c_void, p::<c_void>(src), dst.len() as u64) }, "cudaMemcpy D2H"))
+        self.t("cudaMemcpy D2H", || rc(unsafe { hk::hsf_mo_d2h(dst.as_mut_ptr() as *mut c_void, p::<c_void>(src), dst.len() as u64) }, "cudaMemcpy D2H"))
     }
     fn memset0(&self, ptr: DPtr, bytes: usize) -> BResult {
         if bytes == 0 {
@@ -182,6 +185,20 @@ impl Backend for CudaBackend {
     }
     fn sync(&self) -> BResult {
         rc(unsafe { hk::hsf_ql_sync() }, "cudaDeviceSynchronize")
+    }
+    fn device_stream(&self, dev: usize) -> BResult<DStream> {
+        Ok(unsafe { hk::hsf_device_stream(i(dev, "device")?) } as u64)
+    }
+    fn stream_sync(&self, s: DStream) -> BResult {
+        self.t("stream sync", || rc(unsafe { hk::hsf_stream_sync(p::<c_void>(s)) }, "cudaStreamSynchronize"))
+    }
+    fn stream_wait(&self, waiter: DStream, signaler: DStream) -> BResult {
+        rc(unsafe { hk::hsf_stream_wait(p::<c_void>(waiter), p::<c_void>(signaler)) }, "cudaStreamWaitEvent")
+    }
+    fn copy_peer_async(&self, dst: DPtr, dst_dev: usize, src: DPtr, src_dev: usize, bytes: usize) -> BResult {
+        self.t("cudaMemcpyPeerAsync", || {
+            rc(unsafe { hk::hsf_mo_copy_peer_async(p::<c_void>(dst), dst_dev as i32, p::<c_void>(src), src_dev as i32, bytes as u64) }, "cudaMemcpyPeerAsync")
+        })
     }
 
     fn nf4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
@@ -416,6 +433,40 @@ impl Backend for CudaBackend {
             "hsf_sample",
         ))
     }
+
+    // ---- generation: fused decode op + CUDA Graphs (generation agent) ----
+    fn rope_append(
+        &self, q: DPtr, qs: usize, b: &AttnBatchDev, nh: usize, hd: usize, qw: DPtr, c: &KvDev, k: DPtr, ks: usize, v: DPtr, vs: usize, kw: DPtr,
+        eps: f32, inv_freq: DPtr,
+    ) -> BResult {
+        let _ = hd; // carried by the cache descriptor
+        let (hc, hb) = (hkv(c)?, hbatch(b)?);
+        self.t("hsf_rope_append", || rc(
+            unsafe { dg::hsf_rope_append(p(q), qs as i64, i(nh, "nh")?, p(qw), &hc, &hb, p(k), ks as i64, p(v), vs as i64, p(kw), eps, p(inv_freq)) },
+            "hsf_rope_append",
+        ))
+    }
+    fn graphs_supported(&self) -> bool {
+        // HSF_PROF synchronizes inside every op (not capturable); HSF_STREAMS=0 keeps the legacy stream.
+        self.prof.is_none() && std::env::var("HSF_STREAMS").map(|v| v != "0").unwrap_or(true)
+    }
+    fn graph_begin(&self) -> BResult<bool> {
+        match unsafe { dg::hsf_graph_begin() } {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err("cudaStreamBeginCapture failed".into()),
+        }
+    }
+    fn graph_end(&self) -> BResult<u64> {
+        Ok(unsafe { dg::hsf_graph_end() })
+    }
+    fn graph_launch(&self, g: u64) -> BResult {
+        rc(unsafe { dg::hsf_graph_launch(g) }, "cudaGraphLaunch")
+    }
+    fn graph_free(&self, g: u64) {
+        unsafe { dg::hsf_graph_free(g) }
+    }
+    // ---- end generation block ----
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

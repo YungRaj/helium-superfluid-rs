@@ -14,6 +14,10 @@
 #include <vector>
 
 #include "helium_decode_api.h"
+#include "helium_stream.h"
+
+// Every decode launch / copy goes to the calling thread's current stream (helium_stream.h).
+#define DA_STREAM static_cast<cudaStream_t>(hsf_get_stream())
 
 namespace {
 #include "helium_attn_mma.cuh"   // mma_bf16_16816, bf16 packing helpers, HSF_MMA_DYN_SMEM, MMA_* constants
@@ -48,6 +52,53 @@ int32_t hsf_kv_append(const HsfKvCache* c, const HsfAttnBatch* b, const float* k
     if (!c || !b) return -1;
     if (!da_has_device()) return 0;
     return da_status(da_kv_append(*c, *b, k, k_row_stride, v, v_row_stride, k_norm_w, eps, inv_freq), "kv_append");
+}
+
+int32_t hsf_rope_append(float* q, int64_t q_row_stride, int32_t n_heads, const float* q_norm_w, const HsfKvCache* c, const HsfAttnBatch* b,
+                        const float* k, int64_t k_row_stride, const float* v, int64_t v_row_stride, const float* k_norm_w, float eps,
+                        const float* inv_freq) {
+    if (!c || !b) return -1;
+    if (!da_has_device()) return 0;
+    return da_status(da_rope_append(q, q_row_stride, n_heads, q_norm_w, *c, *b, k, k_row_stride, v, v_row_stride, k_norm_w, eps, inv_freq),
+                     "rope_append");
+}
+
+// ---- CUDA Graphs on the calling thread's current stream (generation decode steps) ----
+int32_t hsf_graph_begin(void) {
+    cudaStream_t s = static_cast<cudaStream_t>(hsf_get_stream());
+    if (!s || !da_has_device()) return 0;  // the legacy default stream cannot be captured
+    cudaGetLastError();
+    return cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess ? 1 : -1;
+}
+
+uint64_t hsf_graph_end(void) {
+    cudaStream_t s = static_cast<cudaStream_t>(hsf_get_stream());
+    if (!s) return 0;
+    cudaGraph_t g = nullptr;
+    const cudaError_t e = cudaStreamEndCapture(s, &g);
+    if (e != cudaSuccess || !g) {
+        if (g) cudaGraphDestroy(g);
+        cudaGetLastError();  // capture invalidated by an unsupported call: caller falls back to eager execution
+        return 0;
+    }
+    cudaGraphExec_t x = nullptr;
+    const cudaError_t ei = cudaGraphInstantiate(&x, g, 0ULL);
+    cudaGraphDestroy(g);
+    if (ei != cudaSuccess || !x) {
+        cudaGetLastError();
+        return 0;
+    }
+    return reinterpret_cast<uint64_t>(x);
+}
+
+int32_t hsf_graph_launch(uint64_t exec) {
+    if (!exec) return -1;
+    cudaStream_t s = static_cast<cudaStream_t>(hsf_get_stream());
+    return cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec), s) == cudaSuccess ? 1 : -1;
+}
+
+void hsf_graph_free(uint64_t exec) {
+    if (exec) cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec));
 }
 
 int32_t hsf_kv_copy_pages(const HsfKvCache* c, const int32_t* src_pages, const int32_t* dst_pages, int32_t n_pages) {
@@ -155,9 +206,9 @@ int32_t hsf_decode_bench(int32_t n_seqs, int32_t ctx_len, int32_t n_heads, int32
     cudaEventCreate(&e1);
     auto time_it = [&](auto&& fn) -> float {
         fn();  // warm-up
-        cudaEventRecord(e0);
+        cudaEventRecord(e0, DA_STREAM);
         for (int it = 0; it < iters; ++it) fn();
-        cudaEventRecord(e1);
+        cudaEventRecord(e1, DA_STREAM);
         cudaEventSynchronize(e1);
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, e0, e1);

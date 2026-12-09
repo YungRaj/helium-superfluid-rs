@@ -201,6 +201,58 @@ __global__ void __launch_bounds__(256) da_append_kernel(DaKv c, DaRows b, const 
     }
 }
 
+// Fused decode helper: warps [0, n_q * nh) = da_rope_norm_kernel on q, the rest = da_append_kernel (one launch
+// instead of two; per-warp math identical).
+template <int HD, class CT>
+__global__ void __launch_bounds__(256) da_rope_append_kernel(float* __restrict__ q, long long qs, int nh, const float* __restrict__ qw,
+                                                             DaKv c, DaRows b, const float* __restrict__ k, long long ks,
+                                                             const float* __restrict__ v, long long vs,
+                                                             const float* __restrict__ kw, float eps,
+                                                             const float* __restrict__ inv_freq) {
+    constexpr int EPL = DaLane<HD>::EPL, NA = DaLane<HD>::NA;
+    int gw = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    const int nqw = b.n_q * nh;
+    if (gw < nqw) {
+        const int row = gw / nh, h = gw % nh;
+        int seq;
+        const int pos = da_row(b, row, seq);
+        if (pos < 0) return;
+        float* p = q + row * qs + static_cast<long long>(h) * HD;
+        float x[EPL];
+        #pragma unroll
+        for (int j = 0; j < EPL; ++j) x[j] = lane < NA ? p[lane + NA * j] : 0.0f;
+        da_norm_rope<HD>(x, lane, qw, eps, pos, inv_freq);
+        if (lane < NA) {
+            #pragma unroll
+            for (int j = 0; j < EPL; ++j) p[lane + NA * j] = x[j];
+        }
+        return;
+    }
+    gw -= nqw;
+    if (gw >= b.n_q * c.kvh) return;
+    const int row = gw / c.kvh, kh = gw % c.kvh;
+    int seq;
+    const int pos = da_row(b, row, seq);
+    if (pos < 0) return;
+    const long long off = da_slot<HD>(c, seq, pos, kh);
+    CT* kc = reinterpret_cast<CT*>(c.k) + off;
+    CT* vc = reinterpret_cast<CT*>(c.v) + off;
+    const float* kr = k + row * ks + static_cast<long long>(kh) * HD;
+    const float* vr = v + row * vs + static_cast<long long>(kh) * HD;
+    float x[EPL];
+    #pragma unroll
+    for (int j = 0; j < EPL; ++j) x[j] = lane < NA ? kr[lane + NA * j] : 0.0f;
+    da_norm_rope<HD>(x, lane, kw, eps, pos, inv_freq);
+    if (lane < NA) {
+        #pragma unroll
+        for (int j = 0; j < EPL; ++j) {
+            da_st(kc + lane + NA * j, x[j]);
+            da_st(vc + lane + NA * j, vr[lane + NA * j]);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ decode attention ----
 __host__ __device__ inline int da_chunk(int L, int S) {  // keys per split (multiple of DA_KT)
     const int per = (L + S - 1) / S;
@@ -915,11 +967,15 @@ __global__ void __launch_bounds__(1024) da_token_lp_kernel(const float* __restri
 
 // ============================================================ host side ====
 #ifndef HSF_ATTN_SIM
-#define DA_LAUNCH(K, G, B, S, ...) K<<<G, B, S>>>(__VA_ARGS__)
+// Launch stream: the TU defines DA_STREAM (helium_decode.cu: the calling thread's current stream, helium_stream.h).
+#ifndef DA_STREAM
+#define DA_STREAM 0
+#endif
+#define DA_LAUNCH(K, G, B, S, ...) K<<<G, B, S, DA_STREAM>>>(__VA_ARGS__)
 inline void* da_dmalloc(size_t n) { void* p = nullptr; return cudaMalloc(&p, n ? n : 4) == cudaSuccess ? p : nullptr; }
 inline void da_dfree(void* p) { if (p) cudaFree(p); }
-inline void da_h2d(void* d, const void* h, size_t n) { cudaMemcpy(d, h, n, cudaMemcpyHostToDevice); }
-inline void da_d2h(void* h, const void* d, size_t n) { cudaMemcpy(h, d, n, cudaMemcpyDeviceToHost); }
+inline void da_h2d(void* d, const void* h, size_t n) { cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, DA_STREAM); cudaStreamSynchronize(DA_STREAM); }
+inline void da_d2h(void* h, const void* d, size_t n) { cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, DA_STREAM); cudaStreamSynchronize(DA_STREAM); }
 inline bool da_sync() {
     cudaError_t e = cudaDeviceSynchronize();
     if (e == cudaSuccess) e = cudaGetLastError();
@@ -1030,6 +1086,37 @@ inline int da_kv_append(const HsfKvCache& c, const HsfAttnBatch& b, const float*
     const DaRows r = da_rows(b);
     if (c.dtype == HSF_KV_BF16) da_append_hd<uint16_t>(c.head_dim, kv, r, k, ks, v, vs, w, eps, invf);
     else da_append_hd<float>(c.head_dim, kv, r, k, ks, v, vs, w, eps, invf);
+    return 1;
+}
+
+template <int HD, class CT>
+inline void da_rope_append_launch(float* q, long long qs, int nh, const float* qw, const DaKv& kv, const DaRows& r, const float* k, long long ks,
+                                  const float* v, long long vs, const float* kw, float eps, const float* invf) {
+    const long long warps = static_cast<long long>(r.n_q) * (nh + kv.kvh);
+    if (warps <= 0) return;
+    DA_LAUNCH(DA_K(da_rope_append_kernel<HD, CT>), dim3(static_cast<unsigned>((warps + 7) / 8)), 256, 0, q, qs, nh, qw, kv, r, k, ks, v, vs, kw,
+              eps, invf);
+}
+template <class CT>
+inline void da_rope_append_hd(int hd, float* q, long long qs, int nh, const float* qw, const DaKv& kv, const DaRows& r, const float* k, long long ks,
+                              const float* v, long long vs, const float* kw, float eps, const float* invf) {
+    switch (hd) {
+        case 16: da_rope_append_launch<16, CT>(q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf); break;
+        case 32: da_rope_append_launch<32, CT>(q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf); break;
+        case 64: da_rope_append_launch<64, CT>(q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf); break;
+        default: da_rope_append_launch<128, CT>(q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf); break;
+    }
+}
+// q rope/norm in place + K/V append in ONE launch (same results as da_rope_norm + da_kv_append).
+inline int da_rope_append(float* q, long long qs, int nh, const float* qw, const HsfKvCache& c, const HsfAttnBatch& b, const float* k, long long ks,
+                          const float* v, long long vs, const float* kw, float eps, const float* invf) {
+    const long long row = static_cast<long long>(c.n_kv_heads) * c.head_dim;
+    if (!q || nh <= 0 || qs < static_cast<long long>(nh) * c.head_dim) return -1;
+    if (!da_cache_ok(c) || !da_batch_ok(b) || !k || !v || !invf || ks < row || vs < row) return -1;
+    const DaKv kv = da_kv(c);
+    const DaRows r = da_rows(b);
+    if (c.dtype == HSF_KV_BF16) da_rope_append_hd<uint16_t>(c.head_dim, q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf);
+    else da_rope_append_hd<float>(c.head_dim, q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf);
     return 1;
 }
 
@@ -1319,6 +1406,43 @@ inline bool da_selftest_attn(uint64_t seed, const DaAttnCfg& cf, bool mma, doubl
                 for (int d = 0; d < hd; ++d) eq.add(qg[static_cast<size_t>(s) * qs + static_cast<size_t>(h) * hd + d], y[d]);
             }
         e[0] = std::max(e[0], eq.rel());
+    }
+    {   // fused q rope + K/V append (decode): appending each sequence's last K/V row again must leave the cache
+        // bit-identical (same math) and q must match da_rope_norm exactly; any mismatch poisons e[0].
+        std::vector<float> kd(static_cast<size_t>(n) * ks), vd(static_cast<size_t>(n) * vs);
+        for (int s = 0; s < n; ++s) {
+            const size_t r = static_cast<size_t>(cu[s] + cf.lens[s] - 1);
+            std::copy(kr.begin() + r * ks, kr.begin() + (r + 1) * ks, kd.begin() + static_cast<size_t>(s) * ks);
+            std::copy(vr.begin() + r * vs, vr.begin() + (r + 1) * vs, vd.begin() + static_cast<size_t>(s) * vs);
+        }
+        DaDevBuf bQf, bKd, bVd;
+        float* dQf = bQf.up(qr);
+        const float* dKd = bKd.up(kd);
+        const float* dVd = bVd.up(vd);
+        if (!dQf || !dKd || !dVd) return false;
+        if (da_rope_append(dQf, qs, nh, dQn, c, bdec, dKd, ks, dVd, vs, dKn, eps, dInv) != 1 || !da_sync()) return false;
+        std::vector<float> qf = da_down(dQf, static_cast<size_t>(n) * qs);
+        double dq = 0;
+        for (size_t i = 0; i < qf.size(); ++i) dq = std::max(dq, static_cast<double>(std::fabs(qf[i] - qg[i])));
+        std::vector<float> K2(pool), V2(pool);
+        if (bf) {
+            std::vector<uint16_t> k16 = da_down(reinterpret_cast<const uint16_t*>(dK), pool), v16 = da_down(reinterpret_cast<const uint16_t*>(dV), pool);
+            for (size_t i = 0; i < pool; ++i) { K2[i] = bf2f(k16[i]); V2[i] = bf2f(v16[i]); }
+        } else {
+            K2 = da_down(reinterpret_cast<const float*>(dK), pool);
+            V2 = da_down(reinterpret_cast<const float*>(dV), pool);
+        }
+        double dc = 0, mq = 1e-30;  // only slots in use are compared (free pages hold arbitrary bits)
+        for (int s = 0; s < n; ++s)
+            for (int pos = 0; pos < cf.lens[s]; ++pos)
+                for (int kh = 0; kh < kvh; ++kh) {
+                    const size_t o = kidx(s, pos, kh);
+                    for (int d = 0; d < hd; ++d)
+                        dc = std::max(dc, std::max(std::fabs(static_cast<double>(K2[o + d]) - Kd[o + d]), std::fabs(static_cast<double>(V2[o + d]) - Vd[o + d])));
+                }
+        for (float x : qg) mq = std::max(mq, static_cast<double>(std::fabs(x)));
+        // identical math in both paths; allow last-bit differences from instruction scheduling only
+        if (dq > 1e-6 * mq || dc > 1e-2 || !(dq == dq)) e[0] = 1.0;
     }
     // f64 attention of one row against the downloaded cache. rq: round q (and K/V for f32 caches) to bf16.
     auto ref_row = [&](const float* q, int s, int pos, bool rq, std::vector<double>& out, std::vector<double>& lse) {

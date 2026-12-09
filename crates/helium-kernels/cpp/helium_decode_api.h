@@ -63,6 +63,20 @@ int32_t hsf_rope_norm_inplace(float* x, int64_t row_stride, const HsfAttnBatch* 
 int32_t hsf_kv_append(const HsfKvCache* c, const HsfAttnBatch* b, const float* k, int64_t k_row_stride,
                       const float* v, int64_t v_row_stride, const float* k_norm_w, float eps, const float* inv_freq);
 
+/* hsf_rope_norm_inplace(q) + hsf_kv_append(k, v) in ONE launch (identical results; decode hot path). */
+int32_t hsf_rope_append(float* q, int64_t q_row_stride, int32_t n_heads, const float* q_norm_w, const HsfKvCache* c, const HsfAttnBatch* b,
+                        const float* k, int64_t k_row_stride, const float* v, int64_t v_row_stride, const float* k_norm_w, float eps,
+                        const float* inv_freq);
+
+/* CUDA Graph capture of the calling thread's current stream (helium_stream.h); used for generation decode steps.
+ * hsf_graph_begin: 1 capturing, 0 unsupported (legacy default stream / no CUDA), -1 error.
+ * hsf_graph_end: instantiated executable graph handle, 0 if the capture failed (error state cleared; the caller
+ * re-runs the work eagerly; nothing captured was executed). hsf_graph_launch replays on the current stream. */
+int32_t hsf_graph_begin(void);
+uint64_t hsf_graph_end(void);
+int32_t hsf_graph_launch(uint64_t exec);
+void hsf_graph_free(uint64_t exec);
+
 /* Copies whole pages (all kv heads, K and V) src_pages[i] -> dst_pages[i] of this layer (prefix sharing:
  * fork a sequence by sharing its full pages and copying the partially filled last page). */
 int32_t hsf_kv_copy_pages(const HsfKvCache* c, const int32_t* src_pages, const int32_t* dst_pages, int32_t n_pages);

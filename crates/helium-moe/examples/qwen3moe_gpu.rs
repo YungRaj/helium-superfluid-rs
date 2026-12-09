@@ -204,6 +204,7 @@ fn train_bench(args: &[String], lc: &LoraConfig) -> Result<(), String> {
         max_seq: t,
         lm_chunk: 0,
         capacities: None,
+        micro_batches: arg_num(args, "--micro-batches", 1)?,
     };
     let t1 = Instant::now();
     // .hsfq: stream layer by layer straight to the devices (peak host RAM ~ one layer; required for 235B).
@@ -304,6 +305,7 @@ fn generate(args: &[String], lc: &LoraConfig) -> Result<(), String> {
         max_seq: chunk.max(n_seqs),
         lm_chunk: 0,
         capacities: None,
+        micro_batches: arg_num(args, "--micro-batches", 1)?,
     };
     let sampler = helium_core::SamplerConfig {
         temperature: arg_num(args, "--temperature", 0.0)?,

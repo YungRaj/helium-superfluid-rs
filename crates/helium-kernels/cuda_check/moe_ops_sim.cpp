@@ -54,6 +54,7 @@ struct WarpState {
     Barrier bar{32};
     uint32_t v[32];
     uint32_t a[32][4], b[32][2];
+    const uint16_t* ptr[32];
 };
 struct BlockState {
     Barrier bar;
@@ -117,6 +118,24 @@ static void mma_bf16_16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, u
         c[i] = acc;
     }
 }
+static void sim_ldsm(uint32_t (&r)[4], const uint16_t* p, bool trans) {
+    WarpState& w = my_warp(); int lane = sim_tid.x & 31;
+    w.ptr[lane] = p; w.bar.wait();
+    const int g = lane >> 2, t = lane & 3;
+    for (int j = 0; j < 4; ++j) {
+        if (!trans) {
+            const uint16_t* row = w.ptr[j * 8 + g];
+            r[j] = static_cast<uint32_t>(row[2 * t]) | (static_cast<uint32_t>(row[2 * t + 1]) << 16);
+        } else {
+            r[j] = static_cast<uint32_t>(w.ptr[j * 8 + 2 * t][g]) | (static_cast<uint32_t>(w.ptr[j * 8 + 2 * t + 1][g]) << 16);
+        }
+    }
+    w.bar.wait();
+}
+static void ql_ldsm_x4(uint32_t (&r)[4], const uint16_t* p) { sim_ldsm(r, p, false); }
+static void ql_ldsm_x4_trans(uint32_t (&r)[4], const uint16_t* p) { sim_ldsm(r, p, true); }
+static void ql_sts64(uint16_t* p, uint2 v) { std::memcpy(p, &v, 8); }
+static void ql_sts128(uint16_t* p, uint4 v) { std::memcpy(p, &v, 16); }
 #define HSF_MMA_DYN_SMEM(name) uint4* name = reinterpret_cast<uint4*>((reinterpret_cast<uintptr_t>(sim_block->smem.data()) + 15) & ~uintptr_t(15))
 
 // ---- simulated launch + "device" memory ----

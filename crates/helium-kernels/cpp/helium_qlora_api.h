@@ -112,6 +112,19 @@ int32_t hsf_qlora_bench(int32_t m, int32_t in_features, int32_t out_features,
                         int32_t tokens, int32_t hidden, int32_t inter, int32_t n_experts, int32_t top_k,
                         int32_t iters, float* ms_out);
 
+/* NF4 tensor-core GEMM implementation: 2 = ql_nf4_gemm_v2_kernel (default: ldmatrix, double-buffered
+ * smem, one barrier per k-step), 1 = original kernel (env HSF_QL_GEMM=1 for A/B). Bit-identical
+ * outputs. Grouped row tile: env HSF_QL_MOE_BM=64|128 (default: 128 once experts average >= 384 rows). */
+enum { HSF_QL_BM_N = 32 };
+/* Per-mode benchmark at a MoE layer shape (random NF4 experts, random router -> ~balanced routing).
+ * out[HSF_QL_BM_N]: for mode m in {0 gate/up SWIGLU, 1 down FWD, 2 DSWIGLU, 3 gate/up BWD_GU,
+ * 4 dense FWD [T,H]x[H,H]^T, 5 dense BWD}: out[5m+0] v1 ms, out[5m+1] v2 ms, out[5m+2] v1 TFLOP/s,
+ * out[5m+3] v2 TFLOP/s, out[5m+4] max |v2 - v1| (0 = bit-identical); out[30] = row tile used,
+ * out[31] = padded rows / real rows of the grouped tiles. bm: 0 = auto, 64, 128. FLOPs count real
+ * rows only (P = tokens * top_k). Returns 1 ok, 0 unsupported, -1 error. */
+int32_t hsf_qlora_bench_moe(int32_t tokens, int32_t hidden, int32_t inter, int32_t n_experts, int32_t top_k,
+                            int32_t iters, int32_t bm, float* out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -69,3 +69,45 @@ full recomputation forward in the backward:
   synchronous H2D uploads per step). CUDA Graphs need the kernels on a capturable (non-legacy) stream and
   device-side step metadata; the attention split count (host-chosen from max KV length) would key the graph.
 * Expert LoRA (`--targets ...,experts`) still uses the grouped GEMM path at decode.
+
+## Generation: CUDA Graphs for decode steps (v2)
+
+Decode at batch 1 was launch-bound (~25 launches per layer on the legacy stream, synchronous metadata uploads).
+Design (`gpu/generate.rs`, `helium_decode.cu`; stream infrastructure in `helium_stream.h`):
+
+* **Streams**: every op runs on the per-device non-blocking stream (`set_device` makes it current); decode
+  kernels launch on `DA_STREAM = hsf_get_stream()`.
+* **Device-side step metadata**: per partition one i32 block `GenPart::meta` =
+  `[kv_len: S][tokens: S][stream: S][step: S][block table: S * bt_stride]` (S = max sequences). A decode step
+  uploads its used prefix with ONE stream-ordered copy per partition; the embedding reads tokens, attention reads
+  kv_len / block table, the sampler reads stream / step from it, so the captured work has fixed arguments.
+* **Graphs**: per partition, the embedding (partition 0) + all its layers are captured with
+  `cudaStreamBeginCapture(ThreadLocal)` into one executable graph keyed by (rows, attention splits, LoRA on).
+  First sighting of a key runs eagerly (warm-up: lazy cuBLAS handles / attributes), the second captures (and
+  launches the captured graph), later steps replay. Failed captures fall back to eager execution permanently
+  for that key. Final norm + lm_head + sampling stay eager (sampler parameters are launch arguments).
+* **Multi-GPU**: one graph per partition device; between partitions `stream_wait` (event) + async peer copy of
+  the residual rows on the receiving device's stream, then that partition's graph - no host round trip until the
+  single (tokens, logprobs) readback per step.
+* **Batch composition**: with graphs, finished sequences stay in the decode batch (their tokens are discarded)
+  until at most half of the rows are live, so retirements do not trigger a new capture every step. Outputs are
+  identical (host test `lagged_batch_composition_matches_compacting_decode`).
+* **Fused op**: q RMSNorm+RoPE and K/V norm+RoPE+append in one kernel (`hsf_rope_append`, covered by the decode
+  self-test and simulator).
+* Switches: `HSF_GRAPHS=0` (eager decode), `HSF_STREAMS=0` (legacy stream; no graphs), `HSF_PROF` disables graphs.
+
+Pod measurement commands (after `cargo build --release --no-default-features --features cuda -p helium-cli &&
+cargo build --release --no-default-features --features cuda -p helium-moe --example qwen3moe_gpu`):
+
+```
+G=./target/release/examples/qwen3moe_gpu; H=./target/release/helium
+# 30B, one GPU: graphs vs eager, batch 1 / 8 / 32 / 64
+for n in 1 8 32 64; do for g in 1 0; do HSF_GRAPHS=$g $G generate --model /workspace/models/model.hsfq --n-prompts $n --prompt-len 32 --max-new 256 | tail -1; done; done
+HSF_GRAPHS=1 $H moe generate --backend cuda --model /workspace/models/model.hsfq --prompt "Write a Rust function that reverses a string." --max-new 256 --temperature 0 --no-think
+$G generate --model /workspace/models/model.hsfq --group 8 --max-new 128 --temperature 1   # GRPO-style group
+# 235B, two GPUs (split 47/47)
+for g in 1 0; do HSF_GRAPHS=$g $G generate --model /workspace/models/model.hsfq --devices 0,1 --split 47,47 --n-prompts 1 --prompt-len 32 --max-new 256 | tail -1; done
+# correctness: eval ppl unchanged, kernels / selftests
+$G kernels | tail -2; $G selftest --devices 0,0 --split 2,2 | tail -1
+$H moe eval --backend cuda --model /workspace/models/model.hsfq --text /workspace/eval.txt --ctx 2048 --max-windows 8 --batch 1 --prompt "The capital of France is" --raw --max-new 24
+```

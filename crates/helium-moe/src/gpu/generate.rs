@@ -8,6 +8,7 @@ use super::*;
 use crate::gpu::backend::{AttnBatchDev, KvDev, SampleArgs};
 use helium_core::SamplerConfig;
 use helium_kernels::decode_gpu::KvPageTable;
+use std::collections::{HashMap, HashSet};
 
 /// One generated sequence.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +48,9 @@ const HIST: usize = 128;
 pub(super) struct GenPart {
     k: Vec<DPtr>,
     v: Vec<DPtr>,
+    /// Per-step metadata block (i32): `[kv_len: S][tokens: S][stream: S][step: S][block table: S * bt_stride]`
+    /// (S = max_seqs), uploaded with ONE copy per decode step; `bt` / `kv_len` point into it.
+    meta: DPtr,
     bt: DPtr,
     kv_len: DPtr,
     cu_q: DPtr,
@@ -69,6 +73,21 @@ pub(super) struct GenState {
     tok: DPtr,
     lp: DPtr,
     pub(super) allocs: Vec<DPtr>,
+    /// Captured decode-step graphs per partition, keyed by (rows, attention splits, LoRA on).
+    graphs: HashMap<GraphKey, Vec<u64>>,
+    /// Keys seen once (captured on the second sighting: the first step runs eagerly as a warm-up).
+    seen: HashSet<GraphKey>,
+    /// Keys whose capture failed (stay eager).
+    nograph: HashSet<GraphKey>,
+    /// Host staging of the metadata block.
+    hmeta: Vec<i32>,
+}
+
+type GraphKey = (usize, usize, bool);
+
+thread_local! {
+    /// Tests: keep the decode batch composition like the graph path does, on any backend.
+    static FORCE_LAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Host-side state of one sequence during a generate call.
@@ -103,12 +122,21 @@ impl<B: Backend> GpuQwen3Moe<B> {
             tok: 0,
             lp: 0,
             allocs: Vec::new(),
+            graphs: HashMap::new(),
+            seen: HashSet::new(),
+            nograph: HashSet::new(),
+            hmeta: Vec::new(),
         });
         Ok(())
     }
 
     fn free_gen(&mut self) {
         if let Some(g) = self.genst.take() {
+            for (_, gs) in g.graphs {
+                for x in gs {
+                    self.be.graph_free(x);
+                }
+            }
             for p in g.allocs {
                 self.be.free(p);
             }
@@ -166,11 +194,13 @@ impl<B: Backend> GpuQwen3Moe<B> {
                     k.push(al(pool)?);
                     v.push(al(pool)?);
                 }
+                let meta = al(want_seqs * (bt_stride + 4) * 4)?;
                 Ok(GenPart {
                     k,
                     v,
-                    bt: al(want_seqs * bt_stride * 4)?,
-                    kv_len: al(want_seqs * 4)?,
+                    meta,
+                    kv_len: meta,
+                    bt: meta + (want_seqs * 4 * 4) as u64,
                     cu_q: al((want_seqs + 1) * 4)?,
                     inv_freq: al(hd / 2 * 4)?,
                     ws: al(ws_bytes.max(4))?,
@@ -224,6 +254,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
             tok: tail[4],
             lp: tail[5],
             allocs,
+            graphs: HashMap::new(),
+            seen: HashSet::new(),
+            nograph: HashSet::new(),
+            hmeta: Vec::new(),
         });
         Ok(())
     }
@@ -244,7 +278,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
     }
 
     /// One layer for generation rows: projections, q rope/norm, KV append, paged attention, o_proj + FFN.
-    fn gen_layer(&self, pi: usize, j: usize, b: &AttnBatchDev, decode: bool, max_kv: usize) -> BResult {
+    fn gen_layer(&self, pi: usize, j: usize, b: &AttnBatchDev, decode: bool, splits: usize) -> BResult {
         let c = &self.cfg;
         let (be, p) = (&self.be, &self.parts[pi]);
         let (l, w) = (&p.dl[j], &p.w);
@@ -261,13 +295,11 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.lin_fwd(w, l, 0, w.h1, w.q, n, false)?;
         self.lin_fwd(w, l, 1, w.h1, w.k_raw, n, false)?;
         self.lin_fwd(w, l, 2, w.h1, w.v, n, false)?;
-        be.rope_norm_q(w.q, qd, b, nh, hd, l.q_norm, eps, gp.inv_freq)?;
         let kv = self.kv_dev(pi, j);
-        be.kv_append(&kv, b, w.k_raw, kd, w.v, kd, l.k_norm, eps, gp.inv_freq)?;
+        be.rope_append(w.q, qd, b, nh, hd, l.q_norm, &kv, w.k_raw, kd, w.v, kd, l.k_norm, eps, gp.inv_freq)?;
         let scale = 1.0 / (hd as f32).sqrt();
         if decode {
-            let s = be.attn_splits(n, nh, c.num_key_value_heads, max_kv).clamp(1, MAX_SPLITS);
-            be.attn_decode(&kv, b, w.q, qd, w.attn, qd, nh, scale, s, gp.ws, gp.ws_bytes)?;
+            be.attn_decode(&kv, b, w.q, qd, w.attn, qd, nh, scale, splits, gp.ws, gp.ws_bytes)?;
         } else {
             be.attn_prefill(&kv, b, w.q, qd, w.attn, qd, nh, scale)?;
         }
@@ -311,6 +343,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         };
         let bt = table.block_table(ids, bt_stride)?;
         let max_q = q_lens.map_or(1, |q| q.iter().copied().max().unwrap_or(0));
+        let splits = self.be.attn_splits(n, self.cfg.num_attention_heads, self.cfg.num_key_value_heads, max_kv).clamp(1, MAX_SPLITS);
         for p in self.parts.iter_mut() {
             p.fresh = false;
         }
@@ -335,7 +368,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
             self.be.set_device(self.parts[pi].dev)?;
             for j in 0..self.parts[pi].dl.len() {
-                self.gen_layer(pi, j, &batches[pi], q_lens.is_none(), max_kv)?;
+                self.gen_layer(pi, j, &batches[pi], q_lens.is_none(), splits)?;
             }
         }
         Ok(())
@@ -441,11 +474,183 @@ impl<B: Backend> GpuQwen3Moe<B> {
         }
     }
 
-    /// Batched decode until every sequence hit a stop token or `max_new`.
+    /// Decode steps may be captured into CUDA graphs (backend support, `HSF_GRAPHS != 0`, no routing capture).
+    fn graphs_wanted(&self) -> bool {
+        self.be.graphs_supported() && std::env::var("HSF_GRAPHS").map(|v| v != "0").unwrap_or(true) && self.route_trace.borrow().is_none()
+    }
+
+    /// The per-partition part of a decode step that is captured into a graph: embedding (partition 0) and the
+    /// partition's layers. Reads only device-side step metadata (`GenPart::meta`), so a replay is valid for any
+    /// step with the same (rows, splits, LoRA) key.
+    fn decode_part(&self, pi: usize, b: &AttnBatchDev, splits: usize) -> BResult {
+        if pi == 0 {
+            let g = self.genst.as_ref().unwrap();
+            let tok = g.parts[0].meta + (g.max_seqs * 4) as u64;
+            self.be.embed(self.embed_table, tok, self.slot(0, 0), b.n_q, self.cfg.hidden_size, self.cfg.vocab_size)?;
+        }
+        for j in 0..self.parts[pi].dl.len() {
+            self.gen_layer(pi, j, b, true, splits)?;
+        }
+        Ok(())
+    }
+
+    /// One decode step for sequences `ids` (rows in this order; KV already grown by one): ONE metadata upload per
+    /// partition, the partition graphs (captured on the second sighting of a key, replayed afterwards; eager
+    /// otherwise), then final norm + lm_head + sampling eagerly and one readback of (tokens, logprobs).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_step(
+        &mut self, table: &KvPageTable, ids: &[usize], toks: &[i32], streams: &[i32], steps: &[i32], hists: &[&[i32]], sp: &SampleArgs,
+    ) -> BResult<(Vec<i32>, Vec<f32>)> {
+        let n = ids.len();
+        let c = self.cfg.clone();
+        let (h, v, eps) = (c.hidden_size, c.vocab_size, c.rms_norm_eps);
+        let kv_len = table.kv_lens(ids)?;
+        let max_kv = kv_len.iter().copied().max().unwrap_or(0) as usize;
+        let splits = self.be.attn_splits(n, c.num_attention_heads, c.num_key_value_heads, max_kv).clamp(1, MAX_SPLITS);
+        let (ms, bts) = {
+            let g = self.genst.as_ref().unwrap();
+            (g.max_seqs, g.bt_stride)
+        };
+        let bt = table.block_table(ids, bts)?;
+        for p in self.parts.iter_mut() {
+            p.fresh = false;
+        }
+        // ---- metadata block (same contents for every partition) ----
+        let mut hm = std::mem::take(&mut self.genst.as_mut().unwrap().hmeta);
+        hm.clear();
+        let (o_tok, o_str, o_stp, o_bt) = (ms, 2 * ms, 3 * ms, 4 * ms);
+        hm.resize(o_bt + bt.len(), 0); // only the used prefix of the block is uploaded
+        hm[..n].copy_from_slice(&kv_len);
+        hm[o_bt..o_bt + bt.len()].copy_from_slice(&bt);
+        hm[o_tok..o_tok + n].copy_from_slice(toks);
+        hm[o_str..o_str + n].copy_from_slice(streams);
+        hm[o_stp..o_stp + n].copy_from_slice(steps);
+        let mut res: BResult = Ok(());
+        for pi in 0..self.parts.len() {
+            let meta = self.genst.as_ref().unwrap().parts[pi].meta;
+            res = self.be.set_device(self.parts[pi].dev).and_then(|_| upload(&self.be, meta, &hm));
+            if res.is_err() {
+                break;
+            }
+        }
+        self.genst.as_mut().unwrap().hmeta = hm;
+        res?;
+        let batches: Vec<AttnBatchDev> = (0..self.parts.len())
+            .map(|pi| AttnBatchDev { n_seqs: n, n_q: n, max_q: 1, kv_len: self.genst.as_ref().unwrap().parts[pi].kv_len, cu_q: 0 })
+            .collect();
+        // ---- graphs ----
+        #[derive(PartialEq, Clone, Copy)]
+        enum Mode {
+            Eager,
+            Capture,
+            Replay,
+        }
+        let key: GraphKey = (n, splits, self.lora_enabled);
+        let mode = {
+            let want = self.graphs_wanted();
+            let g = self.genst.as_mut().unwrap();
+            if !want || g.nograph.contains(&key) {
+                Mode::Eager
+            } else if g.graphs.contains_key(&key) {
+                Mode::Replay
+            } else if g.seen.insert(key) {
+                Mode::Eager // first sighting: warm-up (lazy handles / attributes are created outside any capture)
+            } else {
+                Mode::Capture
+            }
+        };
+        let mut captured: Vec<u64> = Vec::new();
+        let mut capture_ok = true;
+        for pi in 0..self.parts.len() {
+            let dev = self.parts[pi].dev;
+            if pi > 0 {
+                let pdev = self.parts[pi - 1].dev;
+                let (sp_, sc) = (self.be.device_stream(pdev)?, self.be.device_stream(dev)?);
+                self.be.set_device(dev)?;
+                self.be.stream_wait(sc, sp_)?;
+                self.be.copy_peer_async(self.slot(pi, 0), dev, self.slot(pi - 1, 0), pdev, n * h * 4)?;
+            } else {
+                self.be.set_device(dev)?;
+            }
+            match mode {
+                Mode::Replay => {
+                    let ex = self.genst.as_ref().unwrap().graphs[&key][pi];
+                    self.be.graph_launch(ex)?;
+                }
+                Mode::Capture if capture_ok => {
+                    if self.be.graph_begin()? {
+                        let r = self.decode_part(pi, &batches[pi], splits);
+                        let ex = self.be.graph_end()?;
+                        if r.is_ok() && ex != 0 {
+                            self.be.graph_launch(ex)?;
+                            captured.push(ex);
+                            continue;
+                        }
+                        if ex != 0 {
+                            self.be.graph_free(ex);
+                        }
+                    }
+                    capture_ok = false;
+                    self.decode_part(pi, &batches[pi], splits)?; // nothing captured ran: execute eagerly
+                }
+                _ => self.decode_part(pi, &batches[pi], splits)?,
+            }
+        }
+        if mode == Mode::Capture {
+            let g = self.genst.as_mut().unwrap();
+            if capture_ok && captured.len() == self.parts.len() {
+                g.graphs.insert(key, captured);
+            } else {
+                for ex in captured {
+                    self.be.graph_free(ex);
+                }
+                self.genst.as_mut().unwrap().nograph.insert(key);
+            }
+        }
+        // ---- head: final norm, lm_head, sampling (eager: sampler params are launch arguments) ----
+        let lp_ = self.parts.len() - 1;
+        self.be.set_device(self.parts[lp_].dev)?;
+        self.be.rmsnorm_fwd(self.slot(lp_, 0), self.head.norm, self.head.hn, n, h, eps)?;
+        let g = self.genst.as_ref().unwrap();
+        let meta = g.parts[lp_].meta;
+        let use_hist = (sp.repetition_penalty - 1.0).abs() > 1e-6 && sp.temperature > 0.0;
+        if use_hist {
+            let mut hb = vec![0i32; n * HIST];
+            let mut hl = vec![0i32; n];
+            for (i, s) in hists.iter().enumerate() {
+                let w = &s[s.len().saturating_sub(HIST)..];
+                hb[i * HIST..i * HIST + w.len()].copy_from_slice(w);
+                hl[i] = w.len() as i32;
+            }
+            upload(&self.be, g.hist, &hb)?;
+            upload(&self.be, g.hist_len, &hl)?;
+        }
+        let mut c0 = 0;
+        while c0 < n {
+            let cr = self.geo.lm_chunk.min(n - c0);
+            let o4 = (c0 * 4) as u64;
+            self.be.lm_logits(self.head.hn + (c0 * h * 4) as u64, self.head.lm, self.head.logits, self.head.scratch, cr, h, v)?;
+            let (hist, hl) = if use_hist { (g.hist + (c0 * HIST * 4) as u64, g.hist_len + o4) } else { (0, 0) };
+            let (st, sp2) = (meta + (o_str * 4) as u64 + o4, meta + (o_stp * 4) as u64 + o4);
+            self.be.sample(self.head.logits, v, cr, v, sp, hist, HIST, hl, st, sp2, g.tok + o4, g.lp + o4)?;
+            c0 += cr;
+        }
+        Ok((download(&self.be, g.tok, n)?, download(&self.be, g.lp, n)?))
+    }
+
+    /// Batched decode until every sequence hit a stop token or `max_new`. With graphs, the batch composition is
+    /// kept (finished rows keep decoding, their tokens are discarded) until at most half of its rows are still
+    /// live, so retiring sequences do not force a new capture every step; outputs do not depend on the batch.
     fn gen_decode(&mut self, table: &mut KvPageTable, seqs: &mut [Seq], max_new: usize, sp: &SampleArgs, stop: &[i32]) -> BResult {
+        let live = |s: &Seq| !s.out.finished && s.out.tokens.len() < max_new;
+        let lag = self.graphs_wanted() || FORCE_LAG.with(|f| f.get());
+        let mut active: Vec<usize> = Vec::new();
         loop {
-            let active: Vec<usize> = (0..seqs.len()).filter(|&i| !seqs[i].out.finished && seqs[i].out.tokens.len() < max_new).collect();
-            if active.is_empty() {
+            let n_live = active.iter().filter(|&&i| live(&seqs[i])).count();
+            if !lag || active.is_empty() || n_live * 2 <= active.len() {
+                active = (0..seqs.len()).filter(|&i| live(&seqs[i])).collect();
+            }
+            if !active.iter().any(|&i| live(&seqs[i])) {
                 return Ok(());
             }
             let mut ids = Vec::with_capacity(active.len());
@@ -456,13 +661,14 @@ impl<B: Backend> GpuQwen3Moe<B> {
                 ids.push(s.id);
                 toks.push(*s.out.tokens.last().unwrap());
             }
-            self.gen_forward(table, &ids, &toks, None)?;
-            let rows: Vec<usize> = (0..active.len()).collect();
-            let meta: Vec<(i32, i32, &[i32])> =
-                active.iter().map(|&i| (seqs[i].stream, seqs[i].out.tokens.len() as i32, seqs[i].hist.as_slice())).collect();
-            let (t, l) = self.gen_sample(&rows, &meta, sp, active.len())?;
+            let streams: Vec<i32> = active.iter().map(|&i| seqs[i].stream).collect();
+            let steps: Vec<i32> = active.iter().map(|&i| seqs[i].out.tokens.len() as i32).collect();
+            let hists: Vec<&[i32]> = active.iter().map(|&i| seqs[i].hist.as_slice()).collect();
+            let (t, l) = self.decode_step(table, &ids, &toks, &streams, &steps, &hists, sp)?;
             for (k, &i) in active.iter().enumerate() {
-                Self::push_token(&mut seqs[i], t[k], l[k], stop);
+                if live(&seqs[i]) {
+                    Self::push_token(&mut seqs[i], t[k], l[k], stop);
+                }
             }
         }
     }
@@ -569,5 +775,51 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.gen_decode(&mut table, &mut seqs, max_new, &sp, stop)?;
         self.be.sync()?;
         Ok(seqs.into_iter().map(|s| s.out).collect())
+    }
+}
+
+#[cfg(test)]
+mod graph_path_tests {
+    use super::FORCE_LAG;
+    use crate::gpu::selftest::{gpu_tiny_weights, test_lora};
+    use crate::gpu::{GenOptions, GpuOptions, GpuQwen3Moe, HostBackend};
+
+    /// The graph path keeps finished rows in the decode batch (discarding their tokens) until half the rows are
+    /// done: outputs (tokens, logprobs, finished flags) must equal the compacting path, for batches, groups,
+    /// stop tokens and sampling, over a two-partition split.
+    #[test]
+    fn lagged_batch_composition_matches_compacting_decode() {
+        let w = gpu_tiny_weights(0, 31).unwrap();
+        let lora = test_lora(&w.config, 32);
+        let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![2, 2]), max_batch: 2, max_seq: 40, lm_chunk: 3, capacities: None, micro_batches: 1 };
+        let mut g = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
+        g.set_gen_options(GenOptions { page_size: 4, kv_f32: true, ..Default::default() }).unwrap();
+        let prompts: Vec<Vec<i32>> = (0..5).map(|s| (0..(3 + 2 * s)).map(|i| ((i * 37 + s * 11 + 1) % 384) as i32).collect()).collect();
+        let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+        let samp = helium_core::SamplerConfig { temperature: 1.7, top_k: 0, top_p: 0.95, min_p: 0.0, repetition_penalty: 1.1 };
+        let run = |g: &mut GpuQwen3Moe<HostBackend>, lag: bool| {
+            FORCE_LAG.with(|f| f.set(lag));
+            let base = g.generate_batch(&prompts, 9, &greedy, 3, &[]).unwrap();
+            // stop tokens that end some sequences early (taken from the unconstrained run)
+            let stops: Vec<i32> = vec![base[1].tokens[2], base[3].tokens[5]];
+            let a = g.generate_batch(&prompts, 9, &greedy, 3, &stops).unwrap();
+            let b = g.generate_n(&prompts[2], 4, 8, &samp, 77, &stops).unwrap();
+            let c = g.generate_batch(&prompts, 7, &samp, 5, &stops).unwrap();
+            FORCE_LAG.with(|f| f.set(false));
+            (base, a, b, c)
+        };
+        let want = run(&mut g, false);
+        let got = run(&mut g, true);
+        assert!(want.1.iter().any(|o| o.finished), "the stop tokens must retire some sequences early");
+        // tokens / finished flags exact; logprobs up to fp32 summation-order effects of a different batch size
+        for (gs, ws) in [(&got.0, &want.0), (&got.1, &want.1), (&got.2, &want.2), (&got.3, &want.3)] {
+            assert_eq!(gs.len(), ws.len());
+            for (a, b) in gs.iter().zip(ws.iter()) {
+                assert_eq!((&a.tokens, a.finished), (&b.tokens, b.finished));
+                for (x, y) in a.logprobs.iter().zip(&b.logprobs) {
+                    assert!((x - y).abs() < 1e-4, "logprob {x} vs {y}");
+                }
+            }
+        }
     }
 }

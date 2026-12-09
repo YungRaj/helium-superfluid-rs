@@ -16,7 +16,17 @@ for ARCH in sm_80 sm_75; do
     -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
     "$ROOT/crates/helium-kernels/cpp/helium_qlora.cu"
 done
-echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh + helium_attn_mma.cuh + helium_qlora.cu/.cuh (sm_80, sm_75): OK"
+# Blackwell consumer/workstation (sm_120): same mma.sync / ldmatrix path, compiled from compute_80 PTX
+# by the driver at runtime; type-check the device code for sm_120 too (skipped if this clang lacks it).
+if "$CLANG" -x cuda --cuda-gpu-arch=sm_120 -nocudainc -nocudalib -fsyntax-only -Wno-unknown-cuda-version /dev/null 2>/dev/null; then
+  "$CLANG" -x cuda --cuda-gpu-arch=sm_120 -nocudainc -nocudalib -std=c++17 -fsyntax-only -Wall -Wno-unknown-cuda-version \
+    -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
+    "$ROOT/crates/helium-kernels/cpp/helium_qlora.cu"
+  QL_ARCHS="sm_80, sm_75, sm_120"
+else
+  QL_ARCHS="sm_80, sm_75; sm_120 unsupported by this clang"
+fi
+echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh + helium_attn_mma.cuh (sm_80, sm_75) + helium_qlora.cu/.cuh ($QL_ARCHS): OK"
 # ---- GPU training runtime kernels (helium_moe_ops.cu/.cuh: device plumbing, norms, RoPE, CE, AdamW) ----
 for ARCH in sm_80 sm_75; do
   "$CLANG" -x cuda --cuda-gpu-arch=$ARCH -nocudainc -nocudalib -std=c++17 -fsyntax-only -Wall -Wno-unknown-cuda-version \

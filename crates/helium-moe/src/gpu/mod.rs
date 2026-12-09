@@ -24,7 +24,7 @@ mod trainer;
 pub use backend::{Backend, DPtr};
 pub use host::HostBackend;
 pub use stream::HsfqFeed;
-pub use trainer::{check_supported, GenOptions, GenOut, WeightFeed, AdamWConfig, Batch, FbOut, GpuOptions, GpuQwen3Moe, Input, StepOut, TokenLoss};
+pub use trainer::{check_supported, PipeLoss, PipeOut, GenOptions, GenOut, WeightFeed, AdamWConfig, Batch, FbOut, GpuOptions, GpuQwen3Moe, Input, StepOut, TokenLoss};
 
 #[cfg(feature = "cuda")]
 impl GpuQwen3Moe<cuda::CudaBackend> {

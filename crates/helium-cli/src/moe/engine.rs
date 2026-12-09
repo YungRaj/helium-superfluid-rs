@@ -20,6 +20,7 @@ pub struct ModelOpts {
     pub adapter: Option<PathBuf>,
     pub seed: u64,
     pub lm_chunk: usize,
+    pub micro_batches: usize,
     pub gen_opts: GenOptions,
 }
 
@@ -52,6 +53,7 @@ impl ModelOpts {
             adapter: a.get("--adapter").map(PathBuf::from),
             seed: a.num("--seed", 1234)?,
             lm_chunk: a.num("--lm-chunk", 0)?,
+            micro_batches: a.num("--micro-batches", 1)?,
             gen_opts,
         })
     }
@@ -135,6 +137,7 @@ impl<B: Backend> Engine<B> {
         let mut opts = GpuOptions::new(o.devices.clone(), max_batch.max(1), max_seq.max(2));
         opts.split = o.split.clone();
         opts.lm_chunk = o.lm_chunk;
+        opts.micro_batches = o.micro_batches.max(1);
         let mut model = if o.model.is_dir() {
             let w = Qwen3MoeWeights::load_hf_dir(&o.model, LinearFormat::Nf4)?;
             GpuQwen3Moe::with_backend(be, &w, &lora, &opts)?

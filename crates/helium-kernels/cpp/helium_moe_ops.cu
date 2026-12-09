@@ -11,18 +11,25 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 #include <vector>
 
 #include "helium_qlora_api.h"
 #include "helium_qlora_ref.h"
 #include "helium_moe_ops_api.h"
+#include "helium_stream.h"
+
+// Every launch / cuBLAS call / async memcpy of this TU goes to the calling thread's current stream.
+#define QL_STREAM static_cast<cudaStream_t>(hsf_get_stream())
+#define HSF_ATTN_STREAM static_cast<cudaStream_t>(hsf_get_stream())
 
 namespace {
 #include "helium_attn_mma.cuh"
 #include "helium_qlora.cuh"
 
 constexpr int MO_MAX_DEV = 64;
+constexpr size_t MO_BLAS_WS = 32u << 20;
 
 int mo_cur_dev() {
     int d = -1;
@@ -50,8 +57,12 @@ cublasHandle_t mo_blas() {
     const int d = mo_cur_dev();
     if (d < 0 || d >= MO_MAX_DEV || failed[d]) return nullptr;
     if (!h[d]) {
-        if (cublasCreate(&h[d]) != 0) { failed[d] = true; h[d] = nullptr; }
+        if (cublasCreate(&h[d]) != 0) { failed[d] = true; h[d] = nullptr; return nullptr; }
+        // fixed workspace so cuBLAS never allocates inside a step / graph capture
+        void* ws = nullptr;
+        if (cudaMalloc(&ws, MO_BLAS_WS) == cudaSuccess) cublasSetWorkspace(h[d], ws, MO_BLAS_WS);
     }
+    cublasSetStream(h[d], QL_STREAM);
     return h[d];
 }
 
@@ -113,6 +124,22 @@ void mo_attn_attrs() {
 }
 
 int32_t mo_status() { return cudaGetLastError() == cudaSuccess ? 1 : -1; }
+
+// Enable direct peer access once per ordered pair when the hardware supports it.
+void mo_enable_peer(int dst_dev, int src_dev) {
+    static signed char peer_state[MO_MAX_DEV][MO_MAX_DEV];  // 0 unknown, 1 enabled, -1 unavailable
+    if (peer_state[dst_dev][src_dev] != 0) return;
+    int can = 0;
+    cudaDeviceCanAccessPeer(&can, dst_dev, src_dev);
+    peer_state[dst_dev][src_dev] = -1;
+    if (!can) return;
+    const int prev = mo_cur_dev();
+    cudaSetDevice(dst_dev);
+    const cudaError_t e = cudaDeviceEnablePeerAccess(src_dev, 0);
+    if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) peer_state[dst_dev][src_dev] = 1;
+    cudaGetLastError();  // clear a sticky "already enabled"
+    if (prev >= 0) cudaSetDevice(prev);
+}
 bool mo_has_device() { int n = 0; return cudaGetDeviceCount(&n) == cudaSuccess && n > 0; }
 }  // namespace
 
@@ -150,41 +177,35 @@ int32_t hsf_mo_device_info(int32_t dev, int32_t* cc_major, int32_t* cc_minor, ui
 int32_t hsf_mo_copy_d2d(void* dst, const void* src, uint64_t bytes) {
     if (!bytes) return 1;
     if (!dst || !src) return -1;
-    return cudaMemcpy(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice) == cudaSuccess ? 1 : -1;
+    return cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice, QL_STREAM) == cudaSuccess ? 1 : -1;
 }
 
 int32_t hsf_mo_copy_peer(void* dst, int32_t dst_dev, const void* src, int32_t src_dev, uint64_t bytes) {
     if (!bytes) return 1;
     if (!dst || !src || dst_dev < 0 || src_dev < 0 || dst_dev >= MO_MAX_DEV || src_dev >= MO_MAX_DEV) return -1;
+    // synchronous hand-off, ordered after all work queued on the source device's stream
+    cudaStream_t ss = static_cast<cudaStream_t>(hsf_device_stream(src_dev));
+    if (dst_dev != src_dev) cudaStreamSynchronize(static_cast<cudaStream_t>(hsf_device_stream(dst_dev)));  // no WAR on dst
     if (dst_dev == src_dev) {
         const int prev = mo_cur_dev();
         cudaSetDevice(dst_dev);
-        const bool ok = cudaMemcpy(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+        const bool ok = cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice, ss) == cudaSuccess &&
+                        cudaStreamSynchronize(ss) == cudaSuccess;
         if (prev >= 0) cudaSetDevice(prev);
         return ok ? 1 : -1;
     }
-    // Enable direct peer access once per ordered pair when the hardware supports it.
-    static signed char peer_state[MO_MAX_DEV][MO_MAX_DEV];  // 0 unknown, 1 enabled, -1 unavailable
-    if (peer_state[dst_dev][src_dev] == 0) {
-        int can = 0;
-        cudaDeviceCanAccessPeer(&can, dst_dev, src_dev);
-        peer_state[dst_dev][src_dev] = -1;
-        if (can) {
-            const int prev = mo_cur_dev();
-            cudaSetDevice(dst_dev);
-            const cudaError_t e = cudaDeviceEnablePeerAccess(src_dev, 0);
-            if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) peer_state[dst_dev][src_dev] = 1;
-            cudaGetLastError();  // clear a sticky "already enabled"
-            if (prev >= 0) cudaSetDevice(prev);
-        }
-    }
-    if (cudaMemcpyPeer(dst, dst_dev, src, src_dev, static_cast<size_t>(bytes)) != cudaSuccess) return -1;
-    // cudaMemcpyPeer is asynchronous w.r.t. the host for device-to-device copies; make the pipeline handoff explicit.
-    const int prev = mo_cur_dev();
-    cudaSetDevice(dst_dev);
-    const bool ok = cudaDeviceSynchronize() == cudaSuccess;
-    if (prev >= 0) cudaSetDevice(prev);
-    return ok ? 1 : -1;
+    mo_enable_peer(dst_dev, src_dev);
+    if (cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, static_cast<size_t>(bytes), ss) != cudaSuccess) return -1;
+    return cudaStreamSynchronize(ss) == cudaSuccess ? 1 : -1;
+}
+
+int32_t hsf_mo_copy_peer_async(void* dst, int32_t dst_dev, const void* src, int32_t src_dev, uint64_t bytes) {
+    if (!bytes) return 1;
+    if (!dst || !src || dst_dev < 0 || src_dev < 0 || dst_dev >= MO_MAX_DEV || src_dev >= MO_MAX_DEV) return -1;
+    if (dst_dev == src_dev)
+        return cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice, QL_STREAM) == cudaSuccess ? 1 : -1;
+    mo_enable_peer(dst_dev, src_dev);
+    return cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, static_cast<size_t>(bytes), QL_STREAM) == cudaSuccess ? 1 : -1;
 }
 
 int32_t hsf_mo_embed(const uint16_t* table, const int32_t* tokens, float* x, int32_t n, int32_t hidden, int32_t vocab) {
@@ -299,7 +320,8 @@ int32_t hsf_mo_sumsq(const float* x, int64_t n, double* dev_scratch, double* hos
     if (!mo_has_device()) return 0;
     if (n == 0) { *host_out = 0.0; return 1; }
     mo_sumsq(x, n, dev_scratch);
-    return cudaMemcpy(host_out, dev_scratch + MO_SUMSQ_BLOCKS, sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess ? mo_status() : -1;
+    if (cudaMemcpyAsync(host_out, dev_scratch + MO_SUMSQ_BLOCKS, sizeof(double), cudaMemcpyDeviceToHost, QL_STREAM) != cudaSuccess) return -1;
+    return cudaStreamSynchronize(QL_STREAM) == cudaSuccess ? mo_status() : -1;
 }
 
 int32_t hsf_mo_adamw(float* p, const float* grad, float* m, float* v, int64_t n, float lr, float beta1, float beta2, float eps,
@@ -352,4 +374,99 @@ int32_t hsf_mo_moe_lora_selftest(uint64_t seed, float* errs_out) {
     if (!mo_has_device() || !mo_tc_ok()) return 0;
     return mo_moe_lora_selftest_body(seed, errs_out) && ql_sync() ? 1 : -1;
 }
+}  // extern "C"
+
+// ============================================================ stream infrastructure (helium_stream.h) ====
+namespace {
+thread_local cudaStream_t g_cur_stream = nullptr;
+
+bool mo_streams_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("HSF_STREAMS");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on == 1;
+}
+
+// Per-device pinned bounce buffer for device-to-host reads (grow-only).
+struct MoPinned { void* p = nullptr; size_t cap = 0; };
+MoPinned g_pinned[MO_MAX_DEV];
+}  // namespace
+
+extern "C" {
+
+void* hsf_get_stream(void) { return g_cur_stream; }
+void hsf_set_stream(void* stream) { g_cur_stream = static_cast<cudaStream_t>(stream); }
+
+void* hsf_device_stream(int32_t dev) {
+    static cudaStream_t streams[MO_MAX_DEV];
+    if (!mo_streams_enabled() || dev < 0 || dev >= MO_MAX_DEV) return nullptr;
+    if (!streams[dev]) {
+        const int prev = mo_cur_dev();
+        if (cudaSetDevice(dev) != cudaSuccess) return nullptr;
+        if (cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) streams[dev] = nullptr;
+        if (prev >= 0) cudaSetDevice(prev);
+    }
+    return streams[dev];
+}
+
+int32_t hsf_stream_sync(void* stream) {
+    if (!mo_has_device()) return 0;
+    return cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) == cudaSuccess ? 1 : -1;
+}
+
+int32_t hsf_stream_wait(void* waiter, void* signaler) {
+    if (!mo_has_device()) return 0;
+    if (waiter == signaler) return 1;
+    cudaEvent_t ev;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return -1;
+    const bool ok = cudaEventRecord(ev, static_cast<cudaStream_t>(signaler)) == cudaSuccess &&
+                    cudaStreamWaitEvent(static_cast<cudaStream_t>(waiter), ev, 0) == cudaSuccess;
+    cudaEventDestroy(ev);  // released once the wait is satisfied
+    return ok ? 1 : -1;
+}
+
+int32_t hsf_mo_h2d_async(void* dst, const void* src, uint64_t bytes) {
+    if (!bytes) return 1;
+    if (!dst || !src) return -1;
+    return cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyHostToDevice, QL_STREAM) == cudaSuccess ? 1 : -1;
+}
+
+int32_t hsf_mo_d2h(void* dst, const void* src, uint64_t bytes) {
+    if (!bytes) return 1;
+    if (!dst || !src) return -1;
+    const int d = mo_cur_dev();
+    cudaStream_t s = QL_STREAM;
+    if (d < 0 || d >= MO_MAX_DEV) return -1;
+    MoPinned& pb = g_pinned[d];
+    const size_t chunk = 64u << 20;
+    const size_t need = std::min(static_cast<size_t>(bytes), chunk);
+    if (pb.cap < need) {
+        if (pb.p) cudaFreeHost(pb.p);
+        pb.p = nullptr;
+        pb.cap = 0;
+        if (cudaHostAlloc(&pb.p, need, cudaHostAllocDefault) == cudaSuccess) pb.cap = need;
+    }
+    if (!pb.p) {  // no pinned memory: plain (stream-ordered) copy
+        return cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+                       cudaStreamSynchronize(s) == cudaSuccess ? 1 : -1;
+    }
+    size_t off = 0;
+    while (off < bytes) {
+        const size_t n = std::min(pb.cap, static_cast<size_t>(bytes) - off);
+        if (cudaMemcpyAsync(pb.p, static_cast<const char*>(src) + off, n, cudaMemcpyDeviceToHost, s) != cudaSuccess) return -1;
+        if (cudaStreamSynchronize(s) != cudaSuccess) return -1;
+        std::memcpy(static_cast<char*>(dst) + off, pb.p, n);
+        off += n;
+    }
+    return 1;
+}
+
+int32_t hsf_mo_memset_async(void* dst, int32_t value, uint64_t bytes) {
+    if (!bytes) return 1;
+    if (!dst) return -1;
+    return cudaMemsetAsync(dst, value, static_cast<size_t>(bytes), QL_STREAM) == cudaSuccess ? 1 : -1;
+}
+
 }  // extern "C"

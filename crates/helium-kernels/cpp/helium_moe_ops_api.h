@@ -27,6 +27,12 @@ int32_t hsf_mo_copy_d2d(void* dst, const void* src, uint64_t bytes);
 /* Cross-device copy (cudaMemcpyPeer; peer access is enabled when supported, otherwise the driver stages
  * through the host). dst_dev == src_dev degenerates to a device-to-device copy. Synchronous. */
 int32_t hsf_mo_copy_peer(void* dst, int32_t dst_dev, const void* src, int32_t src_dev, uint64_t bytes);
+/* Peer copy enqueued on the CURRENT stream (no host sync; order the consumer with hsf_stream_wait). */
+int32_t hsf_mo_copy_peer_async(void* dst, int32_t dst_dev, const void* src, int32_t src_dev, uint64_t bytes);
+/* Stream-ordered memory helpers on the current stream (d2h synchronizes it; bounces through pinned memory). */
+int32_t hsf_mo_h2d_async(void* dst, const void* src, uint64_t bytes);
+int32_t hsf_mo_d2h(void* dst, const void* src, uint64_t bytes);
+int32_t hsf_mo_memset_async(void* dst, int32_t value, uint64_t bytes);
 
 /* x[n, hidden] = bf16 table[tokens[n], :] as f32 (ids outside [0, vocab) give zero rows). */
 int32_t hsf_mo_embed(const uint16_t* table, const int32_t* tokens, float* x, int32_t n, int32_t hidden, int32_t vocab);

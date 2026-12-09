@@ -20,6 +20,10 @@
 //    A (fp32, optional row gather + per-row scale) is converted to bf16 while staging. Global loads
 //    for tile k+1 are issued into registers before the MMAs of tile k (register double buffering).
 //    GROUPED: blockIdx.x enumerates (expert, 64-row tile) pairs of expert-contiguous rows.
+//  * ql_nf4_gemm_v2_kernel<BM, MODE, GROUPED>: default implementation of the same GEMMs (ldmatrix
+//    fragments, double-buffered shared tiles, one barrier per k-step, 8 warps); bit-identical to the
+//    kernel above, which stays selectable with HSF_QL_GEMM=1. Extra device primitives (emulated by the
+//    simulator): ql_ldsm_x4 / ql_ldsm_x4_trans (ldmatrix), ql_sts64 / ql_sts128 (tracked smem stores).
 //  * ql_nf4_gemv_kernel: FP32 SIMT path for tiny M (decode, M <= 8), weight-bandwidth bound.
 //  * ql_sgemm_kernel<TA, TB, BT>: FP32 SIMT GEMM (B fp32 or bf16): router logits / router dX / LoRA.
 //  * moe_*: router softmax + top-k (+renorm), deterministic stable counting-sort permutation,
@@ -295,6 +299,305 @@ __global__ void __launch_bounds__(BM * 2) ql_nf4_gemm_kernel(QlGemmArgs p) {
                 #pragma unroll
                 for (int nt = 0; nt < 8; ++nt) {
                     const int col = n0 + wn * 64 + nt * 8 + 2 * t;
+                    if (col >= p.Nc) continue;
+                    const float v0 = acc[mt][nt][2 * hf], v1 = acc[mt][nt][2 * hf + 1];
+                    if (MODE == QL_BWD_DSWIGLU) {
+                        const float* gp = p.gu_in + static_cast<size_t>(row) * (2 * p.Nc) + col;
+                        const float2 gv = *reinterpret_cast<const float2*>(gp);
+                        const float2 uv = *reinterpret_cast<const float2*>(gp + p.Nc);
+                        const float sg0 = 1.0f / (1.0f + expf(-gv.x)), sg1 = 1.0f / (1.0f + expf(-gv.y));
+                        float2 dg, du;
+                        dg.x = v0 * uv.x * sg0 * (1.0f + gv.x * (1.0f - sg0));
+                        dg.y = v1 * uv.y * sg1 * (1.0f + gv.y * (1.0f - sg1));
+                        du.x = v0 * gv.x * sg0;
+                        du.y = v1 * gv.y * sg1;
+                        float* cp = p.C + static_cast<size_t>(row) * p.ldc + col;
+                        *reinterpret_cast<float2*>(cp) = dg;
+                        *reinterpret_cast<float2*>(cp + p.Nc) = du;
+                    } else {
+                        float2* cp = reinterpret_cast<float2*>(p.C + static_cast<size_t>(row) * p.ldc + col);
+                        float2 w;
+                        if (p.accumulate) { w = *cp; w.x += v0; w.y += v1; } else { w.x = v0; w.y = v1; }
+                        *cp = w;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================ GEMM v2 ====
+// Same contract, tiles, grid, row schedule (tile_offsets) and per-element numerics as
+// ql_nf4_gemm_kernel (v1): bit-identical outputs (same bf16 roundings, same MMA k order per
+// accumulator). Faster:
+//  * ldmatrix.x4 fragment loads for A and B (B of the backward modes via ldmatrix.x4.trans) instead
+//    of scalar 32-bit / 16-bit ld.shared (4-8x fewer shared-memory instructions, conflict-free with
+//    the 16-byte row padding).
+//  * Double-buffered A and B shared tiles: ONE __syncthreads per 64-deep k-step (v1: two).
+//  * Global loads for tile k+2 are issued one full k-step before they are converted/dequantized
+//    into the free buffer, and that conversion is interleaved with the MMAs of tile k.
+//  * Always 8 warps: BM = 128 -> 4x2 warps of 32x64, BM = 64 -> 2x4 warps of 32x32 (v1: 4 warps).
+//  * Hardware cvt.rn.bf16x2.f32 packing on sm_80+ (same round-to-nearest-even as mma_pack).
+// Shared memory: 2 x (A BMx72 + B) bf16 = 55-74 KB -> opt-in dynamic smem (set per device).
+#ifndef HSF_ATTN_SIM
+__device__ __forceinline__ void ql_ldsm_x4(uint32_t (&r)[4], const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    (void)r; (void)p; __trap();
+#endif
+}
+__device__ __forceinline__ void ql_ldsm_x4_trans(uint32_t (&r)[4], const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    (void)r; (void)p; __trap();
+#endif
+}
+__device__ __forceinline__ void ql_sts64(uint16_t* p, uint2 v) { *reinterpret_cast<uint2*>(p) = v; }
+__device__ __forceinline__ void ql_sts128(uint16_t* p, uint4 v) { *reinterpret_cast<uint4*>(p) = v; }
+#endif
+// Two floats -> bf16x2 (lo in the low half), round to nearest even. Identical to mma_pack for finite values.
+__device__ __forceinline__ uint32_t ql_pack_bf16(float lo, float hi) {
+#if !defined(HSF_ATTN_SIM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t d;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(d) : "f"(hi), "f"(lo));
+    return d;
+#else
+    return mma_pack(lo, hi);
+#endif
+}
+__device__ __forceinline__ uint4 ql_dequant8_v2(uint32_t w, float s, const float* lut) {
+    uint4 o;
+    o.x = ql_pack_bf16(lut[w & 15u] * s, lut[(w >> 4) & 15u] * s);
+    o.y = ql_pack_bf16(lut[(w >> 8) & 15u] * s, lut[(w >> 12) & 15u] * s);
+    o.z = ql_pack_bf16(lut[(w >> 16) & 15u] * s, lut[(w >> 20) & 15u] * s);
+    o.w = ql_pack_bf16(lut[(w >> 24) & 15u] * s, lut[w >> 28] * s);
+    return o;
+}
+
+constexpr int QL_V2_THREADS = 256;
+template <int BM> struct QlV2Cfg {
+    static constexpr int WM = BM / 32;        // warps along M (4 or 2)
+    static constexpr int WNW = 8 / WM;        // warps along N (2 or 4)
+    static constexpr int WN = QL_BN / WNW;    // warp tile columns (64 or 32)
+    static constexpr int NTW = WN / 8;        // n8 tiles per warp (8 or 4)
+    static constexpr int AV = BM * (QL_BK / 4) / QL_V2_THREADS;  // float4 A loads per thread (8 or 4)
+};
+
+template <int BM, int MODE>
+constexpr size_t ql_gemm_v2_smem() {
+    return sizeof(uint16_t) * 2 * (static_cast<size_t>(BM) * QL_LDA + static_cast<size_t>(QlMode<MODE>::brows) * QlMode<MODE>::ldb) + 16 * sizeof(float);
+}
+
+template <int BM, int MODE, bool GROUPED>
+__global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArgs p) {
+    using Cfg = QlV2Cfg<BM>;
+    constexpr int WN = Cfg::WN, NTW = Cfg::NTW, AV = Cfg::AV;
+    constexpr int GI = WN / 2;                    // SWIGLU gate/up interleave granule (B rows)
+    constexpr int LDB = QlMode<MODE>::ldb;
+    constexpr bool FWDB = QlMode<MODE>::fwd;      // B tile [n][k] (else [k][n])
+    constexpr int ASZ = BM * QL_LDA, BSZ = QlMode<MODE>::brows * LDB;
+    HSF_MMA_DYN_SMEM(ql_smem);
+    uint16_t* As0 = reinterpret_cast<uint16_t*>(ql_smem);
+    uint16_t* As1 = As0 + ASZ;
+    uint16_t* Bs0 = As1 + ASZ;
+    uint16_t* Bs1 = Bs0 + BSZ;
+    float* lut = reinterpret_cast<float*>(Bs1 + BSZ);
+
+    int rbeg, rend, expert = 0;
+    if (GROUPED) {
+        const int tile = blockIdx.x;
+        if (tile >= p.tile_offsets[p.n_experts]) return;  // block-uniform
+        int lo = 0, hi = p.n_experts - 1;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >> 1;
+            if (p.tile_offsets[mid] <= tile) lo = mid; else hi = mid - 1;
+        }
+        expert = lo;
+        rbeg = p.offsets[expert] + (tile - p.tile_offsets[expert]) * BM;
+        rend = p.offsets[expert + 1];
+    } else {
+        rbeg = blockIdx.x * BM;
+        rend = p.M;
+    }
+    const uint8_t* w0 = p.w0 + (GROUPED ? expert * p.w_estride : 0);
+    const float* s0 = p.s0 + (GROUPED ? expert * p.s_estride : 0);
+    const uint8_t* w1 = p.w1 ? p.w1 + (GROUPED ? expert * p.w_estride : 0) : nullptr;
+    const float* s1 = p.s1 ? p.s1 + (GROUPED ? expert * p.s_estride : 0) : nullptr;
+    const int n0 = blockIdx.y * (MODE == QL_FWD_SWIGLU ? 64 : QL_BN);
+    const int wrow_bytes = p.w_in / 2, wrow_blocks = p.w_in / 64;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wm = warp / Cfg::WNW, wn = warp % Cfg::WNW;
+
+    if (tid < 16) lut[tid] = ql_nf4_code_value(tid);
+
+    const int ac = (tid & 15) * 4;
+    int arow[AV];
+    float ascl[AV];
+    #pragma unroll
+    for (int i = 0; i < AV; ++i) {
+        const int r = rbeg + (tid >> 4) + i * (QL_V2_THREADS / 16);
+        arow[i] = -1; ascl[i] = 0.0f;
+        if (r < rend) {
+            arow[i] = p.a_rows ? p.a_rows[r] : r;
+            ascl[i] = p.a_scale ? p.a_scale[r] : 1.0f;
+        }
+    }
+    // This thread's NF4 unit (16 bytes = 32 codes of one W row / one 64-block) is fixed per tile:
+    // resolve its matrix, row and column once.
+    const uint8_t* wb = w0;
+    const float* sb = s0;
+    int wr, wc_off;
+    bool bvalid;
+    int boff;            // element offset of this unit inside a B buffer
+    if (FWDB) {
+        const int r = tid >> 1, half = tid & 1;
+        if (MODE == QL_FWD_SWIGLU) {
+            if ((r / GI) & 1) { wb = w1; sb = s1; }
+            wr = n0 + (r / (2 * GI)) * GI + (r % GI);
+        } else {
+            wr = n0 + r;
+        }
+        wc_off = half * 32;
+        bvalid = wr < p.Nc;
+        boff = r * LDB + half * 32;
+    } else {
+        const int kk = tid >> 2, q = tid & 3;
+        wr = kk;                       // + k0 (and the gate/up split for QL_BWD_GU) per tile
+        wc_off = n0 + q * 32;
+        bvalid = wc_off < p.Nc;
+        boff = kk * LDB + q * 32;
+    }
+
+    float4 areg[AV];
+    uint4 breg;
+    float bscl;
+    auto load_tile = [&](int k0) {
+        #pragma unroll
+        for (int i = 0; i < AV; ++i) {
+            if (arow[i] >= 0) {
+                areg[i] = *reinterpret_cast<const float4*>(p.A + static_cast<size_t>(arow[i]) * p.lda + k0 + ac);
+            } else {
+                areg[i].x = areg[i].y = areg[i].z = areg[i].w = 0.0f;
+            }
+        }
+        int row = wr, col = wc_off;
+        const uint8_t* b8 = wb;
+        const float* bsc = sb;
+        if (FWDB) {
+            col = k0 + wc_off;
+        } else {
+            row = k0 + wr;
+            if (MODE == QL_BWD_GU && k0 >= (p.Kr >> 1)) { b8 = w1; bsc = s1; row -= (p.Kr >> 1); }
+        }
+        if (bvalid) {
+            breg = *reinterpret_cast<const uint4*>(b8 + static_cast<size_t>(row) * wrow_bytes + col / 2);
+            bscl = bsc[static_cast<size_t>(row) * wrow_blocks + col / 64];
+        } else {
+            breg.x = breg.y = breg.z = breg.w = 0u;
+            bscl = 0.0f;
+        }
+    };
+    auto store_a = [&](uint16_t* As) {
+        #pragma unroll
+        for (int i = 0; i < AV; ++i) {
+            const int r = (tid >> 4) + i * (QL_V2_THREADS / 16);
+            const float s = ascl[i];
+            uint2 w;
+            w.x = ql_pack_bf16(areg[i].x * s, areg[i].y * s);
+            w.y = ql_pack_bf16(areg[i].z * s, areg[i].w * s);
+            ql_sts64(As + r * QL_LDA + ac, w);
+        }
+    };
+    auto store_b = [&](uint16_t* Bs) {
+        uint16_t* dst = Bs + boff;
+        ql_sts128(dst, ql_dequant8_v2(breg.x, bscl, lut));
+        ql_sts128(dst + 8, ql_dequant8_v2(breg.y, bscl, lut));
+        ql_sts128(dst + 16, ql_dequant8_v2(breg.z, bscl, lut));
+        ql_sts128(dst + 24, ql_dequant8_v2(breg.w, bscl, lut));
+    };
+
+    float acc[2][NTW][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < NTW; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    // ldmatrix lane addressing (element offsets inside a buffer, kc = 0).
+    const int a_ld = (wm * 32 + (lane & 15)) * QL_LDA + (lane >> 4) * 8;
+    const int b_ld = FWDB ? (wn * WN + (lane & 7) + ((lane >> 4) << 3)) * LDB + ((lane >> 3) & 1) * 8
+                          : ((lane & 7) + ((lane >> 3) & 1) * 8) * LDB + wn * WN + (lane >> 4) * 8;
+
+    const int nk = p.Kr / QL_BK;
+    load_tile(0);
+    __syncthreads();  // LUT ready
+    store_a(As0);
+    store_b(Bs0);
+    if (nk > 1) load_tile(QL_BK);
+    for (int kt = 0; kt < nk; ++kt) {
+        __syncthreads();  // tile kt visible in buffer kt&1; buffer (kt+1)&1 free (read during kt-1)
+        const uint16_t* Ab = (kt & 1) ? As1 : As0;
+        const uint16_t* Bb = (kt & 1) ? Bs1 : Bs0;
+        uint16_t* An = (kt & 1) ? As0 : As1;
+        uint16_t* Bn = (kt & 1) ? Bs0 : Bs1;
+        #pragma unroll
+        for (int kc = 0; kc < QL_BK / 16; ++kc) {
+            uint32_t af[2][4];
+            ql_ldsm_x4(af[0], Ab + a_ld + kc * 16);
+            ql_ldsm_x4(af[1], Ab + a_ld + 16 * QL_LDA + kc * 16);
+            #pragma unroll
+            for (int np = 0; np < NTW / 2; ++np) {
+                uint32_t b[4];
+                if (FWDB) ql_ldsm_x4(b, Bb + b_ld + np * 16 * LDB + kc * 16);
+                else ql_ldsm_x4_trans(b, Bb + b_ld + kc * 16 * LDB + np * 16);
+                mma_bf16_16816(acc[0][2 * np], af[0], b[0], b[1]);
+                mma_bf16_16816(acc[1][2 * np], af[1], b[0], b[1]);
+                mma_bf16_16816(acc[0][2 * np + 1], af[0], b[2], b[3]);
+                mma_bf16_16816(acc[1][2 * np + 1], af[1], b[2], b[3]);
+            }
+            if (kc == 0 && kt + 1 < nk) {
+                store_a(An);   // tile kt+1 (loaded one k-step ago) -> free buffer
+                store_b(Bn);
+                if (kt + 2 < nk) load_tile((kt + 2) * QL_BK);  // consumed one k-step from now
+            }
+        }
+    }
+
+    // ---- epilogue (same math as v1) ----
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        #pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int row = rbeg + wm * 32 + mt * 16 + g + hf * 8;
+            if (row >= rend) continue;
+            if (MODE == QL_FWD_SWIGLU) {
+                #pragma unroll
+                for (int nt = 0; nt < NTW / 2; ++nt) {
+                    const int col = n0 + wn * GI + nt * 8 + 2 * t;
+                    const float g0 = acc[mt][nt][2 * hf], g1 = acc[mt][nt][2 * hf + 1];
+                    const float u0 = acc[mt][nt + NTW / 2][2 * hf], u1 = acc[mt][nt + NTW / 2][2 * hf + 1];
+                    float2 hv;
+                    hv.x = g0 / (1.0f + expf(-g0)) * u0;
+                    hv.y = g1 / (1.0f + expf(-g1)) * u1;
+                    *reinterpret_cast<float2*>(p.C + static_cast<size_t>(row) * p.ldc + col) = hv;
+                    if (p.gu_out) {
+                        float* gp = p.gu_out + static_cast<size_t>(row) * (2 * p.Nc) + col;
+                        float2 gv; gv.x = g0; gv.y = g1;
+                        float2 uv; uv.x = u0; uv.y = u1;
+                        *reinterpret_cast<float2*>(gp) = gv;
+                        *reinterpret_cast<float2*>(gp + p.Nc) = uv;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int nt = 0; nt < NTW; ++nt) {
+                    const int col = n0 + wn * WN + nt * 8 + 2 * t;
                     if (col >= p.Nc) continue;
                     const float v0 = acc[mt][nt][2 * hf], v1 = acc[mt][nt][2 * hf + 1];
                     if (MODE == QL_BWD_DSWIGLU) {
@@ -942,21 +1245,59 @@ __global__ void moe_router_bwd_kernel(
 
 // ============================================================ host side ====
 #ifndef HSF_ATTN_SIM
-#define QL_LAUNCH(K, G, B, S, ...) K<<<G, B, S>>>(__VA_ARGS__)
+// Launch stream: helium_qlora.cu / helium_moe_ops.cu define QL_STREAM as the thread's current stream
+// (helium_stream.h); 0 = legacy default stream otherwise.
+#ifndef QL_STREAM
+#define QL_STREAM 0
+#endif
+#define QL_LAUNCH(K, G, B, S, ...) K<<<G, B, S, QL_STREAM>>>(__VA_ARGS__)
 inline void* ql_dmalloc(size_t n) { void* p = nullptr; return cudaMalloc(&p, n ? n : 4) == cudaSuccess ? p : nullptr; }
 inline void ql_dfree(void* p) { if (p) cudaFree(p); }
-inline void ql_h2d(void* d, const void* h, size_t n) { cudaMemcpy(d, h, n, cudaMemcpyHostToDevice); }
-inline void ql_d2h(void* h, const void* d, size_t n) { cudaMemcpy(h, d, n, cudaMemcpyDeviceToHost); }
+inline void ql_h2d(void* d, const void* h, size_t n) { cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, QL_STREAM); cudaStreamSynchronize(QL_STREAM); }
+inline void ql_d2h(void* h, const void* d, size_t n) { cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, QL_STREAM); cudaStreamSynchronize(QL_STREAM); }
 inline bool ql_sync() { return cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess; }
 #endif
 #define QL_K(...) __VA_ARGS__
+
+// NF4 GEMM implementation: 2 = ql_nf4_gemm_v2_kernel (default), 1 = the original kernel (A/B testing:
+// HSF_QL_GEMM=1 or HSF_QL_GEMM=v1). Both produce bit-identical results.
+#ifndef QL_GEMM_VERSION_OVERRIDE
+#define QL_GEMM_VERSION_OVERRIDE 0
+#endif
+inline int& ql_gemm_version_forced() { static int v = 0; return v; }  // bench / tests: 0 = env
+inline int ql_gemm_version() {
+    if (QL_GEMM_VERSION_OVERRIDE) return QL_GEMM_VERSION_OVERRIDE;
+    if (ql_gemm_version_forced()) return ql_gemm_version_forced();
+    static int v = 0;
+    if (!v) {
+        const char* e = getenv("HSF_QL_GEMM");
+        v = (e && (e[0] == '1' || ((e[0] == 'v' || e[0] == 'V') && e[1] == '1'))) ? 1 : 2;
+    }
+    return v;
+}
 
 template <int BM, int MODE, bool GROUPED>
 inline void ql_gemm_launch_t(const QlGemmArgs& a, int grid_x) {
     if (grid_x <= 0) return;
     dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(MODE == QL_FWD_SWIGLU ? a.Nc / 64 : (a.Nc + QL_BN - 1) / QL_BN));
-    constexpr size_t smem = ql_gemm_smem<BM, MODE>();
-    QL_LAUNCH(QL_K(ql_nf4_gemm_kernel<BM, MODE, GROUPED>), grid, BM * 2, smem, a);
+    if (ql_gemm_version() == 1) {
+        constexpr size_t smem = ql_gemm_smem<BM, MODE>();
+        QL_LAUNCH(QL_K(ql_nf4_gemm_kernel<BM, MODE, GROUPED>), grid, BM * 2, smem, a);
+        return;
+    }
+    constexpr size_t smem2 = ql_gemm_v2_smem<BM, MODE>();
+#ifndef HSF_ATTN_SIM
+    {   // > 48 KB dynamic shared memory needs a per-device, per-kernel opt-in (done on first use).
+        static bool done[64];
+        int d = 0;
+        if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) d = 0;
+        if (!done[d]) {
+            cudaFuncSetAttribute(ql_nf4_gemm_v2_kernel<BM, MODE, GROUPED>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
+            done[d] = true;
+        }
+    }
+#endif
+    QL_LAUNCH(QL_K(ql_nf4_gemm_v2_kernel<BM, MODE, GROUPED>), grid, QL_V2_THREADS, smem2, a);
 }
 
 // 128-row tiles only when they still give >= ~2 waves of blocks on a 108-SM A100.
@@ -1064,7 +1405,20 @@ inline QlGemmArgs ql_moe_args(const HsfMoeWeights& w, const HsfMoeWorkspace& ws)
 }
 
 // Grouped-GEMM row tile: 128 rows once experts average >= ~2 tiles of 64 (training-sized batches).
-inline int ql_moe_bm(int P) { return P >= 8192 ? 128 : QL_GROUP_BM; }
+// v2 default: expected padding waste dominates the halved dequant work of 128-row tiles until experts
+// average >= 384 rows (balanced routing: ~64 wasted rows per expert at BM = 128 vs ~32 at 64).
+// HSF_QL_MOE_BM=64|128 overrides (the bench reports both).
+inline int ql_moe_bm(int P, int E = 0) {
+    static int env = -1;
+    if (env < 0) {
+        const char* e = getenv("HSF_QL_MOE_BM");
+        env = e ? atoi(e) : 0;
+        if (env != 64 && env != 128) env = 0;
+    }
+    if (env) return env;
+    if (ql_gemm_version() == 1 || E <= 0) return P >= 8192 ? 128 : QL_GROUP_BM;
+    return P >= 384LL * E ? 128 : QL_GROUP_BM;
+}
 
 // Router logits [T, E] = x W_r^T (fp32 accumulate; warp-per-expert GEMV for decode-sized T).
 inline void ql_moe_router_logits(const HsfMoeWeights& w, const float* x, float* logits, int T) {
@@ -1078,11 +1432,54 @@ inline void ql_moe_router_logits(const HsfMoeWeights& w, const float* x, float* 
 
 // path: 0 = auto (fp32 expert GEMVs when T * k <= QL_MOE_GEMV_MAX_P), 1 = force the bf16 grouped GEMMs,
 // 2 = force the GEMVs (P <= QL_MOE_GEMV_MAX_P is not required for correctness, only for speed).
+// Grouped expert GEMMs (routing state in ws; tile_offsets built for row tile bm; tiles = grid bound).
+// h = silu(x Wg^T) * (x Wu^T), g|u -> ws.gu (rows gathered from x through perm_token).
+inline void ql_moe_gemm_gate_up(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* x, int P, int bm, int tiles) {
+    (void)P;
+    const int H = w.hidden, I = w.inter;
+    QlGemmArgs a = ql_moe_args(w, ws);
+    a.A = x; a.lda = H; a.a_rows = ws.perm_token;
+    a.w0 = w.gate_codes; a.s0 = w.gate_scales; a.w1 = w.up_codes; a.s1 = w.up_scales;
+    a.w_estride = static_cast<long long>(I) * H / 2; a.s_estride = static_cast<long long>(I) * H / 64;
+    a.w_in = H; a.Kr = H; a.Nc = I; a.C = ws.h; a.ldc = I; a.gu_out = ws.gu;
+    if (bm == 128) ql_gemm_launch_t<128, QL_FWD_SWIGLU, true>(a, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_FWD_SWIGLU, true>(a, tiles);
+}
+// yp = h Wd^T.
+inline void ql_moe_gemm_down(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, int bm, int tiles) {
+    const int H = w.hidden, I = w.inter;
+    QlGemmArgs d = ql_moe_args(w, ws);
+    d.A = ws.h; d.lda = I;
+    d.w0 = w.down_codes; d.s0 = w.down_scales;
+    d.w_estride = static_cast<long long>(H) * I / 2; d.s_estride = static_cast<long long>(H) * I / 64;
+    d.w_in = I; d.Kr = I; d.Nc = H; d.C = ws.yp; d.ldc = H;
+    if (bm == 128) ql_gemm_launch_t<128, QL_FWD, true>(d, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_FWD, true>(d, tiles);
+}
+// dh = (w * dy[token]) Wd, fused with the SwiGLU backward: gu (g|u) -> (dg|du) in place.
+inline void ql_moe_gemm_dswiglu(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* dy, int bm, int tiles) {
+    const int H = w.hidden, I = w.inter;
+    QlGemmArgs a = ql_moe_args(w, ws);
+    a.A = dy; a.lda = H; a.a_rows = ws.perm_token; a.a_scale = ws.perm_w;
+    a.w0 = w.down_codes; a.s0 = w.down_scales;
+    a.w_estride = static_cast<long long>(H) * I / 2; a.s_estride = static_cast<long long>(H) * I / 64;
+    a.w_in = I; a.Kr = H; a.Nc = I; a.C = ws.gu; a.ldc = 2 * I; a.gu_in = ws.gu;
+    if (bm == 128) ql_gemm_launch_t<128, QL_BWD_DSWIGLU, true>(a, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_DSWIGLU, true>(a, tiles);
+}
+// dxp = dg Wg + du Wu (reduction over the stacked [Wg; Wu] rows).
+inline void ql_moe_gemm_gu_bwd(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, int bm, int tiles) {
+    const int H = w.hidden, I = w.inter;
+    QlGemmArgs b = ql_moe_args(w, ws);
+    b.A = ws.gu; b.lda = 2 * I;
+    b.w0 = w.gate_codes; b.s0 = w.gate_scales; b.w1 = w.up_codes; b.s1 = w.up_scales;
+    b.w_estride = static_cast<long long>(I) * H / 2; b.s_estride = static_cast<long long>(I) * H / 64;
+    b.w_in = H; b.Kr = 2 * I; b.Nc = H; b.C = ws.dxp; b.ldc = H;
+    if (bm == 128) ql_gemm_launch_t<128, QL_BWD_GU, true>(b, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_GU, true>(b, tiles);
+}
+
 inline void ql_moe_forward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* x, float* y, int T, int accumulate, int path = 0) {
     const int H = w.hidden, I = w.inter, E = w.n_experts, k = w.top_k, P = T * k;
     if (T <= 0) return;
     const bool gemv = path == 2 || (path == 0 && P <= QL_MOE_GEMV_MAX_P);
-    const int bm = path == 3 ? 128 : ql_moe_bm(P);
+    const int bm = path == 3 ? 128 : ql_moe_bm(P, E);
     ql_moe_router_logits(w, x, ws.logits, T);
     if (gemv) {
         QL_LAUNCH(moe_route_small_kernel, dim3(1), 256, (E + 1) * sizeof(int), ws.logits, ws.probs, ws.topk_idx, ws.topk_w, T, E, k, w.norm_topk,
@@ -1106,44 +1503,22 @@ inline void ql_moe_forward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, co
         return;
     }
     const int tiles = (P + bm - 1) / bm + E;  // upper bound on sum_e ceil(n_e / bm)
-    QlGemmArgs a = ql_moe_args(w, ws);
-    a.A = x; a.lda = H; a.a_rows = ws.perm_token;
-    a.w0 = w.gate_codes; a.s0 = w.gate_scales; a.w1 = w.up_codes; a.s1 = w.up_scales;
-    a.w_estride = static_cast<long long>(I) * H / 2; a.s_estride = static_cast<long long>(I) * H / 64;
-    a.w_in = H; a.Kr = H; a.Nc = I; a.C = ws.h; a.ldc = I; a.gu_out = ws.gu;
-    if (bm == 128) ql_gemm_launch_t<128, QL_FWD_SWIGLU, true>(a, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_FWD_SWIGLU, true>(a, tiles);
-    QlGemmArgs d = ql_moe_args(w, ws);
-    d.A = ws.h; d.lda = I;
-    d.w0 = w.down_codes; d.s0 = w.down_scales;
-    d.w_estride = static_cast<long long>(H) * I / 2; d.s_estride = static_cast<long long>(H) * I / 64;
-    d.w_in = I; d.Kr = I; d.Nc = H; d.C = ws.yp; d.ldc = H;
-    if (bm == 128) ql_gemm_launch_t<128, QL_FWD, true>(d, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_FWD, true>(d, tiles);
+    ql_moe_gemm_gate_up(w, ws, x, P, bm, tiles);
+    ql_moe_gemm_down(w, ws, bm, tiles);
     const long long n4 = static_cast<long long>(T) * (H / 4);
     QL_LAUNCH(moe_combine_kernel, dim3(static_cast<unsigned>((n4 + 255) / 256)), 256, 0, ws.yp, ws.inv, ws.topk_w, y, T, H, k, accumulate);
 }
 
 inline void ql_moe_backward(const HsfMoeWeights& w, const HsfMoeWorkspace& ws, const float* dy, float* dx, int T, int accumulate, int bm = 0) {
-    const int H = w.hidden, I = w.inter, E = w.n_experts, k = w.top_k, P = T * k;
+    const int H = w.hidden, E = w.n_experts, k = w.top_k, P = T * k;
     if (T <= 0) return;
     // Row-tile offsets for this pass (the forward may have used GEMV tiles or another bm).
-    if (bm <= 0) bm = ql_moe_bm(P);
+    if (bm <= 0) bm = ql_moe_bm(P, E);
     QL_LAUNCH(moe_offsets_kernel, dim3(1), 32, 0, ws.counts, E, bm, ws.offsets, ws.tile_offsets);
     QL_LAUNCH(moe_dweight_kernel, dim3((P + 7) / 8), 256, 0, dy, ws.yp, ws.inv, ws.dw, P, H, k);
     const int tiles = (P + bm - 1) / bm + E;
-    // dh = (w * dy[token]) Wd, fused with the SwiGLU backward: gu (g|u) -> (dg|du) in place.
-    QlGemmArgs a = ql_moe_args(w, ws);
-    a.A = dy; a.lda = H; a.a_rows = ws.perm_token; a.a_scale = ws.perm_w;
-    a.w0 = w.down_codes; a.s0 = w.down_scales;
-    a.w_estride = static_cast<long long>(H) * I / 2; a.s_estride = static_cast<long long>(H) * I / 64;
-    a.w_in = I; a.Kr = H; a.Nc = I; a.C = ws.gu; a.ldc = 2 * I; a.gu_in = ws.gu;
-    if (bm == 128) ql_gemm_launch_t<128, QL_BWD_DSWIGLU, true>(a, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_DSWIGLU, true>(a, tiles);
-    // dxp = dg Wg + du Wu (reduction over the stacked [Wg; Wu] rows).
-    QlGemmArgs b = ql_moe_args(w, ws);
-    b.A = ws.gu; b.lda = 2 * I;
-    b.w0 = w.gate_codes; b.s0 = w.gate_scales; b.w1 = w.up_codes; b.s1 = w.up_scales;
-    b.w_estride = static_cast<long long>(I) * H / 2; b.s_estride = static_cast<long long>(I) * H / 64;
-    b.w_in = H; b.Kr = 2 * I; b.Nc = H; b.C = ws.dxp; b.ldc = H;
-    if (bm == 128) ql_gemm_launch_t<128, QL_BWD_GU, true>(b, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_GU, true>(b, tiles);
+    ql_moe_gemm_dswiglu(w, ws, dy, bm, tiles);
+    ql_moe_gemm_gu_bwd(w, ws, bm, tiles);
     const long long n4 = static_cast<long long>(T) * (H / 4);
     QL_LAUNCH(moe_combine_kernel, dim3(static_cast<unsigned>((n4 + 255) / 256)), 256, 0, ws.dxp, ws.inv, static_cast<const float*>(nullptr), dx, T, H, k, accumulate);
     QL_LAUNCH(moe_router_bwd_kernel, dim3((T + 7) / 8), 256, 0, ws.probs, ws.topk_idx, ws.topk_w, ws.dw, ws.dlogits, T, E, k, w.norm_topk);

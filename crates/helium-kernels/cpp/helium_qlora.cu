@@ -10,11 +10,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 #include "helium_qlora_api.h"
 #include "helium_qlora_ref.h"
+#include "helium_stream.h"
+
+// All launches / cuBLAS calls / async copies of this TU go to the calling thread's current stream.
+#define QL_STREAM static_cast<cudaStream_t>(hsf_get_stream())
 
 namespace {
 #include "helium_attn_mma.cuh"   // mma_bf16_16816, bf16 packing helpers, HSF_MMA_DYN_SMEM
@@ -41,7 +46,13 @@ cublasHandle_t ql_blas() {
     static bool failed[MAXD];
     int d = -1;
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= MAXD || failed[d]) return nullptr;
-    if (!h[d] && cublasCreate(&h[d]) != CUBLAS_STATUS_SUCCESS) { failed[d] = true; h[d] = nullptr; }
+    if (!h[d]) {
+        if (cublasCreate(&h[d]) != CUBLAS_STATUS_SUCCESS) { failed[d] = true; h[d] = nullptr; return nullptr; }
+        // fixed workspace: cuBLAS never allocates inside a step / CUDA-graph capture
+        void* ws = nullptr;
+        if (cudaMalloc(&ws, 32u << 20) == cudaSuccess) cublasSetWorkspace(h[d], ws, 32u << 20);
+    }
+    cublasSetStream(h[d], QL_STREAM);
     return h[d];
 }
 
@@ -143,13 +154,14 @@ int32_t hsf_moe_backward(const HsfMoeWeights* w, const HsfMoeWorkspace* ws, cons
 void* hsf_ql_dev_alloc(uint64_t bytes) { return ql_dmalloc(static_cast<size_t>(bytes)); }
 void hsf_ql_dev_free(void* p) { ql_dfree(p); }
 int32_t hsf_ql_h2d(void* dst, const void* src, uint64_t bytes) {
-    return cudaMemcpy(dst, src, static_cast<size_t>(bytes), cudaMemcpyHostToDevice) == cudaSuccess ? 1 : -1;
+    return cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyHostToDevice, QL_STREAM) == cudaSuccess ? 1 : -1;
 }
 int32_t hsf_ql_d2h(void* dst, const void* src, uint64_t bytes) {
-    return cudaMemcpy(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToHost) == cudaSuccess ? 1 : -1;
+    return cudaMemcpyAsync(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToHost, QL_STREAM) == cudaSuccess &&
+                   cudaStreamSynchronize(QL_STREAM) == cudaSuccess ? 1 : -1;
 }
 int32_t hsf_ql_memset(void* dst, int32_t value, uint64_t bytes) {
-    return cudaMemset(dst, value, static_cast<size_t>(bytes)) == cudaSuccess ? 1 : -1;
+    return cudaMemsetAsync(dst, value, static_cast<size_t>(bytes), QL_STREAM) == cudaSuccess ? 1 : -1;
 }
 int32_t hsf_ql_sync(void) { return ql_sync() ? 1 : -1; }
 
@@ -243,6 +255,120 @@ int32_t hsf_qlora_bench(int32_t m, int32_t in_features, int32_t out_features,
     }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cublasDestroy(h);
+    return ql_sync() ? 1 : -1;
+}
+
+// Per-mode NF4 GEMM benchmark at a MoE layer shape: v1 vs v2 timing, TFLOP/s and a bitwise A/B check.
+// Random NF4 experts + random bf16 router -> roughly balanced routing. See helium_qlora_api.h.
+int32_t hsf_qlora_bench_moe(int32_t tokens, int32_t hidden, int32_t inter, int32_t n_experts, int32_t top_k,
+                            int32_t iters, int32_t bm, float* out) {
+    if (!out || iters <= 0 || tokens <= 0) return -1;
+    for (int i = 0; i < HSF_QL_BM_N; ++i) out[i] = -1.0f;
+    HsfMoeWeights mw{};
+    mw.hidden = hidden; mw.inter = inter; mw.n_experts = n_experts; mw.top_k = top_k; mw.norm_topk = 1;
+    if (!ql_moe_valid(mw) || (bm != 0 && bm != 64 && bm != 128)) return -1;
+    if (!ql_supported()) return 0;
+    const int T = tokens, H = hidden, I = inter, E = n_experts, P = T * top_k;
+    if (bm == 0) bm = ql_moe_bm(P, E);
+    uint64_t st = 0x9E3779B97F4A7C15ULL;
+    auto rand_bytes = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; i += 8) {
+            st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+            const uint64_t r = st ^ (st >> 29);
+            std::memcpy(v.data() + i, &r, std::min<size_t>(8, n - i));
+        }
+        return v;
+    };
+    hsfq_ref::Rng rng(1234);
+    auto rand_f = [&](size_t n, float lo, float hi) { std::vector<float> v(n); for (auto& x : v) x = lo + (hi - lo) * (0.5f + 0.5f * rng.next()); return v; };
+    const size_t EIH = static_cast<size_t>(E) * I * H;
+    QlDevBuf mr, gc, gs, uc, us, dcd, dsd, mx, my, mdy, mdx, mws, mgu, mds, wc, wsc, dX, dY, dYo, dXo;
+    std::vector<uint16_t> rw(static_cast<size_t>(E) * H);
+    for (auto& v : rw) v = hsfq_ref::f2bf_bits(rng.next() * 0.05f);
+    mw.router_w = mr.up(rw);
+    mw.gate_codes = gc.up(rand_bytes(EIH / 2)); mw.gate_scales = gs.up(rand_f(EIH / 64, 0.01f, 0.05f));
+    mw.up_codes = uc.up(rand_bytes(EIH / 2));   mw.up_scales = us.up(rand_f(EIH / 64, 0.01f, 0.05f));
+    mw.down_codes = dcd.up(rand_bytes(EIH / 2)); mw.down_scales = dsd.up(rand_f(EIH / 64, 0.01f, 0.05f));
+    const float* x = mx.up(rand_f(static_cast<size_t>(T) * H, -1.0f, 1.0f));
+    float* y = my.alloc<float>(static_cast<size_t>(T) * H);
+    const float* dy = mdy.up(rand_f(static_cast<size_t>(T) * H, -1.0f, 1.0f));
+    float* dxm = mdx.alloc<float>(static_cast<size_t>(T) * H);
+    char* wsb = mws.alloc<char>(ql_moe_ws_layout(mw, T, nullptr, nullptr));
+    float* dgu = mds.alloc<float>(static_cast<size_t>(P) * 2 * I);   // DSWIGLU output (keeps ws.gu intact)
+    // Dense layer [H, H] at M = T.
+    const uint8_t* dc = wc.up(rand_bytes(static_cast<size_t>(H) * H / 2));
+    const float* dsc = wsc.up(rand_f(static_cast<size_t>(H) * H / 64, 0.01f, 0.05f));
+    const float* dxin = dX.up(rand_f(static_cast<size_t>(T) * H, -1.0f, 1.0f));
+    const float* dyin = dY.up(rand_f(static_cast<size_t>(T) * H, -1.0f, 1.0f));
+    float* yo = dYo.alloc<float>(static_cast<size_t>(T) * H);
+    float* xo = dXo.alloc<float>(static_cast<size_t>(T) * H);
+    if (!mw.router_w || !mw.gate_codes || !mw.gate_scales || !mw.up_codes || !mw.up_scales || !mw.down_codes || !mw.down_scales ||
+        !x || !y || !dy || !dxm || !wsb || !dgu || !dc || !dsc || !dxin || !dyin || !yo || !xo) return -1;
+    HsfMoeWorkspace ws{};
+    ql_moe_ws_layout(mw, T, wsb, &ws);
+    const int saved_version = ql_gemm_version_forced();
+    ql_gemm_version_forced() = 2;
+    ql_moe_forward(mw, ws, x, y, T, 0, 1);  // routing + permutation + g|u, h
+    QL_LAUNCH(moe_offsets_kernel, dim3(1), 32, 0, ws.counts, E, bm, ws.offsets, ws.tile_offsets);
+    const int tiles = (P + bm - 1) / bm + E;
+    int ntiles = 0;
+    ql_d2h(&ntiles, ws.tile_offsets + E, sizeof(int));
+    out[30] = static_cast<float>(bm);
+    out[31] = static_cast<float>(static_cast<double>(ntiles) * bm / P);
+
+    QlGemmArgs ds = ql_moe_args(mw, ws);  // DSWIGLU into a separate buffer
+    ds.A = dy; ds.lda = H; ds.a_rows = ws.perm_token; ds.a_scale = ws.perm_w;
+    ds.w0 = mw.down_codes; ds.s0 = mw.down_scales;
+    ds.w_estride = static_cast<long long>(H) * I / 2; ds.s_estride = static_cast<long long>(H) * I / 64;
+    ds.w_in = I; ds.Kr = H; ds.Nc = I; ds.C = dgu; ds.ldc = 2 * I; ds.gu_in = ws.gu;
+    const double fl[6] = {2.0 * P * H * 2.0 * I, 2.0 * P * I * H, 2.0 * P * H * I, 2.0 * P * 2.0 * I * H,
+                          2.0 * T * H * H, 2.0 * T * H * H};
+    auto run_mode = [&](int m) {
+        switch (m) {
+            case 0: ql_moe_gemm_gate_up(mw, ws, x, P, bm, tiles); break;
+            case 1: ql_moe_gemm_down(mw, ws, bm, tiles); break;
+            case 2: if (bm == 128) ql_gemm_launch_t<128, QL_BWD_DSWIGLU, true>(ds, tiles); else ql_gemm_launch_t<QL_GROUP_BM, QL_BWD_DSWIGLU, true>(ds, tiles); break;
+            case 3: ql_moe_gemm_gu_bwd(mw, ws, bm, tiles); break;
+            case 4: ql_nf4_fwd(dxin, dc, dsc, yo, T, H, H, 0, bm); break;
+            default: ql_nf4_bwd(dyin, dc, dsc, xo, T, H, H, 0, bm); break;
+        }
+    };
+    const float* outs[6] = {ws.h, ws.yp, dgu, ws.dxp, yo, xo};
+    const size_t nout[6] = {static_cast<size_t>(P) * I, static_cast<size_t>(P) * H, static_cast<size_t>(P) * 2 * I,
+                            static_cast<size_t>(P) * H, static_cast<size_t>(T) * H, static_cast<size_t>(T) * H};
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    std::vector<float> ref[6];
+    for (int v = 1; v <= 2; ++v) {
+        ql_gemm_version_forced() = v;
+        for (int m = 0; m < 6; ++m) {  // correctness pass in mode order (gate_up rewrites the g|u later modes read)
+            run_mode(m);
+            std::vector<float> o = ql_down(outs[m], nout[m]);
+            if (v == 1) { ref[m] = std::move(o); continue; }
+            double mxd = 0.0;
+            for (size_t i = 0; i < o.size(); ++i) {
+                const bool na = o[i] != o[i], nb = ref[m][i] != ref[m][i];
+                if (na || nb) { if (na != nb) mxd = INFINITY; continue; }
+                mxd = std::max(mxd, std::fabs(static_cast<double>(o[i]) - ref[m][i]));
+            }
+            out[5 * m + 4] = static_cast<float>(mxd);
+        }
+        for (int m = 0; m < 6; ++m) {
+            run_mode(m);  // warm-up
+            cudaEventRecord(e0, QL_STREAM);
+            for (int it = 0; it < iters; ++it) run_mode(m);
+            cudaEventRecord(e1, QL_STREAM);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            ms /= iters;
+            out[5 * m + (v - 1)] = ms;
+            out[5 * m + 2 + (v - 1)] = static_cast<float>(fl[m] / (ms * 1e-3) / 1e12);
+        }
+    }
+    ql_gemm_version_forced() = saved_version;
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
     return ql_sync() ? 1 : -1;
 }
 

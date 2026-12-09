@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <algorithm>
@@ -54,12 +55,19 @@ struct WarpState {
     Barrier bar{32};
     uint32_t v[32];
     uint32_t a[32][4], b[32][2];
+    const uint16_t* ptr[32];
 };
+// Shared-memory race detector shadow (8-byte granules): last writer (epoch, thread) and readers of the
+// current epoch. Epoch = number of __syncthreads the accessing thread has passed (equal across the block
+// between two barriers). Only accesses through ql_sts64/ql_sts128/ldmatrix are tracked.
+struct Shadow { long we = -1; int wt = -1; long re = -1; int rt = -1; bool rmulti = false; };
 struct BlockState {
     Barrier bar;
     std::vector<WarpState*> warps;
     std::vector<unsigned char> smem;
-    BlockState(int nthreads, size_t smem_bytes) : bar(nthreads), smem(smem_bytes + 64, 0xCD) {  // garbage-filled
+    std::vector<Shadow> shadow;
+    std::mutex smu;
+    BlockState(int nthreads, size_t smem_bytes) : bar(nthreads), smem(smem_bytes + 64, 0xCD), shadow((smem_bytes + 64) / 8 + 1) {  // garbage-filled
         for (int i = 0; i < (nthreads + 31) / 32; ++i) warps.push_back(new WarpState());
     }
     ~BlockState() { for (auto* w : warps) delete w; }
@@ -67,7 +75,31 @@ struct BlockState {
 static thread_local BlockState* sim_block;
 static size_t sim_smem_bytes;
 
-static void __syncthreads() { sim_block->bar.wait(); }
+static thread_local long sim_epoch = 0;
+static std::atomic<long> sim_races{0};
+static void __syncthreads() { sim_block->bar.wait(); ++sim_epoch; }
+static void sim_track(const void* p, size_t bytes, bool write) {
+    BlockState& b = *sim_block;
+    const intptr_t off = reinterpret_cast<const unsigned char*>(p) - b.smem.data();
+    if (off < 0 || static_cast<size_t>(off) + bytes > b.smem.size()) { ++sim_races; std::fprintf(stderr, "smem access out of range\n"); return; }
+    const int tid = static_cast<int>(sim_tid.x);
+    std::lock_guard<std::mutex> lk(b.smu);
+    for (size_t gi = off / 8; gi <= (off + bytes - 1) / 8; ++gi) {
+        Shadow& s = b.shadow[gi];
+        bool race = false;
+        if (write) {
+            race |= s.re == sim_epoch && (s.rmulti || s.rt != tid);  // WAR: read by another thread since the last barrier
+            race |= s.we == sim_epoch && s.wt != tid;                // WAW
+            s.we = sim_epoch; s.wt = tid;
+        } else {
+            race |= s.we == sim_epoch && s.wt != tid;                // RAW without a barrier in between
+            if (s.re != sim_epoch) { s.re = sim_epoch; s.rt = tid; s.rmulti = false; }
+            else if (s.rt != tid) s.rmulti = true;
+        }
+        if (race && sim_races.fetch_add(1) < 5)
+            std::fprintf(stderr, "smem RACE: %s granule %zu thread %d epoch %ld block (%u,%u)\n", write ? "write" : "read", gi, tid, sim_epoch, sim_bid.x, sim_bid.y);
+    }
+}
 static WarpState& my_warp() { return *sim_block->warps[sim_tid.x / 32]; }
 static uint32_t __float_as_uint(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
 static float __uint_as_float(uint32_t u) { float x; std::memcpy(&x, &u, 4); return x; }
@@ -117,6 +149,29 @@ static void mma_bf16_16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, u
         c[i] = acc;
     }
 }
+// ldmatrix.sync.aligned.m8n8.x4[.trans].shared.b16: lanes 8j..8j+7 give the row addresses of matrix j;
+// register j of lane l = matrix j row l/4, cols 2(l%4), 2(l%4)+1 (trans: the transposed matrix).
+static void sim_ldsm(uint32_t (&r)[4], const uint16_t* p, bool trans) {
+    WarpState& w = my_warp(); int lane = sim_tid.x & 31;
+    sim_track(p, 16, false);
+    w.ptr[lane] = p; w.bar.wait();
+    const int g = lane >> 2, t = lane & 3;
+    for (int j = 0; j < 4; ++j) {
+        if (!trans) {
+            const uint16_t* row = w.ptr[j * 8 + g];
+            r[j] = static_cast<uint32_t>(row[2 * t]) | (static_cast<uint32_t>(row[2 * t + 1]) << 16);
+        } else {
+            r[j] = static_cast<uint32_t>(w.ptr[j * 8 + 2 * t][g]) | (static_cast<uint32_t>(w.ptr[j * 8 + 2 * t + 1][g]) << 16);
+        }
+    }
+    w.bar.wait();
+}
+static void ql_ldsm_x4(uint32_t (&r)[4], const uint16_t* p) { sim_ldsm(r, p, false); }
+static void ql_ldsm_x4_trans(uint32_t (&r)[4], const uint16_t* p) { sim_ldsm(r, p, true); }
+static void ql_sts64(uint16_t* p, uint2 v) { sim_track(p, 8, true); std::memcpy(p, &v, 8); }
+static void ql_sts128(uint16_t* p, uint4 v) { sim_track(p, 16, true); std::memcpy(p, &v, 16); }
+static int sim_gemm_version = 0;  // 0: HSF_QL_GEMM env / default, 1: v1, 2: v2
+#define QL_GEMM_VERSION_OVERRIDE sim_gemm_version
 #define HSF_MMA_DYN_SMEM(name) uint4* name = reinterpret_cast<uint4*>((reinterpret_cast<uintptr_t>(sim_block->smem.data()) + 15) & ~uintptr_t(15))
 
 // ---- simulated launch + "device" memory ----
@@ -281,10 +336,85 @@ static bool router_tie_case() {
     return ok;
 }
 
+// v1 vs v2 NF4 GEMM: every mode, both row tiles, grouped + dense, must be BIT-identical.
+static bool bits_equal(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+static std::vector<std::vector<float>> moe_run(int version, int T, int H, int I, int E, int k, int bm, uint64_t seed) {
+    sim_gemm_version = version;
+    Rng rng(seed);
+    std::vector<float> x = rng.vec((size_t)T * H, 1.0f), dy = rng.vec((size_t)T * H, 1.0f);
+    std::vector<uint16_t> wr((size_t)E * H);
+    for (auto& v : wr) v = f2bf_bits(rng.next() * 0.15f);
+    QlNf4Host G, U, D;
+    G.make(rng.vec((size_t)E * I * H, 0.08f), E * I, H);
+    U.make(rng.vec((size_t)E * I * H, 0.08f), E * I, H);
+    D.make(rng.vec((size_t)E * H * I, 0.08f), E * H, I);
+    HsfMoeWeights w{};
+    w.hidden = H; w.inter = I; w.n_experts = E; w.top_k = k; w.norm_topk = 1;
+    w.router_w = wr.data(); w.gate_codes = G.codes.data(); w.gate_scales = G.scales.data();
+    w.up_codes = U.codes.data(); w.up_scales = U.scales.data(); w.down_codes = D.codes.data(); w.down_scales = D.scales.data();
+    std::vector<char> wsb(ql_moe_ws_layout(w, T, nullptr, nullptr) + 256);
+    char* base = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(wsb.data()) + 255) & ~uintptr_t(255));
+    HsfMoeWorkspace ws{};
+    ql_moe_ws_layout(w, T, base, &ws);
+    std::vector<float> y((size_t)T * H), dx((size_t)T * H);
+    const size_t P = (size_t)T * k;
+    ql_moe_forward(w, ws, x.data(), y.data(), T, 0, bm == 128 ? 3 : 1);
+    std::vector<float> h(ws.h, ws.h + P * I), yp(ws.yp, ws.yp + P * H);
+    ql_moe_backward(w, ws, dy.data(), dx.data(), T, 0, bm);
+    std::vector<float> dgu(ws.gu, ws.gu + P * 2 * I), dxp(ws.dxp, ws.dxp + P * H);
+    sim_gemm_version = 0;
+    return {y, dx, h, yp, dgu, dxp};
+}
+static bool ab_cases() {
+    bool ok = true;
+    const char* names[6] = {"y", "dx", "h(SWIGLU)", "yp(FWD down)", "dg|du(DSWIGLU)", "dxp(BWD_GU)"};
+    // MoE: P = 300 rows over 4 experts (multi-tile + tails), H = 192 (half 128-col tile), I = 128;
+    // second case I = 192 (DSWIGLU half tile), k = 3, 8 experts (some empty).
+    struct C { int T, H, I, E, k; } cs[2] = {{150, 192, 128, 4, 2}, {21, 128, 192, 8, 3}};
+    for (const C& c : cs)
+        for (int bm : {64, 128}) {
+            auto a = moe_run(1, c.T, c.H, c.I, c.E, c.k, bm, 77), b = moe_run(2, c.T, c.H, c.I, c.E, c.k, bm, 77);
+            std::printf("v1 vs v2 MoE T=%d H=%d I=%d E=%d k=%d bm=%d:", c.T, c.H, c.I, c.E, c.k, bm);
+            for (int i = 0; i < 6; ++i) { bool e = bits_equal(a[i], b[i]); ok &= e; std::printf(" %s %s", names[i], e ? "=" : "DIFF"); }
+            std::printf("\n");
+        }
+    // Dense FWD / BWD (accumulate), M tails, out half tile, both tiles.
+    for (int bm : {64, 128}) {
+        const int M = 133, in = 192, out = 320;
+        Rng rng(5);
+        QlNf4Host W;
+        W.make(rng.vec((size_t)out * in, 0.1f), out, in);
+        std::vector<float> X = rng.vec((size_t)M * in, 1.0f), dY = rng.vec((size_t)M * out, 1.0f);
+        std::vector<float> Y0 = rng.vec((size_t)M * out, 1.0f), dX0 = rng.vec((size_t)M * in, 1.0f);
+        std::vector<float> r[2][2];
+        for (int v = 1; v <= 2; ++v) {
+            sim_gemm_version = v;
+            std::vector<float> Y = Y0, dX = dX0;
+            ql_nf4_fwd(X.data(), W.codes.data(), W.scales.data(), Y.data(), M, in, out, 1, bm);
+            ql_nf4_bwd(dY.data(), W.codes.data(), W.scales.data(), dX.data(), M, in, out, 1, bm);
+            r[v - 1][0] = Y; r[v - 1][1] = dX;
+        }
+        sim_gemm_version = 0;
+        bool e0 = bits_equal(r[0][0], r[1][0]), e1 = bits_equal(r[0][1], r[1][1]);
+        ok &= e0 && e1;
+        std::printf("v1 vs v2 dense M=%d in=%d out=%d bm=%d: fwd %s bwd %s\n", M, in, out, bm, e0 ? "=" : "DIFF", e1 ? "=" : "DIFF");
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     bool gen = false;
     std::string path;
     for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--gen") gen = true; else path = a; }
+    if (std::getenv("QL_SIM_AB_ONLY")) {  // quick mode (mutation testing): v1/v2 bitwise A/B + race check only
+        bool ab = ab_cases();
+        std::printf("shared-memory races detected: %ld\n", sim_races.load());
+        ab &= sim_races.load() == 0;
+        std::printf(ab ? "ALL OK\n" : "SOME FAILED\n");
+        return ab ? 0 : 1;
+    }
     bool ok = true;
     const std::string txt = fixture_text();
     if (!path.empty()) {
@@ -311,10 +441,17 @@ int main(int argc, char** argv) {
     const char* names[HSF_QL_ST_N] = {"fwd_bm64", "fwd_bm128", "fwd_accum", "fwd_vs_fp32", "gemv", "bwd_bm64", "bwd_bm128",
                                       "lora_y", "lora_dx", "lora_dA", "lora_dB", "router_p_abs", "topk_bad", "perm_bad",
                                       "moe_y", "moe_dx", "moe_y_vs_fp32", "moe_dx_vs_fp32", "moe2_y", "moe2_dx", "ALL_PASS"};
-    bool ran = ql_selftest_body(1234, errs);
-    std::printf("self-test body (same code as hsf_qlora_selftest) ran: %s\n", ran ? "yes" : "NO");
-    for (int i = 0; i < HSF_QL_ST_N; ++i) std::printf("  %-16s %.3e\n", names[i], errs[i]);
-    ok &= ran && errs[HSF_QL_ST_ALL_PASS] == 1.0f;
+    ok &= ab_cases();
+    for (int v = 2; v >= 1; --v) {
+        sim_gemm_version = v;
+        bool ran = ql_selftest_body(1234, errs);
+        std::printf("self-test body (same code as hsf_qlora_selftest), GEMM v%d, ran: %s\n", v, ran ? "yes" : "NO");
+        for (int i = 0; i < HSF_QL_ST_N; ++i) std::printf("  %-16s %.3e\n", names[i], errs[i]);
+        ok &= ran && errs[HSF_QL_ST_ALL_PASS] == 1.0f;
+    }
+    sim_gemm_version = 0;
+    std::printf("shared-memory races detected: %ld %s\n", sim_races.load(), sim_races.load() == 0 ? "OK" : "FAIL");
+    ok &= sim_races.load() == 0;
     std::printf("simulated launches %ld, blocks %ld\n", sim_launches, sim_blocks);
     std::printf(ok ? "ALL OK\n" : "SOME FAILED\n");
     return ok ? 0 : 1;

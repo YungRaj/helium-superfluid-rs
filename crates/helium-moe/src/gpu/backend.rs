@@ -153,7 +153,57 @@ pub trait Backend {
         &self, logits: DPtr, stride: usize, rows: usize, vocab: usize, p: &SampleArgs, hist: DPtr, hstride: usize, hist_len: DPtr, stream: DPtr,
         step: DPtr, tok: DPtr, lp: DPtr,
     ) -> BResult;
+
+    // ---- streams (helium_stream.h). Every op runs on the CURRENT stream; `set_device(dev)` makes the device's
+    // stream current (CUDA: the per-device non-blocking stream, unless HSF_STREAMS=0). Defaults: eager/no-op.
+    /// The per-device stream handle (0 = legacy / not modelled).
+    fn device_stream(&self, _dev: usize) -> BResult<DStream> {
+        Ok(0)
+    }
+    /// Block the host until all work queued on `s` finished.
+    fn stream_sync(&self, _s: DStream) -> BResult {
+        Ok(())
+    }
+    /// `waiter` waits (device-side, no host block) for all work queued so far on `signaler`.
+    fn stream_wait(&self, _waiter: DStream, _signaler: DStream) -> BResult {
+        Ok(())
+    }
+    /// Peer copy enqueued on the CURRENT stream (no host sync); order consumers with [`Backend::stream_wait`].
+    fn copy_peer_async(&self, dst: DPtr, dst_dev: usize, src: DPtr, src_dev: usize, bytes: usize) -> BResult {
+        self.copy_peer(dst, dst_dev, src, src_dev, bytes)
+    }
+
+    // ---- generation: fused decode op + CUDA Graphs (generation agent; helium_decode_api.h). Defaults: eager. ----
+    /// `rope_norm_q(q)` + `kv_append(k, v)` (one launch on CUDA; identical results).
+    fn rope_append(
+        &self, q: DPtr, qs: usize, b: &AttnBatchDev, nh: usize, hd: usize, qw: DPtr, c: &KvDev, k: DPtr, ks: usize, v: DPtr, vs: usize, kw: DPtr,
+        eps: f32, inv_freq: DPtr,
+    ) -> BResult {
+        self.rope_norm_q(q, qs, b, nh, hd, qw, eps, inv_freq)?;
+        self.kv_append(c, b, k, ks, v, vs, kw, eps, inv_freq)
+    }
+    /// True if [`Backend::graph_begin`] can capture the current stream.
+    fn graphs_supported(&self) -> bool {
+        false
+    }
+    /// Start capturing the CURRENT stream (`Ok(false)`: unsupported, run eagerly). Captured ops do not execute.
+    fn graph_begin(&self) -> BResult<bool> {
+        Ok(false)
+    }
+    /// End the capture: executable graph handle, 0 if the capture failed (re-run the work eagerly).
+    fn graph_end(&self) -> BResult<u64> {
+        Ok(0)
+    }
+    /// Replay a graph on the CURRENT stream.
+    fn graph_launch(&self, _g: u64) -> BResult {
+        Err("CUDA graphs are not supported by this backend".into())
+    }
+    fn graph_free(&self, _g: u64) {}
+    // ---- end generation block ----
 }
+
+/// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).
+pub type DStream = u64;
 
 /// One layer's paged KV cache on the current device (mirror of `HsfKvCache`). Pools
 /// `[num_pages][n_kv_heads][page_size][head_dim]` (bf16 or f32); `block_table` `[n_seqs][bt_stride]` i32.

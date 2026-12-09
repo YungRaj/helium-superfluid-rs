@@ -104,6 +104,9 @@ fn main() {
                 }
             }
         }
+        if (page + 1) % 50 == 0 || page + 1 == fineweb_pages {
+            println!("[prep_corpus] FineWeb-Edu progress: {}/{} pages ({fw_docs} docs)", page + 1, fineweb_pages);
+        }
     }
     fw_w.flush().unwrap();
     println!("[prep_corpus] FineWeb-Edu: {fw_docs} documents -> {}/fineweb_edu/fineweb_edu.txt", out_corpus);

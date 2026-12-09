@@ -223,6 +223,12 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let preset = get_arg(&args, "--preset", "small");
     let steps = get_arg(&args, "--steps", "600");
+    let fineweb_pages = get_arg(&args, "--fineweb-pages", "300");
+    let arch_flags = get_arg(&args, "--arch-flags", "");
+    let resume_base = get_arg(&args, "--resume-base", "");
+    let sft_data = get_arg(&args, "--sft-data", "artifacts/rich_sft.txt");
+    let tok_local = get_arg(&args, "--tok", "artifacts/helium_gpu.hsftok");
+    let tag = get_arg(&args, "--tag", "");
     let sft_steps: usize = get_arg(&args, "--sft-steps", "0").parse().unwrap_or(0);
     let dpo_steps: usize = get_arg(&args, "--dpo-steps", "0").parse().unwrap_or(0);
     let grpo_steps: usize = get_arg(&args, "--grpo-steps", "0").parse().unwrap_or(0);
@@ -265,26 +271,106 @@ fn main() {
         }
 
         let gc_flag = if no_grad_ckpt { "" } else { " --grad-checkpoint" };
+        let sft_file_name = Path::new(&sft_data)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rich_sft.txt");
+        let sft_remote = if resume_base.is_empty() {
+            sft_data.clone()
+        } else {
+            format!("artifacts/{sft_file_name}")
+        };
+        let base_remote = if resume_base.is_empty() {
+            format!("artifacts/helium_{preset}_base.hsf")
+        } else {
+            let bn = Path::new(&resume_base)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("base.hsf");
+            format!("artifacts/{bn}")
+        };
+
+        if !resume_base.is_empty() {
+            ssh_run(&ip, port, &priv_key, "mkdir -p /workspace/helium/artifacts")?;
+            for local_p in [&resume_base, &tok_local, &sft_data] {
+                let st = Command::new("scp")
+                    .args([
+                        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
+                        "-P", &port.to_string(), "-i", &priv_key,
+                        local_p,
+                        &format!("root@{ip}:/workspace/helium/artifacts/"),
+                    ])
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !st.success() {
+                    return Err(format!("Failed to upload {local_p}"));
+                }
+            }
+        }
+
         let sft_cmd = if sft_steps > 0 {
             format!(
-                " && ./target/release/helium preflight --preset {preset} --tok artifacts/helium_gpu.hsftok --sft artifacts/rich_sft.txt --sft-steps {sft_steps} --batch-size 4 --seq-len 512 --dry-run && ./target/release/helium sft --backend cuda --data artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --resume artifacts/helium_{preset}_base.hsf --preset {preset} --batch-size 4 --seq-len 512{gc_flag} --steps {sft_steps} --eval-every 100 --lr 2e-4 --log-every 50 --out artifacts/helium_{preset}_agent.hsf"
+                " && ./target/release/helium preflight --preset {preset} --tok artifacts/helium_gpu.hsftok --sft {sft_remote} --sft-steps {sft_steps} --batch-size {batch_size} --seq-len 512 --dry-run && ./target/release/helium sft --backend cuda --data {sft_remote} --tok artifacts/helium_gpu.hsftok --resume {base_remote} --preset {preset} --batch-size {batch_size} --seq-len 512{gc_flag} --steps {sft_steps} --eval-every 100 --lr 2e-4 --log-every 50 --out artifacts/helium_{preset}_agent{tag}.hsf"
             )
         } else {
             String::new()
         };
         let dpo_cmd = if dpo_steps > 0 && sft_steps > 0 {
             format!(
-                " && ./target/release/helium dpo --backend cuda --ckpt artifacts/helium_{preset}_agent.hsf --data artifacts/dpo_pairs.jsonl --tok artifacts/helium_gpu.hsftok --steps {dpo_steps} --lr 1e-5 --beta 0.1 --out artifacts/helium_{preset}_dpo.hsf"
+                " && ./target/release/helium dpo --backend cuda --ckpt artifacts/helium_{preset}_agent{tag}.hsf --data artifacts/dpo_pairs.jsonl --tok artifacts/helium_gpu.hsftok --steps {dpo_steps} --lr 1e-5 --beta 0.1 --out artifacts/helium_{preset}_dpo{tag}.hsf"
             )
         } else {
             String::new()
         };
         let grpo_cmd = if grpo_steps > 0 && sft_steps > 0 {
             format!(
-                " && ./target/release/helium grpo-agent --backend cuda --ckpt artifacts/helium_{preset}_agent.hsf --sft-anchor artifacts/rich_sft.txt --tok artifacts/helium_gpu.hsftok --steps {grpo_steps} --lr 3e-5 --out artifacts/helium_{preset}_rl.hsf"
+                " && ./target/release/helium grpo-agent --backend cuda --ckpt artifacts/helium_{preset}_agent{tag}.hsf --sft-anchor {sft_remote} --tok artifacts/helium_gpu.hsftok --steps {grpo_steps} --lr 3e-5 --out artifacts/helium_{preset}_rl{tag}.hsf"
             )
         } else {
             String::new()
+        };
+
+        let arch_arg = if arch_flags.is_empty() {
+            String::new()
+        } else {
+            format!(" {arch_flags}")
+        };
+        let train_or_resume = if !resume_base.is_empty() {
+            format!("true{sft_cmd}{dpo_cmd}{grpo_cmd}")
+        } else {
+            format!(
+                "mkdir -p /workspace/corpus/cpp_cuda /workspace/corpus/rust_crates /workspace/corpus/rust_extra artifacts/shards && cp -r crates /workspace/corpus/helium && \
+                rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && \
+                rustc -O scripts/prep_corpus.rs -o target/prep_corpus && ./target/prep_corpus --fineweb-pages {fineweb_pages} --codealpaca-pages 40 --gsm8k-pages 20 --corpus-dir /workspace/corpus && \
+                git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
+                git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
+                git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
+                git clone --depth 1 https://github.com/rust-lang/nomicon.git /workspace/corpus/nomicon || true && \
+                git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
+                git clone --depth 1 https://github.com/clap-rs/clap.git /workspace/corpus/rust_crates/clap || true && \
+                git clone --depth 1 https://github.com/dtolnay/syn.git /workspace/corpus/rust_crates/syn || true && \
+                git clone --depth 1 https://github.com/hyperium/hyper.git /workspace/corpus/rust_extra/hyper || true && \
+                git clone --depth 1 https://github.com/tokio-rs/axum.git /workspace/corpus/rust_extra/axum || true && \
+                git clone --depth 1 https://github.com/rust-lang/cargo.git /workspace/corpus/rust_extra/cargo || true && \
+                git clone --depth 1 https://github.com/ratatui/ratatui.git /workspace/corpus/rust_extra/ratatui || true && \
+                git clone --depth 1 https://github.com/sharkdp/bat.git /workspace/corpus/rust_extra/bat || true && \
+                git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /workspace/corpus/cpp_cuda/llama.cpp || true && \
+                git clone --depth 1 https://github.com/karpathy/llm.c.git /workspace/corpus/cpp_cuda/llm.c || true && \
+                ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
+                ./target/release/helium prepare --data /workspace/corpus/helium --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_00_helium.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/rust-book --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_01_book.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/serde --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_02_serde.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/ripgrep --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_03_ripgrep.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/tokio --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_04_tokio.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/rust_crates --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_05_rust_crates.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/cpp_cuda --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_06_cpp_cuda.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/fineweb_edu --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_07_fineweb_edu.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/rust_extra --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_08_rust_extra.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/nomicon --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_09_nomicon_val.bin && \
+                ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --dry-run || true && \
+                ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} --eval-every 200 --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base{tag}.hsf{sft_cmd}{dpo_cmd}{grpo_cmd}"
+            )
         };
 
         let remote_cmd = format!(
@@ -293,29 +379,7 @@ fn main() {
             if ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq g++; fi; \
             if ! command -v nvcc >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq nvidia-cuda-toolkit; fi; \
             cd /workspace/helium && cargo build --release --no-default-features --features cuda && \
-            mkdir -p /workspace/corpus/cpp_cuda /workspace/corpus/rust_crates artifacts/shards && cp -r crates /workspace/corpus/helium && \
-            rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && \
-            rustc -O scripts/prep_corpus.rs -o target/prep_corpus && ./target/prep_corpus --fineweb-pages 60 --codealpaca-pages 40 --gsm8k-pages 20 --corpus-dir /workspace/corpus && \
-            git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
-            git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
-            git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
-            git clone --depth 1 https://github.com/rust-lang/nomicon.git /workspace/corpus/nomicon || true && \
-            git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
-            git clone --depth 1 https://github.com/clap-rs/clap.git /workspace/corpus/rust_crates/clap || true && \
-            git clone --depth 1 https://github.com/dtolnay/syn.git /workspace/corpus/rust_crates/syn || true && \
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /workspace/corpus/cpp_cuda/llama.cpp || true && \
-            git clone --depth 1 https://github.com/karpathy/llm.c.git /workspace/corpus/cpp_cuda/llm.c || true && \
-            ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
-            ./target/release/helium prepare --data /workspace/corpus/helium --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_00_helium.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/rust-book --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_01_book.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/serde --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_02_serde.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/ripgrep --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_03_ripgrep.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/tokio --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_04_tokio.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/rust_crates --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_05_rust_crates.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/cpp_cuda --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_06_cpp_cuda.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/fineweb_edu --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_07_fineweb_edu.bin && \
-            ./target/release/helium prepare --data /workspace/corpus/nomicon --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_08_nomicon_val.bin && \
-            ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} --eval-every 200 --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base.hsf{sft_cmd}{dpo_cmd}{grpo_cmd}"
+            {train_or_resume}"
         );
         // Write remote_cmd into /workspace/helium/bake.sh synchronously, then launch detached via nohup
         let uploader = Command::new("ssh")
@@ -384,15 +448,19 @@ fn main() {
 
         let out_dir = repo_root.join("artifacts");
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-        let mut downloads = vec![format!("helium_{preset}_base.hsf"), "helium_gpu.hsftok".to_string()];
+        let mut downloads = if resume_base.is_empty() {
+            vec![format!("helium_{preset}_base{tag}.hsf"), "helium_gpu.hsftok".to_string()]
+        } else {
+            Vec::new()
+        };
         if sft_steps > 0 {
-            downloads.push(format!("helium_{preset}_agent.hsf"));
+            downloads.push(format!("helium_{preset}_agent{tag}.hsf"));
         }
         if dpo_steps > 0 && sft_steps > 0 {
-            downloads.push(format!("helium_{preset}_dpo.hsf"));
+            downloads.push(format!("helium_{preset}_dpo{tag}.hsf"));
         }
         if grpo_steps > 0 && sft_steps > 0 {
-            downloads.push(format!("helium_{preset}_rl.hsf"));
+            downloads.push(format!("helium_{preset}_rl{tag}.hsf"));
         }
         for fname in downloads {
             let st = Command::new("scp")

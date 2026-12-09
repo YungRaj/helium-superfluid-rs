@@ -371,13 +371,22 @@ __device__ __forceinline__ uint32_t ql_pack_bf16(float lo, float hi) {
     return mma_pack(lo, hi);
 #endif
 }
-__device__ __forceinline__ uint4 ql_dequant8_v2(uint32_t w, float s, const float* lut) {
+__device__ __forceinline__ uint4 ql_dequant8_v2(uint32_t w, float s, float lut_v) {
+    auto dq = [&](unsigned nib) -> float {
+        return __shfl_sync(0xffffffffu, lut_v, static_cast<int>(nib)) * s;
+    };
     uint4 o;
-    o.x = ql_pack_bf16(lut[w & 15u] * s, lut[(w >> 4) & 15u] * s);
-    o.y = ql_pack_bf16(lut[(w >> 8) & 15u] * s, lut[(w >> 12) & 15u] * s);
-    o.z = ql_pack_bf16(lut[(w >> 16) & 15u] * s, lut[(w >> 20) & 15u] * s);
-    o.w = ql_pack_bf16(lut[(w >> 24) & 15u] * s, lut[w >> 28] * s);
+    o.x = ql_pack_bf16(dq(w & 15u), dq((w >> 4) & 15u));
+    o.y = ql_pack_bf16(dq((w >> 8) & 15u), dq((w >> 12) & 15u));
+    o.z = ql_pack_bf16(dq((w >> 16) & 15u), dq((w >> 20) & 15u));
+    o.w = ql_pack_bf16(dq((w >> 24) & 15u), dq(w >> 28));
     return o;
+}
+
+// XOR-swizzled shared-memory addressing (zero padding, zero bank conflicts on 16-byte stores and ldmatrix).
+// Width is 64 (A and FWDB B) or 128 (BWD B); every 8-bf16 (16-byte) chunk stays contiguous.
+__device__ __forceinline__ int ql_swz(int r, int c, int stride) {
+    return r * stride + ((((c >> 3) ^ (r & 7)) << 3) | (c & 7));
 }
 
 constexpr int QL_V2_THREADS = 256;
@@ -391,23 +400,25 @@ template <int BM> struct QlV2Cfg {
 
 template <int BM, int MODE>
 constexpr size_t ql_gemm_v2_smem() {
-    return sizeof(uint16_t) * 2 * (static_cast<size_t>(BM) * QL_LDA + static_cast<size_t>(QlMode<MODE>::brows) * QlMode<MODE>::ldb) + 16 * sizeof(float);
+    // 2 stages * (BM * 64 + brows * bcols) * 2 bytes: 48 KB for BM=64 (2 blocks/SM on Ada/Blackwell,
+    // 3 blocks/SM on A100), 64 KB for BM=128 (2 blocks/SM on A100).
+    constexpr int bcols = QlMode<MODE>::fwd ? QL_BK : QL_BN;
+    return sizeof(uint16_t) * 2 * (static_cast<size_t>(BM) * QL_BK + static_cast<size_t>(QlMode<MODE>::brows) * bcols);
 }
 
 template <int BM, int MODE, bool GROUPED>
-__global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArgs p) {
+__global__ void __launch_bounds__(QL_V2_THREADS, BM == 64 ? 2 : 1) ql_nf4_gemm_v2_kernel(QlGemmArgs p) {
     using Cfg = QlV2Cfg<BM>;
     constexpr int WN = Cfg::WN, NTW = Cfg::NTW, AV = Cfg::AV;
     constexpr int GI = WN / 2;                    // SWIGLU gate/up interleave granule (B rows)
-    constexpr int LDB = QlMode<MODE>::ldb;
     constexpr bool FWDB = QlMode<MODE>::fwd;      // B tile [n][k] (else [k][n])
-    constexpr int ASZ = BM * QL_LDA, BSZ = QlMode<MODE>::brows * LDB;
+    constexpr int LDB = FWDB ? QL_BK : QL_BN;
+    constexpr int ASZ = BM * QL_BK, BSZ = QlMode<MODE>::brows * LDB;
     HSF_MMA_DYN_SMEM(ql_smem);
     uint16_t* As0 = reinterpret_cast<uint16_t*>(ql_smem);
     uint16_t* As1 = As0 + ASZ;
     uint16_t* Bs0 = As1 + ASZ;
     uint16_t* Bs1 = Bs0 + BSZ;
-    float* lut = reinterpret_cast<float*>(Bs1 + BSZ);
 
     int rbeg, rend, expert = 0;
     if (GROUPED) {
@@ -435,7 +446,8 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int wm = warp / Cfg::WNW, wn = warp % Cfg::WNW;
 
-    if (tid < 16) lut[tid] = ql_nf4_code_value(tid);
+    // 16-entry NF4 codebook held in registers across lanes 0..15 (zero SMEM traffic / bank conflicts).
+    const float lut_v = ql_nf4_code_value(lane & 15);
 
     const int ac = (tid & 15) * 4;
     int arow[AV];
@@ -455,7 +467,7 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
     const float* sb = s0;
     int wr, wc_off;
     bool bvalid;
-    int boff;            // element offset of this unit inside a B buffer
+    int b_sr, b_sc;      // shared-memory (row, col) of this 32-bf16 unit
     if (FWDB) {
         const int r = tid >> 1, half = tid & 1;
         if (MODE == QL_FWD_SWIGLU) {
@@ -466,13 +478,13 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
         }
         wc_off = half * 32;
         bvalid = wr < p.Nc;
-        boff = r * LDB + half * 32;
+        b_sr = r; b_sc = half * 32;
     } else {
         const int kk = tid >> 2, q = tid & 3;
         wr = kk;                       // + k0 (and the gate/up split for QL_BWD_GU) per tile
         wc_off = n0 + q * 32;
         bvalid = wc_off < p.Nc;
-        boff = kk * LDB + q * 32;
+        b_sr = kk; b_sc = q * 32;
     }
 
     float4 areg[AV];
@@ -512,15 +524,14 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
             uint2 w;
             w.x = ql_pack_bf16(areg[i].x * s, areg[i].y * s);
             w.y = ql_pack_bf16(areg[i].z * s, areg[i].w * s);
-            ql_sts64(As + r * QL_LDA + ac, w);
+            ql_sts64(As + ql_swz(r, ac, QL_BK), w);
         }
     };
     auto store_b = [&](uint16_t* Bs) {
-        uint16_t* dst = Bs + boff;
-        ql_sts128(dst, ql_dequant8_v2(breg.x, bscl, lut));
-        ql_sts128(dst + 8, ql_dequant8_v2(breg.y, bscl, lut));
-        ql_sts128(dst + 16, ql_dequant8_v2(breg.z, bscl, lut));
-        ql_sts128(dst + 24, ql_dequant8_v2(breg.w, bscl, lut));
+        ql_sts128(Bs + ql_swz(b_sr, b_sc, LDB),      ql_dequant8_v2(breg.x, bscl, lut_v));
+        ql_sts128(Bs + ql_swz(b_sr, b_sc + 8, LDB),  ql_dequant8_v2(breg.y, bscl, lut_v));
+        ql_sts128(Bs + ql_swz(b_sr, b_sc + 16, LDB), ql_dequant8_v2(breg.z, bscl, lut_v));
+        ql_sts128(Bs + ql_swz(b_sr, b_sc + 24, LDB), ql_dequant8_v2(breg.w, bscl, lut_v));
     };
 
     float acc[2][NTW][4];
@@ -529,14 +540,13 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
         #pragma unroll
         for (int nt = 0; nt < NTW; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
 
-    // ldmatrix lane addressing (element offsets inside a buffer, kc = 0).
-    const int a_ld = (wm * 32 + (lane & 15)) * QL_LDA + (lane >> 4) * 8;
-    const int b_ld = FWDB ? (wn * WN + (lane & 7) + ((lane >> 4) << 3)) * LDB + ((lane >> 3) & 1) * 8
-                          : ((lane & 7) + ((lane >> 3) & 1) * 8) * LDB + wn * WN + (lane >> 4) * 8;
+    // ldmatrix lane addressing (row, col inside a swizzled buffer, kc = 0).
+    const int a_r0 = wm * 32 + (lane & 15), a_c0 = (lane >> 4) * 8;
+    const int b_r0 = FWDB ? wn * WN + (lane & 7) + ((lane >> 4) << 3) : (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int b_c0 = FWDB ? ((lane >> 3) & 1) * 8 : wn * WN + (lane >> 4) * 8;
 
     const int nk = p.Kr / QL_BK;
     load_tile(0);
-    __syncthreads();  // LUT ready
     store_a(As0);
     store_b(Bs0);
     if (nk > 1) load_tile(QL_BK);
@@ -549,13 +559,13 @@ __global__ void __launch_bounds__(QL_V2_THREADS) ql_nf4_gemm_v2_kernel(QlGemmArg
         #pragma unroll
         for (int kc = 0; kc < QL_BK / 16; ++kc) {
             uint32_t af[2][4];
-            ql_ldsm_x4(af[0], Ab + a_ld + kc * 16);
-            ql_ldsm_x4(af[1], Ab + a_ld + 16 * QL_LDA + kc * 16);
+            ql_ldsm_x4(af[0], Ab + ql_swz(a_r0, a_c0 + kc * 16, QL_BK));
+            ql_ldsm_x4(af[1], Ab + ql_swz(a_r0 + 16, a_c0 + kc * 16, QL_BK));
             #pragma unroll
             for (int np = 0; np < NTW / 2; ++np) {
                 uint32_t b[4];
-                if (FWDB) ql_ldsm_x4(b, Bb + b_ld + np * 16 * LDB + kc * 16);
-                else ql_ldsm_x4_trans(b, Bb + b_ld + kc * 16 * LDB + np * 16);
+                if (FWDB) ql_ldsm_x4(b, Bb + ql_swz(b_r0 + np * 16, b_c0 + kc * 16, LDB));
+                else ql_ldsm_x4_trans(b, Bb + ql_swz(b_r0 + kc * 16, b_c0 + np * 16, LDB));
                 mma_bf16_16816(acc[0][2 * np], af[0], b[0], b[1]);
                 mma_bf16_16816(acc[1][2 * np], af[1], b[0], b[1]);
                 mma_bf16_16816(acc[0][2 * np + 1], af[0], b[2], b[3]);

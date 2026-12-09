@@ -39,7 +39,7 @@ static uint3s sim_bdim;
 #define __device__
 #define __forceinline__ inline
 #define __restrict__ __restrict
-#define __launch_bounds__(x)
+#define __launch_bounds__(...)
 
 struct Barrier {
     std::mutex mu; std::condition_variable cv; int n, count = 0; long gen = 0;

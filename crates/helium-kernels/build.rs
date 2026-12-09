@@ -138,18 +138,46 @@ fn main() {
                 "nvcc".to_string()
             }
         });
-        // GPU targets: native SASS for sm_80 (A100; also runs on sm_86/sm_89) where the tensor-core
-        // (mma.sync BF16) attention kernels live, compute_80 PTX so newer GPUs (e.g. H100) can JIT
-        // it, and compute_75 PTX as a fallback for older GPUs (which then use the FP32 attention
-        // kernels; the host checks the compute capability). Override with HSF_CUDA_ARCH_FLAGS,
-        // e.g. HSF_CUDA_ARCH_FLAGS="-gencode=arch=compute_90,code=sm_90".
+        // GPU targets: if HSF_CUDA_ARCH_FLAGS is unset, auto-detect the host GPU's compute capability
+        // via nvidia-smi so we emit native SASS (e.g. sm_120 on Blackwell, sm_89 on L40S, sm_90 on H100,
+        // sm_80 on A100) and cut nvcc build time ~3x. Fallback when no GPU is visible: sm_80 + PTX.
         let arch_flags: Vec<String> = match env::var("HSF_CUDA_ARCH_FLAGS") {
             Ok(s) if !s.trim().is_empty() => s.split_whitespace().map(str::to_string).collect(),
-            _ => vec![
-                "-gencode=arch=compute_75,code=compute_75".into(),
-                "-gencode=arch=compute_80,code=sm_80".into(),
-                "-gencode=arch=compute_80,code=compute_80".into(),
-            ],
+            _ => {
+                let detected = Command::new("nvidia-smi")
+                    .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let mut caps: Vec<String> = txt
+                            .lines()
+                            .filter_map(|l| {
+                                let parts: Vec<&str> = l.trim().split('.').collect();
+                                if parts.len() == 2 && parts[0].chars().all(|c| c.is_ascii_digit()) && parts[1].chars().all(|c| c.is_ascii_digit()) {
+                                    Some(format!("{}{}", parts[0], parts[1]))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        caps.sort();
+                        caps.dedup();
+                        if caps.is_empty() { None } else { Some(caps) }
+                    });
+                match detected {
+                    Some(caps) => caps
+                        .into_iter()
+                        .map(|cc| format!("-gencode=arch=compute_{cc},code=sm_{cc}"))
+                        .collect(),
+                    None => vec![
+                        "-gencode=arch=compute_75,code=compute_75".into(),
+                        "-gencode=arch=compute_80,code=sm_80".into(),
+                        "-gencode=arch=compute_80,code=compute_80".into(),
+                    ],
+                }
+            }
         };
         let mut ccmd = Command::new(&nvcc);
         ccmd.args(&arch_flags);

@@ -201,6 +201,10 @@ fn grpo_exact_match_reward_increases() {
         reward_jobs: 4,
         ref_base: false,
         show_every: 0,
+        max_turns: 1,
+        tool: None,
+        enable_thinking: false,
+        raw: false,
     };
     // on-policy sanity: with one PG epoch the first step sees policy == reference -> KL exactly 0
     c.ppo_epochs = 1;
@@ -273,6 +277,141 @@ impl WithEngine for Ping {
     fn run<B: Backend>(self, eng: Engine<B>) -> Result<usize, String> {
         Ok(eng.model.partitions().len())
     }
+}
+
+#[test]
+fn multi_turn_trajectory_assembly_and_masking() {
+    let prompt = [10, 11, 12, 13];
+    let asst_1 = [20, 21, 22];
+    let tool_1 = [30, 31, 32, 33];
+    let asst_2 = [40, 41];
+    let tool_2 = [50, 51];
+    let asst_3 = [60, 61, 62];
+
+    let mut traj = train::Trajectory::from_prompt(&prompt);
+    traj.push_assistant(&asst_1);
+    traj.push_tool_feedback(&tool_1);
+    traj.push_assistant(&asst_2);
+    traj.push_tool_feedback(&tool_2);
+    traj.push_assistant(&asst_3);
+
+    let full_len = prompt.len() + asst_1.len() + tool_1.len() + asst_2.len() + tool_2.len() + asst_3.len();
+    assert_eq!(traj.tokens.len(), full_len);
+    assert_eq!(traj.train.len(), full_len);
+    assert_eq!(traj.n_targets(100), asst_1.len() + asst_2.len() + asst_3.len());
+
+    let (inp, tg) = traj.to_row(100);
+    assert_eq!(inp.len(), full_len - 1);
+    assert_eq!(tg.len(), full_len - 1);
+
+    for i in 0..tg.len() {
+        assert_eq!(inp[i], traj.tokens[i] as u32);
+        if traj.train[i + 1] {
+            assert_eq!(tg[i], traj.tokens[i + 1], "assistant token at {} must align with targets[{i}]", i + 1);
+        } else {
+            assert_eq!(tg[i], -100, "prompt/tool token at {} must be masked to -100 at targets[{i}]", i + 1);
+        }
+    }
+    // Check exact unmasked token sequence equals [asst_1, asst_2, asst_3]
+    let unmasked: Vec<i32> = tg.iter().copied().filter(|&x| x != -100).collect();
+    assert_eq!(unmasked, vec![20, 21, 22, 40, 41, 60, 61, 62]);
+
+    // Truncation cleanly cuts at max_seq positions (e.g. max_seq = 12 keeps tokens[0..13], i.e. prompt + asst_1 + tool_1 + asst_2[0..2])
+    let (inp_tr, tg_tr) = traj.to_row(12);
+    assert_eq!(inp_tr.len(), 12);
+    assert_eq!(tg_tr.len(), 12);
+    let unmasked_tr: Vec<i32> = tg_tr.iter().copied().filter(|&x| x != -100).collect();
+    assert_eq!(unmasked_tr, vec![20, 21, 22, 40, 41]);
+    assert_eq!(traj.n_targets(12), 5);
+
+    // ChatTemplate tool-feedback formatting
+    let tmpl = super::chat::ChatTemplate::default();
+    let fb_think = train::format_tool_feedback(&tmpl, "try again", false, true, false);
+    assert_eq!(fb_think, "<|im_end|>\n<|im_start|>user\n[Tool Feedback]\ntry again<|im_end|>\n<|im_start|>assistant\n");
+    let fb_nothink = train::format_tool_feedback(&tmpl, "try again", true, false, false);
+    assert_eq!(fb_nothink, "\n<|im_start|>user\n[Tool Feedback]\ntry again<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let fb_raw = train::format_tool_feedback(&tmpl, "try again", false, true, true);
+    assert_eq!(fb_raw, "\n[Tool Feedback]\ntry again\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn grpo_multi_turn_tool_use_e2e() {
+    let out = tmp("grpo_mt");
+    let p = out.join("prompts.jsonl");
+    let mut f = std::fs::File::create(&p).unwrap();
+    writeln!(f, r#"{{"prompt":"solve 1","answer":"a"}}"#).unwrap();
+    writeln!(f, r#"{{"prompt":"solve 2","answer":"b"}}"#).unwrap();
+    drop(f);
+
+    // 2 virtual devices + --micro-batches 2 exercises GPipe pipelined GRPO updates as well as multi-turn batching
+    let o = ModelOpts::parse(&args(&["--devices", "0,1", "--split", "2,2", "--micro-batches", "2"])).unwrap();
+    let mut eng = Engine::load(HostBackend::new(2), &o, 2, 128).unwrap();
+    let prompts = {
+        let fo = fo(&eng);
+        data::load_jsonl(&p, |l| data::encode_grpo_record(&fo, l, false)).unwrap()
+    };
+
+    // Turn 1 prints "try again"; Turn 2 prints "__DONE__" (testing early exit with max_turns = 3)
+    let tool = super::reward::ToolRunner::parse(
+        "/bin/sh -c 'if [ \"$HELIUM_TURN\" = \"1\" ]; then echo \"try again\"; else echo \"__DONE__\"; fi'",
+        10.0,
+    )
+    .unwrap();
+    // Reward checks HELIUM_TURNS_USED == 2 and adds a small variance based on completion length so advantages are non-zero
+    let reward = Reward::parse(
+        "cmd:/bin/sh -c 'x=$(cat); if [ \"$HELIUM_TURNS_USED\" = \"2\" ]; then echo ${#x}; else echo 0; fi'",
+        10.0,
+        0.0,
+    )
+    .unwrap();
+
+    let c = train::GrpoCfg {
+        opt: opt(2, 1e-2, Some(out.clone())),
+        prompts_per_step: 2,
+        group: 2,
+        max_new: 4,
+        sampler: SamplerConfig { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 },
+        ppo_epochs: 2,
+        micro: 2,
+        algo: GrpoConfig { eps_lo: 0.2, eps_hi: 0.2, beta: 0.02, norm: LossNorm::Seq },
+        scale_std: true,
+        reward_jobs: 4,
+        ref_base: false,
+        show_every: 0,
+        max_turns: 3,
+        tool: Some(tool),
+        enable_thinking: false,
+        raw: false,
+    };
+    let rep = train::grpo(&mut eng, &c, &prompts, &reward).unwrap();
+    assert_eq!(rep.mean_rewards.len(), 2);
+    assert_eq!(rep.mean_turns, vec![2.0, 2.0], "turn 1 -> try again, turn 2 -> __DONE__");
+    assert!(rep.mean_rewards.iter().all(|r| r.is_finite() && *r > 0.0), "rewards {:?}", rep.mean_rewards);
+    assert!(rep.kls.iter().all(|k| k.is_finite() && *k >= 0.0), "kls {:?}", rep.kls);
+    let metrics = std::fs::read_to_string(out.join("metrics.jsonl")).unwrap();
+    assert!(metrics.contains("\"turns\":2"), "metrics should log turns: {metrics}");
+
+    // Also test max_turns = 2 via CLI flag parser grpo_cfg
+    let cli_a = args(&[
+        "--max-turns", "2",
+        "--tool-cmd", "/bin/sh -c 'echo \"try again\"'",
+        "--tool-timeout", "15",
+        "--no-think",
+        "--steps", "1",
+        "--prompts-per-step", "1",
+        "--group", "2",
+        "--max-new", "3",
+        "--micro", "2",
+    ]);
+    let cli_mo = ModelOpts::parse(&cli_a).unwrap();
+    let cli_cfg = super::grpo_cfg(&cli_a, &cli_mo).unwrap();
+    assert_eq!(cli_cfg.max_turns, 2);
+    assert!(cli_cfg.tool.is_some());
+    assert!(!cli_cfg.enable_thinking);
+    let mut eng2 = engine(&[], 2, 128);
+    let rep2 = train::grpo(&mut eng2, &cli_cfg, &prompts, &Reward::Exact).unwrap();
+    assert_eq!(rep2.mean_turns, vec![2.0]);
 }
 
 #[test]

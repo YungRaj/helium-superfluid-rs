@@ -47,6 +47,7 @@ COMMANDS
             [--steps 100] [--prompts-per-step 4] [--group 8] [--max-new 512] [--temperature 1.0] [--top-p 1.0]
             [--ppo-epochs 1] [--micro 8] [--beta 0.04] [--clip 0.2] [--clip-high 0.2] [--loss-norm seq|token]
             [--adv std|mean] [--reward-timeout 60] [--reward-fail 0] [--reward-jobs 8] [--ref init|base] [--show-every 10]
+            [--max-turns 1] [--tool-cmd <program args>] [--tool-timeout 30]
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
 
@@ -654,6 +655,11 @@ pub fn reward_from(a: &Args) -> Result<reward::Reward, String> {
 
 pub fn grpo_cfg(a: &Args, mo: &ModelOpts) -> Result<train::GrpoCfg, String> {
     let clip: f64 = a.num("--clip", 0.2)?;
+    let max_turns: usize = a.num("--max-turns", 1)?.max(1);
+    let tool = match a.get("--tool-cmd") {
+        Some(cmd) => Some(reward::ToolRunner::parse(&cmd, a.num("--tool-timeout", 30.0)?)?),
+        None => None,
+    };
     Ok(train::GrpoCfg {
         opt: opt_cfg(a, 1e-5, 100, mo)?,
         prompts_per_step: a.num("--prompts-per-step", 4)?,
@@ -679,6 +685,10 @@ pub fn grpo_cfg(a: &Args, mo: &ModelOpts) -> Result<train::GrpoCfg, String> {
         reward_jobs: a.num("--reward-jobs", 8)?,
         ref_base: a.get("--ref").as_deref() == Some("base"),
         show_every: a.num("--show-every", 10)?,
+        max_turns,
+        tool,
+        enable_thinking: !a.has("--no-think"),
+        raw: a.has("--raw"),
     })
 }
 
@@ -712,8 +722,9 @@ impl WithEngine for GrpoCmd {
 fn cmd_grpo(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
     let max_new: usize = a.num("--max-new", 512)?;
+    let max_turns: usize = a.num("--max-turns", 1)?.max(1);
     let micro: usize = a.num("--micro", 8)?;
-    let max_seq = a.num("--max-seq", a.num("--max-prompt", 1024)? + max_new)?;
+    let max_seq = a.num("--max-seq", a.num("--max-prompt", 1024)? + max_new * max_turns)?;
     let r = dispatch(&o, a.num("--max-batch", micro)?, max_seq, GrpoCmd { a: a.clone() })?;
     if let (Some(f), Some(l)) = (r.mean_rewards.first(), r.mean_rewards.last()) {
         println!("[grpo] done: mean reward {f:.4} -> {l:.4}");

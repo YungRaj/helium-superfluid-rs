@@ -145,6 +145,7 @@ impl Default for GrpoConfig {
 
 /// One sampled completion inside a flattened `[rows * seq]` token grid: completion tokens are the positions
 /// `start..end` (indices into the per-token arrays).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct SeqSpan {
     pub start: usize,
@@ -166,6 +167,7 @@ pub struct GrpoStats {
 /// `D = denom` (number of sequences in the whole optimizer step) for [`LossNorm::Seq`], or `w_i = 1` and
 /// `D = denom` (total completion tokens in the step) for [`LossNorm::Token`]. Using the step-global `denom`
 /// makes gradient accumulation over micro-batches exact. `ref_logp` may be empty when `beta == 0`.
+#[allow(dead_code)]
 pub fn grpo_loss(spans: &[SeqSpan], logp: &[f32], old_logp: &[f32], ref_logp: &[f32], c: &GrpoConfig, denom: f64) -> (GrpoStats, Vec<f32>) {
     let mut grad = vec![0.0f32; logp.len()];
     let mut st = GrpoStats::default();
@@ -180,6 +182,51 @@ pub fn grpo_loss(spans: &[SeqSpan], logp: &[f32], old_logp: &[f32], ref_logp: &[
         } / denom;
         for t in s.start..s.end {
             let (obj, dobj, clipped) = clipped_surrogate(logp[t] as f64, old_logp[t] as f64, s.adv as f64, c.eps_lo, c.eps_hi);
+            let (mut k, mut dk) = (0.0, 0.0);
+            if c.beta != 0.0 {
+                (k, dk) = kl_k3(logp[t] as f64, ref_logp[t] as f64);
+            }
+            st.loss -= w * (obj - c.beta * k);
+            grad[t] = (-w * (dobj - c.beta * dk)) as f32;
+            st.kl_sum += k;
+            st.clipped += clipped as usize;
+            st.tokens += 1;
+        }
+    }
+    (st, grad)
+}
+
+/// Masked GRPO loss over rows of a `[rows, seq]` micro-batch: for each row `r`, only positions `t` where
+/// `targets[r * seq + t] != -100` contribute to the policy gradient, KL penalty, and token count.
+/// Supports arbitrary disjoint assistant spans (multi-turn trajectories with masked tool-feedback tokens).
+pub fn grpo_loss_masked(
+    row_advs: &[f32],
+    targets: &[i32],
+    seq: usize,
+    logp: &[f32],
+    old_logp: &[f32],
+    ref_logp: &[f32],
+    c: &GrpoConfig,
+    denom: f64,
+) -> (GrpoStats, Vec<f32>) {
+    let mut grad = vec![0.0f32; logp.len()];
+    let mut st = GrpoStats::default();
+    for (r, &adv) in row_advs.iter().enumerate() {
+        let row_start = r * seq;
+        let row_end = (row_start + seq).min(targets.len()).min(logp.len());
+        let len = targets[row_start..row_end].iter().filter(|&&t| t != -100).count();
+        if len == 0 {
+            continue;
+        }
+        let w = match c.norm {
+            LossNorm::Seq => 1.0 / len as f64,
+            LossNorm::Token => 1.0,
+        } / denom;
+        for t in row_start..row_end {
+            if targets[t] == -100 {
+                continue;
+            }
+            let (obj, dobj, clipped) = clipped_surrogate(logp[t] as f64, old_logp[t] as f64, adv as f64, c.eps_lo, c.eps_hi);
             let (mut k, mut dk) = (0.0, 0.0);
             if c.beta != 0.0 {
                 (k, dk) = kl_k3(logp[t] as f64, ref_logp[t] as f64);
@@ -339,6 +386,33 @@ mod tests {
         let (_, g) = grpo_loss(&spans, &logp, &logp, &[], &c, 2.0);
         assert!((g[1] as f64 + 0.8 / 3.0 / 2.0).abs() < 1e-6);
         assert!((g[6] as f64 - 1.3 / 3.0 / 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn grpo_loss_masked_ignores_tool_and_prompt_tokens() {
+        // 1 row of 8 positions: prompt [0], asst1 [1,2], tool [3,4], asst2 [5,6], pad [7]
+        let targets = [-100, 10, 11, -100, -100, 12, 13, -100];
+        let logp = vec![-1.0, -0.7, -2.0, -5.0, -5.0, -0.9, -0.2, -3.0];
+        let old = vec![-1.1, -0.6, -2.0, -1.0, -1.0, -0.95, -0.25, -2.9];
+        let rf = vec![-1.2, -0.5, -1.8, -0.1, -0.1, -1.0, -0.3, -2.5];
+        for norm in [LossNorm::Seq, LossNorm::Token] {
+            let c = GrpoConfig { eps_lo: 0.2, eps_hi: 0.28, beta: 0.05, norm };
+            let (st, g) = grpo_loss_masked(&[0.8], &targets, 8, &logp, &old, &rf, &c, 1.0);
+            assert_eq!(st.tokens, 4);
+            for &masked_i in &[0usize, 3, 4, 7] {
+                assert_eq!(g[masked_i], 0.0, "masked pos {masked_i} must have 0 grad");
+            }
+            for &active_i in &[1usize, 2, 5, 6] {
+                let h = 1e-3f32;
+                let mut lp = logp.clone();
+                lp[active_i] += h;
+                let up = grpo_loss_masked(&[0.8], &targets, 8, &lp, &old, &rf, &c, 1.0).0.loss;
+                lp[active_i] -= 2.0 * h;
+                let dn = grpo_loss_masked(&[0.8], &targets, 8, &lp, &old, &rf, &c, 1.0).0.loss;
+                let fd = (up - dn) / (2.0 * h as f64);
+                assert!((g[active_i] as f64 - fd).abs() < 2e-3, "{norm:?} {active_i}: {} vs {fd}", g[active_i]);
+            }
+        }
     }
 
     #[test]

@@ -527,7 +527,12 @@ impl Reward {
         }
     }
 
+    #[allow(dead_code)]
     pub fn score(&self, completion: &str, s: &RewardSample) -> f32 {
+        self.score_with_turns(completion, s, None)
+    }
+
+    pub fn score_with_turns(&self, completion: &str, s: &RewardSample, turns_used: Option<usize>) -> f32 {
         match self {
             Reward::Exact => {
                 let a = extract_answer(completion);
@@ -547,35 +552,60 @@ impl Reward {
                     }
                 }
             }
-            Reward::Cmd { argv, timeout, fail } => run_reward_cmd(argv, *timeout, completion, s).unwrap_or(*fail),
+            Reward::Cmd { argv, timeout, fail } => run_reward_cmd(argv, *timeout, completion, s, turns_used).unwrap_or(*fail),
         }
     }
 
     /// Score many completions (in parallel for external commands, at most `jobs` at a time).
+    #[allow(dead_code)]
     pub fn score_all(&self, items: &[(String, &RewardSample)], jobs: usize) -> Vec<f32> {
         match self {
             Reward::Cmd { .. } => {
                 let mut out = vec![0.0f32; items.len()];
-                for (ci, chunk) in items.chunks(jobs.max(1)).enumerate() {
+                let stride = jobs.max(1);
+                for (ci, chunk) in items.chunks(stride).enumerate() {
                     let res: Vec<f32> = std::thread::scope(|sc| {
                         let hs: Vec<_> = chunk.iter().map(|(c, s)| sc.spawn(move || self.score(c, s))).collect();
                         hs.into_iter().map(|h| h.join().unwrap_or(0.0)).collect()
                     });
-                    out[ci * jobs.max(1)..ci * jobs.max(1) + res.len()].copy_from_slice(&res);
+                    out[ci * stride..ci * stride + res.len()].copy_from_slice(&res);
                 }
                 out
             }
             _ => items.iter().map(|(c, s)| self.score(c, s)).collect(),
         }
     }
+
+    /// Score many multi-turn completions, setting `HELIUM_TURNS_USED` in the environment for `cmd:` rewards.
+    pub fn score_all_with_turns(&self, items: &[(String, &RewardSample, usize)], jobs: usize) -> Vec<f32> {
+        match self {
+            Reward::Cmd { .. } => {
+                let mut out = vec![0.0f32; items.len()];
+                let stride = jobs.max(1);
+                for (ci, chunk) in items.chunks(stride).enumerate() {
+                    let res: Vec<f32> = std::thread::scope(|sc| {
+                        let hs: Vec<_> = chunk.iter().map(|(c, s, t)| sc.spawn(move || self.score_with_turns(c, s, Some(*t)))).collect();
+                        hs.into_iter().map(|h| h.join().unwrap_or(0.0)).collect()
+                    });
+                    out[ci * stride..ci * stride + res.len()].copy_from_slice(&res);
+                }
+                out
+            }
+            _ => items.iter().map(|(c, s, t)| self.score_with_turns(c, s, Some(*t))).collect(),
+        }
+    }
 }
 
-fn run_reward_cmd(argv: &[String], timeout: Duration, completion: &str, s: &RewardSample) -> Option<f32> {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+fn run_reward_cmd(argv: &[String], timeout: Duration, completion: &str, s: &RewardSample, turns_used: Option<usize>) -> Option<f32> {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .env("HELIUM_PROMPT", &s.prompt_text)
         .env("HELIUM_ANSWER", s.answers.first().map(|x| x.as_str()).unwrap_or(""))
-        .env("HELIUM_SAMPLE", &s.raw_json)
+        .env("HELIUM_SAMPLE", &s.raw_json);
+    if let Some(t) = turns_used {
+        cmd.env("HELIUM_TURNS_USED", t.to_string());
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -614,6 +644,124 @@ fn run_reward_cmd(argv: &[String], timeout: Duration, completion: &str, s: &Rewa
     }
     let v: f32 = out.lines().rev().find(|l| !l.trim().is_empty())?.trim().parse().ok()?;
     v.is_finite().then_some(v)
+}
+
+// ------------------------------------------------------------------------------------------------ multi-turn tool runner
+
+/// External tool command invoked between turns of multi-turn GRPO (`--tool-cmd`).
+#[derive(Clone, Debug)]
+pub struct ToolRunner {
+    pub argv: Vec<String>,
+    pub timeout: Duration,
+}
+
+/// Result of invoking `--tool-cmd` for one rollout turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolReply {
+    /// First trimmed line of stdout was `__DONE__`: rollout is finished.
+    Done,
+    /// Tool feedback text to inject as a user/tool message before the next assistant turn.
+    Feedback(String),
+}
+
+/// Inputs for one `--tool-cmd` invocation.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolInput<'a> {
+    pub completion: &'a str,
+    pub sample: &'a RewardSample,
+    /// 1-indexed assistant turn number.
+    pub turn: usize,
+    /// All assistant turns so far separated by `\n---\n`.
+    pub history: &'a str,
+}
+
+impl ToolRunner {
+    pub fn parse(cmd: &str, timeout_s: f64) -> Result<Self, String> {
+        let argv = split_command(cmd);
+        if argv.is_empty() {
+            return Err("--tool-cmd: empty command".into());
+        }
+        Ok(Self { argv, timeout: Duration::from_secs_f64(timeout_s.max(0.1)) })
+    }
+
+    pub fn run_one(&self, completion: &str, s: &RewardSample, turn: usize, history: &str) -> ToolReply {
+        run_tool_cmd(&self.argv, self.timeout, completion, s, turn, history)
+    }
+
+    /// Run `--tool-cmd` in parallel across active rollouts (at most `jobs` concurrent processes).
+    pub fn run_all(&self, items: &[ToolInput<'_>], jobs: usize) -> Vec<ToolReply> {
+        let mut out = vec![ToolReply::Done; items.len()];
+        let stride = jobs.max(1);
+        for (ci, chunk) in items.chunks(stride).enumerate() {
+            let res: Vec<ToolReply> = std::thread::scope(|sc| {
+                let hs: Vec<_> = chunk
+                    .iter()
+                    .map(|it| sc.spawn(move || self.run_one(it.completion, it.sample, it.turn, it.history)))
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| ToolReply::Feedback("[Tool panic]".into())))
+                    .collect()
+            });
+            out[ci * stride..ci * stride + res.len()].clone_from_slice(&res);
+        }
+        out
+    }
+}
+
+fn run_tool_cmd(argv: &[String], timeout: Duration, completion: &str, s: &RewardSample, turn: usize, history: &str) -> ToolReply {
+    let Ok(mut child) = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("HELIUM_PROMPT", &s.prompt_text)
+        .env("HELIUM_ANSWER", s.answers.first().map(|x| x.as_str()).unwrap_or(""))
+        .env("HELIUM_SAMPLE", &s.raw_json)
+        .env("HELIUM_TURN", turn.to_string())
+        .env("HELIUM_HISTORY", history)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ToolReply::Feedback("[Tool spawn error]".into());
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        let data = completion.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
+    }
+    let Some(mut stdout) = child.stdout.take() else {
+        return ToolReply::Feedback("[Tool stdout error]".into());
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf);
+        buf
+    });
+    let t0 = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if t0.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ToolReply::Feedback("[Tool timeout]".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return ToolReply::Feedback("[Tool wait error]".into()),
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if status.success() && out.lines().next().map(str::trim) == Some("__DONE__") {
+        return ToolReply::Done;
+    }
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    if !trimmed.is_empty() {
+        ToolReply::Feedback(trimmed.to_string())
+    } else if !status.success() {
+        ToolReply::Feedback(format!("[Tool exited with status {}]", status.code().unwrap_or(-1)))
+    } else {
+        ToolReply::Feedback(String::new())
+    }
 }
 
 #[cfg(test)]
@@ -692,5 +840,25 @@ mod tests {
         assert_eq!(Reward::parse("cmd:sh -c 'echo nan-ish'", 5.0, -1.0).unwrap().score("x", &s), -1.0);
         assert_eq!(Reward::parse("cmd:sh -c 'sleep 5; echo 1'", 0.2, -1.0).unwrap().score("x", &s), -1.0);
         assert_eq!(Reward::parse("cmd:/nonexistent/prog", 1.0, -2.0).unwrap().score("x", &s), -2.0);
+        // HELIUM_TURNS_USED env var
+        let rt = Reward::parse("cmd:sh -c 'echo $HELIUM_TURNS_USED'", 5.0, -1.0).unwrap();
+        assert_eq!(rt.score_with_turns("x", &s, Some(3)), 3.0);
+        assert_eq!(rt.score_all_with_turns(&[("x".into(), &s, 2), ("y".into(), &s, 4)], 2), vec![2.0, 4.0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_runner_protocol() {
+        let s = RewardSample { prompt_text: "p".into(), answers: vec!["42".into()], raw_json: "{}".into() };
+        let tr = ToolRunner::parse("sh -c 'read x; if [ \"$HELIUM_TURN\" = \"2\" ]; then echo __DONE__; else echo \"turn=$HELIUM_TURN in=$x hist=$HELIUM_HISTORY\"; fi'", 5.0).unwrap();
+        let replies = tr.run_all(
+            &[
+                ToolInput { completion: "try1", sample: &s, turn: 1, history: "try1" },
+                ToolInput { completion: "try2", sample: &s, turn: 2, history: "try1\n---\ntry2" },
+            ],
+            2,
+        );
+        assert_eq!(replies[0], ToolReply::Feedback("turn=1 in=try1 hist=try1".into()));
+        assert_eq!(replies[1], ToolReply::Done);
     }
 }

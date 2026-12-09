@@ -1141,6 +1141,7 @@ pub fn train_lora_adapter(
             lora.layers[i].wv.merge_into(&mut model.layers[i].wv.data, scale);
             lora.layers[i].wo.merge_into(&mut model.layers[i].wo.data, scale);
         }
+        helium_kernels::invalidate_weights();
 
         for g in &mut grads {
             g.zero_grad();
@@ -1156,13 +1157,15 @@ pub fn train_lora_adapter(
         let bc1 = 1.0 - 0.9f32.powi(step as i32);
         let bc2 = 1.0 - 0.999f32.powi(step as i32);
 
+        let mut step_updates: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = Vec::with_capacity(n_layers * 3);
+        let mut norm_sq = 0.0f64;
         for i in 0..n_layers {
             let p_idx = layer_param_indices(&model.config, i);
-            let layer_lora = &mut lora.layers[i];
+            let layer_lora = &lora.layers[i];
             let pairs = [
-                (p_idx.wq, &mut layer_lora.wq, 0usize),
-                (p_idx.wv, &mut layer_lora.wv, 2usize),
-                (p_idx.wo, &mut layer_lora.wo, 4usize),
+                (p_idx.wq, &layer_lora.wq, 0usize),
+                (p_idx.wv, &layer_lora.wv, 2usize),
+                (p_idx.wo, &layer_lora.wo, 4usize),
             ];
             for (g_idx, pair, mv_off) in pairs {
                 let out_dim = pair.b.shape[0];
@@ -1178,9 +1181,22 @@ pub fn train_lora_adapter(
                 let mut da = vec![0.0f32; rank * in_dim];
                 helium_kernels::sgemm(true, false, rank, in_dim, out_dim, scale, &pair.b.data, dw, 0.0, &mut da);
 
-                helium_kernels::adamw_step(&mut pair.a.data, &da, &mut m_bufs[i][mv_off], &mut v_bufs[i][mv_off], lr, 0.9, 0.999, 1e-8, 0.0, bc1, bc2, 1.0);
-                helium_kernels::adamw_step(&mut pair.b.data, &db, &mut m_bufs[i][mv_off + 1], &mut v_bufs[i][mv_off + 1], lr, 0.9, 0.999, 1e-8, 0.0, bc1, bc2, 1.0);
+                norm_sq += da.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+                norm_sq += db.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+                step_updates.push((i, mv_off, da, db));
             }
+        }
+        let gnorm = norm_sq.sqrt() as f32;
+        let grad_scale = if gnorm > 1.0 && gnorm.is_finite() { 1.0 / gnorm } else { 1.0 };
+        for (i, mv_off, da, db) in step_updates {
+            let layer_lora = &mut lora.layers[i];
+            let pair = match mv_off {
+                0 => &mut layer_lora.wq,
+                2 => &mut layer_lora.wv,
+                _ => &mut layer_lora.wo,
+            };
+            helium_kernels::adamw_step(&mut pair.a.data, &da, &mut m_bufs[i][mv_off], &mut v_bufs[i][mv_off], lr, 0.9, 0.999, 1e-8, 0.0, bc1, bc2, grad_scale);
+            helium_kernels::adamw_step(&mut pair.b.data, &db, &mut m_bufs[i][mv_off + 1], &mut v_bufs[i][mv_off + 1], lr, 0.9, 0.999, 1e-8, 0.0, bc1, bc2, grad_scale);
         }
 
         if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps {
@@ -1195,6 +1211,7 @@ pub fn train_lora_adapter(
         model.layers[i].wo.data.copy_from_slice(&base_w[i].2);
     }
     lora.merge_into(&mut model);
+    helium_kernels::invalidate_weights();
     save_checkpoint(&train_cfg.checkpoint_out, &model, None)?;
     Ok((model, lora))
 }

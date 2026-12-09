@@ -20,12 +20,14 @@ pub use engine::{serve_engine, serve_engine_listener, ChatEngine, ChatMessage, C
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Model backend wrapper supporting both full-precision FP32 and quantized Q8_0 inference.
+/// Model backend wrapper supporting FP32, quantized Q8_0, and quantized Q4_0 inference.
 pub enum ServeModel {
     /// Standard FP32 `Transformer` weights.
     Fp32(Transformer),
     /// Block-quantized `Q8_0` weights (`~3.3x` lower memory footprint).
     Q8(QuantizedTransformer),
+    /// Block-quantized `Q4_0` weights (`~6.4x` lower memory footprint).
+    Q4(QuantizedTransformer),
 }
 
 impl ServeModel {
@@ -33,7 +35,7 @@ impl ServeModel {
     pub fn config(&self) -> &ModelConfig {
         match self {
             Self::Fp32(m) => &m.config,
-            Self::Q8(m) => &m.config,
+            Self::Q8(m) | Self::Q4(m) => &m.config,
         }
     }
 
@@ -41,22 +43,23 @@ impl ServeModel {
     pub fn forward_infer(&self, tokens: &[i32], kv: &mut KvCache) -> Result<Vec<f32>, String> {
         match self {
             Self::Fp32(m) => m.forward_infer(tokens, kv),
-            Self::Q8(m) => m.forward_infer(tokens, kv),
+            Self::Q8(m) | Self::Q4(m) => m.forward_infer(tokens, kv),
         }
     }
 
-    /// Return a human-readable precision label (`"fp32"` or `"q8_0"`).
+    /// Return a human-readable precision label (`"fp32"`, `"q8_0"`, or `"q4_0"`).
     pub fn quant_label(&self) -> &'static str {
         match self {
             Self::Fp32(_) => "fp32",
             Self::Q8(_) => "q8_0",
+            Self::Q4(_) => "q4_0",
         }
     }
 }
 
 /// Shared immutable server state passed to HTTP worker threads.
 pub struct ServeState {
-    /// Loaded FP32 or Q8_0 model weights.
+    /// Loaded FP32, Q8_0, or Q4_0 model weights.
     pub model: ServeModel,
     /// Tokenizer matching the served model.
     pub tok: Tokenizer,

@@ -18,7 +18,7 @@ pub mod model;
 pub mod moe;
 /// AdamW optimizer with cosine and Warmup-Stable-Decay (WSD) schedules.
 pub mod optim;
-/// Symmetric `Q8_0` block quantization for low-memory inference.
+/// Symmetric `Q8_0` and `Q4_0` block quantization for low-memory inference.
 pub mod quantized;
 /// Hybrid BM25 + signed feature-hashed dense RAG index (`.hsfrag`).
 pub mod rag;
@@ -32,7 +32,7 @@ pub mod tensor;
 pub use config::{ActFn, ModelConfig};
 pub use model::{layer_param_indices, KvCache, LayerParamIndices, Transformer};
 pub use optim::{AdamW, AdamWConfig, LrSchedule};
-pub use quantized::QuantizedTransformer;
+pub use quantized::{Q4Linear, QuantLinear, QuantScheme, QuantizedTransformer};
 pub use rag::{RagChunk, RagHit, RagIndex};
 pub use sampler::{sample_token, SamplerConfig};
 pub use tensor::{Rng, Tensor};
@@ -408,5 +408,87 @@ mod tests {
         let order = rag::order_documents_by_similarity(&docs);
         // frame.c (0) should immediately be followed by frame.h (2), not theme.ts (1)
         assert_eq!(order, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn test_q4_quantized_transformer_memory_and_logits() {
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 128,
+            hidden_dim: 256,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let model = Transformer::new(cfg.clone(), 2026).unwrap();
+        let q8 = QuantizedTransformer::from_transformer(&model);
+        let q4 = QuantizedTransformer::from_transformer_q4(&model);
+
+        assert_eq!(q8.quant_label(), "q8_0");
+        assert_eq!(q4.quant_label(), "q4_0");
+
+        // Quantized projection bytes: Q4_0 uses 20 bytes/32 weights vs Q8_0 36 bytes/32 weights (~0.556x).
+        let q8_proj_bytes: usize = q8.layers.iter().map(|l| {
+            l.wq.byte_size() + l.wk.byte_size() + l.wv.byte_size() + l.wo.byte_size()
+                + l.w_gate.byte_size() + l.w_up.byte_size() + l.w_down.byte_size()
+        }).sum::<usize>() + q8.lm_head.byte_size();
+        let q4_proj_bytes: usize = q4.layers.iter().map(|l| {
+            l.wq.byte_size() + l.wk.byte_size() + l.wv.byte_size() + l.wo.byte_size()
+                + l.w_gate.byte_size() + l.w_up.byte_size() + l.w_down.byte_size()
+        }).sum::<usize>() + q4.lm_head.byte_size();
+
+        let ratio = q4_proj_bytes as f64 / q8_proj_bytes as f64;
+        assert!(
+            (0.50..=0.60).contains(&ratio),
+            "Expected Q4_0 projection footprint ~55.6% of Q8_0, got {ratio:.3} ({q4_proj_bytes} vs {q8_proj_bytes})"
+        );
+        assert!(
+            q4.memory_bytes() < q8.memory_bytes(),
+            "Expected Q4_0 total memory ({}) < Q8_0 ({})",
+            q4.memory_bytes(),
+            q8.memory_bytes()
+        );
+
+        let prompt = [3, 17, 42, 9, 25];
+        let mut kv_fp = KvCache::new(&cfg);
+        let mut kv_q4_full = KvCache::new(&cfg);
+        let logits_fp = model.forward_infer(&prompt, &mut kv_fp).unwrap();
+        let logits_q4 = q4.forward_infer(&prompt, &mut kv_q4_full).unwrap();
+
+        assert!(logits_q4.iter().all(|x| x.is_finite()));
+
+        // Verify cosine similarity between FP32 and Q4_0 logits is high.
+        let mut dot = 0.0f64;
+        let mut n_fp = 0.0f64;
+        let mut n_q4 = 0.0f64;
+        for (&a, &b) in logits_fp.iter().zip(logits_q4.iter()) {
+            dot += (a as f64) * (b as f64);
+            n_fp += (a as f64) * (a as f64);
+            n_q4 += (b as f64) * (b as f64);
+        }
+        let cos = dot / (n_fp.sqrt() * n_q4.sqrt()).max(1e-12);
+        assert!(cos > 0.95, "Q4_0 logits correlation too low: cos={cos:.4}");
+
+        // Verify incremental KV-cache decode matches full prefill for Q4_0.
+        let mut kv_q4_step = KvCache::new(&cfg);
+        let _ = q4.forward_infer(&prompt[..4], &mut kv_q4_step).unwrap();
+        let logits_q4_step = q4.forward_infer(&prompt[4..], &mut kv_q4_step).unwrap();
+        let step_diff = logits_q4
+            .iter()
+            .zip(logits_q4_step.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(step_diff < 1e-4, "Q4_0 KV-cache decode mismatch: {step_diff}");
     }
 }

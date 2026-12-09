@@ -162,6 +162,24 @@ unsafe extern "C" {
         block_size: i32,
         c: *mut f32,
     );
+    /// Quantizes a `[rows, cols]` F32 matrix into symmetric block-32 `Q4_0` (`u8` packed nibbles + `f32` scales).
+    pub fn hsf_quantize_q4_0(
+        src: *const f32,
+        packed: *mut u8,
+        scales: *mut f32,
+        rows: i32,
+        cols: i32,
+    );
+    /// Computes matrix multiplication `C = A * B^T` with block-32 `Q4_0`-quantized `B`.
+    pub fn hsf_sgemm_q4_0(
+        a: *const f32,
+        b_packed: *const u8,
+        b_scales: *const f32,
+        c: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+    );
 
     /// Row-major single-precision matrix multiplication (`C = alpha * op(A) * op(B) + beta * C`).
     pub fn hsf_sgemm(
@@ -355,6 +373,11 @@ pub fn backend_name() -> String {
         let ptr = hsf_backend_name();
         std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
+}
+
+/// Returns `true` if Apple Metal GPU acceleration is available at runtime.
+pub fn metal_available() -> bool {
+    unsafe { hsf_metal_available() > 0 }
 }
 
 /// Returns `true` if a CUDA-capable device and runtime are available.
@@ -723,6 +746,61 @@ pub fn sgemm_q8_0(
             b_scales.as_ptr(),
             block_size as i32,
             c.as_mut_ptr(),
+        );
+    }
+}
+
+/// Number of weights per symmetric `Q4_0` quantization block.
+pub const Q4_0_BLOCK_SIZE: usize = 32;
+
+/// Quantizes a row-major `[rows, cols]` F32 matrix into symmetric block-32 `Q4_0` format.
+///
+/// Each block of 32 weights stores one `f32` scale (`amax / 7.0`) and 16 packed bytes where:
+/// - low nibble  (`byte & 0x0F`): `q[0..16] + 8` in `0..=15`
+/// - high nibble (`byte >> 4`):   `q[16..32] + 8` in `0..=15`
+///
+/// Returns `(packed_bytes, scales)` with lengths `rows * ceil(cols / 32) * 16` and `rows * ceil(cols / 32)`.
+pub fn quantize_q4_0(src: &[f32], rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
+    assert_eq!(src.len(), rows * cols);
+    let blocks_per_row = cols.div_ceil(Q4_0_BLOCK_SIZE);
+    let mut packed = vec![0u8; rows * blocks_per_row * 16];
+    let mut scales = vec![0.0f32; rows * blocks_per_row];
+    unsafe {
+        hsf_quantize_q4_0(
+            src.as_ptr(),
+            packed.as_mut_ptr(),
+            scales.as_mut_ptr(),
+            rows as i32,
+            cols as i32,
+        );
+    }
+    (packed, scales)
+}
+
+/// Computes `C = A * B^T` (`[m, k] * [n, k]^T -> [m, n]`) where `B` is block-32 `Q4_0`-quantized.
+pub fn sgemm_q4_0(
+    a: &[f32],
+    b_packed: &[u8],
+    b_scales: &[f32],
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let blocks_per_row = k.div_ceil(Q4_0_BLOCK_SIZE);
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b_packed.len(), n * blocks_per_row * 16);
+    assert_eq!(b_scales.len(), n * blocks_per_row);
+    assert_eq!(c.len(), m * n);
+    unsafe {
+        hsf_sgemm_q4_0(
+            a.as_ptr(),
+            b_packed.as_ptr(),
+            b_scales.as_ptr(),
+            c.as_mut_ptr(),
+            m as i32,
+            n as i32,
+            k as i32,
         );
     }
 }
@@ -2655,5 +2733,73 @@ pub fn qlora_bench_moe(
         }
         0 => Ok(None),
         _ => Err("QLoRA per-mode benchmark failed (invalid shape or CUDA error)".into()),
+    }
+}
+
+#[cfg(test)]
+mod q4_tests {
+    use super::*;
+
+    fn lcg_vec(len: usize, mut state: u64) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+            out.push(u * 0.5);
+        }
+        out
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+    }
+
+    #[test]
+    fn test_q4_0_cpu_and_metal_sgemm_accuracy() {
+        // Test both exact multiple of 32 (k=128) and partial tail block (k=77), plus M=1 GEMV and M=4 SGEMM.
+        let prev_backend = get_backend();
+        for &(m, n, k) in &[(1usize, 64usize, 128usize), (4, 64, 128), (3, 48, 77)] {
+            let a = lcg_vec(m * k, 0x1234_5678 ^ (k as u64));
+            let b = lcg_vec(n * k, 0x9abc_def0 ^ (n as u64));
+            let mut c_ref = vec![0.0f32; m * n];
+            set_backend(DeviceBackend::Cpu);
+            sgemm(false, true, m, n, k, 1.0, &a, &b, 0.0, &mut c_ref);
+
+            let (b_packed, b_scales) = quantize_q4_0(&b, n, k);
+            let mut c_cpu = vec![0.0f32; m * n];
+            set_backend(DeviceBackend::Cpu);
+            sgemm_q4_0(&a, &b_packed, &b_scales, &mut c_cpu, m, n, k);
+
+            let sim_cpu = cosine_sim(&c_ref, &c_cpu);
+            assert!(
+                sim_cpu > 0.99,
+                "Q4_0 CPU cosine similarity too low for ({m},{n},{k}): {sim_cpu}"
+            );
+
+            if metal_available() {
+                let mut c_metal = vec![0.0f32; m * n];
+                set_backend(DeviceBackend::Metal);
+                sgemm_q4_0(&a, &b_packed, &b_scales, &mut c_metal, m, n, k);
+
+                let max_diff = c_cpu
+                    .iter()
+                    .zip(c_metal.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "Q4_0 Metal vs CPU mismatch for ({m},{n},{k}): max_diff={max_diff}"
+                );
+            }
+        }
+        set_backend(prev_backend);
     }
 }

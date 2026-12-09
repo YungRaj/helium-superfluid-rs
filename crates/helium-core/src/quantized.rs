@@ -1,4 +1,4 @@
-//! Q8_0 Quantized Transformer for ~4x smaller memory footprint and fast local inference.
+//! `Q8_0` and `Q4_0` Quantized Transformer for ~3.5x–6.4x smaller memory footprint and fast local inference.
 
 use crate::config::ModelConfig;
 use crate::model::{gated_act_fwd, KvCache, Transformer};
@@ -6,6 +6,28 @@ use crate::tensor::Tensor;
 
 /// Number of weights per symmetric `Q8_0` quantization block.
 pub const Q8_BLOCK_SIZE: usize = 32;
+
+/// Number of weights per symmetric `Q4_0` quantization block.
+pub const Q4_BLOCK_SIZE: usize = 32;
+
+/// Supported weight quantization schemes for [`QuantizedTransformer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantScheme {
+    /// Symmetric 8-bit block-32 quantization (~3.5x smaller than FP32).
+    Q8_0,
+    /// Symmetric 4-bit block-32 quantization (~6.4x smaller than FP32).
+    Q4_0,
+}
+
+impl QuantScheme {
+    /// Return the canonical lowercase label (`"q8_0"` or `"q4_0"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+}
 
 /// Row-wise `Q8_0` quantized linear weight matrix (`q_i8 * scale_f32`).
 #[derive(Clone, Debug)]
@@ -63,18 +85,100 @@ impl Q8Linear {
     }
 }
 
-/// Quantized Transformer decoder layer (`Q8_0` projections + FP32 norms and biases).
-pub struct Q8Block {
+/// Row-wise symmetric block-32 `Q4_0` quantized linear weight matrix (~6.4x smaller than FP32).
+#[derive(Clone, Debug)]
+pub struct Q4Linear {
+    /// Packed 4-bit quantized weights `[out_dim, ceil(in_dim / Q4_BLOCK_SIZE) * 16]`.
+    pub packed: Vec<u8>,
+    /// Per-block FP32 scale factors `[out_dim, ceil(in_dim / Q4_BLOCK_SIZE)]`.
+    pub scales: Vec<f32>,
+    /// Output feature dimension.
+    pub out_dim: usize,
+    /// Input feature dimension.
+    pub in_dim: usize,
+}
+
+impl Q4Linear {
+    /// Quantize a 2D FP32 `Tensor` row-by-row into symmetric block-32 `Q4_0` format.
+    pub fn from_tensor(t: &Tensor) -> Self {
+        assert_eq!(t.shape.len(), 2);
+        let out_dim = t.shape[0];
+        let in_dim = t.shape[1];
+        let (packed, scales) = helium_kernels::quantize_q4_0(&t.data, out_dim, in_dim);
+        Self {
+            packed,
+            scales,
+            out_dim,
+            in_dim,
+        }
+    }
+
+    /// Compute `out = x @ W^T` using quantized `Q4_0` matrix multiplication (CPU NEON or Metal GPU).
+    pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+        helium_kernels::sgemm_q4_0(
+            x,
+            &self.packed,
+            &self.scales,
+            out,
+            rows,
+            self.out_dim,
+            self.in_dim,
+        );
+    }
+
+    /// Total memory footprint in bytes of packed 4-bit weights and FP32 block scales.
+    pub fn byte_size(&self) -> usize {
+        self.packed.len() + self.scales.len() * 4
+    }
+}
+
+/// Quantized linear projection supporting both `Q8_0` and `Q4_0`.
+#[derive(Clone, Debug)]
+pub enum QuantLinear {
+    /// Symmetric block-32 `Q8_0` linear weight matrix.
+    Q8(Q8Linear),
+    /// Symmetric block-32 `Q4_0` linear weight matrix.
+    Q4(Q4Linear),
+}
+
+impl QuantLinear {
+    /// Quantize a 2D FP32 `Tensor` using `scheme`.
+    pub fn from_tensor(t: &Tensor, scheme: QuantScheme) -> Self {
+        match scheme {
+            QuantScheme::Q8_0 => Self::Q8(Q8Linear::from_tensor(t)),
+            QuantScheme::Q4_0 => Self::Q4(Q4Linear::from_tensor(t)),
+        }
+    }
+
+    /// Compute `out = x @ W^T`.
+    pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+        match self {
+            Self::Q8(w) => w.matmul(x, rows, out),
+            Self::Q4(w) => w.matmul(x, rows, out),
+        }
+    }
+
+    /// Total memory footprint in bytes of quantized weights and scales.
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::Q8(w) => w.byte_size(),
+            Self::Q4(w) => w.byte_size(),
+        }
+    }
+}
+
+/// Quantized Transformer decoder layer (`Q8_0` or `Q4_0` projections + FP32 norms and biases).
+pub struct QuantBlock {
     /// Attention pre-RMSNorm weights.
     pub attn_norm: Vec<f32>,
     /// Quantized query projection.
-    pub wq: Q8Linear,
+    pub wq: QuantLinear,
     /// Quantized key projection.
-    pub wk: Q8Linear,
+    pub wk: QuantLinear,
     /// Quantized value projection.
-    pub wv: Q8Linear,
+    pub wv: QuantLinear,
     /// Quantized attention output projection.
-    pub wo: Q8Linear,
+    pub wo: QuantLinear,
     /// Optional query bias (Qwen2/2.5/3).
     pub bq: Option<Vec<f32>>,
     /// Optional key bias (Qwen2/2.5/3).
@@ -88,59 +192,80 @@ pub struct Q8Block {
     /// FFN pre-RMSNorm weights.
     pub ffn_norm: Vec<f32>,
     /// Quantized gated MLP gate projection.
-    pub w_gate: Q8Linear,
+    pub w_gate: QuantLinear,
     /// Quantized gated MLP up projection.
-    pub w_up: Q8Linear,
+    pub w_up: QuantLinear,
     /// Quantized gated MLP down projection.
-    pub w_down: Q8Linear,
+    pub w_down: QuantLinear,
 }
 
-/// `Q8_0` block-quantized Transformer for fast, low-RAM local inference.
+/// Backwards-compatible alias for [`QuantBlock`].
+pub type Q8Block = QuantBlock;
+
+/// `Q8_0` / `Q4_0` block-quantized Transformer for fast, low-RAM local inference.
 pub struct QuantizedTransformer {
+    /// Active weight quantization scheme (`Q8_0` or `Q4_0`).
+    pub scheme: QuantScheme,
     /// Model architecture configuration.
     pub config: ModelConfig,
     /// FP32 token embedding table `[vocab_size, dim]`.
     pub tok_embeddings: Vec<f32>,
     /// Quantized decoder layers.
-    pub layers: Vec<Q8Block>,
+    pub layers: Vec<QuantBlock>,
     /// Final RMSNorm weights.
     pub norm: Vec<f32>,
     /// Quantized LM head projection `[vocab_size, dim]`.
-    pub lm_head: Q8Linear,
+    pub lm_head: QuantLinear,
 }
 
 impl QuantizedTransformer {
-    /// Quantize an FP32 `Transformer` into `QuantizedTransformer` (`Q8_0`).
-    pub fn from_transformer(m: &Transformer) -> Self {
+    /// Quantize an FP32 `Transformer` into `QuantizedTransformer` using `scheme` (`Q8_0` or `Q4_0`).
+    pub fn from_transformer_with_scheme(m: &Transformer, scheme: QuantScheme) -> Self {
         let layers = m
             .layers
             .iter()
-            .map(|l| Q8Block {
+            .map(|l| QuantBlock {
                 attn_norm: l.attn_norm.data.clone(),
-                wq: Q8Linear::from_tensor(&l.wq),
-                wk: Q8Linear::from_tensor(&l.wk),
-                wv: Q8Linear::from_tensor(&l.wv),
-                wo: Q8Linear::from_tensor(&l.wo),
+                wq: QuantLinear::from_tensor(&l.wq, scheme),
+                wk: QuantLinear::from_tensor(&l.wk, scheme),
+                wv: QuantLinear::from_tensor(&l.wv, scheme),
+                wo: QuantLinear::from_tensor(&l.wo, scheme),
                 bq: l.bq.as_ref().map(|b| b.data.clone()),
                 bk: l.bk.as_ref().map(|b| b.data.clone()),
                 bv: l.bv.as_ref().map(|b| b.data.clone()),
                 q_norm: l.q_norm.as_ref().map(|n| n.data.clone()),
                 k_norm: l.k_norm.as_ref().map(|n| n.data.clone()),
                 ffn_norm: l.ffn_norm.data.clone(),
-                w_gate: Q8Linear::from_tensor(&l.w_gate),
-                w_up: Q8Linear::from_tensor(&l.w_up),
-                w_down: Q8Linear::from_tensor(&l.w_down),
+                w_gate: QuantLinear::from_tensor(&l.w_gate, scheme),
+                w_up: QuantLinear::from_tensor(&l.w_up, scheme),
+                w_down: QuantLinear::from_tensor(&l.w_down, scheme),
             })
             .collect();
 
         let head_t = m.lm_head.as_ref().unwrap_or(&m.tok_embeddings);
         Self {
+            scheme,
             config: m.config.clone(),
             tok_embeddings: m.tok_embeddings.data.clone(),
             layers,
             norm: m.norm.data.clone(),
-            lm_head: Q8Linear::from_tensor(head_t),
+            lm_head: QuantLinear::from_tensor(head_t, scheme),
         }
+    }
+
+    /// Quantize an FP32 `Transformer` into `QuantizedTransformer` (`Q8_0`).
+    pub fn from_transformer(m: &Transformer) -> Self {
+        Self::from_transformer_with_scheme(m, QuantScheme::Q8_0)
+    }
+
+    /// Quantize an FP32 `Transformer` into `QuantizedTransformer` (`Q4_0`, ~6.4x smaller projections).
+    pub fn from_transformer_q4(m: &Transformer) -> Self {
+        Self::from_transformer_with_scheme(m, QuantScheme::Q4_0)
+    }
+
+    /// Return the canonical precision label (`"q8_0"` or `"q4_0"`).
+    pub fn quant_label(&self) -> &'static str {
+        self.scheme.as_str()
     }
 
     /// Return total memory footprint in bytes across embeddings, quantized layers, and LM head.

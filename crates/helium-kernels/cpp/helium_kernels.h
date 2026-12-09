@@ -19,7 +19,7 @@ int32_t hsf_metal_available(void);
 int32_t hsf_cuda_available(void);
 int32_t hsf_tpu_available(void);
 
-// Mixed-precision & Q8_0 quantization
+// Mixed-precision, Q8_0, and Q4_0 quantization
 void hsf_bf16_to_f32(const uint16_t* src, float* dst, int32_t n);
 void hsf_f32_to_bf16(const float* src, uint16_t* dst, int32_t n);
 void hsf_f16_to_f32(const uint16_t* src, float* dst, int32_t n);
@@ -33,6 +33,29 @@ void hsf_sgemm_q8_0(
     const float* B_scales,
     int32_t block_size,
     float* C
+);
+// Symmetric block-32 Q4_0 quantization:
+// For each row r in [0, rows) and block b in [0, ceil(cols / 32)):
+//   scales[r * blocks_per_row + b] = amax / 7.0f
+//   packed[(r * blocks_per_row + b) * 16 + j] = (lo & 0x0F) | ((hi & 0x0F) << 4)
+//   where lo = clamp(round(w[k0 + j] / scale), -8, 7) + 8
+//         hi = clamp(round(w[k0 + 16 + j] / scale), -8, 7) + 8
+void hsf_quantize_q4_0(
+    const float* src,
+    uint8_t* packed,
+    float* scales,
+    int32_t rows,
+    int32_t cols
+);
+// C[m, n] = sum_k A[m, k] * dequant_q4_0(B_packed[n, k], B_scales[n, k / 32])
+void hsf_sgemm_q4_0(
+    const float* a,
+    const uint8_t* b_packed,
+    const float* b_scales,
+    float* c,
+    int32_t m,
+    int32_t n,
+    int32_t k
 );
 
 // C = alpha * op(A) * op(B) + beta * C (row-major)

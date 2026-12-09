@@ -41,7 +41,7 @@ USAGE:
   helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf> [--lora-out <adapter.hsflora>]
   helium merge-lora (--ckpt <base.hsf> | --hf-dir <dir>) --lora <adapter.hsflora> --out <merged.hsf>
   helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
-  helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8]
+  helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8|q4]
   helium cuda-selftest   (GPU pods: cross-check CUDA trainer vs CPU reference before training)
   helium cuda-attn-bench [--batch-size 64] [--seq-len 512] [--heads 8] [--kv-heads 2] [--head-dim 64] [--iters 10] [--naive]
                          (GPU pods: time naive / tiled / mma attention fwd+bwd kernels)
@@ -53,10 +53,10 @@ USAGE:
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
   helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir>) --out <hf_dir> [--dtype bf16|fp32]
   helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir>) [--tok <tok.hsftok|dir>] --out <model.gguf> [--quant q4_0|q8_0|f16|bf16|f32]
-  helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080]
-  helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
-  helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
-  helium chat      (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--workspace .]
+  helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080] [--quantize fp32|q8|q4]
+  helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
+  helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
+  helium chat      (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--workspace .] [--quantize fp32|q8|q4]
   helium bench     [--preset nano|small|qwen-0.5b|gemma-small] [--steps 5] [--backend auto|cpu|metal|cuda|tpu]
   helium moe       <fixture|convert|plan|eval|generate|chat|sft|dpo|grpo|serve> ...  (Qwen3-MoE QLoRA; `helium moe help`)
 
@@ -82,7 +82,7 @@ OPTIONS:
   --resume <ckpt.hsf>                     Resume weights/optimizer from checkpoint
   --max-tokens <N>                        Max new tokens for generation (default: 256)
   --temp <T>                              Sampling temperature (default: 0.7)
-  --quantize <fp32|q8>                    Inference weight precision (default: fp32)
+  --quantize <fp32|q8|q4>                 Inference weight precision (default: fp32; aliases: q8_0, q4_0)
   --threads <N>                           Override C++ kernel thread pool size
 "#
     );
@@ -96,6 +96,17 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn parse_quantize_arg(args: &[String]) -> Result<Option<helium_core::QuantScheme>, String> {
+    match get_arg(args, "--quantize").as_deref() {
+        None | Some("fp32") | Some("f32") => Ok(None),
+        Some("q8") | Some("q8_0") => Ok(Some(helium_core::QuantScheme::Q8_0)),
+        Some("q4") | Some("q4_0") => Ok(Some(helium_core::QuantScheme::Q4_0)),
+        Some(other) => Err(format!(
+            "Unknown --quantize value '{other}' (expected: fp32, q8, q8_0, q4, q4_0)"
+        )),
+    }
 }
 
 fn configure_backend(args: &[String]) {
@@ -1079,7 +1090,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
     let model_id = get_arg(args, "--model-id").unwrap_or_else(|| "helium-superfluid".into());
-    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+    let quant_scheme = parse_quantize_arg(args)?;
     let rag = match get_arg(args, "--rag") {
         Some(p) => Some(RagIndex::load(&PathBuf::from(p))?),
         None => None,
@@ -1090,12 +1101,18 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     let tok = load_tokenizer_from_args(args)?;
     let (model, _) = load_model_from_args(args)?;
-    let serve_model = if use_q8 {
-        let q = helium_core::QuantizedTransformer::from_transformer(&model);
-        drop(model);
-        helium_serve::ServeModel::Q8(q)
-    } else {
-        helium_serve::ServeModel::Fp32(model)
+    let serve_model = match quant_scheme {
+        Some(helium_core::QuantScheme::Q8_0) => {
+            let q = helium_core::QuantizedTransformer::from_transformer(&model);
+            drop(model);
+            helium_serve::ServeModel::Q8(q)
+        }
+        Some(helium_core::QuantScheme::Q4_0) => {
+            let q = helium_core::QuantizedTransformer::from_transformer_q4(&model);
+            drop(model);
+            helium_serve::ServeModel::Q4(q)
+        }
+        None => helium_serve::ServeModel::Fp32(model),
     };
     let addr = format!("127.0.0.1:{port}");
     serve(
@@ -1120,7 +1137,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.7".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
-    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+    let quant_scheme = parse_quantize_arg(args)?;
     let rag_top_k: usize = get_arg(args, "--rag-top-k")
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
@@ -1138,14 +1155,15 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         temperature: temp,
         ..Default::default()
     };
-    if use_q8 {
-        let q = helium_core::QuantizedTransformer::from_transformer(&model);
+    if let Some(scheme) = quant_scheme {
+        let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
         let params = model.config.param_count();
         let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
         drop(model);
         println!(
-            "[Helium Generate] backend={} | quant=q8_0 ({:.1} MB) | step={} | params={}",
+            "[Helium Generate] backend={} | quant={} ({:.1} MB) | step={} | params={}",
             backend_name(),
+            q.quant_label(),
             mem_mb,
             step,
             params
@@ -1172,7 +1190,7 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.3".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
-    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+    let quant_scheme = parse_quantize_arg(args)?;
 
     let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
@@ -1189,13 +1207,14 @@ fn cmd_agent(args: &[String]) -> Result<(), String> {
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
-    if use_q8 {
-        let q = helium_core::QuantizedTransformer::from_transformer(&model);
+    if let Some(scheme) = quant_scheme {
+        let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
         let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
         drop(model);
         println!(
-            "[Helium Agent] backend={} | quant=q8_0 ({:.1} MB) | step={} | temp={} | workspace={}",
+            "[Helium Agent] backend={} | quant={} ({:.1} MB) | step={} | temp={} | workspace={}",
             backend_name(),
+            q.quant_label(),
             mem_mb,
             step,
             temp,
@@ -1221,30 +1240,48 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.3".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
+    let quant_scheme = parse_quantize_arg(args)?;
 
     let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
-    println!(
-        "[Helium Chat REPL] backend={} | step={} | params={} | workspace={}",
-        backend_name(),
-        step,
-        model.config.param_count(),
-        workspace.display()
-    );
     let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
     let rag_index = get_arg(args, "--rag").map(PathBuf::from);
     let rag_top_k = get_arg(args, "--rag-top-k")
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
     let mut cfg = AgentConfig {
-        workspace,
+        workspace: workspace.clone(),
         skills_dir,
         rag_index,
         rag_top_k,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
-    run_repl(&model, &tok, &cfg)?;
+    if let Some(scheme) = quant_scheme {
+        let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
+        let params = model.config.param_count();
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        drop(model);
+        println!(
+            "[Helium Chat REPL] backend={} | quant={} ({:.1} MB) | step={} | params={} | workspace={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            step,
+            params,
+            workspace.display()
+        );
+        run_repl(&q, &tok, &cfg)?;
+    } else {
+        println!(
+            "[Helium Chat REPL] backend={} | quant=fp32 | step={} | params={} | workspace={}",
+            backend_name(),
+            step,
+            model.config.param_count(),
+            workspace.display()
+        );
+        run_repl(&model, &tok, &cfg)?;
+    }
     Ok(())
 }
 
@@ -1262,6 +1299,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let fp32_mb = (total * 4) as f64 / (1024.0 * 1024.0);
     let bf16_mb = (total * 2) as f64 / (1024.0 * 1024.0);
     let q8_mb = helium_core::QuantizedTransformer::from_transformer(&model).memory_bytes() as f64
+        / (1024.0 * 1024.0);
+    let q4_mb = helium_core::QuantizedTransformer::from_transformer_q4(&model).memory_bytes() as f64
         / (1024.0 * 1024.0);
 
     println!("=== Helium Superfluid Model Inspection ===");
@@ -1303,7 +1342,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         lm_head as f64 / 1e6
     );
     println!(
-        "  memory_footprint    : fp32={fp32_mb:.1} MB | bf16={bf16_mb:.1} MB | q8_0={q8_mb:.1} MB"
+        "  memory_footprint    : fp32={fp32_mb:.1} MB | bf16={bf16_mb:.1} MB | q8_0={q8_mb:.1} MB | q4_0={q4_mb:.1} MB"
     );
     Ok(())
 }
@@ -1353,7 +1392,7 @@ fn eval_suite_line<M: helium_core::InferModel>(
 fn cmd_eval(args: &[String]) -> Result<(), String> {
     let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
-    let use_q8 = get_arg(args, "--quantize").as_deref() == Some("q8");
+    let quant_scheme = parse_quantize_arg(args)?;
 
     if let Some(suite_path) = get_arg(args, "--suite") {
         let raw = fs::read_to_string(&suite_path).map_err(|e| e.to_string())?;
@@ -1375,8 +1414,9 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         };
         let t0 = Instant::now();
         let (mut json_ok, mut tool_ok, mut cont_ok, mut total_toks) = (0usize, 0usize, 0usize, 0usize);
-        if use_q8 {
-            let q = helium_core::QuantizedTransformer::from_transformer(&model);
+        let quant_label = if let Some(scheme) = quant_scheme {
+            let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
+            let label = q.quant_label();
             drop(model);
             for (i, line) in lines.iter().enumerate() {
                 let (j, t, c, nt) = eval_suite_line(&q, &tok, line, max_tokens, &sampler, i)?;
@@ -1385,6 +1425,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 cont_ok += usize::from(c);
                 total_toks += nt;
             }
+            label
         } else {
             for (i, line) in lines.iter().enumerate() {
                 let (j, t, c, nt) = eval_suite_line(&model, &tok, line, max_tokens, &sampler, i)?;
@@ -1393,13 +1434,14 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 cont_ok += usize::from(c);
                 total_toks += nt;
             }
-        }
+            "fp32"
+        };
         let dt = t0.elapsed().as_secs_f32().max(1e-4);
         let n = lines.len() as f32;
         println!(
             "[Helium Eval Suite] step={} | quant={} | cases={} | tool_json={:.1}% | tool_name={:.1}% | match={:.1}% | {:.1} tok/s",
             step,
-            if use_q8 { "q8_0" } else { "fp32" },
+            quant_label,
             lines.len(),
             100.0 * json_ok as f32 / n,
             100.0 * tool_ok as f32 / n,

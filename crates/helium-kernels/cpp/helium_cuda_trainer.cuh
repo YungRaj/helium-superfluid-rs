@@ -4,6 +4,57 @@
 #include <vector>
 #include <cstdlib>
 
+#if defined(__has_include)
+#  if __has_include(<cublasLt.h>)
+#    include <cublasLt.h>
+#    define HSF_HAS_CUBLASLT 1
+#  endif
+#endif
+
+#if !defined(HSF_HAS_CUBLASLT)
+// Minimal cuBLASLt + atomicMax stubs for scripts/check_cuda.sh (clang check without CUDA toolkit).
+typedef struct cublasLtContext* cublasLtHandle_t;
+typedef struct cublasLtMatmulDescStruct* cublasLtMatmulDesc_t;
+typedef struct cublasLtMatrixLayoutStruct* cublasLtMatrixLayout_t;
+typedef struct cublasLtMatmulPreferenceStruct* cublasLtMatmulPreference_t;
+typedef enum {
+    CUBLASLT_MATMUL_DESC_TRANSA = 3,
+    CUBLASLT_MATMUL_DESC_TRANSB = 4,
+    CUBLASLT_MATMUL_DESC_A_SCALE_POINTER = 17,
+    CUBLASLT_MATMUL_DESC_B_SCALE_POINTER = 18,
+    CUBLASLT_MATMUL_DESC_FAST_ACCUM = 23
+} cublasLtMatmulDescAttributes_t;
+typedef enum {
+    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1
+} cublasLtMatmulPreferenceAttributes_t;
+typedef struct { uint64_t data[8]; } cublasLtMatmulAlgo_t;
+typedef struct {
+    cublasLtMatmulAlgo_t algo;
+    size_t workspaceSize;
+    cublasStatus_t state;
+    float wavesCount;
+    int reserved[4];
+} cublasLtMatmulHeuristicResult_t;
+#ifndef CUDA_R_8F_E4M3
+#define CUDA_R_8F_E4M3 ((cudaDataType)28)
+#endif
+extern "C" {
+cublasStatus_t cublasLtCreate(cublasLtHandle_t* lightHandle);
+cublasStatus_t cublasLtDestroy(cublasLtHandle_t lightHandle);
+cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t* matmulDesc, cublasComputeType_t computeType, cudaDataType scaleType);
+cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t matmulDesc);
+cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc, cublasLtMatmulDescAttributes_t attr, const void* buf, size_t sizeInBytes);
+cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t* matLayout, cudaDataType type, uint64_t rows, uint64_t cols, int64_t ld);
+cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t matLayout);
+cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t* pref);
+cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t pref);
+cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t pref, cublasLtMatmulPreferenceAttributes_t attr, const void* buf, size_t sizeInBytes);
+cublasStatus_t cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t operationDesc, cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc, cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, cublasLtMatmulPreference_t preference, int requestedAlgoCount, cublasLtMatmulHeuristicResult_t heuristicResultsArray[], int* returnAlgoCount);
+cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t computeDesc, const void* alpha, const void* A, cublasLtMatrixLayout_t Adesc, const void* B, cublasLtMatrixLayout_t Bdesc, const void* beta, const void* C, cublasLtMatrixLayout_t Cdesc, void* D, cublasLtMatrixLayout_t Ddesc, const cublasLtMatmulAlgo_t* algo, void* workspace, size_t workspaceSizeInBytes, cudaStream_t stream);
+}
+__device__ unsigned int atomicMax(unsigned int*, unsigned int);
+#endif
+
 namespace {
 
 // Opt-in per-phase GPU timing for the CUDA trainer (set HSF_CUDA_PROFILE=1). Uses CUDA events, so
@@ -128,6 +179,99 @@ inline void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n) {
     f32_to_bf16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(src, dst, n);
 }
 
+// Exact OCP FP8 E4M3FN conversion (round-to-nearest-even, saturate finite to 448.0f, no infinities).
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float x) {
+    uint32_t bits = __float_as_uint(x);
+    uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    uint32_t mag = bits & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) return static_cast<uint8_t>(sign | 0x7Fu); // NaN
+    if (mag >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu); // Saturate >= 448.0f (incl. +Inf)
+    int exp = static_cast<int>((mag >> 23) & 0xFFu) - 127;
+    uint32_t mant = mag & 0x7FFFFFu;
+    if (exp >= -6) {
+        int e8 = exp + 7;
+        uint32_t m3 = mant >> 20;
+        uint32_t rem = mant & 0xFFFFFu;
+        if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+            m3 += 1u;
+            if (m3 == 8u) {
+                m3 = 0u;
+                e8 += 1;
+            }
+        }
+        if (e8 > 15 || (e8 == 15 && m3 >= 7u)) {
+            return static_cast<uint8_t>(sign | 0x7Eu);
+        }
+        return static_cast<uint8_t>(sign | (static_cast<uint32_t>(e8) << 3) | m3);
+    }
+    if (exp < -10) {
+        return sign;
+    }
+    uint32_t full_mant = 0x800000u | mant;
+    int shift = 14 - exp; // 21..24 for exp in -7..-10
+    uint32_t m3 = full_mant >> shift;
+    uint32_t half = 1u << (shift - 1);
+    uint32_t rem = full_mant & ((1u << shift) - 1u);
+    if (rem > half || (rem == half && (m3 & 1u))) {
+        m3 += 1u;
+    }
+    return static_cast<uint8_t>(sign | m3);
+}
+
+__global__ void absmax_kernel(const float* __restrict__ src, size_t n, float* __restrict__ d_absmax) {
+    __shared__ float smem[256];
+    int tid = threadIdx.x;
+    float local_max = 0.0f;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+         i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        float v = fabsf(src[i]);
+        if (v > local_max) local_max = v;
+    }
+    smem[tid] = local_max;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float other = smem[tid + s];
+            if (other > smem[tid]) smem[tid] = other;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        // IEEE-754 non-negative float bit patterns preserve numerical order under unsigned max.
+        atomicMax(reinterpret_cast<unsigned int*>(d_absmax), __float_as_uint(smem[0]));
+    }
+}
+
+__global__ void f32_to_fp8_e4m3_scaled_kernel(
+    const float* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    const float* __restrict__ d_absmax,
+    float* __restrict__ d_scale_out,
+    size_t n
+) {
+    float scale = fmaxf((*d_absmax) * (1.0f / 448.0f), 1e-12f);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *d_scale_out = scale;
+    }
+    float inv_scale = 1.0f / scale;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = f32_to_fp8_e4m3fn(src[idx] * inv_scale);
+    }
+}
+
+inline void launch_f32_to_fp8_e4m3(
+    const float* src, uint8_t* dst, float* d_absmax_scratch, float* d_scale_out, size_t n
+) {
+    if (n == 0) return;
+    cudaMemsetAsync(d_absmax_scratch, 0, sizeof(float));
+    int abs_blocks = static_cast<int>(std::min<size_t>((n + 255) / 256, 2048));
+    absmax_kernel<<<abs_blocks, 256>>>(src, n, d_absmax_scratch);
+    f32_to_fp8_e4m3_scaled_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(
+        src, dst, d_absmax_scratch, d_scale_out, n);
+}
+
 inline void dev_sgemm(
     cublasHandle_t cublas,
     bool trans_a, bool trans_b,
@@ -175,6 +319,104 @@ inline void dev_bgemm(
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
+}
+
+inline bool fp8_gemm_shape_ok(bool trans_a, bool trans_b, int M, int N, int K) {
+    // cuBLASLt FP8 Tensor Cores require op(lt_A)=T, op(lt_B)=N in column-major (row-major A @ B^T)
+    // and M, N, K multiples of 16.
+    return !trans_a && trans_b && M > 0 && N > 0 && K > 0 &&
+           (M % 16 == 0) && (N % 16 == 0) && (K % 16 == 0);
+}
+
+// FP8 (E4M3) Tensor-Core GEMM via cuBLASLt:
+// Row-major C[M, N] = alpha * (scale_a * A[M, K]) @ (scale_b * B[N, K])^T + beta * C[M, N]
+// Exact FP32 accumulation (FAST_ACCUM = 0) for training stability. Returns false if unsupported
+// so callers cleanly fall back to BF16/FP32 GEMM.
+inline bool dev_fp8_gemm(
+    cublasLtHandle_t cublas_lt,
+    void* workspace, size_t workspace_bytes,
+    bool trans_a, bool trans_b,
+    int M, int N, int K,
+    float alpha,
+    const uint8_t* dA, const float* d_scale_a,
+    const uint8_t* dB, const float* d_scale_b,
+    float beta, float* dC
+) {
+    if (!cublas_lt || !fp8_gemm_shape_ok(trans_a, trans_b, M, N, K)) return false;
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr; // lt_A = dB (col-major [K, N], transposed -> [N, K])
+    cublasLtMatrixLayout_t b_desc = nullptr; // lt_B = dA (col-major [K, M], non-trans -> [K, M])
+    cublasLtMatrixLayout_t c_desc = nullptr; // lt_C/D = dC (col-major [N, M])
+    cublasLtMatmulPreference_t pref = nullptr;
+
+    auto cleanup = [&]() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
+        if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+        if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+        if (desc) cublasLtMatmulDescDestroy(desc);
+    };
+
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return false;
+    }
+    cublasOperation_t op_a = CUBLAS_OP_T;
+    cublasOperation_t op_b = CUBLAS_OP_N;
+    int8_t fast_accum = 0;
+    const void* scale_lt_a = static_cast<const void*>(d_scale_b);
+    const void* scale_lt_b = static_cast<const void*>(d_scale_a);
+
+    if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_lt_a, sizeof(scale_lt_a)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_lt_b, sizeof(scale_lt_b)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    if (cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(K), static_cast<uint64_t>(N), static_cast<int64_t>(K)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<int64_t>(K)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32F, static_cast<uint64_t>(N), static_cast<uint64_t>(M), static_cast<int64_t>(N)) != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return false;
+    }
+    uint64_t max_ws = static_cast<uint64_t>(workspace_bytes);
+    if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)) != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    cublasLtMatmulHeuristicResult_t heuristic{};
+    int returned = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(
+            cublas_lt, desc, a_desc, b_desc, c_desc, c_desc,
+            pref, 1, &heuristic, &returned) != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        cleanup();
+        return false;
+    }
+
+    cublasStatus_t st = cublasLtMatmul(
+        cublas_lt, desc,
+        &alpha,
+        dB, a_desc,
+        dA, b_desc,
+        &beta,
+        dC, c_desc,
+        dC, c_desc,
+        &heuristic.algo,
+        workspace, workspace_bytes,
+        nullptr
+    );
+    cleanup();
+    return st == CUBLAS_STATUS_SUCCESS;
 }
 
 struct DeviceLayerActs {
@@ -268,11 +510,17 @@ struct CudaTrainerState {
     float rope_theta, rms_norm_eps;
     bool qk_norm, qkv_bias, tie_word_embeddings;
     bool use_bf16_gemm = true;
+    bool use_fp8_gemm = false;
     bool grad_checkpoint = false;
     cublasHandle_t cublas = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    void* d_lt_workspace = nullptr;
+    size_t lt_workspace_bytes = 32ULL * 1024ULL * 1024ULL; // 32 MB cuBLASLt workspace
 
     std::vector<float*> d_params;
     std::vector<uint16_t*> d_params_bf16;
+    std::vector<uint8_t*> d_params_fp8;
+    std::vector<float*> d_param_fp8_scale;
     std::vector<float*> d_grads;
     std::vector<float*> d_m;
     std::vector<float*> d_v;
@@ -283,6 +531,13 @@ struct CudaTrainerState {
     // Reusable BF16 scratch buffers for activation/gradient casts before dev_bgemm.
     uint16_t* d_bf16_a = nullptr;
     uint16_t* d_bf16_b = nullptr;
+
+    // Reusable FP8 (E4M3) activation scratch buffers and per-tensor device scales.
+    uint8_t* d_fp8_a = nullptr;
+    uint8_t* d_fp8_b = nullptr;
+    float* d_fp8_scale_a = nullptr;
+    float* d_fp8_scale_b = nullptr;
+    float* d_fp8_absmax = nullptr;
 
     std::vector<DeviceLayerActs> acts;
     DeviceLayerActs recompute_acts; // shared layer workspace when grad_checkpoint == true
@@ -336,6 +591,13 @@ static uint16_t* dev_alloc_bf16(size_t count) {
     uint16_t* p = nullptr;
     if (count == 0) count = 1;
     if (cudaMalloc(&p, count * sizeof(uint16_t)) != cudaSuccess) return nullptr;
+    return p;
+}
+
+static uint8_t* dev_alloc_fp8(size_t count) {
+    uint8_t* p = nullptr;
+    if (count == 0) count = 1;
+    if (cudaMalloc(&p, count * sizeof(uint8_t)) != cudaSuccess) return nullptr;
     return p;
 }
 
@@ -394,6 +656,46 @@ static void refresh_bf16_weights(CudaTrainerState* st) {
     }
 }
 
+static void refresh_fp8_weights(CudaTrainerState* st) {
+    if (!st->use_fp8_gemm) return;
+    for (size_t i = 0; i < st->d_params_fp8.size(); ++i) {
+        if (st->d_params_fp8[i]) {
+            launch_f32_to_fp8_e4m3(
+                st->d_params[i], st->d_params_fp8[i],
+                st->d_fp8_absmax, st->d_param_fp8_scale[i],
+                st->param_sizes[i]);
+        }
+    }
+}
+
+// Forward linear projection out[M, N] = x[M, K] @ W[N, K]^T using pre-quantized FP8 activation
+// when available, with automatic fallback to BF16 or FP32 GEMM.
+static void trainer_fwd_gemm_prequant(
+    CudaTrainerState* st,
+    int M, int N, int K,
+    const float* x_f32,
+    bool x_fp8_ready,
+    size_t w_idx,
+    float* out_f32
+) {
+    if (x_fp8_ready && st->d_params_fp8[w_idx] &&
+        dev_fp8_gemm(
+            st->cublas_lt, st->d_lt_workspace, st->lt_workspace_bytes,
+            false, true, M, N, K,
+            1.0f,
+            st->d_fp8_a, st->d_fp8_scale_a,
+            st->d_params_fp8[w_idx], st->d_param_fp8_scale[w_idx],
+            0.0f, out_f32)) {
+        return;
+    }
+    if (st->use_bf16_gemm) {
+        launch_f32_to_bf16(x_f32, st->d_bf16_a, static_cast<size_t>(M) * K);
+        dev_bgemm(st->cublas, false, true, M, N, K, 1.0f, st->d_bf16_a, st->d_params_bf16[w_idx], 0.0f, out_f32);
+    } else {
+        dev_sgemm(st->cublas, false, true, M, N, K, 1.0f, x_f32, st->d_params[w_idx], 0.0f, out_f32);
+    }
+}
+
 // Run one Transformer layer forward from `x_in`, storing intermediates into `a`.
 // When `x_next != nullptr`, also computes `x_next = w_down(swiglu_out) + x_mid`.
 // When `x_next == nullptr` (during activation-checkpointed backward recompute), skips the final
@@ -419,7 +721,14 @@ static void run_layer_forward(
     float* w_fnorm = st->d_params[ffn_off + 0];
 
     rmsnorm_fwd_kernel<<<rows, 256>>>(x_in, w_anorm, a.attn_norm_out, a.attn_inv_rms, rows, dim, st->rms_norm_eps);
-    if (st->use_bf16_gemm) {
+    if (st->use_fp8_gemm &&
+        (fp8_gemm_shape_ok(false, true, rows, q_dim, dim) || fp8_gemm_shape_ok(false, true, rows, kv_dim, dim))) {
+        // Quantize attn_norm_out to FP8 once and reuse across Q, K, V projections.
+        launch_f32_to_fp8_e4m3(a.attn_norm_out, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(rows) * dim);
+        trainer_fwd_gemm_prequant(st, rows, q_dim, dim, a.attn_norm_out, true, base + 1, a.q_raw);
+        trainer_fwd_gemm_prequant(st, rows, kv_dim, dim, a.attn_norm_out, true, base + 2, a.k_raw);
+        trainer_fwd_gemm_prequant(st, rows, kv_dim, dim, a.attn_norm_out, true, base + 3, a.v);
+    } else if (st->use_bf16_gemm) {
         // Cast attn_norm_out to BF16 once and reuse across Q, K, V projections.
         launch_f32_to_bf16(a.attn_norm_out, st->d_bf16_a, static_cast<size_t>(rows) * dim);
         dev_bgemm(st->cublas, false, true, rows, q_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 1], 0.0f, a.q_raw);
@@ -452,7 +761,10 @@ static void run_layer_forward(
                    batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
     if (profile_attn) st->prof.mark_attn(st->prof.attn_f1, l);
 
-    if (st->use_bf16_gemm) {
+    if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, rows, dim, q_dim)) {
+        launch_f32_to_fp8_e4m3(a.attn_out, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(rows) * q_dim);
+        trainer_fwd_gemm_prequant(st, rows, dim, q_dim, a.attn_out, true, base + 4, a.x_mid);
+    } else if (st->use_bf16_gemm) {
         launch_f32_to_bf16(a.attn_out, st->d_bf16_a, static_cast<size_t>(rows) * q_dim);
         dev_bgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 4], 0.0f, a.x_mid);
     } else {
@@ -461,7 +773,12 @@ static void run_layer_forward(
     add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(a.x_mid, x_in, static_cast<size_t>(rows) * dim);
 
     rmsnorm_fwd_kernel<<<rows, 256>>>(a.x_mid, w_fnorm, a.ffn_norm_out, a.ffn_inv_rms, rows, dim, st->rms_norm_eps);
-    if (st->use_bf16_gemm) {
+    if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, rows, hdim, dim)) {
+        // Quantize ffn_norm_out to FP8 once and reuse across gate and up projections.
+        launch_f32_to_fp8_e4m3(a.ffn_norm_out, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(rows) * dim);
+        trainer_fwd_gemm_prequant(st, rows, hdim, dim, a.ffn_norm_out, true, ffn_off + 1, a.gate);
+        trainer_fwd_gemm_prequant(st, rows, hdim, dim, a.ffn_norm_out, true, ffn_off + 2, a.up);
+    } else if (st->use_bf16_gemm) {
         // Cast ffn_norm_out to BF16 once and reuse across gate and up projections.
         launch_f32_to_bf16(a.ffn_norm_out, st->d_bf16_a, static_cast<size_t>(rows) * dim);
         dev_bgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 1], 0.0f, a.gate);
@@ -473,7 +790,10 @@ static void run_layer_forward(
     swiglu_fwd_kernel<<<(static_cast<size_t>(rows) * hdim + 255) / 256, 256>>>(a.gate, a.up, a.swiglu_out, rows * hdim);
 
     if (x_next) {
-        if (st->use_bf16_gemm) {
+        if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, rows, dim, hdim)) {
+            launch_f32_to_fp8_e4m3(a.swiglu_out, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(rows) * hdim);
+            trainer_fwd_gemm_prequant(st, rows, dim, hdim, a.swiglu_out, true, ffn_off + 3, x_next);
+        } else if (st->use_bf16_gemm) {
             launch_f32_to_bf16(a.swiglu_out, st->d_bf16_a, static_cast<size_t>(rows) * hdim);
             dev_bgemm(st->cublas, false, true, rows, dim, hdim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 3], 0.0f, x_next);
         } else {
@@ -554,10 +874,21 @@ void* hsf_cuda_trainer_create_on_device(
     // True BF16 mixed-precision GEMMs: default ON on sm_80+, disableable via HSF_BF16_GEMM=0.
     const char* bf16_env = std::getenv("HSF_BF16_GEMM");
     st->use_bf16_gemm = !(bf16_env && std::strcmp(bf16_env, "0") == 0);
+    // Opt-in FP8 (E4M3) mixed-precision GEMMs via cuBLASLt on sm_89+ (Ada/Hopper/Blackwell).
+    const char* fp8_env = std::getenv("HSF_FP8_GEMM");
+    st->use_fp8_gemm = (fp8_env && std::strcmp(fp8_env, "1") == 0);
     {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id) == cudaSuccess && major < 8) {
-            st->use_bf16_gemm = false;
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id) == cudaSuccess) {
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id);
+            if (major < 8) {
+                st->use_bf16_gemm = false;
+            }
+            if (major < 8 || (major == 8 && minor < 9)) {
+                st->use_fp8_gemm = false;
+            }
+        } else {
+            st->use_fp8_gemm = false;
         }
     }
 
@@ -567,8 +898,18 @@ void* hsf_cuda_trainer_create_on_device(
     }
     cublasSetMathMode(st->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
 
+    if (st->use_fp8_gemm) {
+        if (cublasLtCreate(&st->cublas_lt) != CUBLAS_STATUS_SUCCESS ||
+            cudaMalloc(&st->d_lt_workspace, st->lt_workspace_bytes) != cudaSuccess) {
+            hsf_cuda_trainer_destroy(st);
+            return nullptr;
+        }
+    }
+
     st->d_params.resize(n_params, nullptr);
     st->d_params_bf16.resize(n_params, nullptr);
+    st->d_params_fp8.resize(n_params, nullptr);
+    st->d_param_fp8_scale.resize(n_params, nullptr);
     st->d_grads.resize(n_params, nullptr);
     st->d_m.resize(n_params, nullptr);
     st->d_v.resize(n_params, nullptr);
@@ -601,10 +942,15 @@ void* hsf_cuda_trainer_create_on_device(
         size_t per_layer = 9 + bias_cnt + qk_cnt;
         auto exempt = [&](size_t idx) { if (idx < st->decay.size()) st->decay[idx] = 0; };
         auto alloc_bf16_shadow = [&](size_t idx) -> bool {
-            if (!st->use_bf16_gemm || idx >= st->d_params_bf16.size()) return true;
-            if (!st->d_params_bf16[idx]) {
+            if (idx >= st->d_params_bf16.size()) return true;
+            if (st->use_bf16_gemm && !st->d_params_bf16[idx]) {
                 st->d_params_bf16[idx] = dev_alloc_bf16(st->param_sizes[idx]);
                 if (!st->d_params_bf16[idx]) return false;
+            }
+            if (st->use_fp8_gemm && !st->d_params_fp8[idx]) {
+                st->d_params_fp8[idx] = dev_alloc_fp8(st->param_sizes[idx]);
+                st->d_param_fp8_scale[idx] = dev_alloc(1);
+                if (!st->d_params_fp8[idx] || !st->d_param_fp8_scale[idx]) return false;
             }
             return true;
         };
@@ -645,6 +991,21 @@ void* hsf_cuda_trainer_create_on_device(
             return nullptr;
         }
         refresh_bf16_weights(st);
+    }
+    if (st->use_fp8_gemm) {
+        size_t max_act_dim = static_cast<size_t>(std::max({dim, st->q_dim, st->kv_dim, hidden_dim}));
+        size_t fp8_a_elems = r * max_act_dim;
+        size_t fp8_b_elems = std::max(r * max_act_dim, static_cast<size_t>(st->lm_chunk) * vocab_size);
+        st->d_fp8_a = dev_alloc_fp8(fp8_a_elems);
+        st->d_fp8_b = dev_alloc_fp8(fp8_b_elems);
+        st->d_fp8_scale_a = dev_alloc(1);
+        st->d_fp8_scale_b = dev_alloc(1);
+        st->d_fp8_absmax = dev_alloc(1);
+        if (!st->d_fp8_a || !st->d_fp8_b || !st->d_fp8_scale_a || !st->d_fp8_scale_b || !st->d_fp8_absmax) {
+            hsf_cuda_trainer_destroy(st);
+            return nullptr;
+        }
+        refresh_fp8_weights(st);
     }
 
     st->acts.resize(n_layers);
@@ -715,7 +1076,7 @@ void* hsf_cuda_trainer_create_on_device(
         "[cuda-trainer dev=%d] attention: %s | gemm: %s | lm_chunk: %d | grad_ckpt: %s\n",
         device_id,
         attn_kernel_name(st->attn_kernel),
-        st->use_bf16_gemm ? "bf16" : "fp32",
+        st->use_fp8_gemm ? "fp8 (cublasLt E4M3)" : (st->use_bf16_gemm ? "bf16" : "fp32"),
         st->lm_chunk,
         st->grad_checkpoint ? "on" : "off"
     );
@@ -744,13 +1105,22 @@ void hsf_cuda_trainer_destroy(void* handle) {
     auto* st = static_cast<CudaTrainerState*>(handle);
     cudaSetDevice(st->device_id);
     if (st->cublas) cublasDestroy(st->cublas);
+    if (st->cublas_lt) cublasLtDestroy(st->cublas_lt);
+    dev_free(st->d_lt_workspace);
     for (auto p : st->d_params) dev_free(p);
     for (auto p : st->d_params_bf16) dev_free(p);
+    for (auto p : st->d_params_fp8) dev_free(p);
+    for (auto p : st->d_param_fp8_scale) dev_free(p);
     for (auto p : st->d_grads) dev_free(p);
     for (auto p : st->d_m) dev_free(p);
     for (auto p : st->d_v) dev_free(p);
     dev_free(st->d_bf16_a);
     dev_free(st->d_bf16_b);
+    dev_free(st->d_fp8_a);
+    dev_free(st->d_fp8_b);
+    dev_free(st->d_fp8_scale_a);
+    dev_free(st->d_fp8_scale_b);
+    dev_free(st->d_fp8_absmax);
     for (auto& a : st->acts) free_layer_acts(a);
     free_layer_acts(st->recompute_acts);
     dev_free(st->d_x_last); dev_free(st->d_final_norm_out); dev_free(st->d_final_inv_rms);
@@ -810,7 +1180,10 @@ int32_t hsf_cuda_trainer_eval_loss(
     for (int r0 = 0; r0 < rows; r0 += st->lm_chunk) {
         int c = std::min(st->lm_chunk, rows - r0);
         const float* h_chunk = st->d_final_norm_out + static_cast<size_t>(r0) * st->dim;
-        if (st->use_bf16_gemm) {
+        if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, c, st->vocab_size, st->dim)) {
+            launch_f32_to_fp8_e4m3(h_chunk, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(c) * st->dim);
+            trainer_fwd_gemm_prequant(st, c, st->vocab_size, st->dim, h_chunk, true, head_idx, st->d_logits_chunk);
+        } else if (st->use_bf16_gemm) {
             launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * st->dim);
             dev_bgemm(st->cublas, false, true, c, st->vocab_size, st->dim, 1.0f, st->d_bf16_a, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
         } else {
@@ -871,7 +1244,20 @@ int32_t hsf_cuda_trainer_forward_backward(
         int c = std::min(st->lm_chunk, rows - r0);
         const float* h_chunk = st->d_final_norm_out + static_cast<size_t>(r0) * dim;
         float* dh_chunk = st->d_dfinal_norm_out + static_cast<size_t>(r0) * dim;
-        if (st->use_bf16_gemm) {
+        if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, c, st->vocab_size, dim)) {
+            launch_f32_to_fp8_e4m3(h_chunk, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(c) * dim);
+            trainer_fwd_gemm_prequant(st, c, st->vocab_size, dim, h_chunk, true, head_idx, st->d_logits_chunk);
+            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+            if (st->use_bf16_gemm) {
+                launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
+                launch_f32_to_bf16(st->d_logits_chunk, st->d_bf16_b, static_cast<size_t>(c) * st->vocab_size);
+                dev_bgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_bf16_b, st->d_params_bf16[head_idx], 0.0f, dh_chunk);
+                dev_bgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_bf16_b, st->d_bf16_a, 1.0f, st->d_grads[head_idx]);
+            } else {
+                dev_sgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_logits_chunk, st->d_params[head_idx], 0.0f, dh_chunk);
+                dev_sgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_logits_chunk, h_chunk, 1.0f, st->d_grads[head_idx]);
+            }
+        } else if (st->use_bf16_gemm) {
             launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
             dev_bgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
             cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
@@ -1046,6 +1432,7 @@ int32_t hsf_cuda_trainer_adamw_step(
         );
     }
     refresh_bf16_weights(st);
+    refresh_fp8_weights(st);
     return 1;
 }
 

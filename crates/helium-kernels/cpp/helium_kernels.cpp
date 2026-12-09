@@ -24,6 +24,7 @@
 extern "C" {
 int32_t hsf_metal_available(void);
 int32_t hsf_metal_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
+int32_t hsf_metal_sgemm_q4_0(const float*, const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
 }
 #endif
 
@@ -463,6 +464,148 @@ void hsf_sgemm_q8_0(
                 acc += sub * b_sc[blk];
             }
             C[m * N + n] = acc;
+        }
+    });
+}
+
+void hsf_quantize_q4_0(
+    const float* src,
+    uint8_t* packed,
+    float* scales,
+    int32_t rows,
+    int32_t cols
+) {
+    if (rows <= 0 || cols <= 0) return;
+    int32_t blocks_per_row = (cols + 31) / 32;
+    int32_t total_blocks = rows * blocks_per_row;
+    global_pool().parallel_for(total_blocks, [&](int32_t idx0, int32_t idx1) {
+        for (int32_t idx = idx0; idx < idx1; ++idx) {
+            int32_t r = idx / blocks_per_row;
+            int32_t blk = idx % blocks_per_row;
+            int32_t k0 = blk * 32;
+            int32_t k1 = std::min(cols, k0 + 32);
+            const float* row = src + static_cast<size_t>(r) * cols;
+
+            float amax = 0.0f;
+            for (int32_t k = k0; k < k1; ++k) {
+                amax = std::max(amax, std::fabs(row[k]));
+            }
+            float scale = amax / 7.0f;
+            scales[idx] = scale;
+            float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+
+            uint8_t* dst = packed + static_cast<size_t>(idx) * 16;
+            for (int32_t j = 0; j < 16; ++j) {
+                int32_t i_lo = k0 + j;
+                int32_t i_hi = k0 + 16 + j;
+                uint8_t lo = 8u;
+                uint8_t hi = 8u;
+                if (i_lo < k1) {
+                    int32_t v = static_cast<int32_t>(std::round(row[i_lo] * inv));
+                    lo = static_cast<uint8_t>(std::clamp(v, -8, 7) + 8);
+                }
+                if (i_hi < k1) {
+                    int32_t v = static_cast<int32_t>(std::round(row[i_hi] * inv));
+                    hi = static_cast<uint8_t>(std::clamp(v, -8, 7) + 8);
+                }
+                dst[j] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+            }
+        }
+    });
+}
+
+void hsf_sgemm_q4_0(
+    const float* a,
+    const uint8_t* b_packed,
+    const float* b_scales,
+    float* c,
+    int32_t m,
+    int32_t n,
+    int32_t k
+) {
+    if (m <= 0 || n <= 0) return;
+    if (k <= 0) {
+        std::memset(c, 0, sizeof(float) * static_cast<size_t>(m) * static_cast<size_t>(n));
+        return;
+    }
+
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available() &&
+        static_cast<int64_t>(m) * n * k >= 4096) {
+        if (hsf_metal_sgemm_q4_0(a, b_packed, b_scales, c, m, n, k)) return;
+    }
+#endif
+
+    int32_t blocks_per_row = (k + 31) / 32;
+    int32_t full_blocks = k / 32;
+    global_pool().parallel_for(m * n, [&](int32_t idx0, int32_t idx1) {
+#if defined(__aarch64__)
+        const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+        const int8x16_t bias = vdupq_n_s8(8);
+#endif
+        for (int32_t idx = idx0; idx < idx1; ++idx) {
+            int32_t mi = idx / n;
+            int32_t ni = idx % n;
+            const float* a_row = a + static_cast<size_t>(mi) * k;
+            const uint8_t* b_row = b_packed + static_cast<size_t>(ni) * blocks_per_row * 16;
+            const float* b_sc = b_scales + static_cast<size_t>(ni) * blocks_per_row;
+            float acc = 0.0f;
+
+            for (int32_t blk = 0; blk < full_blocks; ++blk) {
+                const float* a_blk = a_row + blk * 32;
+                const uint8_t* pb = b_row + blk * 16;
+#if defined(__aarch64__)
+                uint8x16_t raw = vld1q_u8(pb);
+                int8x16_t lo_s8 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_lo)), bias);
+                int8x16_t hi_s8 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), bias);
+
+                int16x8_t lo0 = vmovl_s8(vget_low_s8(lo_s8));
+                int16x8_t lo1 = vmovl_s8(vget_high_s8(lo_s8));
+                int16x8_t hi0 = vmovl_s8(vget_low_s8(hi_s8));
+                int16x8_t hi1 = vmovl_s8(vget_high_s8(hi_s8));
+
+                float32x4_t s0 = vmulq_f32(vld1q_f32(a_blk + 0), vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))));
+                float32x4_t s1 = vmulq_f32(vld1q_f32(a_blk + 4), vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))));
+                s0 = vfmaq_f32(s0, vld1q_f32(a_blk + 8), vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))));
+                s1 = vfmaq_f32(s1, vld1q_f32(a_blk + 12), vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))));
+                s0 = vfmaq_f32(s0, vld1q_f32(a_blk + 16), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))));
+                s1 = vfmaq_f32(s1, vld1q_f32(a_blk + 20), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))));
+                s0 = vfmaq_f32(s0, vld1q_f32(a_blk + 24), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))));
+                s1 = vfmaq_f32(s1, vld1q_f32(a_blk + 28), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))));
+
+                float sub = vaddvq_f32(vaddq_f32(s0, s1));
+#else
+                float sub = 0.0f;
+                for (int32_t j = 0; j < 16; ++j) {
+                    uint8_t byte = pb[j];
+                    int32_t q_lo = static_cast<int32_t>(byte & 0x0Fu) - 8;
+                    int32_t q_hi = static_cast<int32_t>(byte >> 4) - 8;
+                    sub += a_blk[j] * static_cast<float>(q_lo) + a_blk[16 + j] * static_cast<float>(q_hi);
+                }
+#endif
+                acc += sub * b_sc[blk];
+            }
+
+            if (full_blocks < blocks_per_row) {
+                int32_t blk = full_blocks;
+                int32_t k0 = blk * 32;
+                const uint8_t* pb = b_row + blk * 16;
+                float sub = 0.0f;
+                for (int32_t j = 0; j < 16; ++j) {
+                    uint8_t byte = pb[j];
+                    int32_t i_lo = k0 + j;
+                    int32_t i_hi = k0 + 16 + j;
+                    if (i_lo < k) {
+                        sub += a_row[i_lo] * static_cast<float>(static_cast<int32_t>(byte & 0x0Fu) - 8);
+                    }
+                    if (i_hi < k) {
+                        sub += a_row[i_hi] * static_cast<float>(static_cast<int32_t>(byte >> 4) - 8);
+                    }
+                }
+                acc += sub * b_sc[blk];
+            }
+
+            c[static_cast<size_t>(mi) * n + ni] = acc;
         }
     });
 }

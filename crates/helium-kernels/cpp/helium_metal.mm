@@ -65,12 +65,59 @@ kernel void sgemm_tiled(
         C[idx] = p.alpha * acc + (p.beta == 0.0f ? 0.0f : p.beta * C[idx]);
     }
 }
+
+struct Q4GemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint blocksPerRow;
+};
+
+// Symmetric block-32 Q4_0 GEMV/SGEMM: C[m, n] = sum_k A[m, k] * dequant(B_packed[n, k], B_scales[n, k/32]).
+// One 32-thread simdgroup computes each output element C[m, n] with coalesced 16-byte packed reads.
+kernel void sgemm_q4_0(
+    device const float* A [[buffer(0)]],
+    device const uchar* B_packed [[buffer(1)]],
+    device const float* B_scales [[buffer(2)]],
+    device float* C [[buffer(3)]],
+    constant Q4GemmParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    uint n = tgid.x * 4u + tid.y;
+    uint m = tgid.y;
+    uint lane = tid.x; // 0..31
+    if (m >= p.M || n >= p.N) return;
+
+    uint half = lane >> 4;
+    uint byte_idx = lane & 15u;
+    uint a_base = m * p.K;
+    uint b_blk_base = n * p.blocksPerRow;
+
+    float acc = 0.0f;
+    for (uint blk = 0; blk < p.blocksPerRow; ++blk) {
+        uint k = blk * 32u + lane;
+        if (k < p.K) {
+            uint blk_idx = b_blk_base + blk;
+            uchar raw = B_packed[blk_idx * 16u + byte_idx];
+            int q = int(half ? (raw >> 4) : (raw & 0x0Fu)) - 8;
+            float sc = B_scales[blk_idx];
+            acc = fma(A[a_base + k], float(q) * sc, acc);
+        }
+    }
+
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        C[m * p.N + n] = acc;
+    }
+}
 )";
 
 struct MetalContext {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> gemm_pso = nil;
+    id<MTLComputePipelineState> q4_pso = nil;
     std::mutex mu;
     bool ok = false;
 
@@ -88,8 +135,12 @@ struct MetalContext {
 
             id<MTLFunction> fn = [lib newFunctionWithName:@"sgemm_tiled"];
             if (!fn) return;
-
             gemm_pso = [device newComputePipelineStateWithFunction:fn error:&err];
+
+            id<MTLFunction> q4_fn = [lib newFunctionWithName:@"sgemm_q4_0"];
+            if (q4_fn) {
+                q4_pso = [device newComputePipelineStateWithFunction:q4_fn error:&err];
+            }
             if (gemm_pso) ok = true;
         }
     }
@@ -171,6 +222,67 @@ int32_t hsf_metal_sgemm(
         // buffers (tens of GB over a long eval/training run).
         [bufA release];
         [bufB release];
+        [bufC release];
+    }
+    return 1;
+}
+
+int32_t hsf_metal_sgemm_q4_0(
+    const float* A,
+    const uint8_t* B_packed,
+    const float* B_scales,
+    float* C,
+    int32_t M,
+    int32_t N,
+    int32_t K
+) {
+    auto& ctx = metal_ctx();
+    if (!ctx.ok || !ctx.q4_pso || M <= 0 || N <= 0 || K <= 0) return 0;
+
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    @autoreleasepool {
+        uint32_t blocks_per_row = static_cast<uint32_t>((K + 31) / 32);
+        size_t sizeA = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
+        size_t sizeB = static_cast<size_t>(N) * blocks_per_row * 16;
+        size_t sizeS = static_cast<size_t>(N) * blocks_per_row * sizeof(float);
+        size_t sizeC = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+
+        id<MTLBuffer> bufA = [ctx.device newBufferWithBytes:A length:sizeA options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufB = [ctx.device newBufferWithBytes:B_packed length:sizeB options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufS = [ctx.device newBufferWithBytes:B_scales length:sizeS options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufC = [ctx.device newBufferWithLength:sizeC options:MTLResourceStorageModeShared];
+
+        struct {
+            uint32_t M, N, K, blocksPerRow;
+        } params = {
+            static_cast<uint32_t>(M),
+            static_cast<uint32_t>(N),
+            static_cast<uint32_t>(K),
+            blocks_per_row
+        };
+
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ctx.q4_pso];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:bufB offset:0 atIndex:1];
+        [enc setBuffer:bufS offset:0 atIndex:2];
+        [enc setBuffer:bufC offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+
+        MTLSize tg = MTLSizeMake(32, 4, 1);
+        MTLSize groups = MTLSizeMake((static_cast<NSUInteger>(N) + 3) / 4, static_cast<NSUInteger>(M), 1);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+        [enc endEncoding];
+
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        std::memcpy(C, [bufC contents], sizeC);
+
+        [bufA release];
+        [bufB release];
+        [bufS release];
         [bufC release];
     }
     return 1;

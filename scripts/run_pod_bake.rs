@@ -223,6 +223,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let preset = get_arg(&args, "--preset", "small");
     let steps = get_arg(&args, "--steps", "600");
+    let hf_model = get_arg(&args, "--hf-model", "");
     let fineweb_pages = get_arg(&args, "--fineweb-pages", "300");
     let arch_flags = get_arg(&args, "--arch-flags", "");
     let resume_base = get_arg(&args, "--resume-base", "");
@@ -309,9 +310,14 @@ fn main() {
             }
         }
 
+        let arch_arg = if arch_flags.is_empty() {
+            String::new()
+        } else {
+            format!(" {arch_flags}")
+        };
         let sft_cmd = if sft_steps > 0 {
             format!(
-                " && ./target/release/helium preflight --preset {preset} --tok artifacts/helium_gpu.hsftok --sft {sft_remote} --sft-steps {sft_steps} --batch-size {batch_size} --seq-len 512 --dry-run && ./target/release/helium sft --backend cuda --data {sft_remote} --tok artifacts/helium_gpu.hsftok --resume {base_remote} --preset {preset} --batch-size {batch_size} --seq-len 512{gc_flag} --steps {sft_steps} --eval-every 100 --lr 2e-4 --log-every 50 --out artifacts/helium_{preset}_agent{tag}.hsf"
+                " && ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --sft {sft_remote} --sft-steps {sft_steps} --batch-size {batch_size} --seq-len 512 --dry-run && ./target/release/helium sft --backend cuda --data {sft_remote} --tok artifacts/helium_gpu.hsftok --resume {base_remote} --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len 512{gc_flag} --steps {sft_steps} --eval-every 100 --lr 2e-4 --log-every 50 --out artifacts/helium_{preset}_agent{tag}.hsf"
             )
         } else {
             String::new()
@@ -331,12 +337,26 @@ fn main() {
             String::new()
         };
 
-        let arch_arg = if arch_flags.is_empty() {
-            String::new()
-        } else {
-            format!(" {arch_flags}")
-        };
-        let train_or_resume = if !resume_base.is_empty() {
+        let train_or_resume = if !hf_model.is_empty() {
+            let cpt_steps = get_arg(&args, "--cpt-steps", "20");
+            let lora_steps = get_arg(&args, "--lora-steps", "80");
+            let dpo_n = if dpo_steps > 0 { dpo_steps } else { 15 };
+            let grpo_n = if grpo_steps > 0 { grpo_steps } else { 15 };
+            format!(
+                "mkdir -p models/hf_base artifacts/hf_exported{tag} && \
+                for f in config.json tokenizer.json model.safetensors; do curl -sSL --fail \"https://huggingface.co/{hf_model}/resolve/main/$f\" -o \"models/hf_base/$f\"; done && \
+                rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && \
+                ./target/release/helium inspect --hf-dir models/hf_base && \
+                ./target/release/helium rag index --data crates --out artifacts/helium_rag.hsfrag && \
+                ./target/release/helium pack-cpt --data crates --rag artifacts/helium_rag.hsfrag --tok models/hf_base --out artifacts/hf_cpt.bin && \
+                ./target/release/helium cpt --backend cuda --hf-dir models/hf_base --bin artifacts/hf_cpt.bin --schedule wsd --freeze-embeddings --l2sp 1e-4 --steps {cpt_steps} --batch-size 2 --seq-len 256 --log-every 5 --out artifacts/hf_cpt.hsf && \
+                ./target/release/helium lora --backend cuda --ckpt artifacts/hf_cpt.hsf --tok models/hf_base --data artifacts/rich_sft.txt --rank 16 --steps {lora_steps} --batch-size 2 --seq-len 256 --lr 2e-4 --log-every 10 --out artifacts/hf_lora.hsf --lora-out artifacts/hf_lora{tag}.hsflora && \
+                ./target/release/helium merge-lora --ckpt artifacts/hf_cpt.hsf --lora artifacts/hf_lora{tag}.hsflora --out artifacts/hf_merged.hsf && \
+                ./target/release/helium dpo --backend cuda --ckpt artifacts/hf_merged.hsf --data artifacts/dpo_pairs.jsonl --tok models/hf_base --steps {dpo_n} --lr 1e-5 --beta 0.1 --out artifacts/hf_dpo.hsf && \
+                ./target/release/helium grpo-agent --backend cuda --ckpt artifacts/hf_dpo.hsf --sft-anchor artifacts/rich_sft.txt --tok models/hf_base --steps {grpo_n} --lr 2e-5 --out artifacts/hf_rl.hsf && \
+                ./target/release/helium export-hf --ckpt artifacts/hf_rl.hsf --out artifacts/hf_exported{tag} --dtype bf16"
+            )
+        } else if !resume_base.is_empty() {
             format!("true{sft_cmd}{dpo_cmd}{grpo_cmd}")
         } else {
             format!(
@@ -448,18 +468,26 @@ fn main() {
 
         let out_dir = repo_root.join("artifacts");
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-        let mut downloads = if resume_base.is_empty() {
+        let mut downloads = if !hf_model.is_empty() {
+            fs::create_dir_all(out_dir.join(format!("hf_exported{tag}"))).map_err(|e| e.to_string())?;
+            vec![
+                format!("hf_lora{tag}.hsflora"),
+                format!("hf_exported{tag}/model.safetensors"),
+                format!("hf_exported{tag}/config.json"),
+                "helium_rag.hsfrag".to_string(),
+            ]
+        } else if resume_base.is_empty() {
             vec![format!("helium_{preset}_base{tag}.hsf"), "helium_gpu.hsftok".to_string()]
         } else {
             Vec::new()
         };
-        if sft_steps > 0 {
+        if hf_model.is_empty() && sft_steps > 0 {
             downloads.push(format!("helium_{preset}_agent{tag}.hsf"));
         }
-        if dpo_steps > 0 && sft_steps > 0 {
+        if hf_model.is_empty() && dpo_steps > 0 && sft_steps > 0 {
             downloads.push(format!("helium_{preset}_dpo{tag}.hsf"));
         }
-        if grpo_steps > 0 && sft_steps > 0 {
+        if hf_model.is_empty() && grpo_steps > 0 && sft_steps > 0 {
             downloads.push(format!("helium_{preset}_rl{tag}.hsf"));
         }
         for fname in downloads {

@@ -792,6 +792,7 @@ fn main() {
         cloud: get_arg(&args, "--cloud").unwrap_or_else(|| "SECURE".into()),
     };
     let poll = Duration::from_secs(get_arg(&args, "--poll-secs").and_then(|v| v.parse().ok()).unwrap_or(20).max(5));
+    let downloads = get_all(&args, "--download");
     let tag = get_arg(&args, "--tag").unwrap_or_default();
     let script = remote_script(&plan);
     println!(
@@ -926,7 +927,29 @@ fn main() {
                     if let (Some(c), true) = (code, has_exit && lines.len() < 4001) {
                         let el = started.elapsed().as_secs_f64() / 60.0;
                         println!("[validate] remote script exited with {c} after {el:.1} min");
-                        return if c == 0 { Ok(()) } else { Err(format!("remote validation failed (exit {c}); see {}", local_log.display())) };
+                        if c == 0 {
+                            for spec in &downloads {
+                                if let Some((rem, loc)) = spec.split_once(':') {
+                                    let lp = Path::new(loc);
+                                    if let Some(par) = lp.parent() { let _ = fs::create_dir_all(par); }
+                                    println!("[validate] downloading {rem} -> {loc} ...");
+                                    let st = Command::new("scp")
+                                        .args([
+                                            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                                            "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+                                            "-r", "-P", &port.to_string(), "-i", &priv_key,
+                                            &format!("root@{ip}:{rem}"), loc,
+                                        ])
+                                        .status()
+                                        .map_err(|e| format!("scp {rem}: {e}"))?;
+                                    if !st.success() {
+                                        eprintln!("[validate] WARNING: scp failed for {rem} -> {loc}");
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        return Err(format!("remote validation failed (exit {c}); see {}", local_log.display()));
                     }
                     if code.is_some() {
                         next_poll = Instant::now();

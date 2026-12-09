@@ -904,6 +904,7 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let out_dir = PathBuf::from(get_arg(&args, "--out", "artifacts/vuln"));
     let ghsa_pages: usize = get_arg(&args, "--ghsa-pages", "6").parse().unwrap_or(6);
+    let grpo_advs: usize = get_arg(&args, "--grpo-advs", "800").parse().unwrap_or(800);
     let rag_dir = out_dir.join("rag_corpus");
     fs::create_dir_all(&rag_dir).map_err(|e| e.to_string())?;
 
@@ -1013,7 +1014,7 @@ fn main() -> Result<(), String> {
             write_dpo_pair(&mut dpo, &prompt, &ans, bad)?;
             n_dpo += 1;
         }
-        if idx < 80 {
+        if idx < grpo_advs {
             let hints: Vec<&str> = if a.package.is_empty() { vec!["upgrade", "fix"] } else { vec![a.package.as_str(), "upgrade"] };
             write_grpo_item(&mut grpo, &a.id, &prompt, &a.cwe_id, &a.package, true, &hints)?;
             n_grpo += 1;

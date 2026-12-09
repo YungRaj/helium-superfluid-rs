@@ -899,7 +899,7 @@ impl Backend for HostBackend {
     fn kv_copy_pages(&self, c: &KvDev, src: DPtr, dst: DPtr, n: usize) -> BResult {
         if self.deferring() { let c = *c; return self.enqueue(Box::new(move |hb| hb.kv_copy_pages(&c, src, dst, n))); }
         let (s, d) = (self.rd::<i32>(src, n)?, self.rd::<i32>(dst, n)?);
-        let page = c.n_kv_heads * c.page_size * c.head_dim * if c.f32 { 4 } else { 2 };
+        let page = c.n_kv_heads * c.page_size * c.head_dim * c.dtype.bytes();
         for i in 0..n {
             for pool in [c.k, c.v] {
                 let data = self.rd::<u8>(pool + (s[i] as usize * page) as u64, page)?;
@@ -1148,21 +1148,29 @@ impl HostBackend {
             return Err("negative page id".into());
         }
         let e = ((page as usize * c.n_kv_heads + h) * c.page_size + pos % c.page_size) * c.head_dim;
-        Ok(pool + (e * if c.f32 { 4 } else { 2 }) as u64)
+        Ok(pool + (e * c.dtype.bytes()) as u64)
     }
 
     fn kv_write(&self, c: &KvDev, q: usize, pos: usize, h: usize, pool: DPtr, x: &[f32]) -> BResult {
         let a = self.kv_addr(c, pool, q, pos, h)?;
-        if c.f32 {
-            self.wr(a, x)
-        } else {
-            self.wr(a, &x.iter().map(|&v| crate::st::f32_to_bf16(v)).collect::<Vec<u16>>())
+        match c.dtype {
+            helium_kernels::decode_gpu::KvDtype::F32 => self.wr(a, x),
+            helium_kernels::decode_gpu::KvDtype::Bf16 => self.wr(a, &x.iter().map(|&v| crate::st::f32_to_bf16(v)).collect::<Vec<u16>>()),
+            helium_kernels::decode_gpu::KvDtype::Fp8 => {
+                self.wr(a, &x.iter().map(|&v| helium_kernels::decode_gpu::f32_to_fp8_e4m3fn(v)).collect::<Vec<u8>>())
+            }
         }
     }
 
     fn kv_read(&self, c: &KvDev, q: usize, pos: usize, h: usize, pool: DPtr) -> BResult<Vec<f32>> {
         let a = self.kv_addr(c, pool, q, pos, h)?;
-        if c.f32 { self.rd::<f32>(a, c.head_dim) } else { self.bf16_mat(a, c.head_dim) }
+        match c.dtype {
+            helium_kernels::decode_gpu::KvDtype::F32 => self.rd::<f32>(a, c.head_dim),
+            helium_kernels::decode_gpu::KvDtype::Bf16 => self.bf16_mat(a, c.head_dim),
+            helium_kernels::decode_gpu::KvDtype::Fp8 => {
+                Ok(self.rd::<u8>(a, c.head_dim)?.into_iter().map(helium_kernels::decode_gpu::fp8_e4m3fn_to_f32).collect())
+            }
+        }
     }
 
     /// Causal attention of every batch row over its sequence's cached keys (same arithmetic as the CPU

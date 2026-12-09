@@ -491,7 +491,7 @@ fn hkv(c: &KvDev) -> BResult<dg::HsfKvCache> {
         page_size: i(c.page_size, "page_size")?,
         n_kv_heads: i(c.n_kv_heads, "n_kv_heads")?,
         head_dim: i(c.head_dim, "head_dim")?,
-        dtype: if c.f32 { dg::HSF_KV_F32 } else { dg::HSF_KV_BF16 },
+        dtype: c.dtype.code(),
         reserved: 0,
     })
 }

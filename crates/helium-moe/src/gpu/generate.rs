@@ -28,15 +28,29 @@ pub struct GenOptions {
     pub page_size: usize,
     /// f32 KV cache (exact; default bf16 halves the memory).
     pub kv_f32: bool,
+    /// FP8 (E4M3FN) KV cache (1 byte/elem: 2x less VRAM than bf16, 4x less than f32).
+    pub kv_fp8: bool,
     /// Pre-size for at least this many concurrent sequences / tokens per sequence (0 = size per request; the
     /// pools are re-allocated when a request does not fit).
     pub max_seqs: usize,
     pub max_len: usize,
 }
 
+impl GenOptions {
+    pub fn kv_dtype(&self) -> helium_kernels::decode_gpu::KvDtype {
+        if self.kv_fp8 {
+            helium_kernels::decode_gpu::KvDtype::Fp8
+        } else if self.kv_f32 {
+            helium_kernels::decode_gpu::KvDtype::F32
+        } else {
+            helium_kernels::decode_gpu::KvDtype::Bf16
+        }
+    }
+}
+
 impl Default for GenOptions {
     fn default() -> Self {
-        Self { page_size: 16, kv_f32: false, max_seqs: 0, max_len: 0 }
+        Self { page_size: 16, kv_f32: false, kv_fp8: false, max_seqs: 0, max_len: 0 }
     }
 }
 
@@ -108,6 +122,9 @@ impl<B: Backend> GpuQwen3Moe<B> {
         if !o.page_size.is_power_of_two() || o.page_size > 1024 {
             return Err("page_size must be a power of two <= 1024".into());
         }
+        if o.kv_f32 && o.kv_fp8 {
+            return Err("cannot enable both kv_f32 and kv_fp8".into());
+        }
         self.free_gen();
         self.genst = Some(GenState {
             opts: o,
@@ -147,7 +164,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
     pub fn kv_cache_bytes(&self) -> usize {
         let Some(g) = &self.genst else { return 0 };
         let c = &self.cfg;
-        let elt = if g.opts.kv_f32 { 4 } else { 2 };
+        let elt = g.opts.kv_dtype().bytes();
         2 * c.num_hidden_layers * g.num_pages * c.num_key_value_heads * g.opts.page_size * c.head_dim * elt
     }
 
@@ -170,7 +187,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.set_gen_options(opts)?;
         let c = self.cfg.clone();
         let (nkv, hd, nh) = (c.num_key_value_heads, c.head_dim, c.num_attention_heads);
-        let elt = if opts.kv_f32 { 4 } else { 2 };
+        let elt = opts.kv_dtype().bytes();
         let pool = pages * nkv * ps * hd * elt;
         let inv = rope_inv_freq(&c);
         let mut allocs = Vec::new();
@@ -273,7 +290,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             page_size: g.opts.page_size,
             n_kv_heads: c.num_key_value_heads,
             head_dim: c.head_dim,
-            f32: g.opts.kv_f32,
+            dtype: g.opts.kv_dtype(),
         }
     }
 

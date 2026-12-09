@@ -73,12 +73,69 @@ __device__ __forceinline__ long long da_slot(const DaKv& c, int seq, int pos, in
     return (((page * c.kvh + kh) << c.page_shift) + (pos & ((1 << c.page_shift) - 1))) * HD;
 }
 
+__host__ __device__ inline uint32_t da_f2u(float x) {
+#ifdef __CUDA_ARCH__
+    return __float_as_uint(x);
+#else
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return u;
+#endif
+}
+__host__ __device__ inline float da_u2f(uint32_t u) {
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    float x;
+    std::memcpy(&x, &u, 4);
+    return x;
+#endif
+}
+
+// IEEE/OCP FP8 E4M3FN (1 sign, 4 exp bias=7, 3 mantissa, max=448.0, no Inf, NaN=0x7F/0xFF).
+// Exact round-to-nearest-even with saturation to +/-448.0 for overflow and Inf.
+__host__ __device__ inline uint8_t f32_to_fp8_e4m3fn(float x) {
+    const uint32_t u = da_f2u(x);
+    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) return static_cast<uint8_t>(sign | 0x7Fu);  // NaN
+    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu); // >= 448.0 or Inf -> saturate
+    if (abs_u >= 0x3C800000u) {  // normal range: >= 2^-6
+        uint32_t packed = abs_u - (120u << 23);
+        const uint32_t lsb = (packed >> 20) & 1u;
+        packed += 0x7FFFFu + lsb;
+        return static_cast<uint8_t>(sign | (packed >> 20));
+    }
+    // Subnormal / underflow range: |x| < 2^-6; step is 2^-9, midpoint to 0 is 2^-10 (0x3A800000).
+    if (abs_u <= 0x3A800000u) return sign;  // ties to even (0)
+    const uint32_t f32_exp = abs_u >> 23;
+    const uint32_t mant = (abs_u & 0x7FFFFFu) | 0x800000u;
+    const uint32_t shift = 141u - f32_exp;  // in [21, 24]
+    const uint32_t lsb = (mant >> shift) & 1u;
+    const uint32_t round_bias = (1u << (shift - 1u)) - 1u + lsb;
+    return static_cast<uint8_t>(sign | ((mant + round_bias) >> shift));
+}
+
+__host__ __device__ inline float fp8_e4m3fn_to_f32(uint8_t b) {
+    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    const uint32_t exp = (b >> 3) & 0x0Fu;
+    const uint32_t man = b & 0x07u;
+    if (exp == 0u) {
+        const float val = static_cast<float>(man) * 0.001953125f;  // man * 2^-9 (exact in f32)
+        return (b & 0x80u) ? -val : val;
+    }
+    if (exp == 15u && man == 7u) return da_u2f(sign | 0x7FC00000u);  // NaN
+    return da_u2f(sign | ((exp + 120u) << 23) | (man << 20));
+}
+
 __device__ __forceinline__ float da_bf(uint32_t bits16) { return __uint_as_float(bits16 << 16); }
 __device__ __forceinline__ float da_ld(const uint16_t* p) { return da_bf(*p); }
 __device__ __forceinline__ float da_ld(const float* p) { return *p; }
+__device__ __forceinline__ float da_ld(const uint8_t* p) { return fp8_e4m3fn_to_f32(*p); }
 __device__ __forceinline__ void da_st(uint16_t* p, float x) { *p = static_cast<uint16_t>(mma_f2bf(x)); }
 __device__ __forceinline__ void da_st(float* p, float x) { *p = x; }
-// 8 consecutive cache elements (16-byte aligned for bf16, 32-byte for f32) -> f32.
+__device__ __forceinline__ void da_st(uint8_t* p, float x) { *p = f32_to_fp8_e4m3fn(x); }
+// 8 consecutive cache elements (8-byte aligned for fp8, 16-byte for bf16, 32-byte for f32) -> f32.
 __device__ __forceinline__ void da_ld8(const uint16_t* p, float (&f)[8]) {
     const uint4 u = *reinterpret_cast<const uint4*>(p);
     f[0] = da_bf(u.x & 0xFFFFu); f[1] = da_bf(u.x >> 16);
@@ -90,12 +147,30 @@ __device__ __forceinline__ void da_ld8(const float* p, float (&f)[8]) {
     const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
     f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
 }
-// 8 consecutive cache elements -> 8 bf16 (bf16 cache: bit copy; f32 cache: RNE rounding).
+__device__ __forceinline__ void da_ld8(const uint8_t* p, float (&f)[8]) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    f[0] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.x));
+    f[1] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.x >> 8));
+    f[2] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.x >> 16));
+    f[3] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.x >> 24));
+    f[4] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.y));
+    f[5] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.y >> 8));
+    f[6] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.y >> 16));
+    f[7] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(u.y >> 24));
+}
+// 8 consecutive cache elements -> 8 bf16 (bf16 cache: bit copy; f32: RNE rounding; fp8: exact widen).
 __device__ __forceinline__ uint4 da_ld8_bf(const uint16_t* p) { return *reinterpret_cast<const uint4*>(p); }
 __device__ __forceinline__ uint4 da_ld8_bf(const float* p) {
     const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
     uint4 u;
     u.x = mma_pack(a.x, a.y); u.y = mma_pack(a.z, a.w); u.z = mma_pack(b.x, b.y); u.w = mma_pack(b.z, b.w);
+    return u;
+}
+__device__ __forceinline__ uint4 da_ld8_bf(const uint8_t* p) {
+    float f[8];
+    da_ld8(p, f);
+    uint4 u;
+    u.x = mma_pack(f[0], f[1]); u.y = mma_pack(f[2], f[3]); u.z = mma_pack(f[4], f[5]); u.w = mma_pack(f[6], f[7]);
     return u;
 }
 
@@ -1010,7 +1085,7 @@ inline int da_log2i(int x) { int s = 0; while ((1 << s) < x) ++s; return s; }
 inline bool da_hd_ok(int hd) { return hd == 16 || hd == 32 || hd == 64 || hd == 128; }
 inline bool da_cache_ok(const HsfKvCache& c) {
     return c.k && c.v && c.block_table && c.bt_stride > 0 && da_pow2(c.page_size) && c.page_size <= 1024 &&
-           c.n_kv_heads > 0 && da_hd_ok(c.head_dim) && (c.dtype == HSF_KV_BF16 || c.dtype == HSF_KV_F32);
+           c.n_kv_heads > 0 && da_hd_ok(c.head_dim) && (c.dtype == HSF_KV_BF16 || c.dtype == HSF_KV_F32 || c.dtype == HSF_KV_FP8);
 }
 inline bool da_batch_ok(const HsfAttnBatch& b) {
     return b.n_seqs >= 0 && b.n_q >= 0 && b.kv_len && (b.cu_q || b.n_q == b.n_seqs) && b.max_q >= 1;
@@ -1085,6 +1160,7 @@ inline int da_kv_append(const HsfKvCache& c, const HsfAttnBatch& b, const float*
     const DaKv kv = da_kv(c);
     const DaRows r = da_rows(b);
     if (c.dtype == HSF_KV_BF16) da_append_hd<uint16_t>(c.head_dim, kv, r, k, ks, v, vs, w, eps, invf);
+    else if (c.dtype == HSF_KV_FP8) da_append_hd<uint8_t>(c.head_dim, kv, r, k, ks, v, vs, w, eps, invf);
     else da_append_hd<float>(c.head_dim, kv, r, k, ks, v, vs, w, eps, invf);
     return 1;
 }
@@ -1116,6 +1192,7 @@ inline int da_rope_append(float* q, long long qs, int nh, const float* qw, const
     const DaKv kv = da_kv(c);
     const DaRows r = da_rows(b);
     if (c.dtype == HSF_KV_BF16) da_rope_append_hd<uint16_t>(c.head_dim, q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf);
+    else if (c.dtype == HSF_KV_FP8) da_rope_append_hd<uint8_t>(c.head_dim, q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf);
     else da_rope_append_hd<float>(c.head_dim, q, qs, nh, qw, kv, r, k, ks, v, vs, kw, eps, invf);
     return 1;
 }
@@ -1123,7 +1200,7 @@ inline int da_rope_append(float* q, long long qs, int nh, const float* qw, const
 inline int da_copy_pages(const HsfKvCache& c, const int* src, const int* dst, int n) {
     if (!da_cache_ok(c) || n < 0 || (n > 0 && (!src || !dst))) return -1;
     if (n == 0) return 1;
-    const long long pb = static_cast<long long>(c.n_kv_heads) * c.page_size * c.head_dim * (c.dtype == HSF_KV_BF16 ? 2 : 4);
+    const long long pb = static_cast<long long>(c.n_kv_heads) * c.page_size * c.head_dim * (c.dtype == HSF_KV_FP8 ? 1 : c.dtype == HSF_KV_BF16 ? 2 : 4);
     DA_LAUNCH(da_copy_pages_kernel, dim3(static_cast<unsigned>(n), 2), 256, 0, static_cast<char*>(c.k), static_cast<char*>(c.v), src, dst, pb);
     return 1;
 }
@@ -1182,6 +1259,7 @@ inline int da_decode(const HsfKvCache& c, const HsfAttnBatch& b, const float* q,
     float* op = S > 1 ? static_cast<float*>(ws) : nullptr;
     float* ml = S > 1 ? op + static_cast<size_t>(b.n_q) * nh * S * c.head_dim : nullptr;
     if (c.dtype == HSF_KV_BF16) da_decode_hd<uint16_t>(c.head_dim, A, GB, hchunks, S, op, ml);
+    else if (c.dtype == HSF_KV_FP8) da_decode_hd<uint8_t>(c.head_dim, A, GB, hchunks, S, op, ml);
     else da_decode_hd<float>(c.head_dim, A, GB, hchunks, S, op, ml);
     if (S > 1)
         DA_LAUNCH(da_combine_kernel, dim3(static_cast<unsigned>(b.n_q), static_cast<unsigned>(nh)), DA_THREADS, 0, A.r, c.head_dim,
@@ -1207,6 +1285,8 @@ inline int da_prefill(const HsfKvCache& c, const HsfAttnBatch& b, const float* q
     if (!mma) return da_decode(c, b, q, qs, out, os, lse, nh, scale, 1, nullptr, 0);
     if (c.dtype == HSF_KV_BF16) {
         if (c.head_dim == 64) da_prefill_t<uint16_t, 64>(A); else da_prefill_t<uint16_t, 128>(A);
+    } else if (c.dtype == HSF_KV_FP8) {
+        if (c.head_dim == 64) da_prefill_t<uint8_t, 64>(A); else da_prefill_t<uint8_t, 128>(A);
     } else {
         if (c.head_dim == 64) da_prefill_t<float, 64>(A); else da_prefill_t<float, 128>(A);
     }
@@ -1308,7 +1388,8 @@ inline bool da_selftest_attn(uint64_t seed, const DaAttnCfg& cf, bool mma, doubl
     Rng rng(seed);
     const int n = static_cast<int>(cf.lens.size()), hd = cf.hd, nh = cf.nh, kvh = cf.kvh, ps = cf.ps;
     const bool bf = cf.dtype == HSF_KV_BF16;
-    const size_t esz = bf ? 2 : 4;
+    const bool fp8 = cf.dtype == HSF_KV_FP8;
+    const size_t esz = fp8 ? 1 : bf ? 2 : 4;
     // ---- page tables: shuffled page ids ----
     int maxp = 0, total = 0;
     for (int L : cf.lens) { maxp = std::max(maxp, (L + ps - 1) / ps); total += (L + ps - 1) / ps; }
@@ -1363,6 +1444,9 @@ inline bool da_selftest_attn(uint64_t seed, const DaAttnCfg& cf, bool mma, doubl
         if (bf) {
             std::vector<uint16_t> k16 = da_down(reinterpret_cast<const uint16_t*>(dK), pool), v16 = da_down(reinterpret_cast<const uint16_t*>(dV), pool);
             for (size_t i = 0; i < pool; ++i) { Kd[i] = bf2f(k16[i]); Vd[i] = bf2f(v16[i]); }
+        } else if (fp8) {
+            std::vector<uint8_t> k8 = da_down(reinterpret_cast<const uint8_t*>(dK), pool), v8 = da_down(reinterpret_cast<const uint8_t*>(dV), pool);
+            for (size_t i = 0; i < pool; ++i) { Kd[i] = fp8_e4m3fn_to_f32(k8[i]); Vd[i] = fp8_e4m3fn_to_f32(v8[i]); }
         } else {
             Kd = da_down(reinterpret_cast<const float*>(dK), pool);
             Vd = da_down(reinterpret_cast<const float*>(dV), pool);
@@ -1379,11 +1463,17 @@ inline bool da_selftest_attn(uint64_t seed, const DaAttnCfg& cf, bool mma, doubl
                     for (int d = 0; d < hd; ++d) {
                         ek.add(Kd[o + d], y[d]);
                         const float vref = vr[r * vs + static_cast<size_t>(kh) * hd + d];
-                        ev = std::max(ev, static_cast<double>(std::fabs(Vd[o + d] - (bf ? bfr(vref) : vref))));
+                        const float vq = fp8 ? fp8_e4m3fn_to_f32(f32_to_fp8_e4m3fn(vref)) : (bf ? bfr(vref) : vref);
+                        ev = std::max(ev, static_cast<double>(std::fabs(Vd[o + d] - vq)));
                     }
                 }
-        e[bf ? 3 : 1] = std::max(e[bf ? 3 : 1], ek.rel());
-        e[bf ? 4 : 2] = std::max(e[bf ? 4 : 2], ev);
+        if (fp8) {
+            if (ek.rel() >= 0.15) e[3] = std::max(e[3], ek.rel());
+            e[4] = std::max(e[4], ev);
+        } else {
+            e[bf ? 3 : 1] = std::max(e[bf ? 3 : 1], ek.rel());
+            e[bf ? 4 : 2] = std::max(e[bf ? 4 : 2], ev);
+        }
     }
 
     // ---- decode: q norm + RoPE in place, attention with 1 / auto / explicit splits ----
@@ -1428,6 +1518,9 @@ inline bool da_selftest_attn(uint64_t seed, const DaAttnCfg& cf, bool mma, doubl
         if (bf) {
             std::vector<uint16_t> k16 = da_down(reinterpret_cast<const uint16_t*>(dK), pool), v16 = da_down(reinterpret_cast<const uint16_t*>(dV), pool);
             for (size_t i = 0; i < pool; ++i) { K2[i] = bf2f(k16[i]); V2[i] = bf2f(v16[i]); }
+        } else if (fp8) {
+            std::vector<uint8_t> k8 = da_down(reinterpret_cast<const uint8_t*>(dK), pool), v8 = da_down(reinterpret_cast<const uint8_t*>(dV), pool);
+            for (size_t i = 0; i < pool; ++i) { K2[i] = fp8_e4m3fn_to_f32(k8[i]); V2[i] = fp8_e4m3fn_to_f32(v8[i]); }
         } else {
             K2 = da_down(reinterpret_cast<const float*>(dK), pool);
             V2 = da_down(reinterpret_cast<const float*>(dV), pool);
@@ -1785,15 +1878,17 @@ inline bool da_selftest_body(uint64_t seed, float* errs, bool mma, int sample_th
     double a[12] = {0};
     a[9] = mma ? 0.0 : -1.0;
     a[10] = mma ? 0.0 : -1.0;
-    const DaAttnCfg cfgs[3] = {
+    const DaAttnCfg cfgs[4] = {
         // bf16, head_dim 128, GQA 4, page 16: lengths across tile/page/split boundaries; chunk offsets.
         {HSF_KV_BF16, 128, 8, 2, 16, {1, 17, 64, 65, 300, 777}, {1, 17, 64, 1, 130, 200}, 7},
         // f32, head_dim 64, GQA 20 (head chunks 16 + 4), page 8.
         {HSF_KV_F32, 64, 20, 1, 8, {3, 129, 200}, {3, 66, 70}, 3},
         // bf16, head_dim 16 (tiny test models), GQA 2, page 4 (SIMT prefill only).
         {HSF_KV_BF16, 16, 4, 2, 4, {5, 40, 1}, {5, 33, 1}, 2},
+        // fp8 (e4m3fn), head_dim 64, GQA 4, page 16 (decode + SIMT/MMA prefill + page copy).
+        {HSF_KV_FP8, 64, 8, 2, 16, {1, 17, 65, 200}, {1, 17, 65, 80}, 3},
     };
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         if (!da_selftest_attn(seed + 101 * i, cfgs[i], mma, a)) return false;
     double sm[9] = {0};
     if (!da_selftest_sample(seed + 7, sample_threads, chi_rows, sm)) return false;

@@ -8,6 +8,7 @@ mod moe;
 
 use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
+use helium_core::gguf::{export_gguf, GgufQuant, GgufTokenizer};
 use helium_core::lora::{LoraAdapter, LoraConfig};
 use helium_core::safetensors::{load_hf_config, load_hf_dir, load_safetensors, save_hf_dir};
 use helium_core::{ActFn, AdamW, AdamWConfig, LrSchedule, ModelConfig, RagIndex, SamplerConfig, Transformer};
@@ -51,6 +52,7 @@ USAGE:
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
   helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir>) --out <hf_dir> [--dtype bf16|fp32]
+  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir>) [--tok <tok.hsftok|dir>] --out <model.gguf> [--quant q4_0|q8_0|f16|bf16|f32]
   helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080]
   helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
   helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] --prompt <text>
@@ -166,6 +168,7 @@ fn main() {
         "dpo" => cmd_dpo(&args[2..]),
         "rag" => cmd_rag(&args[2..]),
         "export-hf" => cmd_export_hf(&args[2..]),
+        "export-gguf" => cmd_export_gguf(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
         "agent" => cmd_agent(&args[2..]),
@@ -738,6 +741,178 @@ fn cmd_export_hf(args: &[String]) -> Result<(), String> {
         step,
         if use_bf16 { "bf16" } else { "fp32" },
         out_dir.display()
+    );
+    Ok(())
+}
+
+fn gpt2_byte_to_unicode() -> [char; 256] {
+    let mut bs: Vec<u8> = (b'!'..=b'~').collect();
+    bs.extend(0xa1u8..=0xacu8);
+    bs.extend(0xaeu8..=0xffu8);
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut table = ['\0'; 256];
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        table[b as usize] = char::from_u32(c).unwrap_or(' ');
+    }
+    table
+}
+
+fn tokenizer_to_gguf(tok: &Tokenizer, model_vocab_size: usize) -> GgufTokenizer {
+    match tok {
+        Tokenizer::Helium(bpe) => {
+            let b2u = gpt2_byte_to_unicode();
+            let target_vocab = bpe.vocab_size().max(model_vocab_size);
+            let mut tokens = Vec::with_capacity(target_vocab);
+            let mut token_types = Vec::with_capacity(target_vocab);
+
+            for &s in &helium_tokenizer::SPECIAL_TOKENS {
+                tokens.push(s.to_string());
+                token_types.push(3i32); // control
+            }
+            for b in 0u8..=255u8 {
+                tokens.push(b2u[b as usize].to_string());
+                token_types.push(1i32); // normal
+            }
+
+            let mut merges = Vec::with_capacity(bpe.merges.len());
+            for &(l, r, new_id) in &bpe.merges {
+                let li = l as usize;
+                let ri = r as usize;
+                let ni = new_id as usize;
+                let merged = if li < tokens.len() && ri < tokens.len() {
+                    let m = format!("{} {}", tokens[li], tokens[ri]);
+                    merges.push(m);
+                    format!("{}{}", tokens[li], tokens[ri])
+                } else {
+                    format!("<|tok_{ni}|>")
+                };
+                if ni >= tokens.len() {
+                    tokens.resize(ni + 1, String::new());
+                    token_types.resize(ni + 1, 1i32);
+                }
+                tokens[ni] = merged;
+                token_types[ni] = 1i32;
+            }
+
+            while tokens.len() < target_vocab {
+                let id = tokens.len();
+                tokens.push(format!("<|extra_{id}|>"));
+                token_types.push(3i32);
+            }
+
+            GgufTokenizer {
+                model: "gpt2".into(),
+                tokens,
+                scores: Vec::new(),
+                token_types,
+                merges,
+                bos_token_id: helium_tokenizer::BOS_ID as u32,
+                eos_token_id: helium_tokenizer::EOS_ID as u32,
+            }
+        }
+        Tokenizer::Hf(hf) => {
+            let target_vocab = hf.vocab_size().max(model_vocab_size);
+            let mut tokens = vec![String::new(); target_vocab];
+            let mut token_types = vec![1i32; target_vocab];
+
+            for (s, &id) in &hf.token_to_id {
+                if id >= 0 && (id as usize) < target_vocab {
+                    tokens[id as usize] = s.clone();
+                }
+            }
+            for (s, id) in &hf.added_tokens {
+                if *id >= 0 && (*id as usize) < target_vocab {
+                    tokens[*id as usize] = s.clone();
+                    token_types[*id as usize] = 3i32;
+                }
+            }
+            for i in 0..target_vocab {
+                if tokens[i].is_empty() {
+                    if i < hf.vocab.len() && !hf.vocab[i].is_empty() {
+                        tokens[i] = hf.vocab[i]
+                            .iter()
+                            .map(|&b| hf.byte_to_unicode[b as usize])
+                            .collect();
+                    } else {
+                        tokens[i] = format!("<|extra_{i}|>");
+                        token_types[i] = 3i32;
+                    }
+                }
+            }
+
+            let mut ranked: Vec<(usize, u32, u32)> = hf
+                .merge_ranks
+                .iter()
+                .map(|(&(l, r), &(rank, _))| (rank, l, r))
+                .collect();
+            ranked.sort_unstable_by_key(|&(rank, _, _)| rank);
+            let merges: Vec<String> = ranked
+                .into_iter()
+                .filter_map(|(_, l, r)| {
+                    let (li, ri) = (l as usize, r as usize);
+                    if li < tokens.len() && ri < tokens.len() {
+                        Some(format!("{} {}", tokens[li], tokens[ri]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            GgufTokenizer {
+                model: if hf.is_metaspace { "llama".into() } else { "gpt2".into() },
+                tokens,
+                scores: Vec::new(),
+                token_types,
+                merges,
+                bos_token_id: hf.bos_id.max(0) as u32,
+                eos_token_id: hf.eos_id.max(0) as u32,
+            }
+        }
+    }
+}
+
+fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
+    let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <model.gguf>")?);
+    let quant_str = get_arg(args, "--quant").unwrap_or_else(|| "q8_0".into());
+    let quant = GgufQuant::from_str_name(&quant_str)?;
+    let model_name = get_arg(args, "--name");
+
+    let t0 = Instant::now();
+    let (model, step) = load_model_from_args(args)?;
+
+    let gguf_tok = if get_arg(args, "--tok").is_some() || get_arg(args, "--hf-dir").is_some() {
+        let tok = load_tokenizer_from_args(args)?;
+        Some(tokenizer_to_gguf(&tok, model.config.vocab_size))
+    } else {
+        None
+    };
+
+    let report = export_gguf(
+        &out_path,
+        &model,
+        gguf_tok.as_ref(),
+        quant,
+        model_name.as_deref(),
+    )?;
+    println!(
+        "[Helium Export-GGUF] exported {} params (step={}, quant={}, tensors={}, kv={}, tok_vocab={}) -> {} ({:.2} MB) in {:.2}s",
+        model.config.param_count(),
+        step,
+        quant.as_str(),
+        report.tensor_count,
+        report.metadata_kv_count,
+        gguf_tok.as_ref().map(|t| t.tokens.len()).unwrap_or(0),
+        out_path.display(),
+        report.total_bytes as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f32(),
     );
     Ok(())
 }

@@ -55,7 +55,7 @@ MODEL FLAGS (all commands except fixture/convert/plan)
   --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)
   --backend cpu|cuda (default: cuda if built with --features cuda)   --devices 0[,1]   --split <layers,layers>
   --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o[,mlp,experts]   --adapter <adapter.safetensors|peft_dir>
-  --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --max-seq N --max-batch N (work-buffer geometry)
+  --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --kv-fp8   --max-seq N --max-batch N (work-buffer geometry)
 CHAT / DATA FLAGS
   --no-think (Qwen3 enable_thinking=false)   --raw (no chat template)   --system <text>
   --rag <index.hsfrag> [--rag-top-k 3] [--rag-max-chars 1500]   (chat / generate / serve / sft / dpo / grpo data)

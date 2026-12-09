@@ -6,6 +6,8 @@
 pub mod checkpoint;
 /// Model architecture presets and HuggingFace family configurations.
 pub mod config;
+/// Pure-Rust GGUF v3 binary exporter (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`).
+pub mod gguf;
 /// Minimal zero-dependency JSON parser for Safetensors headers and HF configs.
 pub mod json;
 /// Low-Rank Adaptation (`HSFLORA1`) save/load/merge primitives.

@@ -239,6 +239,31 @@ fn generate_bf16_kv_close_to_cpu() {
     }
 }
 
+#[test]
+fn generate_fp8_kv_close_to_cpu() {
+    let w = gpu_tiny_weights(0, 31).unwrap();
+    let lora = test_lora(&w.config, 32);
+    let opts = GpuOptions { devices: vec![0], split: None, max_batch: 2, max_seq: 64, lm_chunk: 0, capacities: None, micro_batches: 1 };
+    let mut g_bf16 = GpuQwen3Moe::with_backend(HostBackend::new(1), &w, &lora, &opts).unwrap();
+    let mut g_fp8 = GpuQwen3Moe::with_backend(HostBackend::new(1), &w, &lora, &opts).unwrap();
+    g_fp8.set_gen_options(super::GenOptions { kv_fp8: true, ..Default::default() }).unwrap();
+    assert!(g_fp8.set_gen_options(super::GenOptions { kv_f32: true, kv_fp8: true, ..Default::default() }).is_err());
+    let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+    let p: Vec<i32> = (0..12).map(|i| (i * 7 + 1) % 384).collect();
+    let _ = g_bf16.generate_batch(&[p.clone()], 8, &greedy, 0, &[]).unwrap();
+    let o = g_fp8.generate_batch(&[p.clone()], 8, &greedy, 0, &[]).unwrap();
+    assert!(g_fp8.kv_cache_bytes() > 0);
+    assert_eq!(g_fp8.kv_cache_bytes() * 2, g_bf16.kv_cache_bytes(), "FP8 KV cache must use half the bytes of BF16");
+    let lp = cpu_logprobs(&w, Some(&lora), &p, &o[0].tokens, 1.0);
+    for (a, b) in o[0].logprobs.iter().zip(&lp) {
+        assert!((a - b).abs() < 2.5e-1, "fp8 KV logprob {a} vs {b}");
+    }
+    // Verify prefix-sharing page copy (`kv_copy_pages`) with 1-byte FP8 pages.
+    let gn = g_fp8.generate_n(&p, 2, 8, &greedy, 0, &[]).unwrap();
+    assert_eq!(gn[0].tokens, o[0].tokens);
+    assert_eq!(gn[1].tokens, o[0].tokens);
+}
+
 // ------------------------------------------------------------------------------------- expert LoRA
 
 #[test]

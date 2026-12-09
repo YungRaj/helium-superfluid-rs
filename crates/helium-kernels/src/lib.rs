@@ -1828,6 +1828,55 @@ pub mod decode_gpu {
 
     pub const HSF_KV_BF16: i32 = 0;
     pub const HSF_KV_F32: i32 = 1;
+    pub const HSF_KV_FP8: i32 = 2;
+
+    /// Convert f32 to IEEE/OCP FP8 E4M3FN (1 sign, 4 exp bias=7, 3 mantissa, max=448.0, no Inf, NaN=0x7F/0xFF).
+    /// Uses exact round-to-nearest-even with saturation to +/-448.0 for overflow and Inf.
+    #[inline]
+    pub fn f32_to_fp8_e4m3fn(x: f32) -> u8 {
+        let u = x.to_bits();
+        let sign = ((u >> 24) & 0x80) as u8;
+        let abs_u = u & 0x7FFF_FFFF;
+        if abs_u > 0x7F80_0000 {
+            return sign | 0x7F; // NaN
+        }
+        if abs_u >= 0x43E0_0000 {
+            return sign | 0x7E; // >= 448.0 or Inf -> saturate
+        }
+        if abs_u >= 0x3C80_0000 {
+            // Normal range: |x| >= 2^-6
+            let mut packed = abs_u - (120 << 23);
+            let lsb = (packed >> 20) & 1;
+            packed += 0x7_FFFF + lsb;
+            return sign | (packed >> 20) as u8;
+        }
+        // Subnormal / underflow range: |x| < 2^-6; step is 2^-9, midpoint to 0 is 2^-10 (0x3A800000)
+        if abs_u <= 0x3A80_0000 {
+            return sign; // ties to even (0)
+        }
+        let f32_exp = abs_u >> 23;
+        let mant = (abs_u & 0x7F_FFFF) | 0x80_0000;
+        let shift = 141 - f32_exp; // in [21, 24]
+        let lsb = (mant >> shift) & 1;
+        let round_bias = (1u32 << (shift - 1)) - 1 + lsb;
+        sign | ((mant + round_bias) >> shift) as u8
+    }
+
+    /// Convert IEEE/OCP FP8 E4M3FN byte to f32 (exact for all finite values; preserves sign on 0 and NaN).
+    #[inline]
+    pub fn fp8_e4m3fn_to_f32(b: u8) -> f32 {
+        let sign = ((b & 0x80) as u32) << 24;
+        let exp = ((b >> 3) & 0x0F) as u32;
+        let man = (b & 0x07) as u32;
+        if exp == 0 {
+            let val = (man as f32) * 0.001953125f32; // man * 2^-9 (exact in f32)
+            return if (b & 0x80) != 0 { -val } else { val };
+        }
+        if exp == 15 && man == 7 {
+            return f32::from_bits(sign | 0x7FC0_0000); // NaN
+        }
+        f32::from_bits(sign | ((exp + 120) << 23) | (man << 20))
+    }
 
     unsafe extern "C" {
         pub fn hsf_rope_norm_inplace(x: *mut f32, row_stride: i64, b: *const HsfAttnBatch, n_heads: i32, head_dim: i32, norm_w: *const f32, eps: f32, inv_freq: *const f32) -> i32;
@@ -1887,6 +1936,7 @@ pub mod decode_gpu {
     pub enum KvDtype {
         Bf16,
         F32,
+        Fp8,
     }
 
     impl KvDtype {
@@ -1894,12 +1944,14 @@ pub mod decode_gpu {
             match self {
                 KvDtype::Bf16 => HSF_KV_BF16,
                 KvDtype::F32 => HSF_KV_F32,
+                KvDtype::Fp8 => HSF_KV_FP8,
             }
         }
         pub fn bytes(self) -> usize {
             match self {
                 KvDtype::Bf16 => 2,
                 KvDtype::F32 => 4,
+                KvDtype::Fp8 => 1,
             }
         }
     }
@@ -2057,6 +2109,7 @@ pub mod decode_gpu {
     pub enum KvPool {
         Bf16(CudaBuf<u16>),
         F32(CudaBuf<f32>),
+        Fp8(CudaBuf<u8>),
     }
 
     impl KvPool {
@@ -2064,6 +2117,7 @@ pub mod decode_gpu {
             match self {
                 KvPool::Bf16(b) => b.as_ptr() as *mut c_void,
                 KvPool::F32(b) => b.as_ptr() as *mut c_void,
+                KvPool::Fp8(b) => b.as_ptr() as *mut c_void,
             }
         }
     }
@@ -2091,6 +2145,7 @@ pub mod decode_gpu {
                 Ok(match dtype {
                     KvDtype::Bf16 => KvPool::Bf16(CudaBuf::alloc(elems)?),
                     KvDtype::F32 => KvPool::F32(CudaBuf::alloc(elems)?),
+                    KvDtype::Fp8 => KvPool::Fp8(CudaBuf::alloc(elems)?),
                 })
             };
             let (mut k, mut v) = (Vec::with_capacity(n_layers), Vec::with_capacity(n_layers));
@@ -2451,6 +2506,45 @@ pub mod decode_gpu {
             assert!(t.grow(d, 41).is_err()); // 11 pages > 10
             assert!(t.grow(d, 40).is_ok());
             assert!(t.block_table(&[d], 4).is_err());
+        }
+
+        #[test]
+        fn fp8_e4m3fn_roundtrip_and_boundaries() {
+            assert_eq!(KvDtype::Fp8.code(), HSF_KV_FP8);
+            assert_eq!(KvDtype::Fp8.bytes(), 1);
+            // Exhaustive round-trip over all 256 FP8 E4M3FN encodings.
+            for b in 0u8..=255 {
+                let f = fp8_e4m3fn_to_f32(b);
+                if (b & 0x7F) == 0x7F {
+                    assert!(f.is_nan(), "byte 0x{b:02x} should decode to NaN");
+                    assert_eq!(f32_to_fp8_e4m3fn(f), b);
+                } else {
+                    assert!(f.is_finite(), "byte 0x{b:02x} should decode to finite");
+                    assert_eq!(f32_to_fp8_e4m3fn(f), b, "roundtrip failed for 0x{b:02x} ({f})");
+                }
+            }
+            // Key exact values
+            assert_eq!(fp8_e4m3fn_to_f32(0x00).to_bits(), 0.0f32.to_bits());
+            assert_eq!(fp8_e4m3fn_to_f32(0x80).to_bits(), (-0.0f32).to_bits());
+            assert_eq!(fp8_e4m3fn_to_f32(0x01), 1.0 / 512.0);
+            assert_eq!(fp8_e4m3fn_to_f32(0x07), 7.0 / 512.0);
+            assert_eq!(fp8_e4m3fn_to_f32(0x08), 1.0 / 64.0);
+            assert_eq!(fp8_e4m3fn_to_f32(0x38), 1.0);
+            assert_eq!(fp8_e4m3fn_to_f32(0x7E), 448.0);
+            assert_eq!(fp8_e4m3fn_to_f32(0xFE), -448.0);
+            // Saturation & Inf
+            assert_eq!(f32_to_fp8_e4m3fn(448.0), 0x7E);
+            assert_eq!(f32_to_fp8_e4m3fn(500.0), 0x7E);
+            assert_eq!(f32_to_fp8_e4m3fn(f32::INFINITY), 0x7E);
+            assert_eq!(f32_to_fp8_e4m3fn(-1000.0), 0xFE);
+            assert_eq!(f32_to_fp8_e4m3fn(f32::NEG_INFINITY), 0xFE);
+            // RNE ties-to-even (normal & subnormal)
+            assert_eq!(f32_to_fp8_e4m3fn(432.0), 0x7E); // midpoint 416 (odd) / 448 (even) -> 448
+            assert_eq!(f32_to_fp8_e4m3fn(400.0), 0x7C); // midpoint 384 (even) / 416 (odd) -> 384
+            assert_eq!(f32_to_fp8_e4m3fn(0.5 / 512.0), 0x00); // midpoint 0 (even) / 1 -> 0
+            assert_eq!(f32_to_fp8_e4m3fn(1.5 / 512.0), 0x02); // midpoint 1 / 2 (even) -> 2
+            assert_eq!(f32_to_fp8_e4m3fn(2.5 / 512.0), 0x02); // midpoint 2 (even) / 3 -> 2
+            assert_eq!(f32_to_fp8_e4m3fn(7.5 / 512.0), 0x08); // subnormal -> min normal
         }
 
         #[test]

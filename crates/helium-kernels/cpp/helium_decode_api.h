@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-enum { HSF_KV_BF16 = 0, HSF_KV_F32 = 1 };
+enum { HSF_KV_BF16 = 0, HSF_KV_F32 = 1, HSF_KV_FP8 = 2 };
 
 typedef struct HsfKvCache {
     void* k;                     /* this layer's K pool (layout above) */
@@ -39,7 +39,7 @@ typedef struct HsfKvCache {
     int32_t page_size;           /* tokens per page, power of two, 1..1024 */
     int32_t n_kv_heads;
     int32_t head_dim;            /* 16, 32, 64 or 128 */
-    int32_t dtype;               /* HSF_KV_BF16 or HSF_KV_F32 */
+    int32_t dtype;               /* HSF_KV_BF16, HSF_KV_F32, or HSF_KV_FP8 (e4m3fn) */
     int32_t reserved;
 } HsfKvCache;
 

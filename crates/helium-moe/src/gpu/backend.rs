@@ -206,7 +206,7 @@ pub trait Backend {
 pub type DStream = u64;
 
 /// One layer's paged KV cache on the current device (mirror of `HsfKvCache`). Pools
-/// `[num_pages][n_kv_heads][page_size][head_dim]` (bf16 or f32); `block_table` `[n_seqs][bt_stride]` i32.
+/// `[num_pages][n_kv_heads][page_size][head_dim]` (bf16, f32, or fp8 e4m3fn); `block_table` `[n_seqs][bt_stride]` i32.
 #[derive(Clone, Copy, Debug)]
 pub struct KvDev {
     pub k: DPtr,
@@ -216,7 +216,7 @@ pub struct KvDev {
     pub page_size: usize,
     pub n_kv_heads: usize,
     pub head_dim: usize,
-    pub f32: bool,
+    pub dtype: helium_kernels::decode_gpu::KvDtype,
 }
 
 /// Query-row batch (mirror of `HsfAttnBatch`): `kv_len[q]` includes this call's rows; `cu_q == 0` = decode

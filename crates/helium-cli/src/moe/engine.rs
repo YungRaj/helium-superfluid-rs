@@ -42,7 +42,12 @@ impl ModelOpts {
         let alpha: f32 = a.num("--lora-alpha", 2.0 * r as f32)?;
         let targets = LoraTargets::from_list(&a.get("--lora-targets").unwrap_or_else(|| "q,k,v,o".into()))?;
         let default_backend = if cfg!(feature = "cuda") { "cuda" } else { "cpu" };
-        let gen_opts = GenOptions { page_size: a.num("--kv-page", 16)?, kv_f32: a.has("--kv-f32"), ..GenOptions::default() };
+        let kv_f32 = a.has("--kv-f32");
+        let kv_fp8 = a.has("--kv-fp8");
+        if kv_f32 && kv_fp8 {
+            return Err("cannot pass both --kv-f32 and --kv-fp8".into());
+        }
+        let gen_opts = GenOptions { page_size: a.num("--kv-page", 16)?, kv_f32, kv_fp8, ..GenOptions::default() };
         Ok(Self {
             backend: a.get("--backend").unwrap_or_else(|| default_backend.into()),
             devices: a.list("--devices")?.unwrap_or_else(|| vec![0]),

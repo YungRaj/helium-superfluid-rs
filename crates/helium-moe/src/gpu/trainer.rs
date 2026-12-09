@@ -169,6 +169,7 @@ enum DFfn {
 }
 
 struct DLayer {
+    li: usize,
     in_ln: DPtr,
     post_ln: DPtr,
     q_norm: DPtr,
@@ -268,6 +269,8 @@ pub struct GpuQwen3Moe<B: Backend> {
     lora_enabled: bool,
     /// Generation state (paged KV pools etc.), allocated on first use.
     genst: Option<generate::GenState>,
+    /// When Some: expert selections of the last forward per layer (`set_capture_routing`).
+    route_trace: std::cell::RefCell<Option<Vec<Option<Vec<usize>>>>>,
 }
 
 #[path = "generate.rs"]
@@ -407,6 +410,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             adam_step: 0,
             lora_enabled: true,
             genst: None,
+            route_trace: std::cell::RefCell::new(None),
         };
         for (pi, r) in ranges.iter().enumerate() {
             let part = s.build_part(opts.devices[pi], r.clone(), feed)?;
@@ -551,7 +555,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
                     })
                 }
             };
-            dl.push(DLayer { in_ln, post_ln, q_norm, k_norm, attn, ffn, lora: [None; LORA_SLOTS], moe_lora: None });
+            dl.push(DLayer { li, in_ln, post_ln, q_norm, k_norm, attn, ffn, lora: [None; LORA_SLOTS], moe_lora: None });
         }
         let n = self.geo.max_tokens();
         let xs = self.alloc((layers.len() + 1) * n * h * 4)?;
@@ -740,6 +744,16 @@ impl<B: Backend> GpuQwen3Moe<B> {
     pub fn set_lora_enabled(&mut self, on: bool) {
         self.lora_enabled = on;
     }
+    /// Record the expert selections of every MoE layer during forwards (for routing-agreement checks and for
+    /// forcing the CPU reference onto the same routing). Costs one small download per MoE layer.
+    pub fn set_capture_routing(&mut self, on: bool) {
+        *self.route_trace.borrow_mut() = if on { Some(vec![None; self.cfg.num_hidden_layers]) } else { None };
+    }
+    /// Selections `[tokens * top_k]` per layer from the most recent forward (or backward recompute, which makes
+    /// the same decisions) while capturing; empty if capture is off.
+    pub fn routing_trace(&self) -> Vec<Option<Vec<usize>>> {
+        self.route_trace.borrow().clone().unwrap_or_default()
+    }
     pub fn lora_enabled(&self) -> bool {
         self.lora_enabled
     }
@@ -820,7 +834,12 @@ impl<B: Backend> GpuQwen3Moe<B> {
                 be.swiglu_fwd(w.g, w.u, w.act, n * c.intermediate_size)?;
                 self.lin_fwd(w, l, 6, w.act, xo, n, true)?;
             }
-            DFfn::Moe(m) => be.moe_fwd(m, w.moe_ws, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, xo, n, true)?,
+            DFfn::Moe(m) => {
+                be.moe_fwd(m, w.moe_ws, if self.lora_enabled { l.moe_lora.as_ref() } else { None }, w.h2, xo, n, true)?;
+                if let Some(tr) = self.route_trace.borrow_mut().as_mut() {
+                    tr[l.li] = Some(be.moe_topk(m, w.moe_ws, n)?.into_iter().map(|e| e as usize).collect());
+                }
+            }
         }
         Ok(())
     }

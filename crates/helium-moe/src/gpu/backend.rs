@@ -106,6 +106,8 @@ pub trait Backend {
     fn moe_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult;
     /// `x`: the forward input (needed for the expert-LoRA A gradients). LoRA grads accumulate into `lora.ga/gb`.
     fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult;
+    /// Expert ids `[tokens * top_k]` (descending routing probability) selected by the last `moe_fwd` on `ws`.
+    fn moe_topk(&self, w: &MoeDev, ws: DPtr, tokens: usize) -> BResult<Vec<i32>>;
 
     // ---- training runtime kernels (helium_moe_ops_api.h)
     fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult;

@@ -271,6 +271,12 @@ impl KvCache {
 pub struct Qwen3MoeModel<'a> {
     pub w: &'a Qwen3MoeWeights,
     pub lora: Option<&'a LoraSet>,
+    /// Test hook: per layer, forced expert selections `[tokens * top_k]` (descending-rank order) replacing the
+    /// router's top-k (probabilities / renormalization still computed from the router). Used to compare the
+    /// GPU path against the CPU reference without routing discontinuities (bf16 top-k flips).
+    pub forced_routing: Option<&'a [Option<Vec<usize>>]>,
+    /// Selections of the last MoE forward per layer (always recorded; see [`Self::routing_trace`]).
+    trace: std::sync::Mutex<Vec<Option<Vec<usize>>>>,
 }
 
 /// Forward results.
@@ -299,7 +305,20 @@ impl<'a> Qwen3MoeModel<'a> {
         if let Some(l) = lora {
             assert_eq!(l.layers.len(), w.config.num_hidden_layers, "LoRA layer count mismatch");
         }
-        Self { w, lora }
+        Self { w, lora, forced_routing: None, trace: std::sync::Mutex::new(vec![None; w.config.num_hidden_layers]) }
+    }
+
+    /// Force the MoE expert selections per layer (see [`Self::forced_routing`]); `None` entries = dense layers
+    /// or natural routing.
+    pub fn with_forced_routing(mut self, routing: &'a [Option<Vec<usize>>]) -> Self {
+        self.forced_routing = Some(routing);
+        self
+    }
+
+    /// Expert selections `[tokens * top_k]` per sparse layer from the most recent forward (None: dense layer
+    /// or not run yet).
+    pub fn routing_trace(&self) -> Vec<Option<Vec<usize>>> {
+        self.trace.lock().map(|t| t.clone()).unwrap_or_default()
     }
 
     fn cfg(&self) -> &Qwen3MoeConfig {
@@ -551,7 +570,24 @@ impl<'a> Qwen3MoeModel<'a> {
         let (h, ne, k) = (c.hidden_size, c.num_experts, c.num_experts_per_tok);
         let mut logits = vec![0.0f32; n * ne];
         m.router.forward(x, n, &mut logits);
-        let (probs, sel, wts) = route(&logits, n, ne, k, c.norm_topk_prob);
+        let (probs, mut sel, mut wts) = route(&logits, n, ne, k, c.norm_topk_prob);
+        if let Some(f) = self.forced_routing.and_then(|f| f.get(li)).and_then(|x| x.as_ref()) {
+            assert_eq!(f.len(), n * k, "forced routing: layer {li} has {} selections, expected {}", f.len(), n * k);
+            for t in 0..n {
+                let s: f32 = (0..k).map(|j| probs[t * ne + f[t * k + j]]).sum();
+                for j in 0..k {
+                    let e = f[t * k + j];
+                    assert!(e < ne, "forced routing: expert {e} out of range");
+                    sel[t * k + j] = e;
+                    wts[t * k + j] = if c.norm_topk_prob { probs[t * ne + e] / s } else { probs[t * ne + e] };
+                }
+            }
+        }
+        if let Ok(mut tr) = self.trace.lock() {
+            if li < tr.len() {
+                tr[li] = Some(sel.clone());
+            }
+        }
         let mut assign: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); ne];
         for t in 0..n {
             for j in 0..k {

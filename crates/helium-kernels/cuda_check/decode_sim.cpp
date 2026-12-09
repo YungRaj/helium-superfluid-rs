@@ -68,6 +68,7 @@ static thread_local BlockState* sim_block;
 
 static void __syncthreads() { sim_block->bar.wait(); }
 static WarpState& my_warp() { return *sim_block->warps[sim_tid.x / 32]; }
+static void __syncwarp(unsigned = 0xffffffffu) { my_warp().bar.wait(); }
 static uint32_t __float_as_uint(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
 static float __uint_as_float(uint32_t u) { float x; std::memcpy(&x, &u, 4); return x; }
 static uint32_t warp_xchg(uint32_t val, int src) {

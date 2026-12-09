@@ -152,16 +152,18 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     let targets: Vec<i32> =
         (0..n).map(|i| if i % t == t - 1 || i % 7 == 3 { -100 } else { tokens[(i + 1).min(n - 1)] as i32 }).collect();
 
-    // ---- CPU reference
+    // ---- CPU reference. GPU-vs-CPU arithmetic is compared with the CPU forced onto the routing decisions the
+    // device made in the same pass (bf16 rounding upstream of the router can flip near-tied top-k choices, a
+    // discontinuity that says nothing about the kernels); routing agreement is reported separately.
     let cpu = Qwen3MoeModel::new(&w, Some(&lora));
-    let cpu_fwd = cpu.forward(&tokens, b, t, true)?;
-    let cpu_tr = cpu.lm_loss_and_grads(&tokens, &targets, b, t)?;
-    let cpu_grads = cpu_tr.grads.clone().unwrap();
-    let cpu_base = Qwen3MoeModel::new(&w, None).forward(&tokens, b, t, false)?;
+    cpu.forward(&tokens, b, t, false)?;
+    let nat_routing = cpu.routing_trace();
+    let k = cfg.num_experts_per_tok;
 
     // ---- device model
     let opts = GpuOptions { devices: o.devices.clone(), split: o.split.clone(), max_batch: b, max_seq: t, lm_chunk: o.lm_chunk, capacities: None };
     let mut g = GpuQwen3Moe::with_backend(be, &w, &lora, &opts)?;
+    g.set_capture_routing(true);
     let partitions = g.partitions();
     let mut checks = Vec::new();
     let mut add = |name: &str, err: f64, tol_exact: f64, tol_gpu: f64| {
@@ -169,6 +171,9 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     };
 
     let logits = g.forward_logits(Input::Tokens(&tokens), b, t)?;
+    let r1 = g.routing_trace();
+    add("routing agreement (1 - matching top-k sets)", 1.0 - routing_agreement(&r1, &nat_routing, k), 1e-9, 0.05);
+    let cpu_fwd = Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&r1).forward(&tokens, b, t, true)?;
     add("forward logits", rel_rms(&logits, &cpu_fwd.logits), 1e-4, 3e-2);
     let hs = g.hidden_states(b, t)?;
     let mut worst = 0.0f64;
@@ -178,6 +183,9 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     add("hidden states (worst layer)", if hs.len() == cpu_fwd.hidden.len() { worst } else { f64::INFINITY }, 1e-4, 3e-2);
 
     let fb = g.forward_backward(Input::Tokens(&tokens), Some(&targets), b, t, TokenLoss::CrossEntropy, true)?;
+    let r2 = g.routing_trace();
+    let cpu_tr = Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&r2).lm_loss_and_grads(&tokens, &targets, b, t)?;
+    let cpu_grads = cpu_tr.grads.clone().unwrap();
     add("CE loss", ((fb.loss - cpu_tr.loss) / cpu_tr.loss).abs() as f64, 1e-5, 1e-2);
     let gg = g.lora_grads()?;
     add("LoRA grads (all, rel RMS)", rel_rms(&gg.flatten(), &cpu_grads.flatten()), 1e-3, 1e-1);
@@ -200,12 +208,14 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
 
     // forward logprobs vs CPU log-softmax at the targets
     let lp = g.forward_logprobs(Input::Tokens(&tokens), &targets, b, t)?;
+    let r3 = g.routing_trace();
+    let cpu_lg = Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&r3).forward(&tokens, b, t, false)?.logits;
     let mut ref_lp = vec![0.0f32; n];
     for i in 0..n {
         if targets[i] == -100 {
             continue;
         }
-        let row = &cpu_fwd.logits[i * v..(i + 1) * v];
+        let row = &cpu_lg[i * v..(i + 1) * v];
         let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let s: f64 = row.iter().map(|&x| ((x - m) as f64).exp()).sum();
         ref_lp[i] = (row[targets[i] as usize] as f64 - (m as f64 + s.ln())) as f32;
@@ -230,24 +240,34 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     let mut lhook = |lg: &[f32]| cross_entropy(lg, &tg2, v, -100);
     let x0 = cpu.embed(&tokens)?;
     let fb3 = g.forward_backward(Input::Embeds(&x0), None, b, t, TokenLoss::Logits(&mut lhook), true)?;
+    let r4 = g.routing_trace();
     let gg3 = g.lora_grads()?;
-    add("logits hook (embeds input) loss", ((fb3.loss - cpu_tr.loss) / cpu_tr.loss).abs() as f64, 1e-5, 1e-2);
-    add("logits hook grads vs CPU", rel_rms(&gg3.flatten(), &cpu_grads.flatten()), 1e-3, 1e-1);
-    add("logits hook d_embeds vs CPU", rel_rms(fb3.d_embeds.as_ref().unwrap(), &cpu_tr.d_embeds), 1e-3, 1e-1);
+    let cpu_tr4 = Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&r4).lm_loss_and_grads(&tokens, &targets, b, t)?;
+    add("logits hook (embeds input) loss", ((fb3.loss - cpu_tr4.loss) / cpu_tr4.loss).abs() as f64, 1e-5, 1e-2);
+    add("logits hook grads vs CPU", rel_rms(&gg3.flatten(), &cpu_tr4.grads.as_ref().unwrap().flatten()), 1e-3, 1e-1);
+    add("logits hook d_embeds vs CPU", rel_rms(fb3.d_embeds.as_ref().unwrap(), &cpu_tr4.d_embeds), 1e-3, 1e-1);
 
     // gradient accumulation: two micro-batches (one sequence each, global denominator) == one batch of two
     if b >= 2 {
         let total: usize = valid;
         g.zero_grad()?;
         let mut acc_loss = 0.0;
+        let mut r5: Vec<Option<Vec<usize>>> = vec![None; cfg.num_hidden_layers];
         for bi in 0..b {
             let (tk, tg) = (&tokens[bi * t..(bi + 1) * t], &targets[bi * t..(bi + 1) * t]);
             acc_loss += g.forward_backward(Input::Tokens(tk), Some(tg), 1, t, TokenLoss::CrossEntropyDenom(total), false)?.loss;
+            for (dst, src) in r5.iter_mut().zip(g.routing_trace()) {
+                if let Some(s) = src {
+                    dst.get_or_insert_with(Vec::new).extend(s);
+                }
+            }
         }
         let ga = g.lora_grads()?;
-        add("grad accumulation loss", ((acc_loss - cpu_tr.loss) / cpu_tr.loss).abs() as f64, 1e-5, 1e-2);
-        add("grad accumulation grads vs CPU", rel_rms(&ga.flatten(), &cpu_grads.flatten()), 1e-3, 1e-1);
+        let cpu_tr5 = Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&r5).lm_loss_and_grads(&tokens, &targets, b, t)?;
+        add("grad accumulation loss", ((acc_loss - cpu_tr5.loss) / cpu_tr5.loss).abs() as f64, 1e-5, 1e-2);
+        add("grad accumulation grads vs CPU", rel_rms(&ga.flatten(), &cpu_tr5.grads.as_ref().unwrap().flatten()), 1e-3, 1e-1);
     }
+
 
     // optimizer: GPU AdamW + clipping on the device's own gradients vs CPU LoraAdamW on the same gradients
     {
@@ -285,7 +305,9 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     // frozen base (adapters disabled) vs CPU without adapters
     g.set_lora_enabled(false);
     let base = g.forward_logits(Input::Tokens(&tokens), b, t)?;
+    let r6 = g.routing_trace();
     g.set_lora_enabled(true);
+    let cpu_base = Qwen3MoeModel::new(&w, None).with_forced_routing(&r6).forward(&tokens, b, t, false)?;
     add("base model logits (LoRA disabled)", rel_rms(&base, &cpu_base.logits), 1e-4, 3e-2);
 
     // generation: greedy KV-cached decode vs the CPU KV-cache generation, policy logprobs vs a full forward,
@@ -335,4 +357,21 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
         add("training reduces loss (last/first)", (last / first) as f64, 0.999, 0.999);
     }
     Ok(SelftestReport { backend, partitions, checks })
+}
+
+/// Fraction of (sparse layer, token) pairs whose top-k expert SETS agree between two routing traces
+/// (`[tokens * k]` per layer; layers missing from either trace are skipped). 1.0 if nothing to compare.
+pub fn routing_agreement(a: &[Option<Vec<usize>>], b: &[Option<Vec<usize>>], k: usize) -> f64 {
+    let (mut same, mut total) = (0usize, 0usize);
+    for (x, y) in a.iter().zip(b) {
+        let (Some(x), Some(y)) = (x, y) else { continue };
+        for (cx, cy) in x.chunks(k).zip(y.chunks(k)) {
+            let (mut sx, mut sy) = (cx.to_vec(), cy.to_vec());
+            sx.sort_unstable();
+            sy.sort_unstable();
+            same += (sx == sy) as usize;
+            total += 1;
+        }
+    }
+    if total == 0 { 1.0 } else { same as f64 / total as f64 }
 }

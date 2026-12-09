@@ -379,6 +379,15 @@ impl Backend for HostBackend {
         self.moe.borrow_mut().insert(ws, MoeCache { probs, sel, wts, experts, x: xv });
         self.put(y, &out, acc)
     }
+    fn moe_topk(&self, w: &MoeDev, ws: DPtr, tokens: usize) -> BResult<Vec<i32>> {
+        let _ = w;
+        let m = self.moe.borrow();
+        let c = m.get(&ws).ok_or("moe_topk: workspace holds no forward state")?;
+        if c.sel.len() != tokens * w.top_k {
+            return Err("moe_topk: token count differs from the forward".into());
+        }
+        Ok(c.sel.iter().map(|&e| e as i32).collect())
+    }
     fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
         if let Some(l) = lora {
             self.check(l.ws, self.moe_lora_ws_bytes(w, l.r, tokens))?;

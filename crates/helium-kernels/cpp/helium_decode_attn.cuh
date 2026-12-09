@@ -267,6 +267,7 @@ __global__ void __launch_bounds__(DA_THREADS) da_decode_kernel(
         __syncthreads();  // previous tile consumed; orders the Q / state init on the first pass
         if (tid < DA_KT) koff[tid] = tid < nk ? da_slot<HD>(c, seq, k0 + tid, kh) : 0;
         __syncthreads();
+        #pragma unroll
         for (int i = tid; i < DA_KT * (HD / 8); i += DA_THREADS) {
             const int r = i / (HD / 8), c8 = (i % (HD / 8)) * 8;
             float f[8];
@@ -323,6 +324,7 @@ __global__ void __launch_bounds__(DA_THREADS) da_decode_kernel(
             for (int off = 16; off > 0; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
             pr[lane] = p0;
             pr[lane + 32] = p1;
+            __syncwarp();  // every lane has read m_s[g] / l_s[g] before lane 0 updates them
             if (lane == 0) {
                 const float cr = exp2f(mo - mn);
                 corr[g] = cr;
@@ -336,7 +338,22 @@ __global__ void __launch_bounds__(DA_THREADS) da_decode_kernel(
             const int g = gp + NG * j;
             if (g < GB) acc[j] *= corr[g];
         }
-        for (int kk = 0; kk < nk; ++kk) {
+        // V streamed from global: issue 8 independent loads before the FMAs (keeps 8 rows in flight).
+        int kk = 0;
+        for (; kk + 8 <= nk; kk += 8) {
+            float vv[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) vv[u] = da_ld(vp + koff[kk + u] + d);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                #pragma unroll
+                for (int j = 0; j < HPV; ++j) {
+                    const int g = gp + NG * j;
+                    if (g < GB) acc[j] += Ps[g * DA_KT + kk + u] * vv[u];
+                }
+            }
+        }
+        for (; kk < nk; ++kk) {
             const float vv = da_ld(vp + koff[kk] + d);
             #pragma unroll
             for (int j = 0; j < HPV; ++j) {
@@ -363,7 +380,7 @@ __global__ void __launch_bounds__(DA_THREADS) da_decode_kernel(
 }
 
 // Merge split partials. grid (n_q, n_heads), any block size.
-__global__ void da_combine_kernel(DaRows b, int hd, int n_heads, int S, const float* __restrict__ opart,
+__global__ void __launch_bounds__(DA_THREADS) da_combine_kernel(DaRows b, int hd, int n_heads, int S, const float* __restrict__ opart,
                                   const float* __restrict__ mlpart, float* __restrict__ out, long long os,
                                   float* __restrict__ lse) {
     const int row = blockIdx.x, h = blockIdx.y;
@@ -554,7 +571,7 @@ __global__ void __launch_bounds__(MMA_THREADS) da_prefill_mma_kernel(
 }
 
 // grid (n_pages, 2): y = 0 copies K pages, y = 1 V pages. page_bytes % 16 == 0.
-__global__ void da_copy_pages_kernel(char* k, char* v, const int* __restrict__ src, const int* __restrict__ dst,
+__global__ void __launch_bounds__(256) da_copy_pages_kernel(char* k, char* v, const int* __restrict__ src, const int* __restrict__ dst,
                                      long long page_bytes) {
     char* base = blockIdx.y ? v : k;
     const uint4* s = reinterpret_cast<const uint4*>(base + src[blockIdx.x] * page_bytes);
@@ -761,8 +778,9 @@ inline size_t da_sample_smem(int V, bool pen) {
            32 * sizeof(float) + 32 * sizeof(int) + (pen ? static_cast<size_t>((V + 31) / 32) * sizeof(uint32_t) : 0);
 }
 
-// One block per row; any blockDim that is a multiple of 32 (<= 1024).
-__global__ void da_sample_kernel(DaSampleArgs a) {
+// One block per row; any blockDim that is a multiple of 32 (<= 1024). __launch_bounds__(1024) caps the
+// register count at 64 so 1024-thread launches always fit the register file.
+__global__ void __launch_bounds__(1024) da_sample_kernel(DaSampleArgs a) {
     HSF_MMA_DYN_SMEM(da_smem);
     unsigned long long* mass = reinterpret_cast<unsigned long long*>(da_smem);
     unsigned long long* misc = mass + 256;
@@ -876,7 +894,7 @@ __global__ void da_sample_kernel(DaSampleArgs a) {
     }
 }
 
-__global__ void da_token_lp_kernel(const float* __restrict__ logits, long long ls, int V, const int* __restrict__ tokens,
+__global__ void __launch_bounds__(1024) da_token_lp_kernel(const float* __restrict__ logits, long long ls, int V, const int* __restrict__ tokens,
                                    float invT, float* __restrict__ out) {
     HSF_MMA_DYN_SMEM(da_smem);
     float* redf = reinterpret_cast<float*>(da_smem);
@@ -902,7 +920,12 @@ inline void* da_dmalloc(size_t n) { void* p = nullptr; return cudaMalloc(&p, n ?
 inline void da_dfree(void* p) { if (p) cudaFree(p); }
 inline void da_h2d(void* d, const void* h, size_t n) { cudaMemcpy(d, h, n, cudaMemcpyHostToDevice); }
 inline void da_d2h(void* h, const void* d, size_t n) { cudaMemcpy(h, d, n, cudaMemcpyDeviceToHost); }
-inline bool da_sync() { return cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess; }
+inline bool da_sync() {
+    cudaError_t e = cudaDeviceSynchronize();
+    if (e == cudaSuccess) e = cudaGetLastError();
+    if (e != cudaSuccess) std::fprintf(stderr, "[helium_decode] CUDA error %d (%s)\n", static_cast<int>(e), cudaGetErrorString(e));
+    return e == cudaSuccess;
+}
 inline int da_cc_major() {
     static int cc = -1;
     if (cc < 0) {

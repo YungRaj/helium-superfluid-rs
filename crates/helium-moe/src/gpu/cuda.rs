@@ -227,6 +227,13 @@ impl Backend for CudaBackend {
         }
         rc(unsafe { hk::hsf_moe_forward(&hw, &wsp, p(x), p(y), t, acc as i32) }, "hsf_moe_forward")
     }
+    fn moe_topk(&self, w: &MoeDev, ws: DPtr, tokens: usize) -> BResult<Vec<i32>> {
+        let hw = Self::moe_w(w)?;
+        let wsp = Self::carve(&hw, ws, i(tokens, "tokens")?)?;
+        let mut v = vec![0i32; tokens * w.top_k];
+        self.d2h(super::backend::as_bytes_mut(&mut v), wsp.topk_idx as u64)?;
+        Ok(v)
+    }
     fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
         let hw = Self::moe_w(w)?;
         let t = i(tokens, "tokens")?;

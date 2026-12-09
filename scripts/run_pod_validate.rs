@@ -510,6 +510,7 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
     for st in &p.stages {
         let body: String = match st.as_str() {
             "build" => r#"stage build bash -c '
+  set -euo pipefail
   if ! command -v cargo >/dev/null 2>&1; then curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
   export PATH="$HOME/.cargo/bin:$PATH"
   if ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq g++; fi
@@ -524,6 +525,7 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
             "gen-tiny" => "stage gen-tiny bash -c '$G generate --tiny --n-prompts 8 --prompt-len 64 --max-new 64 && $G generate --tiny --group 4 --max-new 64 --temperature 1'".into(),
             "dense-selftest" => "stage dense-selftest $H cuda-selftest".into(),
             "cli-smoke" => r#"stage cli-smoke bash -c '
+  set -euo pipefail
   F=/workspace/fx; rm -rf $F; $H moe fixture --out $F
   $H moe eval --backend cuda --model $F --text /workspace/eval.txt --ctx 128 --max-windows 8 --batch 2 --prompt "hello"
   $H moe generate --backend cuda --model $F --prompt "hi" --max-new 16 --n 4 --temperature 1
@@ -531,13 +533,15 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
   $H moe dpo --backend cuda --model $F --data /workspace/dpo.jsonl --out /workspace/fx_dpo --steps 3 --pairs 2 --seq 128 --adapter /workspace/fx_sft/adapter.safetensors
   $H moe grpo --backend cuda --model $F --prompts /workspace/grpo.jsonl --out /workspace/fx_grpo --steps 2 --group 4 --prompts-per-step 2 --max-new 16 --micro 8 --reward exact
   ( $H moe serve --backend cuda --model $F --port 18080 --max-ctx 512 > /workspace/fx_serve.log 2>&1 & echo $! > /workspace/fx_serve.pid )
+  trap "kill $(cat /workspace/fx_serve.pid) 2>/dev/null || true" EXIT
   for i in $(seq 1 60); do curl -s localhost:18080/health >/dev/null && break; sleep 1; done
-  curl -sS --max-time 60 localhost:18080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}"; echo
-  curl -sS -N --max-time 60 localhost:18080/v1/chat/completions -H "Content-Type: application/json" -d "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}" | tail -3
-  kill $(cat /workspace/fx_serve.pid)'"#
+  curl -sS --fail-with-body --max-time 60 localhost:18080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}"; echo
+  curl -sS --fail-with-body -N --max-time 60 localhost:18080/v1/chat/completions -H "Content-Type: application/json" -d "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}" | tail -3 | tee /workspace/fx_stream.txt
+  ! grep -q "\"error\"" /workspace/fx_stream.txt'"#
                 .to_string(),
             "unit" => "stage unit cargo test --release --no-default-features --features cuda -p helium-moe".into(),
             "hf-download" => r#"stage hf-download bash -c '
+  set -euo pipefail
   mkdir -p $M
   AUTH=(); if [ -n "${HF_TOKEN:-}" ]; then AUTH=(-H "Authorization: Bearer $HF_TOKEN"); fi
   curl -sSL --fail "${AUTH[@]}" "https://huggingface.co/api/models/$HF_REPO/tree/$HF_REV" -o /workspace/hf_tree.json
@@ -554,6 +558,7 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
             "hf-sft" => format!("stage hf-sft $H moe sft --backend cuda --model $Q --data /workspace/sft.jsonl --out /workspace/hf_sft --steps {} --batch 1 --grad-accum 2 --seq 512 --lr 1e-4 --warmup 2 --eval-frac 0.25 --eval-every 5 --no-think", p.sft_steps),
             "hf-grpo" => "stage hf-grpo $H moe grpo --backend cuda --model $Q --adapter /workspace/hf_sft/adapter.safetensors --prompts /workspace/grpo.jsonl --out /workspace/hf_grpo --steps 2 --group 4 --prompts-per-step 2 --max-new 64 --micro 4 --no-think --reward exact --lr 1e-5".into(),
             "hf-serve" => r#"stage hf-serve bash -c '
+  set -euo pipefail
   ( $H moe serve --backend cuda --model $Q --port 18081 --max-ctx 4096 > /workspace/hf_serve.log 2>&1 & echo $! > /workspace/hf_serve.pid )
   for i in $(seq 1 600); do curl -s localhost:18081/health >/dev/null && break; sleep 1; done
   curl -sS --max-time 300 localhost:18081/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Say hi in five words.\"}],\"max_tokens\":64,\"chat_template_kwargs\":{\"enable_thinking\":false}}"; echo

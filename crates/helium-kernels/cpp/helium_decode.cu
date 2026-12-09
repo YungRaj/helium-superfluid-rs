@@ -20,9 +20,17 @@ namespace {
 #include "helium_decode_attn.cuh"
 
 bool da_has_device() { return da_cc_major() > 0; }
-int32_t da_status(int rc) {
-    if (rc != 1) return -1;
-    return cudaGetLastError() == cudaSuccess ? 1 : -1;
+int32_t da_status(int rc, const char* what) {
+    if (rc != 1) {
+        std::fprintf(stderr, "[helium_decode] %s: invalid arguments\n", what);
+        return -1;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "[helium_decode] %s: CUDA error %d (%s)\n", what, static_cast<int>(e), cudaGetErrorString(e));
+        return -1;
+    }
+    return 1;
 }
 }  // namespace
 
@@ -32,20 +40,20 @@ int32_t hsf_rope_norm_inplace(float* x, int64_t row_stride, const HsfAttnBatch* 
                               const float* norm_w, float eps, const float* inv_freq) {
     if (!b) return -1;
     if (!da_has_device()) return 0;
-    return da_status(da_rope_norm(x, row_stride, *b, n_heads, head_dim, norm_w, eps, inv_freq));
+    return da_status(da_rope_norm(x, row_stride, *b, n_heads, head_dim, norm_w, eps, inv_freq), "rope_norm");
 }
 
 int32_t hsf_kv_append(const HsfKvCache* c, const HsfAttnBatch* b, const float* k, int64_t k_row_stride,
                       const float* v, int64_t v_row_stride, const float* k_norm_w, float eps, const float* inv_freq) {
     if (!c || !b) return -1;
     if (!da_has_device()) return 0;
-    return da_status(da_kv_append(*c, *b, k, k_row_stride, v, v_row_stride, k_norm_w, eps, inv_freq));
+    return da_status(da_kv_append(*c, *b, k, k_row_stride, v, v_row_stride, k_norm_w, eps, inv_freq), "kv_append");
 }
 
 int32_t hsf_kv_copy_pages(const HsfKvCache* c, const int32_t* src_pages, const int32_t* dst_pages, int32_t n_pages) {
     if (!c) return -1;
     if (!da_has_device()) return 0;
-    return da_status(da_copy_pages(*c, src_pages, dst_pages, n_pages));
+    return da_status(da_copy_pages(*c, src_pages, dst_pages, n_pages), "copy_pages");
 }
 
 int32_t hsf_attn_pick_splits(int32_t n_q, int32_t n_heads, int32_t n_kv_heads, int32_t max_kv_len) {
@@ -63,14 +71,14 @@ int32_t hsf_attn_decode(const HsfKvCache* c, const HsfAttnBatch* b, const float*
     if (!c || !b) return -1;
     if (!da_has_device()) return 0;
     return da_status(da_decode(*c, *b, q, q_row_stride, out, out_row_stride, lse, n_heads, scale, num_splits, workspace,
-                               static_cast<size_t>(workspace_bytes)));
+                               static_cast<size_t>(workspace_bytes)), "decode");
 }
 
 int32_t hsf_attn_prefill(const HsfKvCache* c, const HsfAttnBatch* b, const float* q, int64_t q_row_stride,
                          float* out, int64_t out_row_stride, float* lse, int32_t n_heads, float scale) {
     if (!c || !b) return -1;
     if (!da_has_device()) return 0;
-    return da_status(da_prefill(*c, *b, q, q_row_stride, out, out_row_stride, lse, n_heads, scale, da_mma_ok()));
+    return da_status(da_prefill(*c, *b, q, q_row_stride, out, out_row_stride, lse, n_heads, scale, da_mma_ok()), "prefill");
 }
 
 int32_t hsf_sample(const float* logits, int64_t row_stride, int32_t n_rows, int32_t vocab, const HsfSampleParams* p,
@@ -81,13 +89,13 @@ int32_t hsf_sample(const float* logits, int64_t row_stride, int32_t n_rows, int3
     if (!p) return -1;
     if (!da_has_device()) return 0;
     return da_status(da_sample(logits, row_stride, n_rows, vocab, *p, hist, hist_stride, hist_len, stream, step, tokens_out,
-                               logprob_out, logprob_sampled_out, kept_out, block_threads));
+                               logprob_out, logprob_sampled_out, kept_out, block_threads), "sample");
 }
 
 int32_t hsf_token_logprobs(const float* logits, int64_t row_stride, int32_t n_rows, int32_t vocab,
                            const int32_t* tokens, float temperature, float* out) {
     if (!da_has_device()) return 0;
-    return da_status(da_token_logprobs(logits, row_stride, n_rows, vocab, tokens, temperature, out));
+    return da_status(da_token_logprobs(logits, row_stride, n_rows, vocab, tokens, temperature, out), "token_logprobs");
 }
 
 int32_t hsf_decode_selftest(uint64_t seed, float* errs_out) {

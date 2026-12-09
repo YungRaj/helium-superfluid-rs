@@ -282,3 +282,52 @@ fn generate_with_expert_lora_matches_cpu() {
     let want: Vec<i32> = crate::Qwen3MoeModel::new(&w, Some(&lora)).generate(&pu, 9, &greedy, 0, &[]).unwrap().into_iter().map(|x| x as i32).collect();
     assert_eq!(o[0].tokens, want);
 }
+
+// ------------------------------------------------------------------- forced routing (selftest hook)
+
+#[test]
+fn cpu_forced_routing_hook() {
+    let w = gpu_tiny_weights(0, 61).unwrap();
+    let lora = super::selftest::test_lora_with(&w.config, 62, true);
+    let (b, t) = (1, 20);
+    let tokens: Vec<u32> = (0..t as u32).map(|i| (i * 29 + 4) % 384).collect();
+    let targets: Vec<i32> = (0..t).map(|i| if i + 1 < t { tokens[i + 1] as i32 } else { -100 }).collect();
+    let m = crate::Qwen3MoeModel::new(&w, Some(&lora));
+    let nat = m.forward(&tokens, b, t, false).unwrap();
+    let trace = m.routing_trace();
+    assert!(trace.iter().filter(|x| x.is_some()).count() == 3, "3 sparse layers in variant 0");
+    // forcing the natural routing reproduces the model exactly
+    let same = crate::Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&trace).forward(&tokens, b, t, false).unwrap();
+    assert_eq!(same.logits, nat.logits);
+    // a different routing is honoured (and traced), changes the output, and has consistent gradients
+    let mut alt = trace.clone();
+    let k = w.config.num_experts_per_tok;
+    for x in alt.iter_mut().flatten() {
+        for tok in 0..t {
+            let s = &mut x[tok * k..(tok + 1) * k];
+            let used: Vec<usize> = s.to_vec();
+            let other = (0..w.config.num_experts).find(|e| !used.contains(e)).unwrap();
+            s[k - 1] = other;
+        }
+    }
+    let fm = crate::Qwen3MoeModel::new(&w, Some(&lora)).with_forced_routing(&alt);
+    let out = fm.forward(&tokens, b, t, false).unwrap();
+    assert_eq!(fm.routing_trace(), alt);
+    assert!(super::selftest::rel_rms(&out.logits, &nat.logits) > 1e-3);
+    assert!(super::selftest::routing_agreement(&alt, &trace, k) < 0.01);
+    let tr = fm.lm_loss_and_grads(&tokens, &targets, b, t).unwrap();
+    let g = tr.grads.unwrap();
+    for module in ["model.layers.3.mlp.experts.1.down_proj", "model.layers.2.self_attn.q_proj"] {
+        let ga = g.get(module).unwrap().b.clone();
+        let idx = ga.iter().enumerate().max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap()).unwrap().0;
+        let h = 1e-2f32;
+        let loss_at = |d: f32| {
+            let mut l2 = lora.clone();
+            l2.get_mut(module).unwrap().b[idx] += d;
+            crate::Qwen3MoeModel::new(&w, Some(&l2)).with_forced_routing(&alt).lm_loss(&tokens, &targets, b, t).unwrap() as f64
+        };
+        let fd = (loss_at(h) - loss_at(-h)) / (2.0 * h as f64);
+        let an = ga[idx] as f64;
+        assert!((fd - an).abs() <= 2e-2 * an.abs().max(1e-3), "{module}: FD {fd} vs analytic {an}");
+    }
+}

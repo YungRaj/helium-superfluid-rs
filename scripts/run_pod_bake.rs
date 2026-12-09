@@ -392,20 +392,20 @@ fn main() {
                 rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && \
                 ./target/release/helium fetch-bench --out artifacts/bench --limit {bench_limit} && \
                 rustc -O --edition 2021 scripts/prep_corpus.rs -o target/prep_corpus && ./target/prep_corpus --corpus-dir /workspace/corpus --bench-dir artifacts/bench --fineweb-mb {fineweb_mb} --cosmo-mb {cosmo_mb} --owm-mb {owm_mb} --code-mb {code_mb} --download-par 3 --codealpaca-rows 4000 --gsm8k-rows 2000 && \
-                git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
-                git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
-                git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
-                git clone --depth 1 https://github.com/rust-lang/nomicon.git /workspace/corpus/nomicon || true && \
-                git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true && \
-                git clone --depth 1 https://github.com/clap-rs/clap.git /workspace/corpus/rust_crates/clap || true && \
-                git clone --depth 1 https://github.com/dtolnay/syn.git /workspace/corpus/rust_crates/syn || true && \
-                git clone --depth 1 https://github.com/hyperium/hyper.git /workspace/corpus/rust_extra/hyper || true && \
-                git clone --depth 1 https://github.com/tokio-rs/axum.git /workspace/corpus/rust_extra/axum || true && \
-                git clone --depth 1 https://github.com/rust-lang/cargo.git /workspace/corpus/rust_extra/cargo || true && \
-                git clone --depth 1 https://github.com/ratatui/ratatui.git /workspace/corpus/rust_extra/ratatui || true && \
-                git clone --depth 1 https://github.com/sharkdp/bat.git /workspace/corpus/rust_extra/bat || true && \
-                git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /workspace/corpus/cpp_cuda/llama.cpp || true && \
-                git clone --depth 1 https://github.com/karpathy/llm.c.git /workspace/corpus/cpp_cuda/llm.c || true && \
+                ( git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true ) && \
+                ( git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true ) && \
+                ( git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true ) && \
+                ( git clone --depth 1 https://github.com/rust-lang/nomicon.git /workspace/corpus/nomicon || true ) && \
+                ( git clone --depth 1 https://github.com/tokio-rs/tokio.git /workspace/corpus/tokio || true ) && \
+                ( git clone --depth 1 https://github.com/clap-rs/clap.git /workspace/corpus/rust_crates/clap || true ) && \
+                ( git clone --depth 1 https://github.com/dtolnay/syn.git /workspace/corpus/rust_crates/syn || true ) && \
+                ( git clone --depth 1 https://github.com/hyperium/hyper.git /workspace/corpus/rust_extra/hyper || true ) && \
+                ( git clone --depth 1 https://github.com/tokio-rs/axum.git /workspace/corpus/rust_extra/axum || true ) && \
+                ( git clone --depth 1 https://github.com/rust-lang/cargo.git /workspace/corpus/rust_extra/cargo || true ) && \
+                ( git clone --depth 1 https://github.com/ratatui/ratatui.git /workspace/corpus/rust_extra/ratatui || true ) && \
+                ( git clone --depth 1 https://github.com/sharkdp/bat.git /workspace/corpus/rust_extra/bat || true ) && \
+                ( git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /workspace/corpus/cpp_cuda/llama.cpp || true ) && \
+                ( git clone --depth 1 https://github.com/karpathy/llm.c.git /workspace/corpus/cpp_cuda/llm.c || true ) && \
                 ./target/release/helium tokenize --data /workspace/corpus --sample-mb {tok_sample_mb} --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
                 ./target/release/helium prepare --data /workspace/corpus/helium --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_00_helium.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/rust-book --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_01_book.bin && \
@@ -420,7 +420,7 @@ fn main() {
                 ./target/release/helium prepare --data /workspace/corpus/cosmopedia --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_10_cosmopedia.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/open_web_math --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_11_open_web_math.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/python_code --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_12_python_code.bin && \
-                ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards{mix_arg} --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --est-tok-s 44000 {train_flags} --dry-run || true && \
+                ( ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards{mix_arg} --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --est-tok-s 44000 {train_flags} --dry-run || true ) && \
                 HSF_CUDA_PROFILE=1 ./target/release/helium train --backend cuda --bin artifacts/shards{mix_arg} --tok artifacts/helium_gpu.hsftok --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} {train_flags} --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base{tag}.hsf && \
                 ./target/release/helium eval-base --backend cuda --ckpt artifacts/helium_{preset}_base{tag}.hsf --tok artifacts/helium_gpu.hsftok --tasks artifacts/bench --limit {bench_limit} --json-out artifacts/evals/helium_{preset}_base{tag}.json{sft_cmd}{dpo_cmd}{grpo_cmd}"
             )

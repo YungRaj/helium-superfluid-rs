@@ -93,9 +93,14 @@ fn extract_json_str_fallback(body: &str, key: &str) -> Option<String> {
 }
 
 pub fn extract_serve_tool_call(completion: &str) -> Option<(String, String)> {
-    let s = completion.find("<|tool_call|>")?;
-    let after = &completion[s + "<|tool_call|>".len()..];
-    let body = if let Some(e) = after.find("<|/tool_call|>") {
+    let (after, close_tag) = if let Some(s) = completion.find("<|tool_call|>") {
+        (&completion[s + "<|tool_call|>".len()..], "<|/tool_call|>")
+    } else if let Some(s) = completion.find("<tool_call>") {
+        (&completion[s + "<tool_call>".len()..], "</tool_call>")
+    } else {
+        return None;
+    };
+    let body = if let Some(e) = after.find(close_tag) {
         after[..e].trim()
     } else if after.trim_end().ends_with('}') {
         after.trim()
@@ -110,6 +115,27 @@ pub fn extract_serve_tool_call(completion: &str) -> Option<(String, String)> {
     Some((fn_name, body.to_string()))
 }
 
+fn format_tool_sig(t: &JsonValue) -> Option<String> {
+    let f = t.get("function").unwrap_or(t);
+    let name = f.get("name").and_then(JsonValue::as_str)?;
+    let mut params = Vec::new();
+    if let Some(props) = f
+        .get("parameters")
+        .and_then(|p| p.get("properties"))
+        .and_then(JsonValue::as_obj)
+    {
+        for k in props.keys() {
+            params.push(k.as_str());
+        }
+        params.sort_unstable();
+    }
+    if params.is_empty() {
+        Some(name.to_string())
+    } else {
+        Some(format!("{name}({})", params.join(", ")))
+    }
+}
+
 pub fn format_chatml(messages: &[JsonValue]) -> String {
     format_chatml_with_tools(messages, None)
 }
@@ -118,31 +144,61 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
     let mut prompt = String::new();
     if let Some(tlist) = tools {
         if !tlist.is_empty() {
-            let mut names = Vec::new();
-            for t in tlist {
-                if let Some(name) = t
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(JsonValue::as_str)
-                    .or_else(|| t.get("name").and_then(JsonValue::as_str))
-                {
-                    names.push(name);
-                }
-            }
-            if !names.is_empty() {
+            let sigs: Vec<String> = tlist.iter().filter_map(format_tool_sig).collect();
+            if !sigs.is_empty() {
                 prompt.push_str(&format!(
                     "<|im_start|>system\nAvailable tools: {}. Emit tool calls inside <|tool_call|>{{\"name\":\"...\",\"arguments\":{{...}}}}<|/tool_call|>.\n<|im_end|>\n",
-                    names.join(", ")
+                    sigs.join(", ")
                 ));
             }
         }
     }
+    let mut open_tool_turn = false;
     for m in messages {
         let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("user");
         let content = m.get("content").and_then(JsonValue::as_str).unwrap_or("");
+        if role == "tool" {
+            if !open_tool_turn {
+                prompt.push_str("<|im_start|>assistant\n");
+                open_tool_turn = true;
+            }
+            prompt.push_str(&format!("<|tool_result|>\n{content}\n<|/tool_result|>\n"));
+            continue;
+        }
+        if open_tool_turn {
+            prompt.push_str("<|im_end|>\n");
+            open_tool_turn = false;
+        }
+        if role == "assistant" {
+            if let Some(tcs) = m.get("tool_calls").and_then(JsonValue::as_arr) {
+                if !tcs.is_empty() {
+                    prompt.push_str("<|im_start|>assistant\n");
+                    if !content.is_empty() {
+                        prompt.push_str(content);
+                        prompt.push('\n');
+                    }
+                    for tc in tcs {
+                        let f = tc.get("function").unwrap_or(tc);
+                        let name = f.get("name").and_then(JsonValue::as_str).unwrap_or("unknown");
+                        let args_str = f
+                            .get("arguments")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("{}");
+                        prompt.push_str(&format!(
+                            "<|tool_call|>{{\"name\":\"{}\",\"arguments\":{args_str}}}<|/tool_call|>\n",
+                            json_escape(name)
+                        ));
+                    }
+                    open_tool_turn = true;
+                    continue;
+                }
+            }
+        }
         prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
     }
-    prompt.push_str("<|im_start|>assistant\n");
+    if !open_tool_turn {
+        prompt.push_str("<|im_start|>assistant\n");
+    }
     prompt
 }
 
@@ -303,6 +359,22 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         if stream.write_all(hdr.as_bytes()).is_err() {
             return;
         }
+        let mut pending = String::new();
+        let mut buffering_tool = false;
+        let emit_content = |stream: &mut TcpStream, model_id: &str, text: &str| -> bool {
+            if text.is_empty() {
+                return true;
+            }
+            let chunk = format!(
+                "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                json_escape(model_id),
+                json_escape(text)
+            );
+            let ok = stream.write_all(chunk.as_bytes()).is_ok();
+            let _ = stream.flush();
+            ok
+        };
+
         for _ in 0..max_tokens {
             if kv.len >= state.model.config().max_seq_len {
                 break;
@@ -313,22 +385,44 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             }
             history.push(next_tok);
             let piece = state.tok.decode(&[next_tok]);
-            let chunk = format!(
-                "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                json_escape(&state.model_id),
-                json_escape(&piece)
-            );
-            if stream.write_all(chunk.as_bytes()).is_err() {
-                return;
+            pending.push_str(&piece);
+
+            if !buffering_tool {
+                if pending.contains("<|tool_call|>") || pending.contains("<tool_call>") {
+                    buffering_tool = true;
+                } else if !pending.ends_with('<') && !pending.contains("<|") && !pending.contains("<t") {
+                    if !emit_content(stream, &state.model_id, &pending) {
+                        return;
+                    }
+                    pending.clear();
+                }
             }
-            let _ = stream.flush();
             let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                 break;
             };
             logits = next_logits;
         }
+
+        let finish_reason = if let Some((fn_name, body)) = extract_serve_tool_call(&pending) {
+            if let Some(pos) = pending.find("<|tool_call|>").or_else(|| pending.find("<tool_call>")) {
+                let _ = emit_content(stream, &state.model_id, &pending[..pos]);
+            }
+            let tc_chunk = format!(
+                "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"call_hsf_0\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                json_escape(&state.model_id),
+                json_escape(&fn_name),
+                json_escape(&body)
+            );
+            let _ = stream.write_all(tc_chunk.as_bytes());
+            let _ = stream.flush();
+            "tool_calls"
+        } else {
+            let _ = emit_content(stream, &state.model_id, &pending);
+            "stop"
+        };
+
         let done_chunk = format!(
-            "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+            "data: {{\"id\":\"chatcmpl-hsf\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: [DONE]\n\n",
             json_escape(&state.model_id)
         );
         let _ = stream.write_all(done_chunk.as_bytes());
@@ -466,16 +560,26 @@ mod tests {
     #[test]
     fn test_format_chatml_with_tools() {
         let j = parse_json(
-            r#"{"messages":[{"role":"user","content":"list files"}],"tools":[{"type":"function","function":{"name":"list_dir","description":"list directory","parameters":{"type":"object"}}}]}"#,
+            r#"{"messages":[{"role":"user","content":"list files"}],"tools":[{"type":"function","function":{"name":"list_dir","description":"list directory","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#,
         )
         .unwrap();
         let msgs = j.get("messages").and_then(JsonValue::as_arr).unwrap();
         let tools = j.get("tools").and_then(JsonValue::as_arr);
         let chatml = format_chatml_with_tools(msgs, tools);
         assert!(chatml.contains("<|im_start|>system\n"));
-        assert!(chatml.contains("list_dir"));
+        assert!(chatml.contains("list_dir(path)"));
         assert!(chatml.contains("<|tool_call|>"));
         assert!(chatml.ends_with("<|im_start|>assistant\n"));
+
+        // Multi-turn OpenAI assistant.tool_calls + role: "tool" -> HSF <|tool_result|>
+        let mt = parse_json(
+            r#"{"messages":[{"role":"user","content":"read Cargo.toml"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"Cargo.toml\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"[package]"}]}"#,
+        )
+        .unwrap();
+        let mt_msgs = mt.get("messages").and_then(JsonValue::as_arr).unwrap();
+        let mt_prompt = format_chatml_with_tools(mt_msgs, tools);
+        assert!(mt_prompt.contains("<|tool_call|>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}<|/tool_call|>"));
+        assert!(mt_prompt.contains("<|tool_result|>\n[package]\n<|/tool_result|>"));
     }
 
     #[test]
@@ -497,5 +601,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n3, "grep_search");
+
+        let (n4, _) = extract_serve_tool_call(
+            r#"<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>"#,
+        )
+        .unwrap();
+        assert_eq!(n4, "bash");
     }
 }

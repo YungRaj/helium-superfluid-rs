@@ -3,6 +3,8 @@
 //! custom architecture initialization, pretraining, SFT, LoRA, DPO, GRPO RL, RAG,
 //! HuggingFace export, OpenAI-compatible serving, agentic execution, and preflight checks.
 
+mod bench;
+
 use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
 use helium_core::lora::{LoraAdapter, LoraConfig};
@@ -38,6 +40,8 @@ USAGE:
   helium merge-lora (--ckpt <base.hsf> | --hf-dir <dir>) --lora <adapter.hsflora> --out <merged.hsf>
   helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
   helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8]
+  helium fetch-bench [--out artifacts/bench] [--tasks hellaswag,arc_easy,...] [--limit 1000]
+  helium eval-base (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--tasks artifacts/bench] [--limit 500] [--bpb <text_path>]... [--json-out r.json]
   helium preflight [--preset medium] [--tok <tok>] [--bin <shards_or.bin> | --data <path>] [--sft <sft.txt>] [--steps 3000] [--sft-steps 1200] [--batch-size 16] [--seq-len 256] [--gpu-hourly 2.09] [--dry-run]
   helium grpo      (--ckpt <base.hsf> | --hf-dir <dir>) --prompts <p.txt> [--tok <tok>] --verify <cmd> --out <rl.hsf>
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
@@ -160,6 +164,8 @@ fn main() {
         "chat" => cmd_chat(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
+        "eval-base" => cmd_eval_base(&args[2..]),
+        "fetch-bench" => cmd_fetch_bench(&args[2..]),
         "preflight" => cmd_preflight(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -183,8 +189,12 @@ fn cmd_tokenize(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
 
-    println!("Collecting corpus from {}...", data_path.display());
-    let text = collect_corpus_text(&data_path, 32 * 1024 * 1024)?;
+    let sample_mb: usize = get_arg(args, "--sample-mb")
+        .unwrap_or_else(|| "32".into())
+        .parse()
+        .map_err(|e| format!("--sample-mb: {e}"))?;
+    println!("Collecting a balanced {sample_mb} MB sample from {}...", data_path.display());
+    let text = helium_train::collect_corpus_text_balanced(&data_path, sample_mb * 1024 * 1024)?;
     println!("Training byte-level BPE tokenizer (target vocab_size={vocab_size}) on {} bytes...", text.len());
     let t0 = Instant::now();
     let tok = BpeTokenizer::train(&text, vocab_size);
@@ -205,8 +215,21 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out")?);
 
     let tok = Tokenizer::load_auto(&tok_path)?;
-    let text = collect_corpus_text(&data_path, 512 * 1024 * 1024)?;
-    let ids = tok.encode(&text);
+    let max_mb: usize = get_arg(args, "--max-mb")
+        .unwrap_or_else(|| "2048".into())
+        .parse()
+        .map_err(|e| format!("--max-mb: {e}"))?;
+    let text = collect_corpus_text(&data_path, max_mb * 1024 * 1024)?;
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let t0 = Instant::now();
+    let ids = tok.encode_parallel(&text, threads);
+    println!(
+        "Encoded {:.1} MB -> {} tokens ({:.2} bytes/token) in {:.1}s using {threads} threads",
+        text.len() as f64 / 1e6,
+        ids.len(),
+        text.len() as f64 / ids.len().max(1) as f64,
+        t0.elapsed().as_secs_f32()
+    );
     let ds = TokenDataset { tokens: ids };
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -239,12 +262,64 @@ fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig, St
         cfg.lr = v.parse().map_err(|e| format!("{e}"))?;
         cfg.min_lr = cfg.lr * 0.1;
     }
+    if let Some(v) = get_arg(args, "--min-lr") {
+        cfg.min_lr = v.parse().map_err(|e| format!("--min-lr: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--warmup") {
+        cfg.warmup_steps = v.parse().map_err(|e| format!("--warmup: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--weight-decay") {
+        cfg.weight_decay = v.parse().map_err(|e| format!("--weight-decay: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--grad-clip") {
+        cfg.grad_clip = v.parse().map_err(|e| format!("--grad-clip: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--eval-every") {
+        cfg.eval_every = v.parse().map_err(|e| format!("--eval-every: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--eval-batches") {
+        cfg.eval_batches = v.parse().map_err(|e| format!("--eval-batches: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--save-every") {
+        cfg.save_every = v.parse().map_err(|e| format!("--save-every: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--seed") {
+        cfg.seed = v.parse().map_err(|e| format!("--seed: {e}"))?;
+    }
+    match get_arg(args, "--schedule").as_deref() {
+        None | Some("cosine") => {}
+        Some("wsd") => {
+            let decay_fraction: f32 = get_arg(args, "--wsd-decay")
+                .unwrap_or_else(|| "0.2".into())
+                .parse()
+                .map_err(|e| format!("--wsd-decay: {e}"))?;
+            cfg.schedule = helium_core::LrSchedule::Wsd { decay_fraction };
+        }
+        Some(other) => return Err(format!("Unknown --schedule '{other}' (expected cosine|wsd)")),
+    }
     cfg.grad_checkpoint = has_flag(args, "--grad-checkpoint");
     cfg.checkpoint_out = PathBuf::from(
         get_arg(args, "--out").unwrap_or_else(|| default_out.to_string()),
     );
     cfg.resume_from = get_arg(args, "--resume").map(PathBuf::from);
     Ok(cfg)
+}
+
+/// Parse `--mix-weights pat=w,pat2=w2` into `(substring, multiplier)` pairs for shard sampling.
+fn parse_mix_weights(spec: Option<&str>) -> Result<Vec<(String, f64)>, String> {
+    let Some(spec) = spec else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (pat, w) = part
+            .split_once('=')
+            .ok_or_else(|| format!("--mix-weights entry '{part}' must look like pattern=weight"))?;
+        let w: f64 = w.trim().parse().map_err(|e| format!("--mix-weights '{part}': {e}"))?;
+        if w < 0.0 {
+            return Err(format!("--mix-weights '{part}': weight must be >= 0"));
+        }
+        out.push((pat.trim().to_string(), w));
+    }
+    Ok(out)
 }
 
 fn cmd_train(args: &[String]) -> Result<(), String> {
@@ -258,8 +333,10 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let model = if let Some(bin_path) = get_arg(args, "--bin") {
         let p = PathBuf::from(bin_path);
         if p.is_dir() {
-            let ds = ShardedMmapDataset::open_dir(&p)?;
+            let weights = parse_mix_weights(get_arg(args, "--mix-weights").as_deref())?;
+            let ds = ShardedMmapDataset::open_dir_weighted(&p, &weights)?;
             println!("Backend: {} | Sharded mmap dataset: {} shards", backend_name(), ds.shards.len());
+            ds.describe(train_cfg.steps * train_cfg.batch_size * train_cfg.seq_len * train_cfg.grad_accum_steps);
             train_pretrain(model_cfg, train_cfg.clone(), &ds)?
         } else {
             let ds = MmapTokenDataset::open(&p)?;
@@ -269,7 +346,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     } else {
         let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data or --bin")?);
         let text = collect_corpus_text(&data_path, 64 * 1024 * 1024)?;
-        let ds = TokenDataset { tokens: tok.encode(&text) };
+        let ds = TokenDataset { tokens: tok.encode_parallel(&text, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)) };
         println!("Backend: {} | Tokenized dataset: {} tokens", backend_name(), ds.tokens.len());
         train_pretrain(model_cfg, train_cfg.clone(), &ds)?
     };
@@ -1152,7 +1229,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     } else {
         let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data, --bin, or --suite")?);
         let text = collect_corpus_text(&data_path, 8 * 1024 * 1024)?;
-        let ds = TokenDataset { tokens: tok.encode(&text) };
+        let ds = TokenDataset { tokens: tok.encode_parallel(&text, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)) };
         for _ in 0..batches {
             let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
             let (l, v) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
@@ -1173,6 +1250,43 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         total_valid as f32 / dt
     );
     Ok(())
+}
+
+fn cmd_fetch_bench(args: &[String]) -> Result<(), String> {
+    let out = PathBuf::from(get_arg(args, "--out").unwrap_or_else(|| "artifacts/bench".into()));
+    let limit: usize = get_arg(args, "--limit")
+        .unwrap_or_else(|| "1000".into())
+        .parse()
+        .map_err(|e| format!("--limit: {e}"))?;
+    bench::cmd_fetch_bench(&out, get_arg(args, "--tasks").as_deref(), limit)
+}
+
+fn cmd_eval_base(args: &[String]) -> Result<(), String> {
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
+    let limit: usize = get_arg(args, "--limit")
+        .unwrap_or_else(|| "500".into())
+        .parse()
+        .map_err(|e| format!("--limit: {e}"))?;
+    let seq_len: usize = get_arg(args, "--seq-len")
+        .unwrap_or_else(|| "512".into())
+        .parse()
+        .map_err(|e| format!("--seq-len: {e}"))?;
+    // --bpb may be repeated.
+    let bpb_paths: Vec<PathBuf> = args
+        .windows(2)
+        .filter(|w| w[0] == "--bpb")
+        .map(|w| PathBuf::from(&w[1]))
+        .collect();
+    let tasks = get_arg(args, "--tasks").map(PathBuf::from).or_else(|| {
+        let d = PathBuf::from("artifacts/bench");
+        d.is_dir().then_some(d)
+    });
+    if tasks.is_none() && bpb_paths.is_empty() {
+        return Err("Nothing to evaluate: pass --tasks <dir|file.jsonl> (see `helium fetch-bench`) and/or --bpb <text>".into());
+    }
+    let json_out = get_arg(args, "--json-out").map(PathBuf::from);
+    bench::cmd_eval_base(&model, &tok, step, tasks.as_deref(), limit, &bpb_paths, seq_len, json_out.as_deref())
 }
 
 fn cmd_preflight(args: &[String]) -> Result<(), String> {
@@ -1233,16 +1347,24 @@ fn cmd_preflight(args: &[String]) -> Result<(), String> {
 
     if let Some(bin_arg) = get_arg(args, "--bin") {
         let p = PathBuf::from(&bin_arg);
+        // Per-shard repetition matters more than the corpus-wide average: a tiny shard sampled
+        // too often is memorized even when the global epoch count looks healthy.
+        let mut max_shard_epochs = 0.0f64;
         let corpus_tokens: usize = if p.is_dir() {
-            ShardedMmapDataset::open_dir(&p)?
-                .shards
-                .iter()
-                .map(|s| s.len)
-                .sum()
+            let weights = parse_mix_weights(get_arg(args, "--mix-weights").as_deref())?;
+            let ds = ShardedMmapDataset::open_dir_weighted(&p, &weights)?;
+            ds.describe(tokens_seen);
+            for i in 0..ds.shards.len() {
+                let tt = ds.train_tokens(i);
+                if tt > 0 {
+                    max_shard_epochs = max_shard_epochs.max(tokens_seen as f64 * ds.sample_prob(i) / tt as f64);
+                }
+            }
+            (0..ds.shards.len()).map(|i| ds.train_tokens(i)).sum()
         } else {
             MmapTokenDataset::open(&p)?.len
         };
-        let epochs = tokens_seen as f64 / corpus_tokens.max(1) as f64;
+        let epochs = (tokens_seen as f64 / corpus_tokens.max(1) as f64).max(max_shard_epochs);
         println!(
             "  pretrain corpus     : {} ({:.2}M tokens) | seen={:.2}M tokens | epochs={:.2}x | tok/param={:.2}",
             p.display(),

@@ -127,6 +127,8 @@ struct CudaTrainerState {
     std::vector<float*> d_m;
     std::vector<float*> d_v;
     std::vector<size_t> param_sizes;
+    // 1 = apply decoupled weight decay, 0 = exempt (RMSNorm gains and biases), matching the host AdamW.
+    std::vector<uint8_t> decay;
 
     std::vector<DeviceLayerActs> acts;
     float* d_x_last = nullptr;
@@ -301,6 +303,25 @@ void* hsf_cuda_trainer_create(
         else cudaMemset(st->d_m[i], 0, sz * sizeof(float));
         if (v_ptrs && v_ptrs[i]) cudaMemcpy(st->d_v[i], v_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
         else cudaMemset(st->d_v[i], 0, sz * sizeof(float));
+    }
+
+    // Weight-decay mask mirroring Transformer::params() layout:
+    // [embed] + n_layers * [attn_norm, wq, wk, wv, wo, (bq, bk, bv), (q_norm, k_norm), ffn_norm, gate, up, down] + [norm] + [(lm_head)]
+    {
+        st->decay.assign(static_cast<size_t>(n_params), 1);
+        size_t bias_cnt = st->qkv_bias ? 3 : 0;
+        size_t qk_cnt = st->qk_norm ? 2 : 0;
+        size_t per_layer = 9 + bias_cnt + qk_cnt;
+        auto exempt = [&](size_t idx) { if (idx < st->decay.size()) st->decay[idx] = 0; };
+        for (int l = 0; l < n_layers; ++l) {
+            size_t base = 1 + static_cast<size_t>(l) * per_layer;
+            exempt(base + 0);                                   // attn_norm
+            for (size_t b = 0; b < bias_cnt; ++b) exempt(base + 5 + b);   // q/k/v biases
+            size_t qk_off = base + 5 + bias_cnt;
+            for (size_t q = 0; q < qk_cnt; ++q) exempt(qk_off + q);      // q_norm / k_norm
+            exempt(qk_off + qk_cnt);                            // ffn_norm
+        }
+        exempt(1 + static_cast<size_t>(n_layers) * per_layer);  // final norm
     }
 
     size_t r = static_cast<size_t>(max_rows);
@@ -580,7 +601,8 @@ int32_t hsf_cuda_trainer_adamw_step(
         size_t n = st->param_sizes[i];
         adamw_kernel<<<(n + 255) / 256, 256>>>(
             st->d_params[i], st->d_grads[i], st->d_m[i], st->d_v[i],
-            static_cast<int32_t>(n), lr, beta1, beta2, eps, weight_decay, bc1, bc2, clip_scale
+            static_cast<int32_t>(n), lr, beta1, beta2, eps,
+            (i < st->decay.size() && !st->decay[i]) ? 0.0f : weight_decay, bc1, bc2, clip_scale
         );
     }
     return 1;

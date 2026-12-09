@@ -165,6 +165,13 @@ int32_t hsf_metal_sgemm(
         [cmd waitUntilCompleted];
 
         std::memcpy(C, [bufC contents], sizeC);
+
+        // This file is compiled without ARC (manual retain/release): `new*` factory methods return
+        // +1 retained objects that must be released explicitly, otherwise every GEMM leaks three
+        // buffers (tens of GB over a long eval/training run).
+        [bufA release];
+        [bufB release];
+        [bufC release];
     }
     return 1;
 }

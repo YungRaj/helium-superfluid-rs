@@ -224,7 +224,14 @@ fn main() {
     let preset = get_arg(&args, "--preset", "small");
     let steps = get_arg(&args, "--steps", "600");
     let hf_model = get_arg(&args, "--hf-model", "");
-    let fineweb_pages = get_arg(&args, "--fineweb-pages", "300");
+    let fineweb_mb = get_arg(&args, "--fineweb-mb", "1500");
+    let cosmo_mb = get_arg(&args, "--cosmo-mb", "800");
+    let owm_mb = get_arg(&args, "--owm-mb", "150");
+    let code_mb = get_arg(&args, "--code-mb", "400");
+    let tok_sample_mb = get_arg(&args, "--tok-sample-mb", "64");
+    let train_flags = get_arg(&args, "--train-flags", "--schedule wsd --wsd-decay 0.2 --warmup 500 --eval-every 1000 --eval-batches 8");
+    let mix_weights = get_arg(&args, "--mix-weights", "");
+    let bench_limit = get_arg(&args, "--bench-limit", "1000");
     let arch_flags = get_arg(&args, "--arch-flags", "");
     let resume_base = get_arg(&args, "--resume-base", "");
     let sft_data = get_arg(&args, "--sft-data", "artifacts/rich_sft.txt");
@@ -369,10 +376,12 @@ fn main() {
         } else if !resume_base.is_empty() {
             format!("true{sft_cmd}{dpo_cmd}{grpo_cmd}")
         } else {
+            let mix_arg = if mix_weights.is_empty() { String::new() } else { format!(" --mix-weights {mix_weights}") };
             format!(
-                "mkdir -p /workspace/corpus/cpp_cuda /workspace/corpus/rust_crates /workspace/corpus/rust_extra artifacts/shards && cp -r crates /workspace/corpus/helium && \
+                "mkdir -p /workspace/corpus/cpp_cuda /workspace/corpus/rust_crates /workspace/corpus/rust_extra artifacts/shards artifacts/evals && cp -r crates /workspace/corpus/helium && \
                 rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft && \
-                rustc -O scripts/prep_corpus.rs -o target/prep_corpus && ./target/prep_corpus --fineweb-pages {fineweb_pages} --codealpaca-pages 40 --gsm8k-pages 20 --corpus-dir /workspace/corpus && \
+                ./target/release/helium fetch-bench --out artifacts/bench --limit {bench_limit} && \
+                rustc -O --edition 2021 scripts/prep_corpus.rs -o target/prep_corpus && ./target/prep_corpus --corpus-dir /workspace/corpus --bench-dir artifacts/bench --fineweb-mb {fineweb_mb} --cosmo-mb {cosmo_mb} --owm-mb {owm_mb} --code-mb {code_mb} --download-par 3 --codealpaca-rows 4000 --gsm8k-rows 2000 && \
                 git clone --depth 1 https://github.com/BurntSushi/ripgrep.git /workspace/corpus/ripgrep || true && \
                 git clone --depth 1 https://github.com/serde-rs/serde.git /workspace/corpus/serde || true && \
                 git clone --depth 1 https://github.com/rust-lang/book.git /workspace/corpus/rust-book || true && \
@@ -387,7 +396,7 @@ fn main() {
                 git clone --depth 1 https://github.com/sharkdp/bat.git /workspace/corpus/rust_extra/bat || true && \
                 git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /workspace/corpus/cpp_cuda/llama.cpp || true && \
                 git clone --depth 1 https://github.com/karpathy/llm.c.git /workspace/corpus/cpp_cuda/llm.c || true && \
-                ./target/release/helium tokenize --data /workspace/corpus --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
+                ./target/release/helium tokenize --data /workspace/corpus --sample-mb {tok_sample_mb} --vocab-size {vocab_size} --out artifacts/helium_gpu.hsftok && \
                 ./target/release/helium prepare --data /workspace/corpus/helium --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_00_helium.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/rust-book --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_01_book.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/serde --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_02_serde.bin && \
@@ -398,8 +407,12 @@ fn main() {
                 ./target/release/helium prepare --data /workspace/corpus/fineweb_edu --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_07_fineweb_edu.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/rust_extra --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_08_rust_extra.bin && \
                 ./target/release/helium prepare --data /workspace/corpus/nomicon --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_09_nomicon_val.bin && \
-                ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --dry-run || true && \
-                ./target/release/helium train --backend cuda --bin artifacts/shards --tok artifacts/helium_gpu.hsftok --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} --eval-every 200 --steps {steps} --log-every 50 --out artifacts/helium_{preset}_base{tag}.hsf{sft_cmd}{dpo_cmd}{grpo_cmd}"
+                ./target/release/helium prepare --data /workspace/corpus/cosmopedia --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_10_cosmopedia.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/open_web_math --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_11_open_web_math.bin && \
+                ./target/release/helium prepare --data /workspace/corpus/python_code --tok artifacts/helium_gpu.hsftok --out artifacts/shards/shard_12_python_code.bin && \
+                ./target/release/helium preflight --preset {preset}{arch_arg} --tok artifacts/helium_gpu.hsftok --bin artifacts/shards{mix_arg} --steps {steps} --batch-size {batch_size} --seq-len {seq_len} --est-tok-s 44000 --dry-run || true && \
+                ./target/release/helium train --backend cuda --bin artifacts/shards{mix_arg} --tok artifacts/helium_gpu.hsftok --preset {preset}{arch_arg} --batch-size {batch_size} --seq-len {seq_len}{gc_flag} {train_flags} --steps {steps} --log-every 100 --out artifacts/helium_{preset}_base{tag}.hsf && \
+                ./target/release/helium eval-base --backend cuda --ckpt artifacts/helium_{preset}_base{tag}.hsf --tok artifacts/helium_gpu.hsftok --tasks artifacts/bench --limit {bench_limit} --json-out artifacts/evals/helium_{preset}_base{tag}.json{sft_cmd}{dpo_cmd}{grpo_cmd}"
             )
         };
 
@@ -477,7 +490,7 @@ fn main() {
         }
 
         let out_dir = repo_root.join("artifacts");
-        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(out_dir.join("evals")).map_err(|e| e.to_string())?;
         let mut downloads = if !hf_model.is_empty() {
             fs::create_dir_all(out_dir.join(format!("hf_exported{tag}"))).map_err(|e| e.to_string())?;
             vec![
@@ -486,7 +499,13 @@ fn main() {
                 "helium_rag.hsfrag".to_string(),
             ]
         } else if resume_base.is_empty() {
-            vec![format!("helium_{preset}_base{tag}.hsf"), "helium_gpu.hsftok".to_string()]
+            vec![
+                format!("helium_{preset}_base{tag}.hsf"),
+                format!("helium_{preset}_base{tag}.metrics.jsonl"),
+                format!("evals/helium_{preset}_base{tag}.json"),
+                "helium_gpu.hsftok".to_string(),
+                "rich_sft_all.txt".to_string(),
+            ]
         } else {
             Vec::new()
         };

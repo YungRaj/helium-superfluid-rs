@@ -118,6 +118,14 @@ impl Tokenizer {
         }
     }
 
+    /// Encode a large text with multiple threads (identical output to [`Tokenizer::encode`]).
+    pub fn encode_parallel(&self, text: &str, threads: usize) -> Vec<i32> {
+        match self {
+            Self::Helium(t) => t.encode_parallel(text, threads),
+            Self::Hf(t) => t.encode(text),
+        }
+    }
+
     /// Decode a slice of token IDs back into a UTF-8 string.
     pub fn decode(&self, tokens: &[i32]) -> String {
         match self {
@@ -244,20 +252,45 @@ impl BpeTokenizer {
             *word_counts.entry(ids).or_insert(0) += 1;
         }
 
-        let mut words: Vec<(Vec<u32>, usize)> = word_counts.into_iter().collect();
+        let words_counts: Vec<(Vec<u32>, usize)> = word_counts.into_iter().collect();
+        let mut counts: Vec<i64> = words_counts.iter().map(|(_, c)| *c as i64).collect();
+        let mut words: Vec<Vec<u32>> = words_counts.into_iter().map(|(w, _)| w).collect();
+        // Sort for deterministic iteration order independent of HashMap seeding.
+        {
+            let mut idx: Vec<usize> = (0..words.len()).collect();
+            idx.sort_by(|&a, &b| words[a].cmp(&words[b]));
+            words = idx.iter().map(|&i| std::mem::take(&mut words[i])).collect();
+            counts = idx.iter().map(|&i| counts[i]).collect();
+        }
 
-        for step in 0..num_merges {
-            let mut pair_counts: HashMap<(u32, u32), usize> = HashMap::new();
-            for (w, count) in &words {
-                for win in w.windows(2) {
-                    *pair_counts.entry((win[0], win[1])).or_insert(0) += *count;
+        // Incremental BPE: maintain global pair counts plus an index of which words contain each
+        // pair, so each merge only touches the words it affects (instead of rescanning the corpus).
+        let mut pair_counts: HashMap<(u32, u32), i64> = HashMap::new();
+        let mut where_: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (wi, w) in words.iter().enumerate() {
+            for win in w.windows(2) {
+                let p = (win[0], win[1]);
+                *pair_counts.entry(p).or_insert(0) += counts[wi];
+                let list = where_.entry(p).or_default();
+                if list.last() != Some(&wi) {
+                    list.push(wi);
                 }
             }
+        }
+        // Max-heap of (count, smallest-pair-first); stale entries are skipped lazily.
+        let mut heap: std::collections::BinaryHeap<(i64, std::cmp::Reverse<(u32, u32)>)> = pair_counts
+            .iter()
+            .map(|(&p, &c)| (c, std::cmp::Reverse(p)))
+            .collect();
 
-            let best = pair_counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
-
+        for step in 0..num_merges {
+            let mut best = None;
+            while let Some((c, std::cmp::Reverse(p))) = heap.pop() {
+                if pair_counts.get(&p).copied() == Some(c) && c > 0 {
+                    best = Some((p, c));
+                    break;
+                }
+            }
             let Some(((left, right), freq)) = best else {
                 break;
             };
@@ -272,10 +305,20 @@ impl BpeTokenizer {
             tok.merges.push((left, right, new_id));
             tok.merge_ranks.insert((left, right), (step, new_id));
 
-            // Apply merge to all words
-            for (w, _) in &mut words {
-                if w.len() < 2 {
+            let affected = where_.remove(&(left, right)).unwrap_or_default();
+            let mut changed: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+            for wi in affected {
+                let w = &words[wi];
+                if w.len() < 2 || !w.windows(2).any(|x| x[0] == left && x[1] == right) {
                     continue;
+                }
+                let c = counts[wi];
+                for win in w.windows(2) {
+                    let p = (win[0], win[1]);
+                    if let Some(v) = pair_counts.get_mut(&p) {
+                        *v -= c;
+                    }
+                    changed.insert(p);
                 }
                 let mut i = 0;
                 let mut next = Vec::with_capacity(w.len());
@@ -288,7 +331,28 @@ impl BpeTokenizer {
                         i += 1;
                     }
                 }
-                *w = next;
+                for win in next.windows(2) {
+                    let p = (win[0], win[1]);
+                    *pair_counts.entry(p).or_insert(0) += c;
+                    changed.insert(p);
+                    if p.0 == new_id || p.1 == new_id {
+                        let list = where_.entry(p).or_default();
+                        if list.last() != Some(&wi) {
+                            list.push(wi);
+                        }
+                    }
+                }
+                words[wi] = next;
+            }
+            pair_counts.remove(&(left, right));
+            changed.remove(&(left, right));
+            for p in changed {
+                match pair_counts.get(&p).copied() {
+                    Some(c) if c > 0 => heap.push((c, std::cmp::Reverse(p))),
+                    _ => {
+                        pair_counts.remove(&p);
+                    }
+                }
             }
         }
 
@@ -330,42 +394,95 @@ impl BpeTokenizer {
     }
 
     /// Encode text into token IDs, recognizing special tokens.
-    /// Encode UTF-8 text into a sequence of token IDs.
+    ///
+    /// Runs in a single linear pass: special tokens are located by scanning for the `<|` prefix
+    /// (rather than re-searching the remaining text for every special token after each match,
+    /// which was quadratic on large corpora), and repeated pre-tokenized chunks are memoized.
     pub fn encode(&self, text: &str) -> Vec<i32> {
-        let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // Find earliest special token
-            let mut earliest: Option<(usize, usize, i32)> = None;
-            for (id, &sp) in SPECIAL_TOKENS.iter().enumerate() {
-                if let Some(pos) = rest.find(sp) {
-                    match earliest {
-                        None => earliest = Some((pos, sp.len(), id as i32)),
-                        Some((best_pos, _, _)) if pos < best_pos => {
-                            earliest = Some((pos, sp.len(), id as i32));
-                        }
-                        _ => {}
-                    }
-                }
+        let mut out = Vec::with_capacity(text.len() / 3 + 1);
+        let mut cache: HashMap<&[u8], Vec<i32>> = HashMap::new();
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while let Some(off) = text[i..].find("<|") {
+            let pos = i + off;
+            let rest = &text[pos..];
+            if let Some((id, sp)) = SPECIAL_TOKENS.iter().enumerate().find(|(_, sp)| rest.starts_with(**sp)) {
+                self.encode_plain(&text[seg_start..pos], &mut out, &mut cache);
+                out.push(id as i32);
+                i = pos + sp.len();
+                seg_start = i;
+            } else {
+                i = pos + 2;
             }
+        }
+        self.encode_plain(&text[seg_start..], &mut out, &mut cache);
+        out
+    }
 
-            match earliest {
-                Some((pos, len, sp_id)) => {
-                    if pos > 0 {
-                        for chunk in Self::pre_tokenize(&rest[..pos]) {
-                            out.extend(self.encode_chunk(chunk));
-                        }
-                    }
-                    out.push(sp_id);
-                    rest = &rest[pos + len..];
-                }
-                None => {
-                    for chunk in Self::pre_tokenize(rest) {
-                        out.extend(self.encode_chunk(chunk));
-                    }
-                    break;
-                }
+    fn encode_plain<'a>(&self, text: &'a str, out: &mut Vec<i32>, cache: &mut HashMap<&'a [u8], Vec<i32>>) {
+        for chunk in Self::pre_tokenize(text) {
+            if chunk.len() < 2 {
+                out.push((BYTE_OFFSET + chunk[0] as usize) as i32);
+                continue;
             }
+            if let Some(ids) = cache.get(chunk) {
+                out.extend_from_slice(ids);
+                continue;
+            }
+            let ids = self.encode_chunk(chunk);
+            out.extend_from_slice(&ids);
+            if cache.len() > 4_000_000 {
+                cache.clear();
+            }
+            cache.insert(chunk, ids);
+        }
+    }
+
+    /// Encode a large text using `threads` worker threads.
+    ///
+    /// The text is split only at positions that immediately follow a newline run (where
+    /// pre-tokenization always starts a new chunk), so the result is identical to [`Self::encode`].
+    pub fn encode_parallel(&self, text: &str, threads: usize) -> Vec<i32> {
+        let threads = threads.max(1);
+        if threads == 1 || text.len() < (4 << 20) {
+            return self.encode(text);
+        }
+        let bytes = text.as_bytes();
+        let pieces = threads * 4;
+        let mut cuts = vec![0usize];
+        for k in 1..pieces {
+            let mut p = (text.len() * k / pieces).max(*cuts.last().unwrap());
+            // Advance to the first byte after a newline run that is not itself a newline.
+            while p < bytes.len() && !(p > 0 && bytes[p - 1] == b'\n' && bytes[p] != b'\n' && bytes[p] != b'\r') {
+                p += 1;
+            }
+            if p < bytes.len() && p > *cuts.last().unwrap() {
+                cuts.push(p);
+            }
+        }
+        cuts.push(text.len());
+        let ranges: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut results: Vec<Vec<i32>> = vec![Vec::new(); ranges.len()];
+        let slots: Vec<std::sync::Mutex<&mut Vec<i32>>> = results.iter_mut().map(std::sync::Mutex::new).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= ranges.len() {
+                        break;
+                    }
+                    let (a, b) = ranges[idx];
+                    let ids = self.encode(&text[a..b]);
+                    **slots[idx].lock().unwrap() = ids;
+                });
+            }
+        });
+        drop(slots);
+        let total: usize = results.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for r in results {
+            out.extend(r);
         }
         out
     }
@@ -451,6 +568,17 @@ impl BpeTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_encode_parallel_matches_sequential() {
+        let doc = "fn main() {\n    let x = 42; // answer\n}\n\n<|eos|>\nThe quick brown fox — jumps 1234567 times.\r\n\n<|im_start|>user hi<|im_end|>\n";
+        let corpus = doc.repeat(40_000); // > 4 MB so the parallel path is taken
+        let tok = BpeTokenizer::train(&corpus[..200_000], 600);
+        let seq = tok.encode(&corpus);
+        let par = tok.encode_parallel(&corpus, 8);
+        assert_eq!(seq, par);
+        assert_eq!(tok.decode(&seq), corpus);
+    }
 
     #[test]
     fn test_bpe_train_and_roundtrip() {

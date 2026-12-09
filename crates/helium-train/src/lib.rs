@@ -8,7 +8,7 @@ pub use cpt::{
 
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
 use helium_core::lora::{LoraAdapter, LoraConfig};
-use helium_core::{layer_param_indices, AdamW, AdamWConfig, ModelConfig, Rng, Transformer};
+use helium_core::{layer_param_indices, AdamW, AdamWConfig, LrSchedule, ModelConfig, Rng, Transformer};
 use helium_tokenizer::{
     BpeTokenizer, Tokenizer, BOS_ID, EOS_ID, IM_END_ID, IM_START_ID, TOOL_RESULT_END_ID,
     TOOL_RESULT_START_ID,
@@ -56,6 +56,10 @@ pub struct TrainConfig {
     pub grad_checkpoint: bool,
     /// Deterministic PRNG seed for batch sampling and initialization.
     pub seed: u64,
+    /// Number of validation batches averaged per validation domain at each evaluation.
+    pub eval_batches: usize,
+    /// Learning-rate schedule used by pretraining (`Cosine` or `Wsd`).
+    pub schedule: LrSchedule,
 }
 
 impl Default for TrainConfig {
@@ -77,6 +81,8 @@ impl Default for TrainConfig {
             resume_from: None,
             grad_checkpoint: false,
             seed: 42,
+            eval_batches: 4,
+            schedule: LrSchedule::Cosine,
         }
     }
 }
@@ -225,6 +231,81 @@ fn collect_recursive(path: &Path, buf: &mut String, max_bytes: usize) -> Result<
         }
     }
     Ok(())
+}
+
+fn list_text_files(path: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    if path.is_file() {
+        if let Ok(m) = fs::metadata(path) {
+            out.push((path.to_path_buf(), m.len()));
+        }
+        return;
+    }
+    let Ok(entries) = fs::read_dir(path) else { return };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for p in children {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if p.is_dir() {
+            list_text_files(&p, out);
+        } else if is_text_ext(&p) {
+            if let Ok(m) = fs::metadata(&p) {
+                out.push((p, m.len()));
+            }
+        }
+    }
+}
+
+/// Collect a **representative** sample of up to `max_bytes` of text from every file under `path`.
+///
+/// Unlike [`collect_corpus_text`] (which stops after the first `max_bytes` in directory order and
+/// therefore over-represents whichever source happens to come first), this samples every source
+/// proportionally: small files are kept or skipped deterministically with probability
+/// `max_bytes / total_bytes`, and large files contribute a proportional prefix. Use it to train
+/// tokenizers on mixed corpora (web text + code + math) so merges reflect the full data mix.
+pub fn collect_corpus_text_balanced(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let mut files = Vec::new();
+    list_text_files(path, &mut files);
+    let total: u64 = files.iter().map(|(_, s)| *s).sum();
+    if total == 0 {
+        return Err(format!("No readable text/code found at {}", path.display()));
+    }
+    if total as usize <= max_bytes {
+        return collect_corpus_text(path, max_bytes);
+    }
+    let ratio = max_bytes as f64 / total as f64;
+    let mut buf = String::with_capacity(max_bytes + 4096);
+    for (p, size) in &files {
+        if *size <= 64 * 1024 {
+            // Deterministic FNV-1a hash of the path decides inclusion.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in p.to_string_lossy().bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            if (h % 1_000_000) as f64 / 1_000_000.0 >= ratio {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(p) {
+                buf.push_str(&content);
+                buf.push_str("\n<|eos|>\n");
+            }
+        } else if let Ok(content) = fs::read_to_string(p) {
+            let mut take = ((*size as f64) * ratio) as usize;
+            take = take.min(content.len());
+            while take > 0 && !content.is_char_boundary(take) {
+                take -= 1;
+            }
+            buf.push_str(&content[..take]);
+            buf.push_str("\n<|eos|>\n");
+        }
+    }
+    if buf.is_empty() {
+        return collect_corpus_text(path, max_bytes);
+    }
+    Ok(buf)
 }
 
 /// Flat token dataset for causal LM pretraining.
@@ -544,6 +625,20 @@ pub trait BatchSource {
     fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
         self.sample_batch(batch_size, seq_len, rng)
     }
+    /// Names of the held-out validation domains reported separately during evaluation.
+    fn val_domains(&self) -> Vec<String> {
+        vec!["val".to_string()]
+    }
+    /// Sample a validation batch from domain `domain` (index into [`BatchSource::val_domains`]).
+    fn sample_domain_val_batch(
+        &self,
+        _domain: usize,
+        batch_size: usize,
+        seq_len: usize,
+        rng: &mut Rng,
+    ) -> (Vec<i32>, Vec<i32>) {
+        self.sample_val_batch(batch_size, seq_len, rng)
+    }
 }
 
 fn sample_slice_range(toks: &[i32], start_lo: usize, start_hi: usize, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
@@ -586,16 +681,56 @@ impl BatchSource for TokenDataset {
     }
 }
 
+/// Fraction of each training shard held out (at its tail) as a per-domain validation split.
+const SHARD_HOLDOUT_FRAC: f64 = 0.01;
+/// Minimum number of held-out tokens per training shard when a holdout is taken.
+const SHARD_MIN_HOLDOUT: usize = 16_384;
+
+/// A held-out validation range inside one shard.
+#[derive(Clone, Debug)]
+struct ValDomain {
+    name: String,
+    shard: usize,
+    lo: usize,
+    hi: usize,
+}
+
 /// Multi-shard memory-mapped dataset for terabyte-scale pretraining corpora.
-/// Directory of sorted memory-mapped `.bin` shards (last shard held out for validation).
+///
+/// * Shards whose file stem ends in `_val` (or contains `_val_`) are **validation-only**. For
+///   backward compatibility, if no shard is tagged and there are several shards, the last shard
+///   (sorted by name) is validation-only.
+/// * Every training shard large enough holds out its final ~1% as a per-domain validation split,
+///   so evaluation reports loss on *every* data domain, not just one.
+/// * Training batches are drawn from shards **proportionally to their training token count**
+///   (optionally multiplied by per-shard mixture weights), so small shards are not massively
+///   over-sampled (repeated) relative to large ones.
 pub struct ShardedMmapDataset {
     /// Memory-mapped shard handles in sorted filename order.
     pub shards: Vec<MmapTokenDataset>,
+    /// Shard file stems aligned with `shards`.
+    pub names: Vec<String>,
+    /// Whether each shard is used exclusively for validation.
+    pub val_only: Vec<bool>,
+    holdout: Vec<usize>,
+    train_idx: Vec<usize>,
+    cum_weights: Vec<f64>,
+    domains: Vec<ValDomain>,
+}
+
+fn is_val_shard_name(stem: &str) -> bool {
+    stem.ends_with("_val") || stem.contains("_val_")
 }
 
 impl ShardedMmapDataset {
-    /// Open all `.bin` shards inside `dir` sorted lexicographically.
+    /// Open all `.bin` shards inside `dir` sorted lexicographically, sampling proportionally to size.
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
+        Self::open_dir_weighted(dir, &[])
+    }
+
+    /// Open all `.bin` shards in `dir`, multiplying the sampling weight of every shard whose file
+    /// stem contains `pattern` by `multiplier` (first matching pattern wins).
+    pub fn open_dir_weighted(dir: &Path, weights: &[(String, f64)]) -> Result<Self, String> {
         let mut paths = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
             let p = entry.path();
@@ -608,22 +743,168 @@ impl ShardedMmapDataset {
             return Err(format!("No .bin shards found in {}", dir.display()));
         }
         let mut shards = Vec::with_capacity(paths.len());
-        for p in paths {
-            shards.push(MmapTokenDataset::open(&p)?);
+        let mut names = Vec::with_capacity(paths.len());
+        for p in &paths {
+            shards.push(MmapTokenDataset::open(p)?);
+            names.push(p.file_stem().and_then(|s| s.to_str()).unwrap_or("shard").to_string());
         }
-        Ok(Self { shards })
+        Self::from_shards(shards, names, weights)
+    }
+
+    /// Build the dataset from already-opened shards (see [`ShardedMmapDataset::open_dir_weighted`]).
+    pub fn from_shards(
+        shards: Vec<MmapTokenDataset>,
+        names: Vec<String>,
+        weights: &[(String, f64)],
+    ) -> Result<Self, String> {
+        let n = shards.len();
+        let mut val_only: Vec<bool> = names.iter().map(|s| is_val_shard_name(s)).collect();
+        if n > 1 && !val_only.iter().any(|&v| v) {
+            val_only[n - 1] = true;
+        }
+        if val_only.iter().all(|&v| v) {
+            // Never leave zero training shards.
+            val_only.iter_mut().for_each(|v| *v = false);
+        }
+
+        let mut holdout = vec![0usize; n];
+        for i in 0..n {
+            if val_only[i] {
+                continue;
+            }
+            let len = shards[i].len;
+            if len >= 20 * SHARD_MIN_HOLDOUT {
+                holdout[i] = ((len as f64 * SHARD_HOLDOUT_FRAC) as usize).max(SHARD_MIN_HOLDOUT);
+            }
+        }
+
+        let mut domains = Vec::new();
+        for i in 0..n {
+            let len = shards[i].len;
+            if val_only[i] {
+                domains.push(ValDomain { name: names[i].clone(), shard: i, lo: 0, hi: len });
+            } else if holdout[i] > 0 {
+                domains.push(ValDomain { name: names[i].clone(), shard: i, lo: len - holdout[i], hi: len });
+            }
+        }
+        if domains.is_empty() {
+            // Tiny corpora: fall back to a 5% tail holdout on every shard.
+            for i in 0..n {
+                let len = shards[i].len;
+                holdout[i] = len / 20;
+                domains.push(ValDomain { name: names[i].clone(), shard: i, lo: len - holdout[i], hi: len });
+            }
+        }
+
+        let mut train_idx = Vec::new();
+        let mut cum_weights = Vec::new();
+        let mut acc = 0.0f64;
+        for i in 0..n {
+            if val_only[i] {
+                continue;
+            }
+            let mult = weights
+                .iter()
+                .find(|(pat, _)| names[i].contains(pat.as_str()))
+                .map(|(_, w)| *w)
+                .unwrap_or(1.0);
+            if mult <= 0.0 {
+                continue;
+            }
+            let train_tokens = shards[i].len.saturating_sub(holdout[i]);
+            acc += train_tokens as f64 * mult;
+            train_idx.push(i);
+            cum_weights.push(acc);
+        }
+        if train_idx.is_empty() || acc <= 0.0 {
+            return Err("No trainable shards (all shards are validation-only or weighted to zero)".into());
+        }
+        Ok(Self { shards, names, val_only, holdout, train_idx, cum_weights, domains })
+    }
+
+    /// Number of training tokens in shard `i` (excluding its held-out tail).
+    pub fn train_tokens(&self, i: usize) -> usize {
+        if self.val_only[i] {
+            0
+        } else {
+            self.shards[i].len.saturating_sub(self.holdout[i])
+        }
+    }
+
+    /// Sampling probability of shard `i` for training batches.
+    pub fn sample_prob(&self, i: usize) -> f64 {
+        let total = *self.cum_weights.last().unwrap_or(&1.0);
+        match self.train_idx.iter().position(|&s| s == i) {
+            Some(k) => {
+                let prev = if k == 0 { 0.0 } else { self.cum_weights[k - 1] };
+                (self.cum_weights[k] - prev) / total
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Print a per-shard mixture table with the expected number of epochs over each shard for a
+    /// run that consumes `planned_tokens` training tokens, warning about heavy repetition.
+    pub fn describe(&self, planned_tokens: usize) {
+        println!("[Helium Data] {:<28} {:>13} {:>8} {:>9} {:>8}", "shard", "train_tokens", "mix %", "epochs", "role");
+        let mut worst = 0.0f64;
+        for i in 0..self.shards.len() {
+            let tt = self.train_tokens(i);
+            let p = self.sample_prob(i);
+            let epochs = if tt > 0 { planned_tokens as f64 * p / tt as f64 } else { 0.0 };
+            worst = worst.max(epochs);
+            let role = if self.val_only[i] {
+                "val"
+            } else if self.holdout[i] > 0 {
+                "train+val"
+            } else {
+                "train"
+            };
+            println!(
+                "[Helium Data] {:<28} {:>13} {:>7.2}% {:>9.2} {:>8}",
+                self.names[i],
+                if self.val_only[i] { self.shards[i].len } else { tt },
+                100.0 * p,
+                epochs,
+                role
+            );
+        }
+        if worst > 4.0 {
+            println!(
+                "[Helium Data] WARNING: a shard will be repeated {worst:.1}x; beyond ~4 epochs repeated data yields sharply diminishing returns and encourages memorization. Add data or down-weight it with --mix-weights."
+            );
+        }
     }
 }
 
 impl BatchSource for ShardedMmapDataset {
     fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
-        let train_shards = (self.shards.len().saturating_sub(1)).max(1);
-        let s = (rng.next_u64() as usize) % train_shards;
-        self.shards[s].sample_batch(batch_size, seq_len, rng)
+        let total = *self.cum_weights.last().unwrap_or(&1.0);
+        let r = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * total;
+        let k = self.cum_weights.partition_point(|&c| c <= r).min(self.train_idx.len() - 1);
+        let s = self.train_idx[k];
+        let toks = self.shards[s].tokens();
+        let hi = toks.len().saturating_sub(self.holdout[s]).max(seq_len + 2).min(toks.len());
+        sample_slice_range(toks, 0, hi, batch_size, seq_len, rng)
     }
     fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
-        let last = self.shards.len() - 1;
-        self.shards[last].sample_val_batch(batch_size, seq_len, rng)
+        let d = (rng.next_u64() as usize) % self.domains.len();
+        self.sample_domain_val_batch(d, batch_size, seq_len, rng)
+    }
+    fn val_domains(&self) -> Vec<String> {
+        self.domains.iter().map(|d| d.name.clone()).collect()
+    }
+    fn sample_domain_val_batch(
+        &self,
+        domain: usize,
+        batch_size: usize,
+        seq_len: usize,
+        rng: &mut Rng,
+    ) -> (Vec<i32>, Vec<i32>) {
+        let d = &self.domains[domain.min(self.domains.len() - 1)];
+        let toks = self.shards[d.shard].tokens();
+        let lo = d.lo.min(toks.len().saturating_sub(seq_len + 2));
+        sample_slice_range(toks, lo, d.hi, batch_size, seq_len, rng)
     }
 }
 
@@ -640,6 +921,7 @@ pub fn train_pretrain<D: BatchSource>(
         grad_clip: train_cfg.grad_clip,
         warmup_steps: train_cfg.warmup_steps,
         total_steps: train_cfg.steps,
+        schedule: train_cfg.schedule,
         ..Default::default()
     };
 
@@ -768,17 +1050,44 @@ pub fn train_pretrain<D: BatchSource>(
             );
         }
 
-        if train_cfg.eval_every > 0 && step % train_cfg.eval_every == 0 {
-            let (vi, vt) = dataset.sample_val_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
-            let (vloss, _) = if let Some(ref ct) = cuda_trainer {
-                ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
-            } else {
-                model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
-            };
+        if train_cfg.eval_every > 0 && (step % train_cfg.eval_every == 0 || step == train_cfg.steps) {
+            // Fixed seed => identical validation windows at every evaluation (low-noise comparisons).
+            let mut erng = Rng::new(train_cfg.seed ^ 0x00E7_A11D);
+            let domains = dataset.val_domains();
+            let mut per_domain: Vec<(String, f32)> = Vec::with_capacity(domains.len());
+            for (d, name) in domains.iter().enumerate() {
+                let (mut sum, mut cnt) = (0.0f64, 0usize);
+                for _ in 0..train_cfg.eval_batches.max(1) {
+                    let (vi, vt) =
+                        dataset.sample_domain_val_batch(d, train_cfg.batch_size, train_cfg.seq_len, &mut erng);
+                    let (l, v) = if let Some(ref ct) = cuda_trainer {
+                        ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+                    } else {
+                        model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+                    };
+                    sum += l as f64 * v as f64;
+                    cnt += v;
+                }
+                per_domain.push((name.clone(), (sum / cnt.max(1) as f64) as f32));
+            }
+            // Macro-average over domains so each data domain counts equally.
+            let vloss = per_domain.iter().map(|(_, l)| *l).sum::<f32>() / per_domain.len().max(1) as f32;
             let vppl = vloss.exp().min(99999.9);
             println!("  [eval] step {} | val_loss {:.4} | val_ppl {:.2}", step, vloss, vppl);
+            if per_domain.len() > 1 {
+                let detail: Vec<String> = per_domain.iter().map(|(n, l)| format!("{n}={l:.3}")).collect();
+                println!("  [eval]   domains: {}", detail.join(" "));
+            }
             if let Ok(mut mf) = std::fs::OpenOptions::new().create(true).append(true).open(&metrics_path) {
-                let _ = writeln!(mf, "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1}}}");
+                let dj: Vec<String> = per_domain
+                    .iter()
+                    .map(|(n, l)| format!("\"{}\":{:.4}", n.replace('"', ""), l))
+                    .collect();
+                let _ = writeln!(
+                    mf,
+                    "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1},\"domains\":{{{}}}}}",
+                    dj.join(",")
+                );
             }
             if vloss < best_val_loss {
                 best_val_loss = vloss;
@@ -868,6 +1177,7 @@ pub fn train_sft(
         grad_clip: train_cfg.grad_clip,
         warmup_steps: train_cfg.warmup_steps,
         total_steps: train_cfg.steps,
+        schedule: train_cfg.schedule,
         ..Default::default()
     };
 
@@ -1345,6 +1655,49 @@ pub fn train_dpo(
 mod tests {
     use super::*;
     use helium_tokenizer::{THOUGHT_START_ID, TOOL_CALL_START_ID};
+
+    #[test]
+    fn test_sharded_dataset_proportional_mix_and_disjoint_val() {
+        let dir = std::env::temp_dir().join(format!("hsf_shard_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Shard values encode their identity: big=1, small=2, val=3; big also marks its tail with 7.
+        let big_len = 400_000usize;
+        let mut big: Vec<i32> = vec![1; big_len];
+        let holdout = ((big_len as f64 * SHARD_HOLDOUT_FRAC) as usize).max(SHARD_MIN_HOLDOUT);
+        for t in big.iter_mut().skip(big_len - holdout) {
+            *t = 7;
+        }
+        TokenDataset { tokens: big }.save_bin(&dir.join("shard_00_big.bin")).unwrap();
+        TokenDataset { tokens: vec![2; 40_000] }.save_bin(&dir.join("shard_01_small.bin")).unwrap();
+        TokenDataset { tokens: vec![3; 50_000] }.save_bin(&dir.join("shard_02_docs_val.bin")).unwrap();
+
+        let ds = ShardedMmapDataset::open_dir(&dir).unwrap();
+        assert!(ds.val_only[2] && !ds.val_only[0] && !ds.val_only[1]);
+        assert_eq!(ds.val_domains(), vec!["shard_00_big".to_string(), "shard_02_docs_val".to_string()]);
+
+        let mut rng = Rng::new(7);
+        let (mut n_big, mut n_small) = (0usize, 0usize);
+        for _ in 0..4000 {
+            let (inp, _) = ds.sample_batch(1, 64, &mut rng);
+            assert!(!inp.contains(&3), "validation-only shard leaked into training");
+            assert!(!inp.contains(&7), "held-out tail leaked into training");
+            if inp[0] == 1 { n_big += 1 } else if inp[0] == 2 { n_small += 1 }
+        }
+        // Expected small share = 40k / (40k + 400k - holdout) ~= 9.4%; uniform-by-shard would be 50%.
+        let frac_small = n_small as f64 / (n_big + n_small) as f64;
+        assert!(frac_small > 0.06 && frac_small < 0.13, "small shard share {frac_small}");
+
+        for _ in 0..50 {
+            let (inp, _) = ds.sample_domain_val_batch(0, 1, 64, &mut rng);
+            assert!(inp.iter().all(|&t| t == 7), "per-domain val must come from the held-out tail");
+            let (inp, _) = ds.sample_domain_val_batch(1, 1, 64, &mut rng);
+            assert!(inp.iter().all(|&t| t == 3));
+        }
+        let weighted = ShardedMmapDataset::open_dir_weighted(&dir, &[("small".to_string(), 0.0)]).unwrap();
+        assert_eq!(weighted.sample_prob(1), 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_sft_dataset_masking_and_file() {

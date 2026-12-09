@@ -131,7 +131,7 @@ Built-in presets in `ModelConfig` (`crates/helium-core/src/config.rs`):
 # Build release binary (Apple Metal/Accelerate on macOS, CPU on Linux)
 cargo build --release
 
-# Run all 13 workspace unit tests
+# Run all workspace unit tests
 cargo test --workspace --release
 
 # Benchmark training throughput
@@ -141,22 +141,40 @@ cargo test --workspace --release
 ### 2. Tokenize, Prepare Shards, & Pretrain
 
 ```bash
-# Train a Byte-Level BPE tokenizer
-./target/release/helium tokenize --data ./crates --vocab-size 4096 --out artifacts/tok.hsftok
+# Train a Byte-Level BPE tokenizer on a balanced sample of every source under --data
+# (incremental BPE: ~0.6s for 8k merges on 16 MB)
+./target/release/helium tokenize --data ./corpus --sample-mb 64 --vocab-size 8192 --out artifacts/tok.hsftok
 
-# Prepare binary token shards (ShardedMmapDataset holds out the last shard for validation)
+# Prepare one binary token shard per data source (multi-threaded encoding).
+# Shards named *_val.bin are validation-only; every other large shard also holds out its last ~1%
+# so validation loss is reported per data domain.
 mkdir -p artifacts/shards
-./target/release/helium prepare --data ./crates --tok artifacts/tok.hsftok --out artifacts/shards/shard_00_crates.bin
-./target/release/helium prepare --data ./scripts --tok artifacts/tok.hsftok --out artifacts/shards/shard_01_val.bin
+./target/release/helium prepare --data ./corpus/fineweb_edu --tok artifacts/tok.hsftok --out artifacts/shards/shard_00_fineweb_edu.bin
+./target/release/helium prepare --data ./corpus/python_code --tok artifacts/tok.hsftok --out artifacts/shards/shard_01_python_code.bin
+./target/release/helium prepare --data ./docs --tok artifacts/tok.hsftok --out artifacts/shards/shard_02_docs_val.bin
 
-# Pretrain with validation evaluation, .metrics.jsonl logging, and .best.hsf checkpointing
+# Check per-shard mixture %, expected epochs (repetition), token budget and cost before spending GPU time
+./target/release/helium preflight --preset small --tok artifacts/tok.hsftok --bin artifacts/shards --steps 20000 --batch-size 16 --seq-len 512 --dry-run
+
+# Pretrain: shards are sampled proportionally to their size (optionally re-weighted with --mix-weights),
+# with a Warmup-Stable-Decay schedule and fixed-seed multi-batch validation per domain
 ./target/release/helium train \
-  --bin artifacts/shards \
-  --tok artifacts/tok.hsftok \
-  --preset small \
-  --batch-size 4 --seq-len 256 \
-  --eval-every 50 --steps 500 \
+  --bin artifacts/shards --tok artifacts/tok.hsftok --preset small \
+  --batch-size 16 --seq-len 512 --grad-accum 4 --steps 20000 \
+  --lr 1e-3 --warmup 500 --schedule wsd --wsd-decay 0.2 --weight-decay 0.1 \
+  --eval-every 1000 --eval-batches 8 --mix-weights python_code=1.5 \
   --out artifacts/helium_small_base.hsf
+```
+
+### 2b. Benchmark the Base Model
+
+```bash
+# Download HellaSwag, ARC-Easy/Challenge, PIQA, SciQ, OpenBookQA and WinoGrande (uniform JSONL)
+./target/release/helium fetch-bench --out artifacts/bench --limit 1000
+
+# Zero-shot log-likelihood accuracy (acc / byte-normalized acc_norm) + tokenizer-independent bits-per-byte
+./target/release/helium eval-base --ckpt artifacts/helium_small_base.hsf --tok artifacts/tok.hsftok \
+  --tasks artifacts/bench --limit 500 --bpb ./heldout_text --json-out artifacts/evals/small_base.json
 ```
 
 ### 3. Post-Training: SFT, LoRA, DPO, & Verifiable GRPO
@@ -204,11 +222,13 @@ rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft
 All orchestration scripts are **pure Rust** (`rustc -O`) with zero Python dependencies:
 
 - **[`scripts/gen_sft.rs`](scripts/gen_sft.rs)**: Generates `artifacts/rich_sft.txt` (`482` grounded trajectories with `<|tool_result|>` answers strictly derived from visible tool output, synthetic unmemorizable modules, and direct coding Q&A) plus `artifacts/dpo_pairs.jsonl` (`502` preference pairs).
-- **[`scripts/prep_corpus.rs`](scripts/prep_corpus.rs)**: Fetches open datasets directly via HTTP/JSON into pretraining text and ChatML SFT:
-  - `HuggingFaceFW/fineweb-edu` (`sample-10BT`) for educational English pretraining
-  - `sahil2801/CodeAlpaca-20k` for code instruction SFT
-  - `openai/gsm8k` for step-by-step math reasoning (`<|thought|>`) SFT
-- **[`scripts/run_pod_bake.rs`](scripts/run_pod_bake.rs)**: Provisions a RunPod NVIDIA GPU pod via GraphQL, uploads the workspace, compiles with `--features cuda`, clones open-source code/docs (`rust-book`, `nomicon`, `serde`, `ripgrep`, `tokio`, `clap`, `syn`, `llama.cpp`, `llm.c`), runs `tokenize` → `prepare` → `train` → `sft` → `dpo` / `grpo-agent`, downloads checkpoints back to `artifacts/`, and **automatically terminates the pod** on completion or failure:
+- **[`scripts/prep_corpus.rs`](scripts/prep_corpus.rs)**: Downloads open datasets as Parquet from the Hugging Face Hub and decodes them with a built-in zero-dependency Parquet reader (Thrift compact protocol, PLAIN/dictionary encodings, data pages v1/v2, Snappy), with per-source MB budgets, cross-source exact dedup, quality filters, 13-gram benchmark decontamination, and `<|eos|>` document separators:
+  - `HuggingFaceFW/fineweb-edu` (`sample-10BT`) educational web text (`--fineweb-mb`)
+  - `HuggingFaceTB/smollm-corpus` (`cosmopedia-v2`) synthetic textbooks (`--cosmo-mb`)
+  - `open-web-math/open-web-math` mathematical text (`--owm-mb`)
+  - `codeparrot/codeparrot-clean` Python source (`--code-mb`)
+  - `sahil2801/CodeAlpaca-20k` + `openai/gsm8k` ChatML SFT (`--codealpaca-rows`, `--gsm8k-rows`)
+- **[`scripts/run_pod_bake.rs`](scripts/run_pod_bake.rs)**: Provisions a RunPod NVIDIA GPU pod via GraphQL, uploads the workspace, compiles with `--features cuda`, clones open-source code/docs (`rust-book`, `nomicon`, `serde`, `ripgrep`, `tokio`, `clap`, `syn`, `llama.cpp`, `llm.c`), runs `fetch-bench` → `prep_corpus` → `tokenize` → `prepare` → `preflight` → `train` → `eval-base` → `sft` → `dpo` / `grpo-agent`, downloads checkpoints back to `artifacts/`, and **automatically terminates the pod** on completion or failure:
 
 ```bash
 rustc -O scripts/run_pod_bake.rs -o target/run_pod_bake
@@ -285,7 +305,7 @@ Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/
 
 ## Measured Benchmarks & Verification
 
-- **Unit Tests (`cargo test --workspace --release`)**: **17/17 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-core` (5: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save/load roundtrip, Qwen bias + Gemma GeGLU + HF roundtrip, hybrid BM25+dense RAG & IC-CPT), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (2), and `helium-train` (2: SFT masking, CPT mixture + WSD + causal packer).
+- **Unit Tests (`cargo test --workspace --release`)**: **20/20 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-cli` (1: benchmark row conversion), `helium-core` (5: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save/load roundtrip, Qwen bias + Gemma GeGLU + HF roundtrip, hybrid BM25+dense RAG & IC-CPT), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (3: incl. parallel-encode equivalence), and `helium-train` (3: SFT masking, CPT mixture + WSD + causal packer, size-proportional shard mixing + disjoint per-domain validation).
 - **Apple M4 Pro (`Apple Metal GPU` backend)**:
   - `helium bench --preset nano --steps 5`: **`5,448 train tok/s`** (`0.47s`)
   - `helium bench --preset small --steps 5`: **`781 train tok/s`** (`3.28s`)

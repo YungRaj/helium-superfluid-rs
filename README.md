@@ -1,79 +1,100 @@
 # Helium Superfluid (`hsf`)
 
-A **zero-external-crate, pure Rust + C++20** full-stack LLM pretraining, post-training, OpenAI-compatible serving, and autonomous agentic AI framework. Built from scratch without PyTorch, Python runtime dependencies, or third-party Rust crates—only `std`, C++20, Apple Metal/Accelerate, NVIDIA CUDA/cuBLAS, and Google TPU PJRT.
+A **zero-external-crate, zero-Python, pure Rust + C++20/CUDA** full-stack LLM forge for **foundational pretraining from scratch**, **100B–235B+ open-weight MoE QLoRA specialization**, **multi-turn verifiable tool-use RL (GRPO)**, **OpenAI-compatible serving**, and **autonomous agentic workflows**. Built from scratch without PyTorch, Python, or third-party Rust crates—only `std`, C++20, Apple Metal/Accelerate, NVIDIA CUDA/cuBLAS, and Google TPU PJRT.
 
 ---
 
 ## Table of Contents
 
+- [What You Can Build (Use Cases & Capabilities)](#what-you-can-build-use-cases--capabilities)
 - [Architecture Overview](#architecture-overview)
 - [Workspace Crates](#workspace-crates)
 - [Compute Backends](#compute-backends)
-- [Model Presets & Quantization](#model-presets--quantization)
-- [End-to-End Training & Post-Training Pipeline](#end-to-end-training--post-training-pipeline)
-- [Qwen3-MoE QLoRA Workflow (`helium moe`)](#qwen3-moe-qlora-workflow-helium-moe)
-- [Corpus Sourcing & RunPod GPU Orchestration](#corpus-sourcing--runpod-gpu-orchestration)
-- [Autonomous Agent Runtime & OpenAI Server](#autonomous-agent-runtime--openai-server)
+- [Dense Pretraining from Scratch (`helium train`)](#dense-pretraining-from-scratch-helium-train)
+- [Large MoE QLoRA & Multi-Turn Tool-Use RL (`helium moe`)](#large-moe-qlora--multi-turn-tool-use-rl-helium-moe)
+- [Autonomous Agent Runtime, Hybrid RAG & OpenAI Server](#autonomous-agent-runtime-hybrid-rag--openai-server)
+- [Corpus Sourcing & Zero-Python GPU Orchestration](#corpus-sourcing--zero-python-gpu-orchestration)
 - [CLI Reference](#cli-reference)
 - [Measured Benchmarks & Verification](#measured-benchmarks--verification)
-- [Engineering Roadmap](#engineering-roadmap)
+- [Documentation Index](#documentation-index)
+
+---
+
+## What You Can Build (Use Cases & Capabilities)
+
+Helium Superfluid is designed around **five production workflows** in a single compiled binary (`helium`):
+
+1. **Train Foundational Dense Models from Scratch (`helium train`)**
+   - Train custom decoder-only Transformers (`nano` 5M → `small` 82M → `medium` 287M → `coder-1b` 1.1B+ or custom `--dim/--layers/--heads`) with **true BF16 mixed-precision cuBLAS GEMMs** (FP32 master weights + AdamW), **BF16 tensor-core FlashAttention MMA**, **chunked `lm_head` + in-place cross-entropy**, **GPU activation checkpointing (`--grad-checkpoint`)**, **multi-GPU Data Parallelism (`--devices 0,1,...`)**, and **Warmup-Stable-Decay (`--schedule wsd`)**.
+   - Stream, deduplicate, and 13-gram benchmark-decontaminate billions of tokens directly from Hugging Face Parquet datasets in pure Rust (`scripts/prep_corpus.rs`), evaluate on 7 zero-shot benchmarks (`helium fetch-bench` / `helium eval-base`), and export lossless HuggingFace BF16 safetensors (`helium export-hf`).
+2. **Specialize 30B–235B+ Open-Weight MoE Models on 1–2 GPUs (`helium moe`)**
+   - Stream Hugging Face safetensors (`Qwen/Qwen3-30B-A3B` → `Qwen/Qwen3-235B-A22B`, 470 GB BF16) directly into a compact single-file **NF4 `.hsfq`** checkpoint (~18 GB for 30B, ~135 GB for 235B), deleting raw shards as they convert.
+   - Fine-tune with **SFT**, **DPO**, and **Verifiable GRPO** using custom **NF4 tensor-core CUDA kernels** (up to **230.7 TFLOP/s dense / 196.6 TFLOP/s grouped MoE** on RTX PRO 6000 Blackwell; **65–77% peak** on RTX 5090), **2-GPU layer splitting + GPipe `--micro-batches` overlap**, and automatic HuggingFace **PEFT export** (`peft/adapter_model.safetensors`, loadable in vLLM/HF).
+3. **Train Execution-Verified Multi-Turn Tool-Use Models (`helium moe grpo --max-turns N --tool-cmd ...`)**
+   - Plug any external compiler, test runner, sanitizer (`cc -fsanitize=address,undefined`), linter, or domain verifier into `--tool-cmd` and `--reward-cmd`.
+   - Rollouts run in batched multi-turn loops where the model receives live tool diagnostics between turns, stops early on `__DONE__`, and trains strictly on assistant tokens (prompt + tool output masked with `-100`).
+4. **Serve Models Locally or on Multi-GPU Workstations (`helium serve` / `helium moe serve`)**
+   - OpenAI-compatible HTTP/1.1 API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) with **SSE streaming** and OpenAI `tool_calls`.
+   - **CUDA Graphs** + paged KV cache + split-K Flash-Decoding on NVIDIA GPUs (**106–136 tok/s** b1 / **838 tok/s** b64 on Qwen3-30B-A3B), and **`Q8_0` quantized inference** (~3.2× smaller RAM) on Apple Silicon Metal / CPU.
+5. **Run Autonomous Sandboxed Coding Agents with Hybrid RAG (`helium agent` / `helium chat` / `helium rag`)**
+   - Built-in ReAct loop with `<|thought|>` reasoning, `SKILL.md` skill loading, automatic KV-cache context compaction, hybrid **BM25 + dense RAG** indexing (`.hsfrag`), and workspace-jailed tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_search`, `find_files`, `run_command`).
 
 ---
 
 ## Architecture Overview
 
-Helium Superfluid unifies tokenization, sharded memory-mapped pretraining, supervised fine-tuning (SFT), LoRA adaptation, preference alignment (DPO/SimPO), verifiable reinforcement learning (GRPO), `Q8_0` quantized inference, OpenAI-compatible HTTP/SSE serving, and a sandboxed coding agent in a single Rust workspace:
-
 ```mermaid
 flowchart TB
-    subgraph DATA["1 · Corpus & Tokenization"]
+    subgraph DENSE["1 · Foundational Dense Pretraining (helium train)"]
         direction LR
-        CORPUS["prep_corpus.rs + gen_sft.rs<br/>FineWeb-Edu, CodeAlpaca, GSM8K,<br/>Git repos & grounded tool traces"]
-        TOK["helium tokenize<br/>Byte-Level BPE (.hsftok)"]
-        SHARDS["helium prepare<br/>Sharded .bin datasets<br/>(held-out val shard)"]
-        CORPUS --> TOK --> SHARDS
+        CORPUS["prep_corpus.rs<br/>Pure-Rust Parquet streamer<br/>13-gram benchmark decontam"]
+        TOK["helium tokenize + prepare<br/>Byte-Level BPE (.hsftok)<br/>& sharded .bin datasets"]
+        PT["helium train (--devices 0,1)<br/>BF16 GEMMs + FlashAttn MMA<br/>Chunked CE + Multi-GPU DDP + WSD"]
+        EVAL["helium eval-base + export-hf<br/>7 zero-shot benchmarks<br/>& HF BF16 safetensors"]
+        CORPUS --> TOK --> PT --> EVAL
     end
 
-    subgraph TRAIN["2 · Pretraining & Post-Training (helium-train)"]
+    subgraph MOE["2 · 30B–235B+ MoE QLoRA & Multi-Turn RL (helium moe)"]
         direction LR
-        PRE["helium train<br/>Causal LM + AdamW +<br/>.metrics.jsonl + .best.hsf"]
-        SFT["helium sft / lora<br/>Assistant-only loss masking<br/>(user & tool_result masked)"]
-        RL["helium dpo / grpo-agent<br/>SimPO preference alignment &<br/>KL-anchored verifiable RL"]
-        PRE --> SFT --> RL
+        CONV["helium moe convert --hf-repo<br/>Streaming HF -> NF4 (.hsfq)"]
+        POST["helium moe sft / dpo / grpo<br/>2-GPU GPipe + NF4 Tensor Cores<br/>Multi-turn --tool-cmd & --reward-cmd"]
+        PEFT["adapter.safetensors + peft/<br/>Resumable + HF/vLLM compatible"]
+        CONV --> POST --> PEFT
     end
 
-    subgraph RUNTIME["3 · Quantized Inference, Serving & Agentic Loop"]
+    subgraph RUNTIME["3 · Serving & Autonomous Agent Runtime"]
         direction LR
-        Q8["Q8_0 QuantizedTransformer<br/>(~3.2x smaller RAM)"]
-        SERVE["helium serve<br/>OpenAI /v1/chat/completions<br/>SSE + tool_calls"]
-        AGENT["helium agent / chat<br/>ReAct loop + SKILL.md +<br/>sandboxed workspace tools"]
-        Q8 --> SERVE
-        Q8 --> AGENT
+        SERVE["helium [moe] serve<br/>OpenAI /v1/chat/completions<br/>SSE + CUDA Graphs / Q8_0"]
+        AGENT["helium agent / chat<br/>ReAct + SKILL.md + Hybrid RAG<br/>+ workspace-jailed tools"]
     end
 
-    SHARDS --> PRE
-    RL --> Q8
+    EVAL --> SERVE
+    PEFT --> SERVE
+    SERVE --> AGENT
 
-    classDef data fill:#e8f1ff,stroke:#2563eb,color:#172554
-    classDef train fill:#e8f8ee,stroke:#15803d,color:#052e16
+    classDef dense fill:#e8f1ff,stroke:#2563eb,color:#172554
+    classDef moe fill:#e8f8ee,stroke:#15803d,color:#052e16
     classDef runtime fill:#fff7dc,stroke:#b45309,color:#451a03
-    class CORPUS,TOK,SHARDS data
-    class PRE,SFT,RL train
-    class Q8,SERVE,AGENT runtime
+    class CORPUS,TOK,PT,EVAL dense
+    class CONV,POST,PEFT moe
+    class SERVE,AGENT runtime
 ```
 
 ### Crate Dependency Graph
 
 ```mermaid
 flowchart LR
-    K["helium-kernels<br/>(C++20 / Metal / CUDA / TPU)"] --> C["helium-core<br/>(Transformer, MoE, Q8_0, LoRA, AdamW)"]
-    T["helium-tokenizer<br/>(Byte-Level BPE + ChatML/FIM)"] --> TR["helium-train<br/>(Pretrain, SFT, DPO, GRPO)"]
+    K["helium-kernels<br/>(C++20 / CUDA / Metal / TPU)"] --> C["helium-core<br/>(Dense Transformer, Q8_0, LoRA, AdamW)"]
+    K --> M["helium-moe<br/>(Qwen3-MoE NF4 QLoRA, GPipe, Paged KV)"]
+    T["helium-tokenizer<br/>(Byte-Level BPE + ChatML/FIM)"] --> TR["helium-train<br/>(Pretrain DDP, CPT, SFT, DPO, GRPO)"]
     C --> TR
     C --> S["helium-serve<br/>(OpenAI HTTP/SSE + tools)"]
+    M --> S
     T --> S
     C --> A["helium-agent<br/>(ReAct loop + SKILL.md + tools)"]
     T --> A
     TR --> CLI["helium-cli<br/>(unified `helium` binary)"]
+    M --> CLI
     S --> CLI
     A --> CLI
 ```
@@ -84,311 +105,156 @@ flowchart LR
 
 | Crate | Purpose | Key Implementations |
 | :--- | :--- | :--- |
-| **`crates/helium-kernels`** | Native compute engine (C++20 + FFI) | `std::latch` C++20 `ThreadPool` (capped at 16 threads to prevent Linux futex contention), fused `RMSNorm`, `RoPE`, `SwiGLU`, online-softmax FlashAttention-style `Causal GQA` (fwd/bwd), `CrossEntropy` with `ignore_index`, `Q8_0` quantization/SGEMM, Apple Metal/Accelerate/NEON, NVIDIA CUDA/cuBLAS, Google TPU PJRT |
-| **`crates/helium-tokenizer`** | Zero-dep Byte-Level BPE | `BpeTokenizer::train`, `.hsftok` binary format, HuggingFace `tokenizer.json` loader (`Tokenizer::load_auto`), ChatML (`<|im_start|>`, `<|im_end|>`), reasoning (`<|thought|>`, `<|/thought|>`), tool calls (`<|tool_call|>`, `<|/tool_call|>`, `<|tool_result|>`, `<|/tool_result|>`), and Fill-in-the-Middle (`<|fim_prefix|>`, `<|fim_middle|>`, `<|fim_suffix|>`) |
-| **`crates/helium-core`** | Model architecture & optimizer | Pre-RMSNorm Decoder-Only `Transformer`, GQA, QK-Norm, NTK-aware RoPE scaling (`effective_rope_theta`), `MoeLayer` (top-$k$ routing + load-balance aux loss), `QuantizedTransformer` (`Q8_0`), `LoraAdapter` (`HSFLORA1` binary save), `AdamW` with cosine schedule & grad clipping, `KvCache`, `SamplerConfig` (Top-K, Top-P, Min-P, repetition penalty), `.hsf` checkpoints, and `--safetensors` + `config.json` loader |
-| **`crates/helium-train`** | Training & alignment algorithms | `TokenDataset`, `MmapTokenDataset`, `ShardedMmapDataset` (with held-out validation shard), `SftDataset` (strictly masks system/user/`<|tool_result|>` tokens), `train_pretrain` (`.metrics.jsonl` + `.best.hsf`), `train_sft`, `train_lora`, `train_dpo` (SimPO preference optimization), `train_grpo` / `train_grpo_agent` (verifiable RL with `--sft-anchor` KL penalty) |
-| **`crates/helium-serve`** | OpenAI-compatible HTTP/1.1 server | `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (streaming SSE + non-streaming JSON), `format_chatml_with_tools` schema injection, resilient `extract_serve_tool_call` (`tool_calls` JSON extraction), and `ServeModel` (`Fp32` / `Q8`) |
-| **`crates/helium-agent`** | Autonomous coding & REPL runtime | `InferModel` generic `generate_text` / `run_agent` / `run_repl`, KV-cache context compaction, `load_skills` (`SKILL.md` directory loader), resilient `<|tool_call|>` parser, and workspace-jailed tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_search`, `find_files`, `run_command`) |
-| **`crates/helium-cli`** | Unified CLI binary (`helium`) | Subcommands for tokenization, shard preparation, pretraining, SFT, LoRA, DPO, GRPO, serving, generation, agent execution, interactive chat, eval, and benchmarking; `helium moe ...` for Qwen3-MoE QLoRA |
-| **`crates/helium-moe`** | Qwen3-MoE QLoRA runtime | HF config / streaming safetensors loader, NF4 quantization, `.hsfq` format, CPU reference + f64 autodiff check, LoRA + PEFT export, GPU trainer (`GpuQwen3Moe`: multi-GPU layer split, batched paged-KV generation) with a CPU host-emulation backend |
+| **`crates/helium-kernels`** | Native compute engine (C++20 + CUDA + Metal) | Dense CUDA trainer (`helium_cuda_trainer.cuh`: BF16 mixed-precision GEMMs, chunked `lm_head`+CE, GPU activation checkpointing, P2P multi-GPU DDP all-reduce), BF16 tensor-core FlashAttention MMA (`helium_attn_mma.cuh`), NF4 tensor-core QLoRA/MoE GEMMs (`helium_qlora.cu`: v2 `ldmatrix`, warp-LUT, 48 KB XOR-swizzle, native arch auto-detect), paged KV + split-K Flash-Decoding + Philox GPU sampling (`helium_decode.cu`), Apple Metal/Accelerate/NEON, Google TPU PJRT |
+| **`crates/helium-moe`** | 30B–235B+ Qwen3-MoE QLoRA runtime | Streaming HF safetensors loader, bit-exact NF4 quantization, single-file `.hsfq` format, CPU reference + f64 autodiff verification, `GpuQwen3Moe` (2-GPU layer split, GPipe `--micro-batches` overlap, CUDA Graphs decode, lazy MoE/activation caches, `HostBackend` CPU multi-GPU emulator with stream-race detector), PEFT export/import, `gpu::plan` VRAM planner |
+| **`crates/helium-core`** | Dense model architecture & optimizer | Pre-RMSNorm Decoder-Only `Transformer`, GQA, QK-Norm, NTK-aware RoPE scaling, `MoeLayer`, `QuantizedTransformer` (`Q8_0`), `LoraAdapter` (`HSFLORA1`), `AdamW` (cosine & WSD schedules, grad clipping), `KvCache`, `SamplerConfig` (Top-K/P, Min-P, repetition penalty), `.hsf` & HuggingFace `safetensors` I/O |
+| **`crates/helium-train`** | Training & alignment algorithms | `TokenDataset`, `MmapTokenDataset`, `ShardedMmapDataset` (size-proportional mixing + per-domain validation holdouts), `SftDataset` (assistant-only loss masking), `train_pretrain` (single-GPU & multi-GPU DDP), `train_cpt` (replay mix + WSD + L2-SP), `train_sft`, `train_lora`, `train_dpo`, `train_grpo` / `train_grpo_agent` |
+| **`crates/helium-tokenizer`** | Zero-dep Byte-Level BPE | `BpeTokenizer::train`, `.hsftok` binary format, HuggingFace `tokenizer.json` loader (`Tokenizer::load_auto`), parallel encoding, ChatML, `<|thought|>`, `<|tool_call|>`, and Fill-in-the-Middle tokens |
+| **`crates/helium-serve`** | OpenAI-compatible HTTP/1.1 server | `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (SSE streaming + JSON + `tool_calls`), supporting both dense (`Fp32`/`Q8_0`) and `helium moe serve` backends |
+| **`crates/helium-agent`** | Autonomous coding & REPL runtime | `generate_text` / `run_agent` / `run_repl`, KV-cache context compaction, `SKILL.md` loader, resilient tool-call parser, and 7 workspace-jailed tools |
+| **`crates/helium-cli`** | Unified CLI binary (`helium`) | All dense pretraining/post-training/eval/agent/serve commands + full `helium moe` suite (convert, plan, eval, generate, chat, sft, dpo, multi-turn tool-use grpo, serve) |
 
 ---
 
 ## Compute Backends
 
-Select a backend at compile time or runtime via `--backend <auto|cpu|metal|cuda|tpu>`:
-
 | Backend | Build Flag | Acceleration Path |
 | :--- | :--- | :--- |
-| **Apple Silicon (Default on macOS)** | `cargo build --release` | Apple Metal GPU (`helium_metal.mm`) + Apple `Accelerate` BLAS + ARM NEON SIMD + C++20 thread pool |
-| **NVIDIA CUDA** | `cargo build --release --no-default-features --features cuda` | CUDA kernels + `cuBLAS` with `CUBLAS_TF32_TENSOR_OP_MATH` and up to `12 GB` VRAM weight caching (`helium_cuda.cu`) |
+| **NVIDIA CUDA (Linux / Cloud / Workstation)** | `cargo build --release --no-default-features --features cuda -p helium-cli` | Auto-detects host GPU compute capability via `nvidia-smi` (`sm_80`, `sm_89`, `sm_90`, `sm_120`) for native SASS; cuBLAS BF16 Tensor Cores, custom FlashAttention MMA, custom NF4 MoE Tensor-Core GEMMs, CUDA Graphs, P2P multi-GPU DDP & GPipe |
+| **Apple Silicon (Default on macOS)** | `cargo build --release` | Apple Metal GPU (`helium_metal.mm`) + Apple `Accelerate` BLAS + ARM NEON SIMD + C++20 thread pool; `--backend cpu` also runs the full `helium moe` stack via host-emulated device kernels |
 | **Google TPU (PJRT)** | `--backend tpu` | PJRT C API bridge (`helium_tpu.cpp`) |
 | **Pure CPU** | `--backend cpu` | Multi-threaded C++20 `ThreadPool` (`--threads <N>`) |
 
 ---
 
-## Model Presets & Quantization
+## Dense Pretraining from Scratch (`helium train`)
 
-Built-in presets in `ModelConfig` (`crates/helium-core/src/config.rs`):
+### Model Presets (`crates/helium-core/src/config.rs`)
 
-| Preset | Layers | Hidden Dim | FFN Dim | Heads (Q / KV) | Max Seq Len | Notes |
+| Preset | Layers | Hidden Dim | FFN Dim | Heads (Q / KV) | Max Seq Len | Approx. Params (32k vocab) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `nano` | 4 | 256 | 688 | 8 / 2 | 1,024 | ~5M params; fast local smoke tests & CI |
-| `small` | 12 | 768 | 2,048 | 12 / 4 | 4,096 | ~81.8M params; `312 MB` FP32 → **`96.4 MB` `Q8_0`** |
-| `moe-small` | 8 | 512 | 1,024 | 8 / 2 | 4,096 | 8-expert MoE, top-2 active per token |
-| `medium` | 16 | 1,024 | 2,816 | 16 / 4 | 4,096 | Mid-size dense coding/reasoning model |
-| `coder-1b` | 22 | 2,048 | 5,632 | 32 / 4 | 8,192 | ~1.04B params (`~3.7–4.1 GB` FP32 → `~1.05 GB` `Q8_0`) |
+| `nano` | 4 | 256 | 688 | 8 / 2 | 1,024 | ~5M (fast local smoke tests & CI) |
+| `small` | 12 | 768 | 2,048 | 12 / 4 | 4,096 | ~82M (`312 MB` FP32 → `96 MB` `Q8_0`) |
+| `moe-small` | 8 | 512 | 1,024 | 8 / 2 | 4,096 | 8-expert MoE, top-2 active |
+| `medium` | 16 | 1,024 | 2,816 | 16 / 4 | 4,096 | ~287M |
+| `coder-1b` (`1b`) | 22 | 2,048 | 5,632 | 32 / 4 | 8,192 | **~1.10B** (GQA 8:1, QK-Norm, SwiGLU, RoPE `500k`) |
 
-### `Q8_0` Quantized Inference (`--quantize q8`)
-`QuantizedTransformer` quantizes linear projection weights to 8-bit blocks (`Q8Linear`) on load and frees FP32 tensors immediately, reducing RAM usage by **~3.2×** and accelerating local Metal/CPU decoding in `helium generate`, `helium agent`, and `helium serve`.
-
----
-
-## End-to-End Training & Post-Training Pipeline
-
-### 1. Local Quick Start
+### End-to-End 1B Pretraining Pipeline (Single- or Multi-GPU DDP)
 
 ```bash
-# Build release binary (Apple Metal/Accelerate on macOS, CPU on Linux)
-cargo build --release
-
-# Run all workspace unit tests
-cargo test --workspace --release
-
-# Benchmark training throughput
-./target/release/helium bench --preset nano --steps 5
-```
-
-### 2. Tokenize, Prepare Shards, & Pretrain
-
-```bash
-# Train a Byte-Level BPE tokenizer on a balanced sample of every source under --data
-# (incremental BPE: ~0.6s for 8k merges on 16 MB)
-./target/release/helium tokenize --data ./corpus --sample-mb 64 --vocab-size 8192 --out artifacts/tok.hsftok
-
-# Prepare one binary token shard per data source (multi-threaded encoding).
-# Shards named *_val.bin are validation-only; every other large shard also holds out its last ~1%
-# so validation loss is reported per data domain.
-mkdir -p artifacts/shards
-./target/release/helium prepare --data ./corpus/fineweb_edu --tok artifacts/tok.hsftok --out artifacts/shards/shard_00_fineweb_edu.bin
-./target/release/helium prepare --data ./corpus/python_code --tok artifacts/tok.hsftok --out artifacts/shards/shard_01_python_code.bin
-./target/release/helium prepare --data ./docs --tok artifacts/tok.hsftok --out artifacts/shards/shard_02_docs_val.bin
-
-# Check per-shard mixture %, expected epochs (repetition), token budget and cost before spending GPU time
-./target/release/helium preflight --preset small --tok artifacts/tok.hsftok --bin artifacts/shards --steps 20000 --batch-size 16 --seq-len 512 --dry-run
-
-# Pretrain: shards are sampled proportionally to their size (optionally re-weighted with --mix-weights),
-# with a Warmup-Stable-Decay schedule and fixed-seed multi-batch validation per domain
-./target/release/helium train \
-  --bin artifacts/shards --tok artifacts/tok.hsftok --preset small \
-  --batch-size 16 --seq-len 512 --grad-accum 4 --steps 20000 \
-  --lr 1e-3 --warmup 500 --schedule wsd --wsd-decay 0.2 --weight-decay 0.1 \
-  --eval-every 1000 --eval-batches 8 --mix-weights python_code=1.5 \
-  --out artifacts/helium_small_base.hsf
-```
-
-### 2a. GPU Safety Nets (catch problems before paying for a long run)
-
-```bash
-# On a CUDA machine: cross-check the GPU-resident trainer against the CPU reference (forward loss,
-# 8-step training trajectory, gradient norms) across QK-norm / QKV-bias / tied-head / head_dim variants
-./target/release/helium cuda-selftest
-
-# Per-phase GPU timing (forward / attention / cross-entropy / backward), first 5 reports only
-HSF_CUDA_PROFILE=1 ./target/release/helium train --backend cuda ...
-
-# Attention kernels: tensor-core BF16 flash-attention ("mma", default on sm_80+ for head_dim 64/128),
-# shared-memory FP32 "tiled", or the original warp-per-query "naive" kernels (HSF_ATTN_NAIVE=1 also works)
-HSF_ATTN_KERNEL=tiled ./target/release/helium train --backend cuda ...
-
-# Micro-benchmark attention fwd+bwd per kernel family at the training shape
-./target/release/helium cuda-attn-bench --batch-size 64 --seq-len 512 --heads 8 --kv-heads 2 --head-dim 64
-
-# Without a CUDA toolkit (e.g. macOS): syntax/type-check all CUDA host + device code with clang
-scripts/check_cuda.sh
-```
-
-`helium preflight --dry-run` also runs a 12-step **pilot** of the real architecture on real shard batches at the configured `--lr` (fails on NaN/Inf, warns if loss does not fall) and estimates GPU memory for the chosen `--batch-size`/`--seq-len`.
-
-### 2b. Benchmark the Base Model
-
-```bash
-# Download HellaSwag, ARC-Easy/Challenge, PIQA, SciQ, OpenBookQA and WinoGrande (uniform JSONL)
-./target/release/helium fetch-bench --out artifacts/bench --limit 1000
-
-# Zero-shot log-likelihood accuracy (acc / byte-normalized acc_norm) + tokenizer-independent bits-per-byte
-./target/release/helium eval-base --ckpt artifacts/helium_small_base.hsf --tok artifacts/tok.hsftok \
-  --tasks artifacts/bench --limit 500 --bpb ./heldout_text --json-out artifacts/evals/small_base.json
-```
-
-### 3. Post-Training: SFT, LoRA, DPO, & Verifiable GRPO
-
-```bash
-# Generate grounded workspace + synthetic agent trajectories & DPO pairs
-rustc -O scripts/gen_sft.rs -o target/gen_sft && ./target/gen_sft
-
-# Supervised Fine-Tuning (masks system, user, and <|tool_result|> tokens)
-./target/release/helium sft \
-  --data artifacts/rich_sft.txt \
-  --tok artifacts/tok.hsftok \
-  --resume artifacts/helium_small_base.hsf \
-  --preset small --steps 300 --lr 3e-4 \
-  --out artifacts/helium_small_agent.hsf
-
-# Optional: Low-Rank Adaptation (LoRA) on a base .hsf or HuggingFace .safetensors model
-./target/release/helium lora \
-  --ckpt artifacts/helium_small_base.hsf \
-  --data artifacts/rich_sft.txt \
-  --tok artifacts/tok.hsftok \
-  --rank 16 --steps 200 --out artifacts/helium_small_lora.hsf
-
-# Optional: SimPO / DPO preference alignment from JSONL or TSV pairs
-./target/release/helium dpo \
-  --ckpt artifacts/helium_small_agent.hsf \
-  --data artifacts/dpo_pairs.jsonl \
-  --tok artifacts/tok.hsftok \
-  --beta 0.1 --steps 80 --lr 1e-5 \
-  --out artifacts/helium_small_dpo.hsf
-
-# Verifiable Agentic RL (GRPO anchored to SFT trajectories)
-./target/release/helium grpo-agent \
-  --ckpt artifacts/helium_small_agent.hsf \
-  --sft-anchor artifacts/rich_sft.txt \
-  --tok artifacts/tok.hsftok \
-  --steps 40 --lr 3e-5 \
-  --out artifacts/helium_small_rl.hsf
-```
-
----
-
-## Qwen3-MoE QLoRA Workflow (`helium moe`)
-
-QLoRA fine-tuning, evaluation and serving of HuggingFace **Qwen3-MoE** checkpoints (dev: `Qwen/Qwen3-30B-A3B`,
-target: `Qwen/Qwen3-235B-A22B`) on 1–2 GPUs, built on `crates/helium-moe` (NF4 frozen base, f32 LoRA + AdamW on
-the device, per-layer recomputation, pipeline layer split across GPUs; spec in
-[`docs/moe_qlora_design.md`](docs/moe_qlora_design.md)). Every command takes `--backend cpu|cuda`: `cpu` runs
-the *same* code on the host emulation of the device kernels (tiny models, tests, macOS), `cuda` needs a
-`--features cuda` build. `helium moe help` prints every flag.
-
-```bash
-# GPU build (pod): the default macOS build has no CUDA and still compiles / runs --backend cpu
+# 1. Build with native CUDA SASS
 cargo build --release --no-default-features --features cuda -p helium-cli
+rustc -O --edition 2021 scripts/prep_corpus.rs -o target/prep_corpus
 
-# 0. tiny random Qwen3-MoE + byte-level tokenizer + Qwen3 chat template: try everything on a laptop
+# 2. Fetch 7 zero-shot benchmarks (also used for 13-gram corpus decontamination)
+./target/release/helium fetch-bench --out /workspace/bench --limit 500
+
+# 3. Stream & deduplicate FineWeb-Edu + Cosmopedia-v2 + OpenWebMath + Code (pure Rust Parquet)
+./target/prep_corpus --corpus-dir /workspace/corpus --bench-dir /workspace/bench \
+  --fineweb-mb 3500 --cosmo-mb 2000 --owm-mb 500 --code-mb 1200 --download-par 4
+
+# 4. Train 32k Byte-Level BPE tokenizer & encode parallel binary shards
+./target/release/helium tokenize --data /workspace/corpus --out artifacts/helium_1b.hsftok --vocab-size 32768
+mkdir -p /workspace/shards
+for d in fineweb_edu cosmopedia open_web_math python_code; do
+  ./target/release/helium prepare --data /workspace/corpus/$d --tok artifacts/helium_1b.hsftok \
+    --out /workspace/shards/${d}.bin --max-mb 4500
+done
+head -c 4000000 /workspace/corpus/fineweb_edu/* > /tmp/val.txt
+./target/release/helium prepare --data /tmp/val.txt --tok artifacts/helium_1b.hsftok --out /workspace/shards/val.bin
+
+# 5. Pretrain 1.1B dense model across 2 GPUs (DDP) with BF16 GEMMs, FlashAttn MMA, chunked CE & WSD
+./target/release/helium train --preset coder-1b --bin /workspace/shards --tok artifacts/helium_1b.hsftok \
+  --out artifacts/helium_1b_base.hsf --seq-len 2048 --batch-size 4 --grad-accum 32 --steps 4500 \
+  --lr 3e-4 --min-lr 3e-5 --warmup 200 --weight-decay 0.1 --schedule wsd --wsd-decay 0.15 \
+  --eval-every 300 --devices 0,1
+
+# 6. Evaluate on all 7 zero-shot benchmarks & export HuggingFace BF16 safetensors
+./target/release/helium eval-base --ckpt artifacts/helium_1b_base.hsf --tok artifacts/helium_1b.hsftok \
+  --tasks /workspace/bench --limit 500 --json-out artifacts/eval_1b.json
+./target/release/helium export-hf --ckpt artifacts/helium_1b_base.hsf --out artifacts/helium_1b_hf --dtype bf16
+```
+
+**Dense CUDA safety nets & tuning flags:**
+- `helium cuda-selftest` — cross-checks GPU trainer forward/backward/AdamW against CPU FP32 reference.
+- `helium cuda-attn-bench` — micro-benchmarks tensor-core MMA vs. tiled vs. naive attention.
+- `--grad-checkpoint` — layer-wise GPU activation checkpointing (~10× lower activation VRAM; fits `coder-1b` `seq=2048, b=8` in 25 GiB).
+- `--devices <0|0,1|auto>` — P2P multi-GPU Data Parallelism (with pinned-host fallback if P2P is unavailable).
+- `HSF_CUDA_PROFILE=1` (per-phase ms breakdown), `HSF_BF16_GEMM=0` (TF32 A/B fallback), `HSF_LM_CHUNK=512`, `scripts/check_cuda.sh` (offline macOS clang CUDA syntax check).
+
+---
+
+## Large MoE QLoRA & Multi-Turn Tool-Use RL (`helium moe`)
+
+Specialize open-weight **Qwen3-MoE** models (**30B-A3B** on a single 32–48 GB GPU; **235B-A22B** on 2× 80–96 GB GPUs) with zero Python:
+
+```bash
+# 0. Try the full pipeline on a laptop with --backend cpu
 helium moe fixture --out /tmp/tiny && helium moe generate --backend cpu --model /tmp/tiny --prompt hi --max-new 8
 
-# 1. memory plan per device (no GPU needed): auto layer split for 2 x 80 GB, seq 2048, LoRA r16 on q,k,v,o
-helium moe plan --model 235b --seq 2048 --devices 0,1 --gpu-mem-gb 80
+# 1. Inspect exact per-GPU VRAM budget before launching (no GPU required)
+helium moe plan --model 235b --seq 2048 --devices 0,1 --split 47,47 --gpu-mem-gb 96,96
 
-# 2. HF safetensors -> one NF4 .hsfq file (streaming, ~one tensor of extra RAM; tokenizer files copied alongside)
-helium moe convert --model models/Qwen3-30B-A3B --out models/qwen3-30b-a3b.hsfq
-# ... or stream straight from the Hub (curl; shards converted in parallel as they arrive and deleted once consumed,
-# peak disk ~ .hsfq + a few shards; HF_TOKEN honoured; --plan-only prints the shard schedule)
+# 2. Stream directly from Hugging Face -> single-file NF4 .hsfq (deletes raw shards as consumed)
 helium moe convert --hf-repo Qwen/Qwen3-235B-A22B --out models/q235.hsfq --download-dir /tmp/dl --keep 3 --dl-jobs 4
 
-# 3. sanity: perplexity on a text file + a greedy completion
-helium moe eval --model models/qwen3-30b-a3b.hsfq --text docs/moe_qlora_design.md --ctx 2048 --max-windows 16 \
-  --prompt "The capital of France is" --raw
+# 3. QLoRA SFT with 2-GPU GPipe micro-batch overlap (--micro-batches 4)
+helium moe sft --model models/q235.hsfq --devices 0,1 --split 47,47 --micro-batches 4 \
+  --data sft.jsonl --eval-frac 0.02 --out runs/sft --seq 2048 --batch 1 --grad-accum 16 \
+  --epochs 2 --lr 1e-4 --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o
 
-# 4. chat / generate (Qwen ChatML; --no-think = enable_thinking=false; --show-think prints the reasoning)
-helium moe chat --model models/qwen3-30b-a3b.hsfq --no-think --rag artifacts/helium_rag.hsfrag
+# 4. Multi-Turn Execution-Verified Tool-Use GRPO (live compiler/sanitizer/verifier feedback between turns)
+helium moe grpo --model models/q235.hsfq --devices 0,1 --split 47,47 --micro-batches 2 \
+  --prompts tasks.jsonl --out runs/grpo --max-turns 3 \
+  --tool-cmd "./target/asan_bench tool" --tool-timeout 25 \
+  --reward-cmd "./target/asan_bench reward" --reward-jobs 8 --reward-timeout 25 \
+  --steps 20 --prompts-per-step 2 --group 4 --micro 2 --max-seq 2048 --max-new 384 \
+  --lr 2e-5 --beta 0.04 --lora-r 16 --lora-alpha 32 --no-think
 
-# 5. SFT: JSONL {"messages":[...]} (loss on assistant tokens only), {"prompt","completion"}, {"text"} or plain text
-helium moe sft --model models/qwen3-30b-a3b.hsfq --data sft.jsonl --eval-frac 0.02 --out runs/sft \
-  --seq 2048 --batch 1 --grad-accum 16 --epochs 2 --lr 1e-4 --warmup 20 --save-every 200 --lora-r 16 --lora-alpha 32
-
-# 6. DPO (sigmoid, beta 0.1): JSONL {prompt|messages, chosen, rejected}; reference = initial policy (or --ref base)
-helium moe dpo --model models/qwen3-30b-a3b.hsfq --adapter runs/sft/adapter.safetensors --data pairs.jsonl \
-  --out runs/dpo --pairs 1 --grad-accum 8 --beta 0.1 --lr 5e-6 --steps 200
-
-# 7. GRPO with a verifiable reward: exact | regex:<pattern> | cmd:<program> (completion on stdin, prints a float)
-helium moe grpo --model models/qwen3-30b-a3b.hsfq --adapter runs/sft/adapter.safetensors --prompts tasks.jsonl \
-  --reward-cmd "./checker --timeout 20" --group 8 --prompts-per-step 4 --max-new 1024 --beta 0.04 --out runs/grpo
-
-# 8. OpenAI-compatible server (/v1/chat/completions with SSE streaming, /v1/completions, /v1/models, /health)
-helium moe serve --model models/qwen3-30b-a3b.hsfq --adapter runs/grpo/adapter.safetensors --port 8080
+# 5. Serve with OpenAI-compatible API + SSE streaming
+helium moe serve --model models/q235.hsfq --adapter runs/grpo/adapter.safetensors \
+  --devices 0,1 --split 47,47 --port 8080
 ```
 
-**Model flags (all model commands):** `--model <hf_dir|.hsfq>`, `--tokenizer <tokenizer.json|dir>` (default: next to
-the model), `--devices 0,1` + `--split 24,24` (layers per partition; default: automatic by free memory),
-`--lora-r/--lora-alpha/--lora-targets q,k,v,o[,mlp,experts]`, `--adapter` (Helium adapter file incl. AdamW
-state to resume, or a PEFT dir), `--max-batch/--max-seq` (work-buffer geometry), `--kv-page/--kv-f32` (KV cache).
+**Multi-Turn Tool-Use GRPO Protocol (`--max-turns`, `--tool-cmd`, `--reward-cmd`):**
+- On each turn `1..N`, Helium generates completions in parallel (`generate_batch`), passes each active completion on `stdin` to `--tool-cmd` (with `HELIUM_PROMPT`, `HELIUM_ANSWER`, `HELIUM_SAMPLE`, `HELIUM_TURN`, `HELIUM_HISTORY` in env).
+- If `--tool-cmd` prints `__DONE__`, the rollout stops early; otherwise its stdout is appended as a `user` feedback turn and the model iterates.
+- During the GRPO policy-gradient update (`grpo_loss_masked`), prompt tokens and tool-feedback tokens are strictly masked with `-100` so gradients flow **only** through assistant tokens.
+- Every trainer automatically writes `metrics.jsonl`, `checkpoint-<step>.safetensors`, resumable `adapter.safetensors`, and HuggingFace/vLLM-compatible `peft/adapter_model.safetensors` + `adapter_config.json`.
 
-**Outputs:** every trainer writes `metrics.jsonl`, `checkpoint-<step>.safetensors` (`--save-every`) and, at the
-end, `adapter.safetensors` (Helium format, resumable) + `peft/` (`adapter_model.safetensors` +
-`adapter_config.json`, loadable by HF PEFT / vLLM).
-
-**Chat template.** The CLI renders Qwen ChatML exactly like Qwen3's `chat_template` (read from
-`tokenizer_config.json` / `chat_template.jinja` to pick the variant: hybrid `enable_thinking`, thinking-only,
-or no-thinking): reasoning is stripped from assistant turns before the last user query, the final assistant
-turn carries `<think>\n…\n</think>\n\n` (empty block = no-think, treated as prompt, not trained), tool turns
-become `<tool_response>` blocks. HF `tokenizer.json` encoding adds the Qwen2 pre-tokenizer regex and
-special-token splitting. `--rag <index.hsfrag>` (see `helium rag index`) injects retrieved context into the
-system prompt for chat / generate / serve and for SFT / DPO / GRPO data.
-
-**Algorithms** (pure functions with unit + finite-difference tests in `crates/helium-cli/src/moe/algo.rs`):
-
-| | Definition |
-| :--- | :--- |
-| LR | linear warmup to `--lr`, cosine to `--min-lr` at the last step; AdamW with global-norm clipping (`--max-grad-norm`) |
-| SFT | mean token cross-entropy over assistant targets of all micro-batches of a step (`--grad-accum`); right padding or `--pack` |
-| DPO | $z=\beta[(\log\pi_c-\log r_c)-(\log\pi_r-\log r_r)]$ on response-token sums, $L=-(1-\epsilon)\log\sigma(z)-\epsilon\log\sigma(-z)$ (`--label-smoothing`) |
-| GRPO advantage | $A_i=(r_i-\bar r_g)/(\mathrm{std}_g+10^{-4})$ per group of `--group` samples (`--adv mean`: no std); zero-variance groups → 0 |
-| GRPO objective | per token $\min(\rho A,\ \mathrm{clip}(\rho,1-\epsilon_{lo},1+\epsilon_{hi})A)-\beta\,k_3$, $\rho=e^{\log\pi-\log\pi_{old}}$, $k_3=e^{\log r-\log\pi}-(\log r-\log\pi)-1$; averaged per sequence then over sequences (`--loss-norm seq`) or over all tokens (`token`); `--ppo-epochs` > 1 reuses rollouts |
-
-**Reward programs** (`--reward-cmd`): run once per completion with the completion on stdin and
-`HELIUM_PROMPT`, `HELIUM_ANSWER`, `HELIUM_SAMPLE` (the raw JSONL line) in the environment; the last stdout line
-must be a float. Timeouts (`--reward-timeout`), non-zero exits or garbage give `--reward-fail`; up to
-`--reward-jobs` run in parallel.
-
-**Pod validation** ([`scripts/run_pod_validate.rs`](scripts/run_pod_validate.rs)) deploys exactly one RunPod pod
-with a hard wall-clock limit, builds with CUDA, runs the kernel / runtime self-tests, the CLI smoke test on the
-tiny model and (with `--hf-model`) download → convert → eval → generate → SFT → GRPO → serve on real weights, then
-always terminates the pod and appends the cost to a ledger:
-
-```bash
-rustc --edition 2021 -O scripts/run_pod_validate.rs -o target/run_pod_validate
-./target/run_pod_validate --gpu-filter "RTX 4090" --max-cost 0.80 --container-disk-gb 60 --max-minutes 40 \
-  --ledger artifacts/pod_ledger.csv --dry-run      # prints the remote script; drop --dry-run to launch
-```
+See [`docs/moe_qlora_design.md`](docs/moe_qlora_design.md) for the full design spec and [`docs/home_rig.md`](docs/home_rig.md) for a multi-GPU Blackwell workstation runbook.
 
 ---
 
-## Corpus Sourcing & RunPod GPU Orchestration
-
-All orchestration scripts are **pure Rust** (`rustc -O`) with zero Python dependencies:
-
-- **[`scripts/gen_sft.rs`](scripts/gen_sft.rs)**: Generates `artifacts/rich_sft.txt` (`482` grounded trajectories with `<|tool_result|>` answers strictly derived from visible tool output, synthetic unmemorizable modules, and direct coding Q&A) plus `artifacts/dpo_pairs.jsonl` (`502` preference pairs).
-- **[`scripts/prep_corpus.rs`](scripts/prep_corpus.rs)**: Downloads open datasets as Parquet from the Hugging Face Hub and decodes them with a built-in zero-dependency Parquet reader (Thrift compact protocol, PLAIN/dictionary encodings, data pages v1/v2, Snappy), with per-source MB budgets, cross-source exact dedup, quality filters, 13-gram benchmark decontamination, and `<|eos|>` document separators:
-  - `HuggingFaceFW/fineweb-edu` (`sample-10BT`) educational web text (`--fineweb-mb`)
-  - `HuggingFaceTB/smollm-corpus` (`cosmopedia-v2`) synthetic textbooks (`--cosmo-mb`)
-  - `open-web-math/open-web-math` mathematical text (`--owm-mb`)
-  - `codeparrot/codeparrot-clean` Python source (`--code-mb`)
-  - `sahil2801/CodeAlpaca-20k` + `openai/gsm8k` ChatML SFT (`--codealpaca-rows`, `--gsm8k-rows`)
-- **[`scripts/run_pod_bake.rs`](scripts/run_pod_bake.rs)**: Provisions a RunPod NVIDIA GPU pod via GraphQL, uploads the workspace, compiles with `--features cuda`, clones open-source code/docs (`rust-book`, `nomicon`, `serde`, `ripgrep`, `tokio`, `clap`, `syn`, `llama.cpp`, `llm.c`), runs `fetch-bench` → `prep_corpus` → `tokenize` → `prepare` → `preflight` → `train` → `eval-base` → `sft` → `dpo` / `grpo-agent`, downloads checkpoints back to `artifacts/`, and **automatically terminates the pod** on completion or failure:
+## Autonomous Agent Runtime, Hybrid RAG & OpenAI Server
 
 ```bash
-rustc -O scripts/run_pod_bake.rs -o target/run_pod_bake
-./target/run_pod_bake \
-  --preset coder-1b \
-  --gpu-filter H100 --min-vram 80 --max-cost 3.50 --no-grad-checkpoint \
-  --vocab-size 16384 --batch-size 4 --seq-len 256 \
-  --steps 1000 --sft-steps 600 --grpo-steps 40
+# Build a hybrid BM25 + dense RAG index over any repo or document tree
+./target/release/helium rag index --data crates --out artifacts/helium_rag.hsfrag
+
+# Run the autonomous ReAct coding agent with Q8_0 quantization (~3.2x smaller RAM)
+./target/release/helium agent --quantize q8 --ckpt artifacts/helium_small_agent.hsf \
+  --tok artifacts/helium_gpu.hsftok --skills-dir ./skills --rag artifacts/helium_rag.hsfrag \
+  --workspace . --temp 0.2 --prompt "Summarize crates/helium-core/src/sampler.rs."
+
+# OpenAI-compatible server (/health, /v1/models, /v1/completions, /v1/chat/completions + SSE + tool_calls)
+./target/release/helium serve --quantize q8 --ckpt artifacts/helium_small_agent.hsf \
+  --tok artifacts/helium_gpu.hsftok --port 8080
 ```
+
+Built-in workspace-jailed tools: `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_search`, `find_files`, `run_command`.
 
 ---
 
-## Autonomous Agent Runtime & OpenAI Server
+## Corpus Sourcing & Zero-Python GPU Orchestration
 
-### Running the Autonomous Agent (`helium agent` / `helium chat`)
-The agent supports `<|thought|>` reasoning, `<|tool_call|>` validation and retry, automatic KV-cache context compaction near `max_seq_len`, and `SKILL.md` injection (`--skills-dir`):
+All dataset, benchmark, and cloud-orchestration scripts are **pure Rust** (`rustc -O`) with zero Python:
 
-```bash
-./target/release/helium agent \
-  --quantize q8 \
-  --ckpt artifacts/helium_small_agent.hsf \
-  --tok artifacts/helium_gpu.hsftok \
-  --skills-dir ./skills \
-  --workspace . \
-  --temp 0.2 \
-  --prompt "Read crates/helium-core/src/sampler.rs and summarize its purpose."
-```
-
-Built-in workspace-jailed tools:
-`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_search`, `find_files`, `run_command`.
-
-### Serving an OpenAI-Compatible API (`helium serve`)
-
-```bash
-./target/release/helium serve \
-  --quantize q8 \
-  --ckpt artifacts/helium_small_agent.hsf \
-  --tok artifacts/helium_gpu.hsftok \
-  --port 8080
-```
-
-Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/chat/completions` (both SSE `stream: true` and OpenAI `tools` → `tool_calls` JSON extraction).
+- **[`scripts/prep_corpus.rs`](scripts/prep_corpus.rs)**: Built-in Parquet reader (Thrift compact protocol, PLAIN/dictionary, v1/v2 pages, Snappy) streaming `fineweb-edu`, `cosmopedia-v2`, `open-web-math`, `codeparrot-clean`, `CodeAlpaca-20k`, and `GSM8K` with exact dedup and 13-gram benchmark decontamination.
+- **[`scripts/run_pod_validate.rs`](scripts/run_pod_validate.rs)**: Single-pod RunPod orchestrator with hard wall-clock & dollar caps, CSV cost ledger, `--download <remote:local>` artifact retrieval, and verified `podTerminate` on exit or failure.
+- **[`scripts/run_pod_bake.rs`](scripts/run_pod_bake.rs)**: End-to-end RunPod dense pretraining + SFT + DPO/GRPO baker.
+- **[`scripts/asan_bench.rs`](scripts/asan_bench.rs)**: Execution-verified C memory-safety patching & bug-reproduction suite (36 CVE-class C tasks = 72 patch/repro items, compiled with `cc -O0 -g -fsanitize=address,undefined`), providing `self-check`, `export`, `tool`, `reward`, `rft`, and multi-turn `eval --max-turns N`.
+- **[`scripts/gen_sft.rs`](scripts/gen_sft.rs)**: Generates grounded agent tool-use trajectories and DPO preference pairs.
 
 ---
 
@@ -396,53 +262,47 @@ Supports `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/
 
 | Subcommand | Description |
 | :--- | :--- |
-| `helium tokenize` | Train Byte-Level BPE tokenizer (`--data`, `--vocab-size`, `--out`) |
-| `helium prepare` | Tokenize text/code directory into binary `.bin` shard (`--data`, `--tok`, `--out`) |
-| `helium pack-cpt` | Pack code + causal JSONL + RAG context into `.bin` for CPT (`--data`, `--packs`, `--rag`, `--out`) |
-| `helium init` | Initialize a custom or preset model checkpoint (`--dim`, `--layers`, `--heads`, `--kv-heads`, `--hidden-dim`, `--act-fn`, `--experts`, `--top-k`) |
-| `helium train` | Causal LM pretraining on `--data` or sharded `--bin` (`--preset` + custom arch overrides, `--steps`, `--batch-size`, `--seq-len`, `--grad-accum`, `--grad-checkpoint`, `--eval-every`, `--resume`) |
-| `helium cpt` | Continual Pre-Training with replay `--mix`, `--schedule wsd|cosine`, `--freeze-embeddings`, `--l2sp` |
-| `helium sft` | Agentic Supervised Fine-Tuning with loss masking on `--data` ChatML file |
-| `helium lora` | Low-Rank Adaptation on `.hsf` or `--hf-dir` (`--rank`, `--lora-out <adapter.hsflora>`) |
-| `helium merge-lora` | Merge a saved `.hsflora` adapter into a base `.hsf` or HuggingFace model (`--lora`, `--out`) |
-| `helium dpo` | SimPO/DPO preference alignment on JSONL/TSV pairs (`--beta`, `--steps`, `--lr`) |
-| `helium grpo` | Verifiable RL with external `--verify <cmd>` grader |
-| `helium grpo-agent` | Agentic tool-use RL with `--sft-anchor` KL regularization |
-| `helium rag` | Build/query hybrid BM25 + dense feature-hashed RAG index (`index`, `query`) |
-| `helium export-hf` | Export `.hsf` checkpoint to HuggingFace `safetensors` + `config.json` (`--dtype bf16|fp32`) |
-| `helium inspect` | Print full architecture, component parameter counts, FP32/BF16/Q8_0 memory footprint, and RoPE scaling |
-| `helium serve` | OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `--rag`, `--quantize q8`) |
-| `helium generate` | Autoregressive text/code generation (`--prompt`, `--rag`, `--max-tokens`, `--temp`, `--quantize q8`) |
-| `helium agent` | Autonomous ReAct agent (`--prompt`, `--rag`, `--workspace`, `--skills-dir`, `--quantize q8`) |
-| `helium chat` | Interactive multi-turn coding REPL (`/clear`, `/status`, `/exit`) |
-| `helium eval` | Multi-batch perplexity (`--data`/`--bin`, `--batches`) or automated JSONL agentic suite (`--suite`, `--quantize q8`) |
-| `helium preflight` | Pre-training data, epoch-budget, JSON linter, cost estimate, and `--dry-run` safety gate |
-| `helium bench` | Benchmark forward/backward training throughput (`--preset`, `--steps`, `--backend`) |
+| `helium tokenize` / `prepare` | Train Byte-Level BPE tokenizer (`.hsftok`) and encode parallel binary shards (`.bin`) |
+| `helium init` / `inspect` | Initialize preset or custom models; print parameter counts & FP32/BF16/Q8_0 footprints |
+| `helium preflight` | Pre-training data/epoch audit, 12-step pilot check, VRAM & cost estimate |
+| `helium train` | Dense causal LM pretraining (BF16 GEMMs, FlashAttn MMA, chunked CE, `--grad-checkpoint`, `--devices` DDP, `--schedule wsd\|cosine`) |
+| `helium cpt` / `pack-cpt` | Continual Pre-Training with replay `--mix`, WSD, `--freeze-embeddings`, `--l2sp` |
+| `helium sft` / `lora` / `merge-lora` | Supervised Fine-Tuning (assistant-only masking) and LoRA training/merging |
+| `helium dpo` / `grpo` / `grpo-agent` | Preference alignment and verifiable RL with `--verify` or `--sft-anchor` |
+| `helium fetch-bench` / `eval-base` | Download & evaluate 7 zero-shot benchmarks (HellaSwag, ARC-E/C, PIQA, SciQ, OBQA, WinoGrande) + BPB |
+| `helium export-hf` | Export `.hsf` checkpoint to HuggingFace `safetensors` + `config.json` (`--dtype bf16\|fp32`) |
+| `helium moe <cmd>` | Full Qwen3-MoE QLoRA suite: `convert`, `plan`, `eval`, `generate`, `chat`, `sft`, `dpo`, `grpo` (multi-turn tool-use), `serve`, `fixture` |
+| `helium rag` / `serve` / `generate` / `agent` / `chat` | Hybrid BM25+dense RAG, OpenAI HTTP/SSE server, inference, ReAct agent, and REPL |
+| `helium cuda-selftest` / `cuda-attn-bench` / `bench` | GPU numerical verification, attention MMA micro-benchmarks, and training throughput tests |
 
 ---
 
 ## Measured Benchmarks & Verification
 
-- **Unit Tests (`cargo test --workspace --release`)**: **21/21 tests passing** (`0` failed, `0` skipped) across `helium-agent` (1), `helium-cli` (1: benchmark row conversion), `helium-core` (5: gradient check, KV-cache equivalence, MoE + `Q8_0` quantization + LoRA save/load roundtrip, Qwen bias + Gemma GeGLU + HF roundtrip, hybrid BM25+dense RAG & IC-CPT), `helium-kernels` (4), `helium-serve` (3: ChatML, `tools` injection, `tool_calls` extraction), `helium-tokenizer` (3: incl. parallel-encode equivalence), and `helium-train` (4: SFT masking, CPT mixture + WSD + causal packer, size-proportional shard mixing + disjoint per-domain validation, without-replacement window sampling).
-- **Apple M4 Pro (`Apple Metal GPU` backend)**:
-  - `helium bench --preset nano --steps 5`: **`5,448 train tok/s`** (`0.47s`)
-  - `helium bench --preset small --steps 5`: **`781 train tok/s`** (`3.28s`)
-  - `small` (`81.8M` params) `--quantize q8`: **`96.4 MB`** RAM (down from `312 MB` FP32), `1.79s`–`3.41s` per 2-step agent loop.
-- **NVIDIA H100 NVL (`81.8M` `small` bake, 5 Rust/docs shards)**:
-  - Pretraining (`2,000` steps): `train_loss 8.26` → `0.83`, best `val_loss` **`2.7999` (`val_ppl 16.44`)**
-  - Agentic SFT (`800` steps): best `val_loss` **`0.0021` (`val_ppl 1.00`)**
-  - `grpo-agent --sft-anchor` (`40` steps): reached **`mean_reward 1.000`**
-- **NVIDIA A100 80GB PCIe (`287.36M` `medium` bake, 9 Rust/docs shards / `46.51M` corpus tokens, GPU-resident BF16 Tensor Cores)**:
-  - Pretraining (`3,000` steps, `12.29M` tokens): `992 tok/s` (`100%` GPU util), `train_loss` **`0.7880` (`ppl 2.20`)**, best `val_loss` **`2.4115` (`val_ppl 11.15`)**
-  - Agentic SFT (`1,200` steps, `517` trajectories): `val_loss` **`0.0000` (`val_ppl 1.00`)**
-  - `grpo-agent --sft-anchor` (`80` steps): reached **`mean_reward 1.000`**, fixing `grep_search` JSON tool-call formatting
-  - Local Apple M4 Pro `--quantize q8` (`331.3 MB` RAM, down from `1,096.2 MB` FP32): **`40.4–42.1 tok/s`**, `match=100.0%` on 5-case `helium eval --suite`
+- **Test Suite (`cargo test --workspace --release`):** **117/117 unit & integration tests passing** (`0` failed, `0` skipped, `0` Python files in repo), plus offline clang CUDA syntax verification (`scripts/check_cuda.sh`).
+- **NF4 Tensor-Core QLoRA/MoE Kernels (`qlora_bench`, v2 `ldmatrix` + L2 grid swap + warp-LUT + 48 KB XOR-swizzle, bit-exact `max|v2-v1| = 0.0`):**
+  - **NVIDIA RTX PRO 6000 Blackwell (`sm_120`):** **`230.7 TFLOP/s`** `dense_bwd`, **`213.9 TFLOP/s`** `dense_fwd`, **`196.6 TFLOP/s`** 235B MoE `gate_up_bwd` (**2.39×** vs. v1), **`181.2 TFLOP/s`** `gate_up (SwiGLU)`, **`177.2 TFLOP/s`** `down (FWD)` (**2.21×** vs. v1).
+  - **NVIDIA RTX 5090 (`sm_120`):** **`136–161 TFLOP/s`** (**65–77%** of 5090 BF16/FP32-acc peak).
+- **Qwen3-235B-A22B QLoRA Training & Multi-Turn Execution-Verified GRPO (`2× RTX PRO 6000 Blackwell`, `--split 47,47`):**
+  - Training (`seq=2048`): **`956 tok/s`** (`--micro-batches 1`) → **`1,118 tok/s`** with **2-GPU GPipe overlap (`--micro-batches 4`, +17%)** at `70.9 / 72.0 GiB` VRAM per GPU.
+  - Strictly held-out 24-item C ASan/UBSan suite (`cc -O0 -fsanitize=address,undefined`, 0% refusals, 100% compile):
+    - Stock 235B (1-turn `pass@1`): **58.3%** overall (**41.7%** bug reproducers, **75.0%** patches).
+    - Stock 235B + Helium 3-turn ASan loop (`pass@3`): **75.0%** overall (**66.7%** reproducers, **83.3%** patches).
+    - **Helium Multi-Turn ASan-GRPO 235B (20 steps):** **`62.5%` `pass@1`** (**`58.3%` reproducers, +16.7%**), **`79.2%` `pass@3`** (**`83.3%` reproducers, +41.7% over 1-turn stock**), faster solves (`1.75 → 1.62` avg turns), mean reward `0.8458 → 0.8729`.
+- **Qwen3-30B-A3B Inference & Training:**
+  - Decode (CUDA Graphs): **`106 tok/s`** b1 / **`838 tok/s`** b64 on L40S; **`136 tok/s`** b1 on RTX 5090 (fits in 32 GB).
+  - Training (`seq=2048`): **`3,670 tok/s`** on L40S.
+  - Execution-verified C ASan RFT+GRPO (L40): Reproducer `pass@1` **`37.5% → 50.0%` (+12.5%)**, Overall **`56.3% → 62.5%` (+6.25%)**.
+- **Dense 1.1B Pretraining (`coder-1b`, `seq=2048`, BF16 GEMMs + FlashAttention MMA + Chunked CE + Multi-GPU DDP):**
+  - **2× NVIDIA H100 80GB HBM3 (SXM5, `--devices 0,1`):** **`62,568 tok/s`** (~490 TFLOP/s effective) across FineWeb-Edu + Cosmopedia-v2 + OpenWebMath + Python Code.
+  - **2× NVIDIA A40 (`--devices 0,1`, `--grad-checkpoint`):** **`11,750 tok/s`** (**1.82×** PCIe DDP scaling, `25.1 GiB` VRAM/GPU).
+- **Apple M4 Pro (`Apple Metal GPU`):** `small` (`82M`) `--quantize q8` in `96.4 MB` RAM; `medium` (`287M`) `--quantize q8` at **`40.4–42.1 tok/s`** (`331 MB` RAM).
 
 ---
 
-## Engineering Roadmap
+## Documentation Index
 
-1. **BF16 Tensor Cores & GPU-Resident Activations (`helium_cuda.cu`)**: Move attention, RoPE, RMSNorm, and SwiGLU tensors to stay GPU-resident across layers and use `cublasGemmEx` BF16 Tensor Cores for a 10–30× training speedup on H100/A100.
-2. **Multi-GPU Parallelism (NCCL)**: Data/tensor parallelism across 4×–8× H100 nodes for continued pretraining and GRPO on 7B–32B open-weight base checkpoints (`--safetensors`).
-3. **SafeTensors / GGUF Export**: Export trained Helium checkpoints to weights-only `.safetensors` and `.gguf` formats alongside `.hsf`.
-4. **Sandboxed Analysis & Verification Harnesses**: Expand `grpo-agent` verifiers and `helium-agent` tools for automated test-suite execution, sanitizer checks, and domain-specific engineering workflows.
+- **[`docs/home_rig.md`](docs/home_rig.md)** — Complete Linux + CUDA 12.8+ workstation runbook for `2× RTX PRO 6000 Blackwell + 2× RTX 5090` (235B QLoRA, 30B serving, multi-GPU dense 1B+ pretraining, power & thermal tuning).
+- **[`docs/moe_qlora_design.md`](docs/moe_qlora_design.md)** — Architecture and kernel specification for `crates/helium-moe` and NF4 `.hsfq` checkpoints.
+- **[`docs/decode_kernels.md`](docs/decode_kernels.md)** — Paged KV cache, split-K Flash-Decoding, fused RoPE+append, and GPU Philox sampling design.
+- **[`docs/perf_l40s.md`](docs/perf_l40s.md)** — Performance profiling log from L40S (`sm_89`) through Blackwell (`sm_120`).

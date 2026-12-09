@@ -244,3 +244,42 @@ watch -n 1 nvidia-smi --query-gpu=index,name,temperature.gpu,power.draw,power.li
 ```
 
 - **Thermals**: Keep sustained GPU core temperatures under ~80 °C and GDDR7 memory junction under ~95 °C during multi-hour GRPO runs; ensure front-to-back case airflow or open-frame spacing between adjacent double/triple-slot cards.
+
+---
+
+## 8. Multi-GPU Dense 1B+ Foundational Pretraining (`helium train --devices`)
+
+Beyond Qwen3-MoE QLoRA, the same workstation can pretrain **1B+ foundational dense models from scratch** (or continue a RunPod WSD checkpoint to **20B+ Chinchilla-optimal tokens at \$0/hr**) using Helium's BF16 mixed-precision + FlashAttention MMA + chunked cross-entropy + P2P multi-GPU DDP trainer:
+
+```bash
+# 1. Stream a large decontaminated corpus (FineWeb-Edu + Cosmopedia-v2 + OpenWebMath + Code)
+./target/release/helium fetch-bench --out /data/bench --limit 500
+rustc -O --edition 2021 scripts/prep_corpus.rs -o target/prep_corpus
+./target/prep_corpus --corpus-dir /data/corpus --bench-dir /data/bench \
+  --fineweb-mb 12000 --cosmo-mb 6000 --owm-mb 2000 --code-mb 4000 --download-par 6
+
+# 2. Train a 32k Byte-Level BPE tokenizer & encode parallel binary shards
+./target/release/helium tokenize --data /data/corpus --out /data/helium_1b.hsftok --vocab-size 32768
+mkdir -p /data/shards
+for d in fineweb_edu cosmopedia open_web_math python_code; do
+  ./target/release/helium prepare --data /data/corpus/$d --tok /data/helium_1b.hsftok \
+    --out /data/shards/${d}.bin --max-mb 15000
+done
+head -c 4000000 /data/corpus/fineweb_edu/* > /tmp/val.txt
+./target/release/helium prepare --data /tmp/val.txt --tok /data/helium_1b.hsftok --out /data/shards/val.bin
+
+# 3. Pretrain coder-1b (~1.10B params) on 2× RTX PRO 6000 Blackwell (no grad-checkpoint needed in 96 GB)
+#    or across all 4 GPUs (--devices 0,1,2,3 --grad-checkpoint so 32 GB 5090s fit comfortably!)
+./target/release/helium train --preset coder-1b --bin /data/shards --tok /data/helium_1b.hsftok \
+  --out /data/runs/helium_1b_base.hsf --seq-len 2048 --batch-size 4 --grad-accum 32 \
+  --steps 40000 --lr 3e-4 --min-lr 3e-5 --warmup 500 --weight-decay 0.1 \
+  --schedule wsd --wsd-decay 0.15 --eval-every 500 --save-every 2000 --devices 0,1
+
+# 4. Evaluate on all 7 zero-shot benchmarks & export HuggingFace BF16 safetensors
+./target/release/helium eval-base --ckpt /data/runs/helium_1b_base.hsf --tok /data/helium_1b.hsftok \
+  --tasks /data/bench --limit 500 --json-out /data/runs/eval_1b.json
+./target/release/helium export-hf --ckpt /data/runs/helium_1b_base.hsf --out /data/runs/hf_bf16 --dtype bf16
+```
+
+To **continue** a HuggingFace BF16 checkpoint downloaded from RunPod (e.g., `artifacts/helium_1b_base/hf_bf16`), pass `--hf-dir artifacts/helium_1b_base/hf_bf16` to `helium cpt` with `--schedule wsd`.
+

@@ -111,3 +111,17 @@ for g in 1 0; do HSF_GRAPHS=$g $G generate --model /workspace/models/model.hsfq 
 $G kernels | tail -2; $G selftest --devices 0,0 --split 2,2 | tail -1
 $H moe eval --backend cuda --model /workspace/models/model.hsfq --text /workspace/eval.txt --ctx 2048 --max-windows 8 --batch 1 --prompt "The capital of France is" --raw --max-new 24
 ```
+
+---
+
+## Blackwell (`sm_120`) & Hopper (`sm_90`) Follow-Up Optimizations
+
+Following the L40S pass, the remaining NF4 MoE training bottleneck (scalar SMEM loads + L2 thrashing on `down`/`gate_up_bwd`) and dense 1B pretraining bottlenecks were addressed:
+
+1. **v2 `ldmatrix` NF4 GEMMs + L2-locality grid swap `(n_tiles, row_tile)`**: Eliminated 32× HBM re-reads of `A` on `down(FWD)` and `gate_up_bwd(GU)` (**2.05×–2.39×** speedup, bit-exact `max|v2-v1| = 0.0`).
+2. **Warp-shuffle register NF4 LUT (`__shfl_sync`) + XOR-swizzled 48 KB SMEM (`BM=64`) + native GPU SASS auto-detection** (`crates/helium-kernels/build.rs`):
+   - **RTX 5090 (`sm_120`)**: **136–161 TFLOP/s** (**65–77%** of 5090 BF16/FP32-acc peak).
+   - **RTX PRO 6000 Blackwell (`sm_120`)**: **230.7 TFLOP/s** `dense_bwd`, **213.9 TFLOP/s** `dense_fwd`, **196.6 TFLOP/s** 235B MoE `gate_up_bwd`, **181.2 TFLOP/s** `gate_up`, **177.2 TFLOP/s** `down`.
+3. **2-GPU GPipe micro-batch overlap (`--micro-batches 4`)** on **Qwen3-235B-A22B (`2× RTX PRO 6000`)**: **956 → 1,118 tok/s (+17%)** at `70.9 / 72.0 GiB` VRAM per GPU.
+4. **Dense 1B Pretraining (`helium_cuda_trainer.cuh`)**: Added true BF16 mixed-precision GEMMs, chunked `lm_head` + in-place CE, GPU `--grad-checkpoint`, and P2P multi-GPU DDP (`--devices 0,1`), reaching **62,568 tok/s** on **2× H100 80GB HBM3 (SXM5)**.
+

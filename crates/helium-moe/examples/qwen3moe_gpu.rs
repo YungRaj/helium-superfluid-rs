@@ -231,12 +231,14 @@ fn train_bench(args: &[String], lc: &LoraConfig) -> Result<(), String> {
         })
         .collect();
     let targets: Vec<i32> = (0..b * t).map(|i| if (i + 1) % t == 0 { -100 } else { tokens[i + 1] as i32 }).collect();
+    let mb = opts.micro_batches.max(1);
+    let batches: Vec<Batch> = (0..mb).map(|_| Batch { tokens: &tokens, targets: &targets, batch: b, seq: t }).collect();
     let c = AdamWConfig { lr: 1e-4, ..Default::default() };
     for step in 0..steps {
         let ts = Instant::now();
-        let o = g.train_step(&[Batch { tokens: &tokens, targets: &targets, batch: b, seq: t }], &c)?;
+        let o = g.train_step(&batches, &c)?;
         let dt = ts.elapsed().as_secs_f64();
-        println!("step {step}: loss {:.4} grad_norm {:.3e} | {:.2}s  {:.0} tok/s", o.loss, o.grad_norm, dt, (b * t) as f64 / dt);
+        println!("step {step}: loss {:.4} grad_norm {:.3e} | {:.2}s  {:.0} tok/s (mb={mb})", o.loss, o.grad_norm, dt, (mb * b * t) as f64 / dt);
     }
     print!("{}", g.memory_report());
     Ok(())

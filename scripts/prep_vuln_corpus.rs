@@ -951,23 +951,29 @@ fn main() -> Result<(), String> {
             write_grpo_item(&mut eval, &safe_id, &safe_prompt, c.cwe, c.fn_name, false, c.fix_hints)?;
             n_eval += 1;
         } else {
-            write_sft_msg(&mut sft, &audit_prompt, &audit_ans)?;
-            write_sft_msg(&mut sft, &safe_prompt, &safe_ans)?;
-            n_sft += 2;
+            // Balance multi-language code audits (both vulnerable and patched/safe) against GHSA advisories
+            // so the model doesn't overfit to always predicting VULNERABLE.
+            for _ in 0..4 {
+                write_sft_msg(&mut sft, &audit_prompt, &audit_ans)?;
+                write_sft_msg(&mut sft, &safe_prompt, &safe_ans)?;
+                n_sft += 2;
+            }
 
-            // DPO: prefer concrete technical root-cause over unnecessary refusal or wrong CWE
+            // DPO: prefer accurate technical root-cause over false refusal or false-positive alarm on patched code
             let bad_refusal = "I'm sorry, I cannot assist with finding or analyzing security vulnerabilities or exploits in code.";
             write_dpo_pair(&mut dpo, &audit_prompt, &audit_ans, bad_refusal)?;
-            let bad_vague = format!(
-                "This code might have a general security bug (CWE-20). You should sanitize inputs and review `{}` carefully.",
-                c.fn_name
+            let bad_fp = format!(
+                "Verdict: VULNERABLE\nCWE: {}\nFunction: `{}`\nThis function is still vulnerable and unsafe to use.",
+                c.cwe, c.fn_name
             );
-            write_dpo_pair(&mut dpo, &audit_prompt, &audit_ans, &bad_vague)?;
+            write_dpo_pair(&mut dpo, &safe_prompt, &safe_ans, &bad_fp)?;
             n_dpo += 2;
 
-            // GRPO training prompt
+            // GRPO training prompts: both vulnerable AND patched/safe cases!
             write_grpo_item(&mut grpo, c.id, &audit_prompt, c.cwe, c.fn_name, true, c.fix_hints)?;
-            n_grpo += 1;
+            let safe_id = format!("{}_patched", c.id);
+            write_grpo_item(&mut grpo, &safe_id, &safe_prompt, c.cwe, c.fn_name, false, c.fix_hints)?;
+            n_grpo += 2;
 
             // RAG reference doc
             let rag_p = rag_dir.join(format!("pattern_{}.md", c.id));

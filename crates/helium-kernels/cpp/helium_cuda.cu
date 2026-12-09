@@ -188,14 +188,23 @@ __global__ void swiglu_bwd_kernel(
     }
 }
 
+__device__ __forceinline__ float warp_sum_32(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return __shfl_sync(0xffffffffu, val, 0);
+}
+
 __global__ void causal_gqa_fwd_kernel(
-    const float* q, const float* k, const float* v, float* out, float* lse,
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    float* __restrict__ out, float* __restrict__ lse,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim,
     int pos_offset, float scale
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int idx = blockIdx.x;
     int total_qh = batch * seq_q * n_heads;
     if (idx >= total_qh) return;
+    int lane = threadIdx.x;
 
     int group_size = n_heads / n_kv_heads;
     int h = idx % n_heads;
@@ -208,40 +217,65 @@ __global__ void causal_gqa_fwd_kernel(
     const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
     float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
 
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        q_reg[i] = (d < head_dim) ? q_ptr[d] : 0.0f;
+        acc[i] = 0.0f;
+    }
+
     float m = -1e30f;
     float l = 0.0f;
-    for (int d = 0; d < head_dim; ++d) o_ptr[d] = 0.0f;
-
     for (int skv = 0; skv <= max_kv; ++skv) {
         const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
         const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
-        float score = 0.0f;
-        for (int d = 0; d < head_dim; ++d) score += q_ptr[d] * k_ptr[d];
-        score *= scale;
-
+        float partial = 0.0f;
+        float v_reg[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            if (d < head_dim) {
+                partial += q_reg[i] * k_ptr[d];
+                v_reg[i] = v_ptr[d];
+            } else {
+                v_reg[i] = 0.0f;
+            }
+        }
+        float score = warp_sum_32(partial) * scale;
         float new_m = fmaxf(m, score);
         float exp_old = expf(m - new_m);
         float exp_cur = expf(score - new_m);
         l = l * exp_old + exp_cur;
-        for (int d = 0; d < head_dim; ++d) {
-            o_ptr[d] = o_ptr[d] * exp_old + exp_cur * v_ptr[d];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = acc[i] * exp_old + exp_cur * v_reg[i];
         }
         m = new_m;
     }
 
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    for (int d = 0; d < head_dim; ++d) o_ptr[d] *= inv_l;
-    if (lse) lse[(b * n_heads + h) * seq_q + sq] = m + logf(fmaxf(l, 1e-30f));
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) o_ptr[d] = acc[i] * inv_l;
+    }
+    if (lane == 0 && lse) {
+        lse[(b * n_heads + h) * seq_q + sq] = m + logf(fmaxf(l, 1e-30f));
+    }
 }
 
 __global__ void causal_gqa_bwd_dq_kernel(
-    const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
-    float* dq,
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
+    float* __restrict__ dq,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int idx = blockIdx.x;
     int total = batch * seq_q * n_heads;
     if (idx >= total) return;
+    int lane = threadIdx.x;
 
     int group_size = n_heads / n_kv_heads;
     int h = idx % n_heads;
@@ -252,38 +286,72 @@ __global__ void causal_gqa_bwd_dq_kernel(
 
     const float* o_ptr = out + ((b * seq_q + sq) * n_heads + h) * head_dim;
     const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
-    float D_i = 0.0f;
-    for (int d = 0; d < head_dim; ++d) D_i += o_ptr[d] * do_ptr[d];
-
-    int max_kv = min(seq_kv - 1, pos_offset + sq);
     const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
     float* dq_ptr = dq + ((b * seq_q + sq) * n_heads + h) * head_dim;
+
+    float q_reg[8], do_reg[8], dq_acc[8];
+    float d_partial = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) {
+            q_reg[i] = q_ptr[d];
+            do_reg[i] = do_ptr[d];
+            d_partial += o_ptr[d] * do_reg[i];
+        } else {
+            q_reg[i] = 0.0f;
+            do_reg[i] = 0.0f;
+        }
+        dq_acc[i] = 0.0f;
+    }
+    float D_i = warp_sum_32(d_partial);
+    int max_kv = min(seq_kv - 1, pos_offset + sq);
     float lse_i = lse[(b * n_heads + h) * seq_q + sq];
 
     for (int skv = 0; skv <= max_kv; ++skv) {
         const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
         const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
-        float score = 0.0f;
-        for (int d = 0; d < head_dim; ++d) score += q_ptr[d] * k_ptr[d];
-        score *= scale;
-        float p = expf(score - lse_i);
-        float dp = 0.0f;
-        for (int d = 0; d < head_dim; ++d) dp += do_ptr[d] * v_ptr[d];
-        float ds = p * (dp - D_i) * scale;
-        for (int d = 0; d < head_dim; ++d) {
-            dq_ptr[d] += ds * k_ptr[d];
+        float s_part = 0.0f;
+        float dp_part = 0.0f;
+        float k_reg[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            if (d < head_dim) {
+                k_reg[i] = k_ptr[d];
+                s_part += q_reg[i] * k_reg[i];
+                dp_part += do_reg[i] * v_ptr[d];
+            } else {
+                k_reg[i] = 0.0f;
+            }
         }
+        float score = warp_sum_32(s_part) * scale;
+        float dp = warp_sum_32(dp_part);
+        float p = expf(score - lse_i);
+        float ds = p * (dp - D_i) * scale;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dq_acc[i] += ds * k_reg[i];
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) dq_ptr[d] += dq_acc[i];
     }
 }
 
 __global__ void causal_gqa_bwd_dkv_kernel(
-    const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
-    float* dk, float* dv,
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
+    float* __restrict__ dk, float* __restrict__ dv,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int idx = blockIdx.x;
     int total = batch * seq_kv * n_kv_heads;
     if (idx >= total) return;
+    int lane = threadIdx.x;
 
     int kvh = idx % n_kv_heads;
     int tmp = idx / n_kv_heads;
@@ -296,6 +364,21 @@ __global__ void causal_gqa_bwd_dkv_kernel(
     float* dk_ptr = dk + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
     float* dv_ptr = dv + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
 
+    float k_reg[8], v_reg[8], dk_acc[8], dv_acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) {
+            k_reg[i] = k_ptr[d];
+            v_reg[i] = v_ptr[d];
+        } else {
+            k_reg[i] = 0.0f;
+            v_reg[i] = 0.0f;
+        }
+        dk_acc[i] = 0.0f;
+        dv_acc[i] = 0.0f;
+    }
+
     int min_sq = max(0, skv - pos_offset);
     for (int g = 0; g < group_size; ++g) {
         int h = kvh * group_size + g;
@@ -305,21 +388,44 @@ __global__ void causal_gqa_bwd_dkv_kernel(
             const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
             float lse_i = lse[(b * n_heads + h) * seq_q + sq];
 
-            float D_i = 0.0f;
-            float score = 0.0f;
-            float dp = 0.0f;
-            for (int d = 0; d < head_dim; ++d) {
-                D_i += o_ptr[d] * do_ptr[d];
-                score += q_ptr[d] * k_ptr[d];
-                dp += do_ptr[d] * v_ptr[d];
+            float d_part = 0.0f, s_part = 0.0f, dp_part = 0.0f;
+            float q_reg[8], do_reg[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane + i * 32;
+                if (d < head_dim) {
+                    float o_val = o_ptr[d];
+                    float do_val = do_ptr[d];
+                    float q_val = q_ptr[d];
+                    do_reg[i] = do_val;
+                    q_reg[i] = q_val;
+                    d_part += o_val * do_val;
+                    s_part += q_val * k_reg[i];
+                    dp_part += do_val * v_reg[i];
+                } else {
+                    do_reg[i] = 0.0f;
+                    q_reg[i] = 0.0f;
+                }
             }
-            score *= scale;
+            float D_i = warp_sum_32(d_part);
+            float score = warp_sum_32(s_part) * scale;
+            float dp = warp_sum_32(dp_part);
             float p = expf(score - lse_i);
             float ds = p * (dp - D_i) * scale;
-            for (int d = 0; d < head_dim; ++d) {
-                dv_ptr[d] += p * do_ptr[d];
-                dk_ptr[d] += ds * q_ptr[d];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dv_acc[i] += p * do_reg[i];
+                dk_acc[i] += ds * q_reg[i];
             }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) {
+            dk_ptr[d] += dk_acc[i];
+            dv_ptr[d] += dv_acc[i];
         }
     }
 }
@@ -568,8 +674,7 @@ int32_t hsf_cuda_causal_gqa_fwd(
     cudaMemcpy(dk, k, nkv * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(dv, v, nkv * sizeof(float), cudaMemcpyHostToDevice);
     int total_qh = batch * seq_q * n_heads;
-    int blocks = (total_qh + 127) / 128;
-    causal_gqa_fwd_kernel<<<blocks, 128>>>(dq, dk, dv, dout, dlse, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+    causal_gqa_fwd_kernel<<<total_qh, 32>>>(dq, dk, dv, dout, dlse, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
     cudaMemcpy(out, dout, nq * sizeof(float), cudaMemcpyDeviceToHost);
     if (lse && dlse) cudaMemcpy(lse, dlse, nlse * sizeof(float), cudaMemcpyDeviceToHost);
     return 1;
@@ -655,12 +760,10 @@ int32_t hsf_cuda_causal_gqa_bwd(
     cudaMemcpy(d_dv, dv, nkv * sizeof(float), cudaMemcpyHostToDevice);
 
     int total_qh = batch * seq_q * n_heads;
-    int blocks_dq = (total_qh + 127) / 128;
-    causal_gqa_bwd_dq_kernel<<<blocks_dq, 128>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+    causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dq, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
 
     int total_kvh = batch * seq_kv * n_kv_heads;
-    int blocks_dkv = (total_kvh + 127) / 128;
-    causal_gqa_bwd_dkv_kernel<<<blocks_dkv, 128>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
+    causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(d_q, d_k, d_v, d_o, d_l, d_do, d_dk, d_dv, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
 
     cudaMemcpy(dq, d_dq, nq * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(dk, d_dk, nkv * sizeof(float), cudaMemcpyDeviceToHost);

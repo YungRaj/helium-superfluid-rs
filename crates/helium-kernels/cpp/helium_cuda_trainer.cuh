@@ -195,7 +195,7 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
         rope_kernel<<<rows, rblock>>>(a.q_rope, a.k_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 0);
 
         int total_qh = rows * st->n_heads;
-        causal_gqa_fwd_kernel<<<(total_qh + 127) / 128, 128>>>(
+        causal_gqa_fwd_kernel<<<total_qh, 32>>>(
             a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
             batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
         );
@@ -469,12 +469,12 @@ int32_t hsf_cuda_trainer_forward_backward(
         cudaMemsetAsync(st->d_dv, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
 
         int total_qh = rows * st->n_heads;
-        causal_gqa_bwd_dq_kernel<<<(total_qh + 127) / 128, 128>>>(
+        causal_gqa_bwd_dq_kernel<<<total_qh, 32>>>(
             a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dq_rope,
             batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
         );
         int total_kvh = rows * st->n_kv_heads;
-        causal_gqa_bwd_dkv_kernel<<<(total_kvh + 127) / 128, 128>>>(
+        causal_gqa_bwd_dkv_kernel<<<total_kvh, 32>>>(
             a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out, st->d_dk_rope, st->d_dv,
             batch, seq_len, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, scale
         );

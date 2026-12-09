@@ -1,0 +1,206 @@
+// Helium QLoRA / Qwen3-MoE CUDA translation unit: NF4 tensor-core GEMMs, LoRA, MoE routing /
+// permutation / grouped expert GEMMs and their backward, plus a self-test and micro-benchmark.
+// Kernels and host orchestration live in helium_qlora.cuh (also run by the CPU warp simulator,
+// scripts/sim_qlora.sh); the C ABI is declared in helium_qlora_api.h. Compiled by build.rs when the
+// `cuda` feature is on (same arch flags as helium_cuda.cu: sm_80 SASS + compute_80/compute_75 PTX).
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "helium_qlora_api.h"
+#include "helium_qlora_ref.h"
+
+namespace {
+#include "helium_attn_mma.cuh"   // mma_bf16_16816, bf16 packing helpers, HSF_MMA_DYN_SMEM
+#include "helium_qlora.cuh"
+
+// Tensor-core paths need sm_80+ (mma.sync bf16). Cached per process (device 0 / current device).
+bool ql_supported() {
+    static int cc = -1;
+    if (cc < 0) {
+        cc = 0;
+        int n = 0, dev = 0, major = 0;
+        if (cudaGetDeviceCount(&n) == cudaSuccess && n > 0 && cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) cc = major;
+    }
+    return cc >= 8;
+}
+
+int32_t ql_status() { return cudaGetLastError() == cudaSuccess ? 1 : -1; }
+}  // namespace
+
+extern "C" {
+
+int32_t hsf_nf4_linear_fwd(const float* x, const uint8_t* codes, const float* scales, float* y,
+                           int32_t m, int32_t in_features, int32_t out_features, int32_t accumulate) {
+    if (m < 0 || in_features <= 0 || out_features <= 0 || in_features % 64 || out_features % 64) return -1;
+    if (!ql_supported()) return 0;
+    ql_nf4_fwd(x, codes, scales, y, m, in_features, out_features, accumulate, 0);
+    return ql_status();
+}
+
+int32_t hsf_nf4_linear_bwd(const float* dy, const uint8_t* codes, const float* scales, float* dx,
+                           int32_t m, int32_t in_features, int32_t out_features, int32_t accumulate) {
+    if (m < 0 || in_features <= 0 || out_features <= 0 || in_features % 64 || out_features % 64) return -1;
+    if (!ql_supported()) return 0;
+    ql_nf4_bwd(dy, codes, scales, dx, m, in_features, out_features, accumulate, 0);
+    return ql_status();
+}
+
+int32_t hsf_lora_fwd(const float* x, const float* a, const float* b, float* tmp, float* y,
+                     int32_t m, int32_t in_features, int32_t out_features, int32_t rank, float scale) {
+    if (m < 0 || in_features <= 0 || out_features <= 0 || rank <= 0) return -1;
+    if (!ql_supported()) return 0;
+    ql_lora_fwd(x, a, b, tmp, y, m, in_features, out_features, rank, scale);
+    return ql_status();
+}
+
+int32_t hsf_lora_bwd(const float* x, const float* a, const float* b, const float* tmp, const float* dy,
+                     float* dtmp, float* dx, float* da, float* db,
+                     int32_t m, int32_t in_features, int32_t out_features, int32_t rank, float scale) {
+    if (m < 0 || in_features <= 0 || out_features <= 0 || rank <= 0) return -1;
+    if (!ql_supported()) return 0;
+    ql_lora_bwd(x, a, b, tmp, dy, dtmp, dx, da, db, m, in_features, out_features, rank, scale);
+    return ql_status();
+}
+
+uint64_t hsf_moe_workspace_bytes(const HsfMoeWeights* w, int32_t tokens) {
+    if (!w || !ql_moe_valid(*w) || tokens < 0) return 0;
+    return static_cast<uint64_t>(ql_moe_ws_layout(*w, tokens, nullptr, nullptr));
+}
+
+int32_t hsf_moe_workspace_carve(const HsfMoeWeights* w, int32_t tokens, void* base, HsfMoeWorkspace* ws) {
+    if (!w || !ws || !base || !ql_moe_valid(*w) || tokens < 0) return -1;
+    ql_moe_ws_layout(*w, tokens, static_cast<char*>(base), ws);
+    return 1;
+}
+
+int32_t hsf_moe_forward(const HsfMoeWeights* w, const HsfMoeWorkspace* ws, const float* x, float* y,
+                        int32_t tokens, int32_t accumulate) {
+    if (!w || !ws || !ql_moe_valid(*w) || tokens < 0) return -1;
+    if (!ql_supported()) return 0;
+    ql_moe_forward(*w, *ws, x, y, tokens, accumulate);
+    return ql_status();
+}
+
+int32_t hsf_moe_backward(const HsfMoeWeights* w, const HsfMoeWorkspace* ws, const float* dy, float* dx,
+                         int32_t tokens, int32_t accumulate) {
+    if (!w || !ws || !ql_moe_valid(*w) || tokens < 0) return -1;
+    if (!ql_supported()) return 0;
+    ql_moe_backward(*w, *ws, dy, dx, tokens, accumulate);
+    return ql_status();
+}
+
+void* hsf_ql_dev_alloc(uint64_t bytes) { return ql_dmalloc(static_cast<size_t>(bytes)); }
+void hsf_ql_dev_free(void* p) { ql_dfree(p); }
+int32_t hsf_ql_h2d(void* dst, const void* src, uint64_t bytes) {
+    return cudaMemcpy(dst, src, static_cast<size_t>(bytes), cudaMemcpyHostToDevice) == cudaSuccess ? 1 : -1;
+}
+int32_t hsf_ql_d2h(void* dst, const void* src, uint64_t bytes) {
+    return cudaMemcpy(dst, src, static_cast<size_t>(bytes), cudaMemcpyDeviceToHost) == cudaSuccess ? 1 : -1;
+}
+int32_t hsf_ql_memset(void* dst, int32_t value, uint64_t bytes) {
+    return cudaMemset(dst, value, static_cast<size_t>(bytes)) == cudaSuccess ? 1 : -1;
+}
+int32_t hsf_ql_sync(void) { return ql_sync() ? 1 : -1; }
+
+int32_t hsf_qlora_selftest(uint64_t seed, float* errs_out) {
+    if (!errs_out) return -1;
+    if (!ql_supported()) return 0;
+    return ql_selftest_body(seed, errs_out) ? 1 : -1;
+}
+
+int32_t hsf_qlora_bench(int32_t m, int32_t in_features, int32_t out_features,
+                        int32_t tokens, int32_t hidden, int32_t inter, int32_t n_experts, int32_t top_k,
+                        int32_t iters, float* ms_out) {
+    if (!ms_out || iters <= 0 || m <= 0 || in_features % 64 || out_features % 64 || in_features <= 0 || out_features <= 0)
+        return -1;
+    for (int i = 0; i < 8; ++i) ms_out[i] = -1.0f;
+    if (!ql_supported()) return 0;
+    HsfMoeWeights mw{};
+    mw.hidden = hidden; mw.inter = inter; mw.n_experts = n_experts; mw.top_k = top_k; mw.norm_topk = 1;
+    const bool do_moe = tokens > 0 && ql_moe_valid(mw);
+    hsfq_ref::Rng rng(99);
+    auto rand_bytes = [&](size_t n) { std::vector<uint8_t> v(n); for (auto& b : v) b = static_cast<uint8_t>(rng.next() * 128.0f + 128.0f); return v; };
+    auto rand_f = [&](size_t n, float amp) { return rng.vec(n, amp); };
+
+    const size_t nW = static_cast<size_t>(out_features) * in_features;
+    QlDevBuf bc, bs, bx, by, bdy, bdx, bwf, ba, bb, bt, bdt, bda, bdb;
+    const uint8_t* dc = bc.up(rand_bytes(nW / 2));
+    const float* ds = bs.up(rand_f(nW / 64, 0.05f));
+    const float* dxin = bx.up(rand_f(static_cast<size_t>(m) * in_features, 1.0f));
+    float* dyo = by.alloc<float>(static_cast<size_t>(m) * out_features);
+    const float* ddy = bdy.up(rand_f(static_cast<size_t>(m) * out_features, 1.0f));
+    float* ddx = bdx.alloc<float>(static_cast<size_t>(m) * in_features);
+    float* dwf = bwf.up(rand_f(nW, 0.05f));
+    const int r = 16;
+    const float* dA = ba.up(rand_f(static_cast<size_t>(r) * in_features, 0.1f));
+    const float* dB = bb.up(rand_f(static_cast<size_t>(out_features) * r, 0.1f));
+    float* dtmp = bt.alloc<float>(static_cast<size_t>(m) * r);
+    float* ddtmp = bdt.alloc<float>(static_cast<size_t>(m) * r);
+    float* ddA = bda.alloc<float>(static_cast<size_t>(r) * in_features);
+    float* ddB = bdb.alloc<float>(static_cast<size_t>(out_features) * r);
+    if (!dc || !ds || !dxin || !dyo || !ddy || !ddx || !dwf || !dA || !dB || !dtmp || !ddtmp || !ddA || !ddB) return -1;
+    cudaMemset(ddA, 0, static_cast<size_t>(r) * in_features * 4);
+    cudaMemset(ddB, 0, static_cast<size_t>(out_features) * r * 4);
+
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != 0) return -1;
+    cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH);
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    auto time_it = [&](auto&& fn) -> float {
+        fn();  // warm-up
+        cudaEventRecord(e0);
+        for (int it = 0; it < iters; ++it) fn();
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        return ms / iters;
+    };
+    ms_out[0] = time_it([&] { ql_nf4_fwd(dxin, dc, ds, dyo, m, in_features, out_features, 0, m <= QL_GEMV_MAX_M ? 64 : 0); });
+    ms_out[1] = time_it([&] { ql_nf4_bwd(ddy, dc, ds, ddx, m, in_features, out_features, 0, 0); });
+    ms_out[2] = time_it([&] {
+        const float one = 1.0f, zero = 0.0f;  // row-major Y = X W^T  <=>  col-major Y^T = W X^T
+        cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, out_features, m, in_features, &one, dwf, in_features, dxin, in_features, &zero, dyo, out_features);
+    });
+    ms_out[3] = time_it([&] { ql_nf4_fwd(dxin, dc, ds, dyo, 1, in_features, out_features, 0, -1); });
+    ms_out[6] = time_it([&] { ql_lora_fwd(dxin, dA, dB, dtmp, dyo, m, in_features, out_features, r, 2.0f); });
+    ms_out[7] = time_it([&] { ql_lora_bwd(dxin, dA, dB, dtmp, ddy, ddtmp, ddx, ddA, ddB, m, in_features, out_features, r, 2.0f); });
+
+    if (do_moe) {
+        const size_t E = n_experts, H = hidden, I = inter;
+        QlDevBuf mr, gc, gs, uc, us, dcd, dsd, mx, my, mdy, mdx, mws;
+        std::vector<uint16_t> rw(E * H);
+        for (auto& v : rw) v = hsfq_ref::f2bf_bits(rng.next() * 0.05f);
+        mw.router_w = mr.up(rw);
+        mw.gate_codes = gc.up(rand_bytes(E * I * H / 2)); mw.gate_scales = gs.up(rand_f(E * I * H / 64, 0.03f));
+        mw.up_codes = uc.up(rand_bytes(E * I * H / 2));   mw.up_scales = us.up(rand_f(E * I * H / 64, 0.03f));
+        mw.down_codes = dcd.up(rand_bytes(E * H * I / 2)); mw.down_scales = dsd.up(rand_f(E * H * I / 64, 0.03f));
+        const float* x = mx.up(rand_f(static_cast<size_t>(tokens) * H, 1.0f));
+        float* y = my.alloc<float>(static_cast<size_t>(tokens) * H);
+        const float* dy = mdy.up(rand_f(static_cast<size_t>(tokens) * H, 1.0f));
+        float* dx = mdx.alloc<float>(static_cast<size_t>(tokens) * H);
+        char* wsb = mws.alloc<char>(ql_moe_ws_layout(mw, tokens, nullptr, nullptr));
+        if (mw.router_w && mw.gate_codes && mw.gate_scales && mw.up_codes && mw.up_scales && mw.down_codes &&
+            mw.down_scales && x && y && dy && dx && wsb) {
+            HsfMoeWorkspace ws{};
+            ql_moe_ws_layout(mw, tokens, wsb, &ws);
+            ms_out[4] = time_it([&] { ql_moe_forward(mw, ws, x, y, tokens, 0); });
+            ms_out[5] = time_it([&] { ql_moe_forward(mw, ws, x, y, tokens, 0); ql_moe_backward(mw, ws, dy, dx, tokens, 0); }) - ms_out[4];
+        }
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cublasDestroy(h);
+    return ql_sync() ? 1 : -1;
+}
+
+}  // extern "C"

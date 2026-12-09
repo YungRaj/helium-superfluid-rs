@@ -8,6 +8,7 @@ members = [
     "crates/helium-agent",
     "crates/helium-serve",
     "crates/helium-cli",
+    "crates/helium-moe",
 ]
 
 [workspace.package]

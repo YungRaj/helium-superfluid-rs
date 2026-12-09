@@ -1,0 +1,12 @@
+[package]
+name = "helium-moe"
+version.workspace = true
+edition.workspace = true
+description = "Qwen3-MoE config, NF4 quantization, streaming safetensors loader, CPU reference forward/backward (LoRA) and adapters"
+
+[dependencies]
+helium-core = { path = "../helium-core" }
+helium-kernels = { path = "../helium-kernels" }
+
+[dev-dependencies]
+helium-tokenizer = { path = "../helium-tokenizer" }

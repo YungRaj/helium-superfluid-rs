@@ -69,3 +69,8 @@ __device__ unsigned long long min(unsigned long long, unsigned long long);
 __device__ float __int_as_float(int); __device__ int __float_as_int(float);
 __device__ float __uint_as_float(unsigned); __device__ unsigned __float_as_uint(float);
 __device__ unsigned short __float2bfloat16_rn_raw(float);
+// Integer warp intrinsics (used by helium_qlora.cuh).
+__device__ int __shfl_xor_sync(unsigned, int, int, int = 32);
+__device__ int __shfl_sync(unsigned, int, int, int = 32);
+__device__ unsigned __ballot_sync(unsigned, int);
+__device__ int __popc(unsigned);

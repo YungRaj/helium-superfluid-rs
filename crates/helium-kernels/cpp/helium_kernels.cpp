@@ -947,3 +947,28 @@ void hsf_vec_axpy(float alpha, const float* x, float* y, int32_t n) {
 }
 
 } // extern "C"
+
+// QLoRA / MoE CUDA entry points (helium_qlora.cu) are unavailable without the `cuda` feature:
+// compute calls report 0 ("unsupported"), memory helpers fail.
+#if !defined(HELIUM_USE_CUDA)
+#include "helium_qlora_api.h"
+extern "C" {
+int32_t hsf_nf4_linear_fwd(const float*, const uint8_t*, const float*, float*, int32_t, int32_t, int32_t, int32_t) { return 0; }
+int32_t hsf_nf4_linear_bwd(const float*, const uint8_t*, const float*, float*, int32_t, int32_t, int32_t, int32_t) { return 0; }
+int32_t hsf_lora_fwd(const float*, const float*, const float*, float*, float*, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t hsf_lora_bwd(const float*, const float*, const float*, const float*, const float*, float*, float*, float*, float*,
+                     int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+uint64_t hsf_moe_workspace_bytes(const HsfMoeWeights*, int32_t) { return 0; }
+int32_t hsf_moe_workspace_carve(const HsfMoeWeights*, int32_t, void*, HsfMoeWorkspace*) { return -1; }
+int32_t hsf_moe_forward(const HsfMoeWeights*, const HsfMoeWorkspace*, const float*, float*, int32_t, int32_t) { return 0; }
+int32_t hsf_moe_backward(const HsfMoeWeights*, const HsfMoeWorkspace*, const float*, float*, int32_t, int32_t) { return 0; }
+void* hsf_ql_dev_alloc(uint64_t) { return nullptr; }
+void hsf_ql_dev_free(void*) {}
+int32_t hsf_ql_h2d(void*, const void*, uint64_t) { return -1; }
+int32_t hsf_ql_d2h(void*, const void*, uint64_t) { return -1; }
+int32_t hsf_ql_memset(void*, int32_t, uint64_t) { return -1; }
+int32_t hsf_ql_sync(void) { return -1; }
+int32_t hsf_qlora_selftest(uint64_t, float*) { return 0; }
+int32_t hsf_qlora_bench(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float*) { return 0; }
+}
+#endif

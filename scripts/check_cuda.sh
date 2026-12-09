@@ -11,5 +11,9 @@ for ARCH in sm_80 sm_75; do
   "$CLANG" -x cuda --cuda-gpu-arch=$ARCH -nocudainc -nocudalib -std=c++17 -fsyntax-only \
     -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
     "$ROOT/crates/helium-kernels/cpp/helium_cuda.cu"
+  # QLoRA / MoE kernels (NF4 tensor-core GEMMs, LoRA, MoE routing + grouped experts).
+  "$CLANG" -x cuda --cuda-gpu-arch=$ARCH -nocudainc -nocudalib -std=c++17 -fsyntax-only -Wall -Wno-unknown-cuda-version \
+    -I"$ROOT/crates/helium-kernels/cuda_check" -I"$ROOT/crates/helium-kernels/cpp" \
+    "$ROOT/crates/helium-kernels/cpp/helium_qlora.cu"
 done
-echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh + helium_attn_mma.cuh (sm_80, sm_75): OK"
+echo "[check_cuda] helium_cuda.cu + helium_cuda_trainer.cuh + helium_attn_mma.cuh + helium_qlora.cu/.cuh (sm_80, sm_75): OK"

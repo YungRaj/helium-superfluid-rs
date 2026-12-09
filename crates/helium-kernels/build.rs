@@ -19,6 +19,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", tpu_src.display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_cuda_trainer.cuh").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_attn_mma.cuh").display());
+    for f in ["helium_qlora.cu", "helium_qlora.cuh", "helium_qlora_api.h", "helium_qlora_ref.h"] {
+        println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
+    }
     println!("cargo:rerun-if-env-changed=HSF_CUDA_ARCH_FLAGS");
 
     let compiler = env::var("CXX").unwrap_or_else(|_| {
@@ -151,6 +154,24 @@ fn main() {
             .arg(&obj_cuda);
         assert!(ccmd.status().expect("Failed to invoke nvcc").success());
         objs.push(obj_cuda);
+
+        // QLoRA / MoE kernels (NF4 tensor-core GEMMs, LoRA, MoE routing + grouped experts): separate
+        // translation unit, same arch flags.
+        let obj_qlora = out_dir.join("helium_qlora.o");
+        let mut qcmd = Command::new(&nvcc);
+        qcmd.args(&arch_flags);
+        qcmd.arg("-O3")
+            .arg("-std=c++17")
+            .arg("-Xcompiler")
+            .arg("-fPIC")
+            .arg("-I")
+            .arg(&cpp_dir)
+            .arg("-c")
+            .arg(cpp_dir.join("helium_qlora.cu"))
+            .arg("-o")
+            .arg(&obj_qlora);
+        assert!(qcmd.status().expect("Failed to invoke nvcc").success());
+        objs.push(obj_qlora);
     }
 
     let lib = out_dir.join("libhelium_kernels.a");

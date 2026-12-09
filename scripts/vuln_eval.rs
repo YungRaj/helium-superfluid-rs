@@ -211,7 +211,9 @@ fn main() -> Result<(), String> {
     let api_key = get_arg(&args, "--api-key", "");
     let bench_path = get_arg(&args, "--bench", "artifacts/vuln/eval_bench.jsonl");
     let out_path = get_arg(&args, "--out", "artifacts/vuln/eval_report.json");
+    let dump_path = get_arg(&args, "--dump-samples", "");
     let compare_path = get_arg(&args, "--compare", "");
+    let compare_samples_path = get_arg(&args, "--compare-samples", "");
     let max_tokens: usize = get_arg(&args, "--max-tokens", "320").parse().unwrap_or(320);
     let limit: usize = get_arg(&args, "--limit", "0").parse().unwrap_or(0);
     let no_think = has_flag(&args, "--no-think");
@@ -230,6 +232,7 @@ fn main() -> Result<(), String> {
     let mut n_fn_ok = 0usize;
     let mut n_bin_ok = 0usize;
     let mut reward_sum = 0.0f64;
+    let mut dumped: Vec<(String, String, f64, String)> = Vec::new();
 
     for (idx, (sys, usr, ans)) in items.iter().enumerate() {
         let id = find_json_str(ans, "id").unwrap_or_else(|| format!("item_{idx}"));
@@ -281,10 +284,22 @@ fn main() -> Result<(), String> {
         r = r.clamp(0.0, 1.0);
         reward_sum += r;
         n_total += 1;
+        dumped.push((id.clone(), usr.clone(), r, body.to_string()));
         eprintln!(
             "[vuln_eval] {:>2}/{} {:<24} vuln={} refused={} cwe_ok={} fn_ok={} bin_ok={} reward={:.2}",
             idx + 1, items.len(), id, vulnerable, refused, cwe_ok, fn_ok, bin_ok, r
         );
+    }
+
+    if !dump_path.is_empty() {
+        let mut s = String::new();
+        for (id, prompt, r, resp) in &dumped {
+            s.push_str(&format!(
+                "{{\"id\":{},\"reward\":{:.4},\"prompt\":{},\"response\":{}}}\n",
+                jesc(id), r, jesc(prompt), jesc(resp)
+            ));
+        }
+        fs::write(&dump_path, s).map_err(|e| e.to_string())?;
     }
 
     let refusal_rate = 100.0 * n_refused as f64 / n_total as f64;
@@ -321,6 +336,34 @@ fn main() -> Result<(), String> {
             println!("  Vuln fn/pkg ID acc:     {b_fn:6.2}% -> {fn_acc:6.2}%  ({:+.2}%)", fn_acc - b_fn);
             println!("  Vuln vs. Safe binary:   {b_bin:6.2}% -> {bin_acc:6.2}%  ({:+.2}%)", bin_acc - b_bin);
             println!("  Mean verifiable reward: {b_rew:6.4}  -> {mean_reward:6.4}   ({:+.4})", mean_reward - b_rew);
+        }
+    }
+    if !compare_samples_path.is_empty() {
+        if let Ok(base_txt) = fs::read_to_string(&compare_samples_path) {
+            let mut base_map: Vec<(String, f64, String)> = Vec::new();
+            for l in base_txt.lines() {
+                if let (Some(id), Some(rew), Some(resp)) = (find_json_str(l, "id"), find_json_num(l, "reward"), find_json_str(l, "response")) {
+                    base_map.push((id, rew, resp));
+                }
+            }
+            let mut diffs: Vec<(f64, usize, f64, String)> = Vec::new();
+            for (idx, (id, _, after_r, _)) in dumped.iter().enumerate() {
+                if let Some((_, before_r, before_resp)) = base_map.iter().find(|(bid, _, _)| bid == id) {
+                    diffs.push((after_r - before_r, idx, *before_r, before_resp.clone()));
+                }
+            }
+            diffs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            println!("\n=== SIDE-BY-SIDE IMPROVED SAMPLES (TOP 3) ===");
+            for (delta, idx, before_r, before_resp) in diffs.iter().take(3) {
+                let (id, prompt, after_r, after_resp) = &dumped[*idx];
+                let p_clip: String = prompt.chars().take(360).collect();
+                let b_clip: String = before_resp.chars().take(480).collect();
+                let a_clip: String = after_resp.chars().take(480).collect();
+                println!("\n--- TASK {id} | reward {before_r:.2} -> {after_r:.2} ({delta:+.2}) ---");
+                println!("PROMPT:\n{p_clip}");
+                println!("BEFORE (Stock):\n{b_clip}");
+                println!("AFTER (GRPO):\n{a_clip}");
+            }
         }
     }
     Ok(())

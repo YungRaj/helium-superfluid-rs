@@ -196,11 +196,7 @@ fn train_bench(args: &[String], lc: &LoraConfig) -> Result<(), String> {
     use helium_moe::gpu::{AdamWConfig, Batch, GpuOptions, GpuQwen3Moe};
     use std::time::Instant;
     let path = std::path::PathBuf::from(arg_val(args, "--model").ok_or("train-bench: --model required")?);
-    let t0 = Instant::now();
-    let w = if path.is_dir() { Qwen3MoeWeights::load_hf_dir(&path, LinearFormat::Nf4)? } else { Qwen3MoeWeights::load_hsfq(&path)? };
-    println!("loaded weights to host RAM ({:.1} GB) in {:.1}s", w.nbytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
     let (b, t, steps) = (arg_num(args, "--batch", 1)?, arg_num(args, "--seq", 2048)?, arg_num::<usize>(args, "--steps", 3)?);
-    let lora = LoraSet::new(&w.config, lc.clone(), 1);
     let opts = GpuOptions {
         devices: arg_list(args, "--devices")?.unwrap_or_else(|| vec![0]),
         split: arg_list(args, "--split")?,
@@ -210,9 +206,21 @@ fn train_bench(args: &[String], lc: &LoraConfig) -> Result<(), String> {
         capacities: None,
     };
     let t1 = Instant::now();
-    let mut g = GpuQwen3Moe::load(&w, &lora, &opts)?;
-    drop(w);
-    println!("uploaded in {:.1}s; partitions {:?}\n{}", t1.elapsed().as_secs_f64(), g.partitions(), g.memory_report());
+    // .hsfq: stream layer by layer straight to the devices (peak host RAM ~ one layer; required for 235B).
+    // HF dir: load to host RAM first (fine for 30B).
+    let mut g = if path.is_dir() {
+        let w = Qwen3MoeWeights::load_hf_dir(&path, LinearFormat::Nf4)?;
+        println!("loaded weights to host RAM ({:.1} GB) in {:.1}s", w.nbytes() as f64 / 1e9, t1.elapsed().as_secs_f64());
+        let lora = LoraSet::new(&w.config, lc.clone(), 1);
+        GpuQwen3Moe::load(&w, &lora, &opts)?
+    } else {
+        let feed = helium_moe::gpu::HsfqFeed::open(&path)?;
+        let cfg = helium_moe::gpu::WeightFeed::config(&feed).clone();
+        drop(feed);
+        let lora = LoraSet::new(&cfg, lc.clone(), 1);
+        GpuQwen3Moe::load_hsfq(&path, &lora, &opts)?
+    };
+    println!("loaded + uploaded in {:.1}s (streaming: {}); partitions {:?}\n{}", t1.elapsed().as_secs_f64(), !path.is_dir(), g.partitions(), g.memory_report());
     let v = g.config().vocab_size as u64;
     let mut s = 12345u64;
     let tokens: Vec<u32> = (0..b * t)

@@ -30,6 +30,13 @@
 //!   unit             cargo test --release -p helium-moe --features cuda
 //!   train-bench      qwen3moe_gpu train-bench on the real model (needs --hf-model)
 //!   hf-download hf-convert hf-eval hf-generate hf-sft hf-grpo hf-serve   (real model; added by --hf-model)
+//!   hf-stream-convert  `helium moe convert --hf-repo` (download shards with curl + convert as they arrive +
+//!                    delete consumed shards); replaces hf-download+hf-convert with --stream-convert, and by
+//!                    default when the checkpoint is > 100 GB (index.json total_size, fetched locally with curl)
+//! With --gpu-count 2 every real-model stage gets `--devices 0,1` (automatic layer split) and the default stages
+//! include the 2-GPU self-tests (incl. expert LoRA). Real-model stages run under `timeout` scaled with the
+//! checkpoint size, use short runs for > 100 GB models, and a background nvidia-smi sampler prints the peak
+//! per-GPU memory of every stage.
 //! Default: build,kernels,moe-selftest,gen-tiny,dense-selftest,cli-smoke (+ the hf-* stages and train-bench
 //! when --hf-model is given).
 
@@ -418,8 +425,9 @@ fn deploy_pod(api_key: &str, c: &DeployCfg, pub_key: &str, deadline: Instant) ->
     Err("failed to deploy a pod".into())
 }
 
-fn wait_for_ssh(pod: &Pod, priv_key: &str, deadline: Instant) -> Result<(String, u16), String> {
-    let ssh_deadline = deadline.min(Instant::now() + Duration::from_secs(600));
+fn wait_for_ssh(pod: &Pod, priv_key: &str, deadline: Instant, big_disk: bool) -> Result<(String, u16), String> {
+    // large container disks take longer to provision
+    let ssh_deadline = deadline.min(Instant::now() + Duration::from_secs(if big_disk { 1200 } else { 600 }));
     let q = format!("{{\"query\":\"query {{ pod(input: {{podId: \\\"{}\\\"}}) {{ desiredStatus runtime {{ ports {{ ip isIpPublic privatePort publicPort }} }} }} }}\"}}", pod.id);
     while Instant::now() < ssh_deadline && !stopped() {
         let resp = gql(&pod.api_key, &q, ssh_deadline)?;
@@ -456,6 +464,29 @@ struct Plan {
     extra: Vec<String>,
     sft_steps: usize,
     seq: usize,
+    /// HF checkpoint size in GB (index.json total_size; 0 = unknown).
+    model_gb: f64,
+}
+
+impl Plan {
+    /// `--devices` flag for real-model stages (auto layer split over all GPUs).
+    fn dev(&self) -> String {
+        if self.gpu_count > 1 {
+            format!(" --devices {}", (0..self.gpu_count).map(|d| d.to_string()).collect::<Vec<_>>().join(","))
+        } else {
+            String::new()
+        }
+    }
+    /// Large model (> 100 GB of weights): shorter runs, longer timeouts.
+    fn big(&self) -> bool {
+        self.model_gb > 100.0
+    }
+    /// Per-stage timeout (seconds) scaled with the checkpoint size (30B ~ 61 GB -> 1x).
+    fn tmo(&self, base_min: f64) -> u64 {
+        // load time grows with size, run sizes shrink for big models: sub-linear scaling
+        let scale = (self.model_gb / 61.0).clamp(1.0, 16.0).sqrt();
+        (base_min * scale * 60.0) as u64
+    }
 }
 
 const SFT_DATA: &str = r#"{"messages":[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"The capital of France is Paris."}]}
@@ -487,8 +518,10 @@ fn remote_script(p: &Plan) -> String {
   local name="$1"; shift
   echo "=== STAGE $name START $(date -u +%H:%M:%S)"
   local t0=$SECONDS
+  local m0=$(wc -l < /workspace/gpumem.log 2>/dev/null || echo 0)
   ( set -e; "$@" )
   local rc=$?
+  tail -n +$((m0+1)) /workspace/gpumem.log 2>/dev/null | awk -F', *' 'NF>=2 {if ($2>m[$1]) m[$1]=$2} END {s=""; for (g in m) s=s" gpu"g"="m[g]"MiB"; if (s!="") print "=== peak GPU memory during stage:"s}'
   if [ $rc -eq 0 ]; then echo "=== STAGE $name OK $((SECONDS-t0))s"; else echo "=== STAGE $name FAIL rc=$rc $((SECONDS-t0))s"; FAILED="$FAILED $name"; if [ "$FAIL_FAST" = 1 ] || [ "$name" = build ]; then echo "=== ABORT"; exit 1; fi; fi
 }
 H=./target/release/helium
@@ -498,6 +531,7 @@ Q=/workspace/models/model.hsfq
 export H G M Q
 echo "=== host: $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GB RAM, disk: $(df -h /workspace | tail -1 | awk '{print $4}') free"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+( nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -l 5 > /workspace/gpumem.log 2>/dev/null & )
 "#,
     );
     s.push_str("cat > /workspace/sft.jsonl <<'HSF_EOF'\n");
@@ -521,7 +555,7 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
                 .to_string(),
             "kernels" => "stage kernels $G kernels".into(),
             "moe-selftest" => "stage moe-selftest bash -c '$G selftest && $G selftest --variant 1 && $G selftest --devices 0,0 --split 2,2 && $G selftest --expert-lora'".into(),
-            "moe-selftest-2gpu" => "stage moe-selftest-2gpu bash -c '$G selftest --devices 0,1 --split 2,2 && $G selftest --devices 0,1 --split 1,3 --variant 1'".into(),
+            "moe-selftest-2gpu" => "stage moe-selftest-2gpu bash -c '$G selftest --devices 0,1 --split 2,2 && $G selftest --devices 0,1 --split 1,3 --variant 1 && $G selftest --devices 0,1 --expert-lora && $G selftest --devices 0,1 --split 3,1 --variant 1 --expert-lora'".into(),
             "gen-tiny" => "stage gen-tiny bash -c '$G generate --tiny --n-prompts 8 --prompt-len 64 --max-new 64 && $G generate --tiny --group 4 --max-new 64 --temperature 1'".into(),
             "dense-selftest" => "stage dense-selftest $H cuda-selftest".into(),
             "cli-smoke" => r#"stage cli-smoke bash -c '
@@ -552,19 +586,42 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
   du -sh $M; echo "download took $((SECONDS-t0))s"
   test -f $M/config.json && test -f $M/tokenizer.json'"#
                 .to_string(),
-            "hf-convert" => "stage hf-convert bash -c '$H moe convert --model $M --out $Q && $H moe plan --model $Q --seq 2048 --gpu-mem-gb $(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | awk \"{print int(\\$1/1024)}\") && rm -f $M/*.safetensors'".into(),
-            "hf-eval" => format!("stage hf-eval $H moe eval --backend cuda --model $Q --text /workspace/eval.txt --ctx {seq} --max-windows 8 --batch 1 --prompt \"The capital of France is\" --raw --max-new 24", seq = p.seq),
-            "hf-generate" => "stage hf-generate bash -c '$H moe generate --backend cuda --model $Q --prompt \"Write a Rust function that reverses a string.\" --max-new 160 --temperature 0 --no-think && $H moe generate --backend cuda --model $Q --prompt \"What is 23 * 19?\" --max-new 400 --temperature 0.6 --show-think --n 2'".into(),
-            "hf-sft" => format!("stage hf-sft $H moe sft --backend cuda --model $Q --data /workspace/sft.jsonl --out /workspace/hf_sft --steps {} --batch 1 --grad-accum 2 --seq 512 --lr 1e-4 --warmup 2 --eval-frac 0.25 --eval-every 5 --no-think", p.sft_steps),
-            "hf-grpo" => "stage hf-grpo $H moe grpo --backend cuda --model $Q --adapter /workspace/hf_sft/adapter.safetensors --prompts /workspace/grpo.jsonl --out /workspace/hf_grpo --steps 2 --group 4 --prompts-per-step 2 --max-new 64 --micro 4 --no-think --reward exact --lr 1e-5".into(),
-            "hf-serve" => r#"stage hf-serve bash -c '
+            "hf-convert" => format!("stage hf-convert timeout {} bash -c '$H moe convert --model $M --out $Q && $H moe plan --model $Q --seq {seq}{dev} --gpu-mem-gb $(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | awk \"{{print int(\\$1/1024)}}\") && rm -f $M/*.safetensors'", p.tmo(30.0), seq = p.seq, dev = p.dev()),
+            "hf-stream-convert" => format!(
+                "stage hf-stream-convert timeout {} bash -c 'mkdir -p /workspace/models && $H moe convert --hf-repo \"$HF_REPO\" --revision \"$HF_REV\" --out $Q --download-dir /workspace/models/dl --keep 3 --dl-jobs 4 && ls -la /workspace/models && df -h /workspace | tail -1 && $H moe plan --model $Q --seq {seq}{dev} --gpu-mem-gb $(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | awk \"{{print int(\\$1/1024)}}\")'",
+                // budget: download at >= 200 MB/s + 15 min
+                (p.model_gb.max(60.0) / 0.2 + 900.0) as u64,
+                seq = p.seq,
+                dev = p.dev()
+            ),
+            "hf-eval" => {
+                let (w, mn) = if p.big() { (4, 16) } else { (8, 24) };
+                format!("stage hf-eval timeout {} $H moe eval --backend cuda --model $Q{} --text /workspace/eval.txt --ctx {seq} --max-windows {w} --batch 1 --prompt \"The capital of France is\" --raw --max-new {mn}", p.tmo(10.0), p.dev(), seq = p.seq)
+            }
+            "hf-generate" => {
+                let (a, b) = if p.big() { (64, 128) } else { (160, 400) };
+                format!("stage hf-generate timeout {} bash -c '$H moe generate --backend cuda --model $Q{d} --prompt \"Write a Rust function that reverses a string.\" --max-new {a} --temperature 0 --no-think && $H moe generate --backend cuda --model $Q{d} --prompt \"What is 23 * 19?\" --max-new {b} --temperature 0.6 --show-think --n 2'", p.tmo(10.0), d = p.dev())
+            }
+            "hf-sft" => {
+                let (steps, seq) = if p.big() { (p.sft_steps.min(4), 1024) } else { (p.sft_steps, 512) };
+                format!("stage hf-sft timeout {} $H moe sft --backend cuda --model $Q{} --data /workspace/sft.jsonl --out /workspace/hf_sft --steps {steps} --batch 1 --grad-accum 2 --seq {seq} --lr 1e-4 --warmup 1 --eval-frac 0.25 --eval-every {} --no-think", p.tmo(12.0), p.dev(), (steps / 2).max(1))
+            }
+            "hf-grpo" => {
+                let (steps, group, mn) = if p.big() { (1, 2, 32) } else { (2, 4, 64) };
+                format!("stage hf-grpo timeout {} $H moe grpo --backend cuda --model $Q{} --adapter /workspace/hf_sft/adapter.safetensors --prompts /workspace/grpo.jsonl --out /workspace/hf_grpo --steps {steps} --group {group} --prompts-per-step 2 --max-new {mn} --max-prompt 256 --micro {group} --no-think --reward exact --lr 1e-5", p.tmo(10.0), p.dev())
+            }
+            "hf-serve" => format!(
+                r#"stage hf-serve timeout {} bash -c '
   set -euo pipefail
-  ( $H moe serve --backend cuda --model $Q --port 18081 --max-ctx 4096 > /workspace/hf_serve.log 2>&1 & echo $! > /workspace/hf_serve.pid )
-  for i in $(seq 1 600); do curl -s localhost:18081/health >/dev/null && break; sleep 1; done
-  curl -sS --max-time 300 localhost:18081/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Say hi in five words.\"}],\"max_tokens\":64,\"chat_template_kwargs\":{\"enable_thinking\":false}}"; echo
-  kill $(cat /workspace/hf_serve.pid)'"#
-                .to_string(),
-            "train-bench" => format!("stage train-bench $G train-bench --model $Q --batch 1 --seq {} --steps 3", p.seq),
+  ( $H moe serve --backend cuda --model $Q{} --port 18081 --max-ctx 4096 > /workspace/hf_serve.log 2>&1 & echo $! > /workspace/hf_serve.pid )
+  trap "kill $(cat /workspace/hf_serve.pid) 2>/dev/null || true" EXIT
+  for i in $(seq 1 1800); do curl -s localhost:18081/health >/dev/null && break; sleep 1; done
+  grep -E "loaded|gpu [0-9]" /workspace/hf_serve.log || true
+  curl -sS --fail-with-body --max-time 600 localhost:18081/v1/chat/completions -H "Content-Type: application/json" -d "{{\"messages\":[{{\"role\":\"user\",\"content\":\"Say hi in five words.\"}}],\"max_tokens\":64,\"chat_template_kwargs\":{{\"enable_thinking\":false}}}}"; echo'"#,
+                p.tmo(12.0),
+                p.dev()
+            ),
+            "train-bench" => format!("stage train-bench timeout {} $G train-bench --model $Q{} --batch 1 --seq {} --steps {}", p.tmo(10.0), p.dev(), p.seq, if p.big() { 2 } else { 3 }),
             other => format!("echo \"=== unknown stage {other} (skipped)\""),
         };
         s.push_str(&body);
@@ -579,6 +636,24 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader ||
 }
 
 // ------------------------------------------------------------------------------------------------ main
+
+/// Total checkpoint size (GB) from `model.safetensors.index.json` on the Hub (0 if unavailable).
+fn hf_total_gb(repo: &str, rev: &str) -> f64 {
+    let url = format!("https://huggingface.co/{repo}/resolve/{rev}/model.safetensors.index.json");
+    let child = Command::new("curl").args(["-sSL", "--fail", "--max-time", "30", "-K", "-", &url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { return 0.0 };
+    if let Some(mut sin) = child.stdin.take() {
+        if let Ok(t) = env::var("HF_TOKEN") {
+            let _ = writeln!(sin, "header = \"Authorization: Bearer {}\"", t.trim().replace('"', ""));
+        }
+    }
+    let Ok(out) = child.wait_with_output() else { return 0.0 };
+    if !out.status.success() {
+        eprintln!("[validate] could not fetch {url}; assuming a small single-file checkpoint");
+        return 0.0;
+    }
+    extract_json_num(&String::from_utf8_lossy(&out.stdout), "total_size").map(|b| b / 1e9).unwrap_or(0.0)
+}
 
 struct Lock(PathBuf);
 impl Drop for Lock {
@@ -650,6 +725,15 @@ fn main() {
         // never let the wall-clock cap exceed the total budget at the max hourly price
         max_minutes = max_minutes.min(total / max_cost * 60.0);
     }
+    let hf_revision = get_arg(&args, "--hf-revision").unwrap_or_else(|| "main".into());
+    // checkpoint size from the public index.json (one small curl; also in --dry-run) -> streaming convert,
+    // timeouts and run sizes
+    let model_gb = if hf_model.is_empty() { 0.0 } else { hf_total_gb(&hf_model, &hf_revision) };
+    let stream_convert = if args.iter().any(|a| a == "--no-stream-convert") {
+        false
+    } else {
+        args.iter().any(|a| a == "--stream-convert") || model_gb > 100.0
+    };
     let mut stages: Vec<String> = match get_arg(&args, "--stages") {
         Some(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         None => {
@@ -658,7 +742,12 @@ fn main() {
                 v.insert(3, "moe-selftest-2gpu".into());
             }
             if !hf_model.is_empty() {
-                v.extend(["hf-download", "hf-convert", "hf-eval", "hf-generate", "train-bench", "hf-sft", "hf-grpo", "hf-serve"].iter().map(|s| s.to_string()));
+                if stream_convert {
+                    v.push("hf-stream-convert".into());
+                } else {
+                    v.extend(["hf-download", "hf-convert"].iter().map(|s| s.to_string()));
+                }
+                v.extend(["hf-eval", "hf-generate", "train-bench", "hf-sft", "hf-grpo", "hf-serve"].iter().map(|s| s.to_string()));
             }
             v
         }
@@ -666,20 +755,29 @@ fn main() {
     if stages.first().map(|s| s.as_str()) != Some("build") {
         stages.insert(0, "build".into());
     }
-    if stages.iter().any(|s| s.starts_with("hf-") || s == "train-bench") && hf_model.is_empty() && stages.iter().any(|s| s == "hf-download") {
-        eprintln!("--hf-model is required for the hf-download stage");
+    if stages.iter().any(|s| s == "hf-download" || s == "hf-stream-convert") && hf_model.is_empty() {
+        eprintln!("--hf-model is required for the hf-download / hf-stream-convert stages");
         std::process::exit(2);
     }
     let plan = Plan {
         stages: stages.clone(),
         hf_model: if hf_model.is_empty() { "Qwen/Qwen3-30B-A3B".into() } else { hf_model.clone() },
-        hf_revision: get_arg(&args, "--hf-revision").unwrap_or_else(|| "main".into()),
+        hf_revision,
         gpu_count,
         fail_fast: args.iter().any(|a| a == "--fail-fast"),
         extra: get_all(&args, "--extra-cmd"),
         sft_steps: get_arg(&args, "--sft-steps").and_then(|v| v.parse().ok()).unwrap_or(10),
         seq: get_arg(&args, "--seq").and_then(|v| v.parse().ok()).unwrap_or(2048),
+        model_gb,
     };
+    if !hf_model.is_empty() {
+        println!(
+            "[validate] {hf_model}: {:.1} GB bf16 checkpoint -> {} convert{}",
+            model_gb,
+            if stream_convert { "streaming" } else { "download-then" },
+            if plan.big() { "; large-model run sizes (seq 2048, short runs) and scaled stage timeouts" } else { "" }
+        );
+    }
     let dc = DeployCfg {
         gpu_filter: get_arg(&args, "--gpu-filter").unwrap_or_default(),
         gpu_count,
@@ -756,7 +854,7 @@ fn main() {
     let log_dir = repo_root.join("artifacts").join("pod_validate");
     let local_log = log_dir.join(format!("{}{}{}.log", utc_start.replace(':', ""), if tag.is_empty() { "" } else { "_" }, tag));
     let res = (|| -> Result<(), String> {
-        let (ip, port) = wait_for_ssh(&pod, &priv_key, deadline)?;
+        let (ip, port) = wait_for_ssh(&pod, &priv_key, deadline, dc.disk_gb > 150)?;
         println!("[validate] SSH ready: ssh -p {port} root@{ip}  (+{:.0}s)", started.elapsed().as_secs_f64());
         ssh_capture(&ip, port, &priv_key, "mkdir -p /workspace/helium /workspace/models", deadline)?;
         // upload the repo (tar | ssh), bounded by the deadline

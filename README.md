@@ -263,6 +263,9 @@ helium moe plan --model 235b --seq 2048 --devices 0,1 --gpu-mem-gb 80
 
 # 2. HF safetensors -> one NF4 .hsfq file (streaming, ~one tensor of extra RAM; tokenizer files copied alongside)
 helium moe convert --model models/Qwen3-30B-A3B --out models/qwen3-30b-a3b.hsfq
+# ... or stream straight from the Hub (curl; shards converted in parallel as they arrive and deleted once consumed,
+# peak disk ~ .hsfq + a few shards; HF_TOKEN honoured; --plan-only prints the shard schedule)
+helium moe convert --hf-repo Qwen/Qwen3-235B-A22B --out models/q235.hsfq --download-dir /tmp/dl --keep 3 --dl-jobs 4
 
 # 3. sanity: perplexity on a text file + a greedy completion
 helium moe eval --model models/qwen3-30b-a3b.hsfq --text docs/moe_qlora_design.md --ctx 2048 --max-windows 16 \

@@ -30,7 +30,10 @@ USAGE: helium moe <command> [flags]
 
 COMMANDS
   fixture   --out <dir> [--variant 0|1] [--seed N]          tiny random Qwen3-MoE + tokenizer (tests / smoke runs)
-  convert   --model <hf_dir> --out <model.hsfq> [--format nf4|bf16|f32]   HF safetensors -> Helium NF4 file
+  convert   --model <hf_dir> --out <model.hsfq> [--format nf4|bf16|f32] [--jobs N]   HF safetensors -> Helium NF4 file
+            --hf-repo <org/repo> [--revision main] --out <model.hsfq> [--download-dir d] [--keep 3] [--dl-jobs 3]
+            [--jobs N] [--keep-shards] [--plan-only]   stream: download shards with curl, convert as they arrive,
+            delete consumed shards (peak disk ~ .hsfq + a few shards; HF_TOKEN honoured)
   plan      --model <hf_dir|config.json|model.hsfq|30b|235b> [--batch 1] [--seq 2048] [--devices 0,1]
             [--split a,b] [--gpu-mem-gb 80[,80]]               per-device memory estimate (no GPU needed)
   eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
@@ -198,11 +201,19 @@ fn cmd_fixture(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_convert(a: &Args) -> Result<(), String> {
+    if a.get("--hf-repo").is_some() {
+        return cmd_convert_stream(a);
+    }
     let src = a.path("--model")?;
     let out = a.path("--out")?;
     let fmt = LinearFormat::parse(&a.get("--format").unwrap_or_else(|| "nf4".into()))?;
     let t = Instant::now();
-    let n = convert_hf_to_hsfq(&src, &out, fmt)?;
+    let n = if src.join("model.safetensors.index.json").is_file() || src.join("model.safetensors").is_file() {
+        let o = helium_moe::convert::StreamOpts { fmt, jobs: a.num("--jobs", 0)?, verbose: true, ..Default::default() };
+        helium_moe::convert::convert_local_dir(&src, &out, &o)?.bytes_written
+    } else {
+        convert_hf_to_hsfq(&src, &out, fmt)?
+    };
     println!("[moe convert] wrote {} ({:.2} GB, {}) in {:.1}s", out.display(), n as f64 / 1e9, fmt.name(), t.elapsed().as_secs_f64());
     if !a.has("--no-copy-tokenizer") {
         let od = model_aux_dir(&out);
@@ -213,6 +224,83 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
                 println!("[moe convert] copied {f} -> {}", d.display());
             }
         }
+    }
+    Ok(())
+}
+
+/// `convert --hf-repo`: download shards with curl and convert them as they arrive, deleting consumed shards.
+fn cmd_convert_stream(a: &Args) -> Result<(), String> {
+    use helium_moe::convert::{convert_from_fetcher, index_total_size, parse_index, plan_stream, Fetcher, StreamOpts};
+    let repo = a.get("--hf-repo").unwrap();
+    let hub = helium_moe::hub::HfHub::new(&repo, &a.get("--revision").unwrap_or_else(|| "main".into()))?;
+    let out = a.path("--out")?;
+    let dl = a.get("--download-dir").map(PathBuf::from).unwrap_or_else(|| model_aux_dir(&out).join(".hf_download"));
+    std::fs::create_dir_all(&dl).map_err(|e| format!("{}: {e}", dl.display()))?;
+    let fmt = LinearFormat::parse(&a.get("--format").unwrap_or_else(|| "nf4".into()))?;
+    let keep: usize = a.num("--keep", 3)?;
+    let o = StreamOpts {
+        fmt,
+        jobs: a.num("--jobs", 0)?,
+        prefetch: keep.max(1),
+        dl_jobs: a.num("--dl-jobs", keep.clamp(1, 4))?,
+        group_bytes: a.num::<usize>("--group-gb", 4)? << 30,
+        delete_shards: !a.has("--keep-shards"),
+        verbose: true,
+    };
+    println!("[moe convert] {} @ {} -> {} (download dir {}, prefetch {}, {} parallel downloads, token: {})", hub.repo, hub.revision, out.display(), dl.display(), o.prefetch, o.dl_jobs, if hub.token.is_some() { "yes" } else { "no" });
+    // small files first (tokenizer / template are copied next to the output)
+    let od = model_aux_dir(&out);
+    std::fs::create_dir_all(&od).map_err(|e| e.to_string())?;
+    for f in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"] {
+        let p = od.join(f);
+        if p.is_file() {
+            continue;
+        }
+        match hub.fetch(f, &p) {
+            Ok(()) => println!("[moe convert] fetched {f}"),
+            Err(e) if f == "config.json" || f == "tokenizer.json" => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if a.has("--plan-only") {
+        let cfg = helium_moe::Qwen3MoeConfig::from_file(&od.join("config.json"))?;
+        let ip = dl.join("model.safetensors.index.json");
+        hub.fetch("model.safetensors.index.json", &ip)?;
+        let txt = std::fs::read_to_string(&ip).map_err(|e| e.to_string())?;
+        let plan = plan_stream(&cfg, &parse_index(&txt)?)?;
+        let total = index_total_size(&txt).unwrap_or(0);
+        let per = total as f64 / plan.order.len().max(1) as f64;
+        println!(
+            "[moe convert] plan: {} shards ({:.1} GB total, ~{:.2} GB each); at most {} shards live at once -> peak shard disk ~{:.1} GB with --keep {}",
+            plan.order.len(),
+            total as f64 / 1e9,
+            per / 1e9,
+            plan.max_live,
+            (plan.max_live + keep + 1) as f64 * per / 1e9,
+            keep
+        );
+        if let Err(e) = helium_moe::gpu::check_supported(&cfg) {
+            println!("[moe convert] WARNING: GPU runtime: {e}");
+        } else {
+            println!("[moe convert] architecture supported by the GPU runtime");
+        }
+        return Ok(());
+    }
+    let t = Instant::now();
+    let (rep, cfg) = convert_from_fetcher(&hub, &dl, &out, &o)?;
+    println!(
+        "[moe convert] wrote {} ({:.2} GB, {}) in {:.1}s ({:.0}s waiting for downloads); {} shards, peak {} on disk ({:.1} GB)",
+        out.display(),
+        rep.bytes_written as f64 / 1e9,
+        fmt.name(),
+        t.elapsed().as_secs_f64(),
+        rep.wait_secs,
+        rep.shards,
+        rep.peak_resident_shards,
+        rep.peak_resident_bytes as f64 / 1e9
+    );
+    if let Err(e) = helium_moe::gpu::check_supported(&cfg) {
+        println!("[moe convert] WARNING: the GPU runtime will not load this model: {e}");
     }
     Ok(())
 }

@@ -12,8 +12,10 @@
 //! See `docs/moe_qlora_design.md` for the shared spec.
 
 pub mod config;
+pub mod convert;
 pub mod fixture;
 pub mod gpu;
+pub mod hub;
 pub mod lora;
 pub mod model;
 pub mod nf4;

@@ -413,7 +413,7 @@ fn build(cfg: &Qwen3MoeConfig, src: &mut dyn WeightSource, fmt: LinearFormat) ->
     Ok(Qwen3MoeWeights { config: cfg.clone(), embed, layers, norm, lm_head, linear_format: fmt })
 }
 
-fn check_finite(name: &str, v: &[f32]) -> Result<(), String> {
+pub(crate) fn check_finite(name: &str, v: &[f32]) -> Result<(), String> {
     if let Some(i) = v.iter().position(|x| !x.is_finite()) {
         return Err(format!("tensor {name}: non-finite value {} at element {i}", v[i]));
     }
@@ -567,12 +567,20 @@ impl WeightSource for HsfqSource {
     }
 }
 
-/// Convert a HuggingFace checkpoint directory to a single `.hsfq` file, streaming one tensor at a time
-/// (peak extra RAM ≈ one source tensor in f32 + its quantized form). Returns bytes written.
+/// Convert a HuggingFace checkpoint directory to a single `.hsfq` file. Checkpoints with an index (or a single
+/// `model.safetensors`) go through the parallel streaming converter ([`crate::convert`], NF4 quantization on
+/// all cores, byte-identical output); others use [`convert_hf_to_hsfq_serial`]. Returns bytes written.
 pub fn convert_hf_to_hsfq(src_dir: &Path, out: &Path, fmt: LinearFormat) -> Result<u64, String> {
-    let cfg = Qwen3MoeConfig::from_file(&src_dir.join("config.json"))?;
-    let mut src = HfSource::open(src_dir, &cfg)?;
-    let canon = canonical_tensors(&cfg);
+    if src_dir.join("model.safetensors.index.json").is_file() || src_dir.join("model.safetensors").is_file() {
+        let o = crate::convert::StreamOpts { fmt, ..Default::default() };
+        return crate::convert::convert_local_dir(src_dir, out, &o).map(|r| r.bytes_written);
+    }
+    convert_hf_to_hsfq_serial(src_dir, out, fmt)
+}
+
+/// `.hsfq` header plan (tensor name, dtype, shape in canonical order) + metadata for a config.
+pub(crate) fn hsfq_plan(cfg: &Qwen3MoeConfig, fmt: LinearFormat) -> (Vec<(String, Dtype, Vec<usize>)>, BTreeMap<String, String>) {
+    let canon = canonical_tensors(cfg);
     let mut plan = Vec::new();
     for (name, kind) in &canon {
         match kind {
@@ -593,6 +601,16 @@ pub fn convert_hf_to_hsfq(src_dir: &Path, out: &Path, fmt: LinearFormat) -> Resu
     meta.insert("version".to_string(), "1".to_string());
     meta.insert("linear_format".to_string(), fmt.name().to_string());
     meta.insert("config_json".to_string(), cfg.raw_json.clone());
+    (plan, meta)
+}
+
+/// Single-threaded converter (one tensor at a time; peak extra RAM ≈ one source tensor in f32 + its quantized
+/// form). Reference for the parallel path and fallback for index-less multi-file checkpoints.
+pub fn convert_hf_to_hsfq_serial(src_dir: &Path, out: &Path, fmt: LinearFormat) -> Result<u64, String> {
+    let cfg = Qwen3MoeConfig::from_file(&src_dir.join("config.json"))?;
+    let mut src = HfSource::open(src_dir, &cfg)?;
+    let canon = canonical_tensors(&cfg);
+    let (plan, meta) = hsfq_plan(&cfg, fmt);
     let mut w = StWriter::create(out, plan, &meta)?;
     for (name, kind) in &canon {
         match kind {

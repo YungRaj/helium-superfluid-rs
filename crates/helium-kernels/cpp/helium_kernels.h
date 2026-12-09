@@ -1,3 +1,4 @@
+// C FFI declarations for Helium Superfluid's CPU, Metal, CUDA, and TPU compute kernels.
 #pragma once
 
 #include <stdint.h>

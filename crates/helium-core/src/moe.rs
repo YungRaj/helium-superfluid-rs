@@ -2,21 +2,30 @@
 
 use crate::tensor::{Rng, Tensor};
 
+/// Single SwiGLU expert MLP block inside a Mixture-of-Experts layer.
 #[derive(Clone, Debug)]
 pub struct ExpertSwiGlu {
+    /// Gate projection `[hidden_dim, dim]`.
     pub w_gate: Tensor, // [hidden_dim, dim]
+    /// Up projection `[hidden_dim, dim]`.
     pub w_up: Tensor,   // [hidden_dim, dim]
+    /// Down projection `[dim, hidden_dim]`.
     pub w_down: Tensor, // [dim, hidden_dim]
 }
 
+/// Top-K sparse Mixture-of-Experts layer with auxiliary load-balancing loss.
 #[derive(Clone, Debug)]
 pub struct MoeLayer {
+    /// Gating router weights `[n_experts, dim]`.
     pub router: Tensor, // [n_experts, dim]
+    /// Expert MLP blocks.
     pub experts: Vec<ExpertSwiGlu>,
+    /// Number of active experts routed per token.
     pub top_k: usize,
 }
 
 impl MoeLayer {
+    /// Initialize `n_experts` SwiGLU experts and a router projection with `std = 0.02`.
     pub fn new(dim: usize, hidden_dim: usize, n_experts: usize, top_k: usize, rng: &mut Rng) -> Self {
         let std = 0.02f32;
         let experts = (0..n_experts)

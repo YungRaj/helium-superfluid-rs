@@ -10,24 +10,40 @@ use crate::config::{ActFn, ModelConfig};
 use crate::moe::MoeLayer;
 use crate::tensor::{Rng, Tensor};
 
+/// Flat parameter-vector indices for a single transformer layer.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerParamIndices {
+    /// Index of pre-attention RMSNorm weight.
     pub attn_norm: usize,
+    /// Index of query projection weight `wq`.
     pub wq: usize,
+    /// Index of key projection weight `wk`.
     pub wk: usize,
+    /// Index of value projection weight `wv`.
     pub wv: usize,
+    /// Index of output projection weight `wo`.
     pub wo: usize,
+    /// Optional index of query projection bias `bq`.
     pub bq: Option<usize>,
+    /// Optional index of key projection bias `bk`.
     pub bk: Option<usize>,
+    /// Optional index of value projection bias `bv`.
     pub bv: Option<usize>,
+    /// Optional index of per-head query RMSNorm weight `q_norm`.
     pub q_norm: Option<usize>,
+    /// Optional index of per-head key RMSNorm weight `k_norm`.
     pub k_norm: Option<usize>,
+    /// Index of pre-FFN RMSNorm weight.
     pub ffn_norm: usize,
+    /// Index of SwiGLU/GeGLU gate projection weight `w_gate`.
     pub w_gate: usize,
+    /// Index of up projection weight `w_up`.
     pub w_up: usize,
+    /// Index of down projection weight `w_down`.
     pub w_down: usize,
 }
 
+/// Computes the flat parameter indices for `layer_idx` given `cfg`.
 pub fn layer_param_indices(cfg: &ModelConfig, layer_idx: usize) -> LayerParamIndices {
     let base = 1 + layer_idx * cfg.per_layer_params();
     let mut cur = base + 5;
@@ -63,6 +79,7 @@ pub fn layer_param_indices(cfg: &ModelConfig, layer_idx: usize) -> LayerParamInd
     }
 }
 
+/// Applies gated activation (`act(gate) * up`) elementwise into `out`.
 #[inline]
 pub fn gated_act_fwd(act: ActFn, gate: &[f32], up: &[f32], out: &mut [f32]) {
     match act {
@@ -80,6 +97,7 @@ pub fn gated_act_fwd(act: ActFn, gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
+/// Computes backward gradients `dgate` and `dup` for [`gated_act_fwd`].
 #[inline]
 pub fn gated_act_bwd(
     act: ActFn,
@@ -162,46 +180,73 @@ fn embed_scatter_grad(tokens: &[i32], dx: &[f32], emb_grad: &mut [f32], vocab_si
     }
 }
 
+/// Trainable weights for a single decoder transformer block (attention + FFN/MoE).
 #[derive(Clone, Debug)]
 pub struct BlockWeights {
+    /// Pre-attention RMSNorm scale `[dim]`.
     pub attn_norm: Tensor,        // [dim]
+    /// Query projection `[q_dim, dim]`.
     pub wq: Tensor,               // [q_dim, dim]
+    /// Key projection `[kv_dim, dim]`.
     pub wk: Tensor,               // [kv_dim, dim]
+    /// Value projection `[kv_dim, dim]`.
     pub wv: Tensor,               // [kv_dim, dim]
+    /// Attention output projection `[dim, q_dim]`.
     pub wo: Tensor,               // [dim, q_dim]
+    /// Optional query bias `[q_dim]`.
     pub bq: Option<Tensor>,       // [q_dim]
+    /// Optional key bias `[kv_dim]`.
     pub bk: Option<Tensor>,       // [kv_dim]
+    /// Optional value bias `[kv_dim]`.
     pub bv: Option<Tensor>,       // [kv_dim]
+    /// Optional per-head query RMSNorm `[head_dim]`.
     pub q_norm: Option<Tensor>,   // [head_dim]
+    /// Optional per-head key RMSNorm `[head_dim]`.
     pub k_norm: Option<Tensor>,   // [head_dim]
+    /// Pre-FFN RMSNorm scale `[dim]`.
     pub ffn_norm: Tensor,         // [dim]
+    /// Gated FFN gate projection `[hidden_dim, dim]`.
     pub w_gate: Tensor,           // [hidden_dim, dim]
+    /// Gated FFN up projection `[hidden_dim, dim]`.
     pub w_up: Tensor,             // [hidden_dim, dim]
+    /// Gated FFN down projection `[dim, hidden_dim]`.
     pub w_down: Tensor,           // [dim, hidden_dim]
+    /// Optional sparse Mixture-of-Experts layer replacing dense FFN.
     pub moe: Option<MoeLayer>,    // Optional Sparse MoE experts
 }
 
+/// Decoder-only transformer model holding embeddings, layers, final norm, and optional LM head.
 #[derive(Clone, Debug)]
 pub struct Transformer {
+    /// Model architecture hyperparameters.
     pub config: ModelConfig,
+    /// Token embedding table `[vocab_size, dim]`.
     pub tok_embeddings: Tensor,   // [vocab_size, dim]
+    /// Ordered stack of transformer decoder blocks.
     pub layers: Vec<BlockWeights>,
+    /// Final RMSNorm scale `[dim]` before the LM head.
     pub norm: Tensor,             // [dim]
+    /// Untied output projection `[vocab_size, dim]` when `tie_word_embeddings` is false.
     pub lm_head: Option<Tensor>,  // [vocab_size, dim] if !tie_word_embeddings
 }
 
+/// Preallocated key/value cache for autoregressive decoding across all layers.
 #[derive(Clone, Debug)]
 pub struct KvCache {
     /// Per-layer cached keys: [max_seq_len, kv_dim]
     pub k: Vec<Vec<f32>>,
     /// Per-layer cached values: [max_seq_len, kv_dim]
     pub v: Vec<Vec<f32>>,
+    /// Current number of cached sequence positions.
     pub len: usize,
+    /// Maximum sequence length capacity of this cache.
     pub max_seq_len: usize,
+    /// Key/value hidden width (`n_kv_heads * head_dim`).
     pub kv_dim: usize,
 }
 
 impl KvCache {
+    /// Allocates an empty KV cache sized for `config`.
     pub fn new(config: &ModelConfig) -> Self {
         let kv_dim = config.n_kv_heads * config.head_dim;
         let cap = config.max_seq_len * kv_dim;
@@ -214,6 +259,7 @@ impl KvCache {
         }
     }
 
+    /// Resets the cached token count to zero without reallocating buffers.
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -241,6 +287,7 @@ struct BlockActivations {
 }
 
 impl Transformer {
+    /// Initializes a randomly weighted [`Transformer`] from `config` and `seed`.
     pub fn new(config: ModelConfig, seed: u64) -> Result<Self, String> {
         config.validate()?;
         let mut rng = Rng::new(seed);
@@ -363,6 +410,7 @@ impl Transformer {
         out
     }
 
+    /// Returns immutable references to all trainable parameter tensors in canonical order.
     pub fn params(&self) -> Vec<&Tensor> {
         let mut out = Vec::new();
         out.push(&self.tok_embeddings);

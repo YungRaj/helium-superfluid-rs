@@ -45,6 +45,7 @@ fn read_f32_vec<R: Read>(r: &mut R, len: usize) -> std::io::Result<Vec<f32>> {
     Ok(vec)
 }
 
+/// Save a `Transformer` (and optional `AdamW` optimizer state) to a binary `.hsf` checkpoint.
 pub fn save_checkpoint(
     path: &Path,
     model: &Transformer,
@@ -84,6 +85,7 @@ pub fn save_checkpoint(
     Ok(())
 }
 
+/// Load a `.hsf` checkpoint into a `Transformer` and optionally restore `AdamW` moments.
 pub fn load_checkpoint(
     path: &Path,
     mut opt: Option<&mut AdamW>,

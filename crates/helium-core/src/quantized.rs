@@ -4,17 +4,24 @@ use crate::config::ModelConfig;
 use crate::model::{gated_act_fwd, KvCache, Transformer};
 use crate::tensor::Tensor;
 
+/// Number of weights per symmetric `Q8_0` quantization block.
 pub const Q8_BLOCK_SIZE: usize = 32;
 
+/// Row-wise `Q8_0` quantized linear weight matrix (`q_i8 * scale_f32`).
 #[derive(Clone, Debug)]
 pub struct Q8Linear {
+    /// Signed 8-bit quantized weights `[out_dim, in_dim]`.
     pub q: Vec<i8>,
+    /// Per-block FP32 scale factors `[out_dim, ceil(in_dim / Q8_BLOCK_SIZE)]`.
     pub scales: Vec<f32>,
+    /// Output feature dimension.
     pub out_dim: usize,
+    /// Input feature dimension.
     pub in_dim: usize,
 }
 
 impl Q8Linear {
+    /// Quantize a 2D FP32 `Tensor` row-by-row into `Q8_0` format.
     pub fn from_tensor(t: &Tensor) -> Self {
         assert_eq!(t.shape.len(), 2);
         let out_dim = t.shape[0];
@@ -36,6 +43,7 @@ impl Q8Linear {
         }
     }
 
+    /// Compute `out = x @ W^T` using quantized `Q8_0` matrix multiplication.
     pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
         helium_kernels::sgemm_q8_0(
             rows,
@@ -49,37 +57,60 @@ impl Q8Linear {
         );
     }
 
+    /// Total memory footprint in bytes of quantized weights and scales.
     pub fn byte_size(&self) -> usize {
         self.q.len() + self.scales.len() * 4
     }
 }
 
+/// Quantized Transformer decoder layer (`Q8_0` projections + FP32 norms and biases).
 pub struct Q8Block {
+    /// Attention pre-RMSNorm weights.
     pub attn_norm: Vec<f32>,
+    /// Quantized query projection.
     pub wq: Q8Linear,
+    /// Quantized key projection.
     pub wk: Q8Linear,
+    /// Quantized value projection.
     pub wv: Q8Linear,
+    /// Quantized attention output projection.
     pub wo: Q8Linear,
+    /// Optional query bias (Qwen2/2.5/3).
     pub bq: Option<Vec<f32>>,
+    /// Optional key bias (Qwen2/2.5/3).
     pub bk: Option<Vec<f32>>,
+    /// Optional value bias (Qwen2/2.5/3).
     pub bv: Option<Vec<f32>>,
+    /// Optional per-head query RMSNorm.
     pub q_norm: Option<Vec<f32>>,
+    /// Optional per-head key RMSNorm.
     pub k_norm: Option<Vec<f32>>,
+    /// FFN pre-RMSNorm weights.
     pub ffn_norm: Vec<f32>,
+    /// Quantized gated MLP gate projection.
     pub w_gate: Q8Linear,
+    /// Quantized gated MLP up projection.
     pub w_up: Q8Linear,
+    /// Quantized gated MLP down projection.
     pub w_down: Q8Linear,
 }
 
+/// `Q8_0` block-quantized Transformer for fast, low-RAM local inference.
 pub struct QuantizedTransformer {
+    /// Model architecture configuration.
     pub config: ModelConfig,
+    /// FP32 token embedding table `[vocab_size, dim]`.
     pub tok_embeddings: Vec<f32>,
+    /// Quantized decoder layers.
     pub layers: Vec<Q8Block>,
+    /// Final RMSNorm weights.
     pub norm: Vec<f32>,
+    /// Quantized LM head projection `[vocab_size, dim]`.
     pub lm_head: Q8Linear,
 }
 
 impl QuantizedTransformer {
+    /// Quantize an FP32 `Transformer` into `QuantizedTransformer` (`Q8_0`).
     pub fn from_transformer(m: &Transformer) -> Self {
         let layers = m
             .layers
@@ -112,6 +143,7 @@ impl QuantizedTransformer {
         }
     }
 
+    /// Return total memory footprint in bytes across embeddings, quantized layers, and LM head.
     pub fn memory_bytes(&self) -> usize {
         let mut total = self.tok_embeddings.len() * 4 + self.norm.len() * 4 + self.lm_head.byte_size();
         for l in &self.layers {
@@ -126,6 +158,7 @@ impl QuantizedTransformer {
         total
     }
 
+    /// Run incremental KV-cached inference on `tokens` and return next-token logits.
     pub fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
         let seq_q = tokens.len();
         if seq_q == 0 {

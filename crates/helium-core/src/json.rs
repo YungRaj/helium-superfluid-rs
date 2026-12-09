@@ -2,55 +2,70 @@
 
 use std::collections::HashMap;
 
+/// Parsed JSON value tree.
 #[derive(Clone, Debug)]
 pub enum JsonValue {
+    /// JSON `null`.
     Null,
+    /// JSON boolean.
     Bool(bool),
+    /// JSON number stored as `f64`.
     Number(f64),
+    /// JSON string.
     Str(String),
+    /// JSON array.
     Array(Vec<JsonValue>),
+    /// JSON object map.
     Object(HashMap<String, JsonValue>),
 }
 
 impl JsonValue {
+    /// Return the underlying map if this value is a JSON object.
     pub fn as_obj(&self) -> Option<&HashMap<String, JsonValue>> {
         match self {
             JsonValue::Object(m) => Some(m),
             _ => None,
         }
     }
+    /// Return the underlying slice if this value is a JSON array.
     pub fn as_arr(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(a) => Some(a),
             _ => None,
         }
     }
+    /// Return the underlying string slice if this value is a JSON string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
+    /// Return the numeric value as `f64` if this value is a JSON number.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             JsonValue::Number(n) => Some(*n),
             _ => None,
         }
     }
+    /// Convert a JSON number into `usize`.
     pub fn as_usize(&self) -> Option<usize> {
         self.as_f64().map(|n| n as usize)
     }
+    /// Return the boolean value if this value is a JSON boolean.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
             _ => None,
         }
     }
+    /// Look up `key` in a JSON object.
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         self.as_obj()?.get(key)
     }
 }
 
+/// Parse a UTF-8 JSON string into a `JsonValue` tree.
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let bytes = input.as_bytes();
     let (val, _) = parse_val(bytes, 0)?;

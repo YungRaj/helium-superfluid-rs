@@ -1,16 +1,26 @@
 //! Safe and unsafe Rust FFI bindings to Helium Superfluid's C++20 compute kernels.
 
 unsafe extern "C" {
+    /// Sets the CPU worker thread count for parallel kernel execution.
     pub fn hsf_set_num_threads(n: i32);
+    /// Returns the active CPU worker thread count.
     pub fn hsf_get_num_threads() -> i32;
+    /// Selects the active compute backend (`0`=CPU, `1`=Metal, `2`=CUDA, `3`=TPU).
     pub fn hsf_set_backend(backend: i32);
+    /// Returns the active compute backend identifier.
     pub fn hsf_get_backend() -> i32;
+    /// Returns a static null-terminated C string naming the active compute backend.
     pub fn hsf_backend_name() -> *const std::os::raw::c_char;
+    /// Invalidates any device-cached weight buffers after host-side weight mutations.
     pub fn hsf_invalidate_weights();
+    /// Returns non-zero if Apple Metal acceleration is available at runtime.
     pub fn hsf_metal_available() -> i32;
+    /// Returns non-zero if NVIDIA CUDA acceleration is available at runtime.
     pub fn hsf_cuda_available() -> i32;
+    /// Returns non-zero if TPU/XLA acceleration is available at runtime.
     pub fn hsf_tpu_available() -> i32;
 
+    /// Allocates and initializes a resident CUDA full-model trainer handle.
     pub fn hsf_cuda_trainer_create(
         vocab_size: i32,
         dim: i32,
@@ -31,8 +41,11 @@ unsafe extern "C" {
         v_ptrs: *const *const f32,
         n_params: i32,
     ) -> *mut std::ffi::c_void;
+    /// Frees a CUDA trainer handle created by [`hsf_cuda_trainer_create`].
     pub fn hsf_cuda_trainer_destroy(handle: *mut std::ffi::c_void);
+    /// Zeros all device-resident gradient buffers on `handle`.
     pub fn hsf_cuda_trainer_zero_grad(handle: *mut std::ffi::c_void);
+    /// Evaluates cross-entropy loss on device without accumulating gradients.
     pub fn hsf_cuda_trainer_eval_loss(
         handle: *mut std::ffi::c_void,
         tokens: *const i32,
@@ -43,6 +56,7 @@ unsafe extern "C" {
         loss_out: *mut f32,
         valid_out: *mut i32,
     ) -> i32;
+    /// Runs device-resident forward + backward pass and accumulates parameter gradients.
     pub fn hsf_cuda_trainer_forward_backward(
         handle: *mut std::ffi::c_void,
         tokens: *const i32,
@@ -53,6 +67,7 @@ unsafe extern "C" {
         loss_out: *mut f32,
         valid_out: *mut i32,
     ) -> i32;
+    /// Runs fused AdamW optimizer update with gradient clipping on device.
     pub fn hsf_cuda_trainer_adamw_step(
         handle: *mut std::ffi::c_void,
         grad_scale: f32,
@@ -65,6 +80,7 @@ unsafe extern "C" {
         step_num: i32,
         gnorm_out: *mut f32,
     ) -> i32;
+    /// Copies device-resident parameters and AdamW moments back to host slices.
     pub fn hsf_cuda_trainer_sync_to_host(
         handle: *mut std::ffi::c_void,
         param_ptrs: *const *mut f32,
@@ -73,10 +89,15 @@ unsafe extern "C" {
         n_params: i32,
     );
 
+    /// Converts `n` IEEE-754 BF16 values (`u16`) to F32.
     pub fn hsf_bf16_to_f32(src: *const u16, dst: *mut f32, n: i32);
+    /// Converts `n` F32 values to IEEE-754 BF16 (`u16`).
     pub fn hsf_f32_to_bf16(src: *const f32, dst: *mut u16, n: i32);
+    /// Converts `n` IEEE-754 FP16 values (`u16`) to F32.
     pub fn hsf_f16_to_f32(src: *const u16, dst: *mut f32, n: i32);
+    /// Quantizes `n` F32 values into symmetric `Q8_0` (`i8` + per-block `f32` scale).
     pub fn hsf_quantize_q8_0(src: *const f32, q: *mut i8, scales: *mut f32, n: i32, block_size: i32);
+    /// Computes matrix multiplication `C = A * B^T` with `Q8_0`-quantized `B`.
     pub fn hsf_sgemm_q8_0(
         m: i32,
         n: i32,
@@ -88,6 +109,7 @@ unsafe extern "C" {
         c: *mut f32,
     );
 
+    /// Row-major single-precision matrix multiplication (`C = alpha * op(A) * op(B) + beta * C`).
     pub fn hsf_sgemm(
         trans_a: i32,
         trans_b: i32,
@@ -104,6 +126,7 @@ unsafe extern "C" {
         ldc: i32,
     );
 
+    /// Forward RMSNorm over `rows` vectors of width `dim`.
     pub fn hsf_rmsnorm_fwd(
         x: *const f32,
         weight: *const f32,
@@ -114,6 +137,7 @@ unsafe extern "C" {
         eps: f32,
     );
 
+    /// Backward pass for RMSNorm, accumulating `dx` and `dweight`.
     pub fn hsf_rmsnorm_bwd(
         dout: *const f32,
         x: *const f32,
@@ -125,6 +149,7 @@ unsafe extern "C" {
         dim: i32,
     );
 
+    /// Applies Rotary Position Embeddings (RoPE) in-place to `q` and optionally `k`.
     pub fn hsf_rope_fwd(
         q: *mut f32,
         k: *mut f32,
@@ -137,6 +162,7 @@ unsafe extern "C" {
         theta: f32,
     );
 
+    /// Backward pass for Rotary Position Embeddings (RoPE) on `dq` and optionally `dk`.
     pub fn hsf_rope_bwd(
         dq: *mut f32,
         dk: *mut f32,
@@ -149,8 +175,10 @@ unsafe extern "C" {
         theta: f32,
     );
 
+    /// Computes SwiGLU activation `silu(gate) * up` into `out`.
     pub fn hsf_swiglu_fwd(gate: *const f32, up: *const f32, out: *mut f32, n: i32);
 
+    /// Backward pass for SwiGLU activation into `dgate` and `dup`.
     pub fn hsf_swiglu_bwd(
         dout: *const f32,
         gate: *const f32,
@@ -160,6 +188,7 @@ unsafe extern "C" {
         n: i32,
     );
 
+    /// Forward causal Grouped-Query Attention (GQA) with online softmax and optional LSE output.
     pub fn hsf_causal_gqa_fwd(
         q: *const f32,
         k: *const f32,
@@ -176,6 +205,7 @@ unsafe extern "C" {
         scale: f32,
     );
 
+    /// Backward pass for causal Grouped-Query Attention (GQA).
     pub fn hsf_causal_gqa_bwd(
         q: *const f32,
         k: *const f32,
@@ -196,6 +226,7 @@ unsafe extern "C" {
         scale: f32,
     );
 
+    /// Fused numerically-stable cross-entropy loss and optional gradient `dlogits`.
     pub fn hsf_cross_entropy_fwd_bwd(
         logits: *const f32,
         targets: *const i32,
@@ -207,6 +238,7 @@ unsafe extern "C" {
         ignore_index: i32,
     );
 
+    /// In-place decoupled AdamW optimizer update for a parameter slice.
     pub fn hsf_adamw_step(
         param: *mut f32,
         grad: *const f32,
@@ -223,27 +255,37 @@ unsafe extern "C" {
         grad_scale: f32,
     );
 
+    /// Elementwise vector addition `out = a + b`.
     pub fn hsf_vec_add(a: *const f32, b: *const f32, out: *mut f32, n: i32);
+    /// Elementwise fused multiply-add `y += alpha * x`.
     pub fn hsf_vec_axpy(alpha: f32, x: *const f32, y: *mut f32, n: i32);
 }
 
+/// Hardware execution backend for Helium Superfluid kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum DeviceBackend {
+    /// Multi-threaded CPU / SIMD / BLAS backend.
     Cpu = 0,
+    /// Apple Metal GPU backend.
     Metal = 1,
+    /// NVIDIA CUDA / cuBLAS backend.
     Cuda = 2,
+    /// Google TPU / XLA backend.
     Tpu = 3,
 }
 
+/// Selects the active compute backend.
 pub fn set_backend(backend: DeviceBackend) {
     unsafe { hsf_set_backend(backend as i32) };
 }
 
+/// Invalidates cached device weights so subsequent calls re-upload modified host buffers.
 pub fn invalidate_weights() {
     unsafe { hsf_invalidate_weights() };
 }
 
+/// Returns the currently active [`DeviceBackend`].
 pub fn get_backend() -> DeviceBackend {
     match unsafe { hsf_get_backend() } {
         1 => DeviceBackend::Metal,
@@ -253,6 +295,7 @@ pub fn get_backend() -> DeviceBackend {
     }
 }
 
+/// Returns the human-readable name of the active compute backend.
 pub fn backend_name() -> String {
     unsafe {
         let ptr = hsf_backend_name();
@@ -260,15 +303,22 @@ pub fn backend_name() -> String {
     }
 }
 
+/// Returns `true` if a CUDA-capable device and runtime are available.
 pub fn cuda_available() -> bool {
     unsafe { hsf_cuda_available() > 0 }
 }
 
+/// RAII wrapper around a device-resident CUDA transformer training context.
 pub struct CudaDeviceTrainer {
     handle: *mut std::ffi::c_void,
 }
 
 impl CudaDeviceTrainer {
+    /// Creates a new CUDA-resident trainer from host parameter and AdamW moment pointers.
+    ///
+    /// # Safety
+    /// All pointer slices must point to valid contiguous buffers matching `param_sizes` for the
+    /// duration of initialization.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
         vocab_size: usize,
@@ -318,10 +368,12 @@ impl CudaDeviceTrainer {
         }
     }
 
+    /// Zeros all device-resident gradient buffers.
     pub fn zero_grad(&self) {
         unsafe { hsf_cuda_trainer_zero_grad(self.handle) };
     }
 
+    /// Evaluates cross-entropy loss on device and returns `(loss_sum, valid_token_count)`.
     pub fn eval_loss(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
         let mut loss = 0.0f32;
         let mut valid = 0i32;
@@ -340,6 +392,7 @@ impl CudaDeviceTrainer {
         (loss, valid as usize)
     }
 
+    /// Runs device forward + backward pass and returns `(loss_sum, valid_token_count)`.
     pub fn forward_backward(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
         let mut loss = 0.0f32;
         let mut valid = 0i32;
@@ -358,6 +411,7 @@ impl CudaDeviceTrainer {
         (loss, valid as usize)
     }
 
+    /// Applies an AdamW optimizer step on device with optional global gradient norm clipping, returning the pre-clip gradient norm.
     #[allow(clippy::too_many_arguments)]
     pub fn adamw_step(
         &self,
@@ -388,6 +442,11 @@ impl CudaDeviceTrainer {
         gnorm
     }
 
+    /// Copies device parameters and AdamW moment buffers back to host memory.
+    ///
+    /// # Safety
+    /// Each pointer in `param_ptrs`, `m_ptrs`, and `v_ptrs` must be valid and writable for the
+    /// full size of the corresponding parameter tensor.
     pub unsafe fn sync_to_host(&self, param_ptrs: &mut [*mut f32], m_ptrs: &mut [*mut f32], v_ptrs: &mut [*mut f32]) {
         unsafe {
             hsf_cuda_trainer_sync_to_host(
@@ -407,6 +466,7 @@ impl Drop for CudaDeviceTrainer {
     }
 }
 
+/// Automatically selects the fastest available backend (`Cuda` -> `Tpu` -> `Metal` -> `Cpu`).
 pub fn auto_select_backend() -> DeviceBackend {
     if unsafe { hsf_cuda_available() } > 0 {
         set_backend(DeviceBackend::Cuda);
@@ -423,16 +483,19 @@ pub fn auto_select_backend() -> DeviceBackend {
     }
 }
 
+/// Converts a slice of BF16 (`u16`) values into F32.
 pub fn bf16_to_f32(src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
     unsafe { hsf_bf16_to_f32(src.as_ptr(), dst.as_mut_ptr(), src.len() as i32) };
 }
 
+/// Converts a slice of FP16 (`u16`) values into F32.
 pub fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
     unsafe { hsf_f16_to_f32(src.as_ptr(), dst.as_mut_ptr(), src.len() as i32) };
 }
 
+/// Quantizes an F32 slice into symmetric `Q8_0` blocks, returning `(quantized_i8, block_scales)`.
 pub fn quantize_q8_0(src: &[f32], block_size: usize) -> (Vec<i8>, Vec<f32>) {
     let n = src.len();
     let num_blocks = (n + block_size - 1) / block_size;
@@ -450,6 +513,7 @@ pub fn quantize_q8_0(src: &[f32], block_size: usize) -> (Vec<i8>, Vec<f32>) {
     (q, scales)
 }
 
+/// Computes `C = A * B^T` where `B` is `Q8_0`-quantized with `block_size`.
 pub fn sgemm_q8_0(
     m: usize,
     n: usize,
@@ -477,10 +541,12 @@ pub fn sgemm_q8_0(
     }
 }
 
+/// Sets the CPU kernel thread count.
 pub fn set_num_threads(n: usize) {
     unsafe { hsf_set_num_threads(n as i32) };
 }
 
+/// Returns the active CPU kernel thread count.
 pub fn get_num_threads() -> usize {
     unsafe { hsf_get_num_threads() as usize }
 }
@@ -523,6 +589,7 @@ pub fn sgemm(
     }
 }
 
+/// Applies forward RMSNorm across `rows` of length `dim`, optionally recording `inv_rms`.
 pub fn rmsnorm_fwd(
     x: &[f32],
     weight: &[f32],
@@ -555,6 +622,7 @@ pub fn rmsnorm_fwd(
     }
 }
 
+/// Computes backward RMSNorm gradients `dx` and `dweight`.
 pub fn rmsnorm_bwd(
     dout: &[f32],
     x: &[f32],
@@ -585,6 +653,7 @@ pub fn rmsnorm_bwd(
     }
 }
 
+/// Applies forward Rotary Position Embeddings (RoPE) in-place to `q` and optionally `k`.
 pub fn rope_fwd(
     q: &mut [f32],
     k: Option<&mut [f32]>,
@@ -619,6 +688,7 @@ pub fn rope_fwd(
     }
 }
 
+/// Applies backward Rotary Position Embeddings (RoPE) in-place to `dq` and optionally `dk`.
 pub fn rope_bwd(
     dq: &mut [f32],
     dk: Option<&mut [f32]>,
@@ -653,6 +723,7 @@ pub fn rope_bwd(
     }
 }
 
+/// Computes SwiGLU forward pass `silu(gate) * up` into `out`.
 pub fn swiglu_fwd(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let n = gate.len();
     assert_eq!(up.len(), n);
@@ -660,6 +731,7 @@ pub fn swiglu_fwd(gate: &[f32], up: &[f32], out: &mut [f32]) {
     unsafe { hsf_swiglu_fwd(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n as i32) };
 }
 
+/// Computes SwiGLU backward pass into `dgate` and `dup`.
 pub fn swiglu_bwd(
     dout: &[f32],
     gate: &[f32],
@@ -684,6 +756,7 @@ pub fn swiglu_bwd(
     }
 }
 
+/// Computes forward causal Grouped-Query Attention (GQA) with optional log-sum-exp output.
 #[allow(clippy::too_many_arguments)]
 pub fn causal_gqa_fwd(
     q: &[f32],
@@ -726,6 +799,7 @@ pub fn causal_gqa_fwd(
     }
 }
 
+/// Computes backward causal Grouped-Query Attention (GQA) gradients `dq`, `dk`, and `dv`.
 #[allow(clippy::too_many_arguments)]
 pub fn causal_gqa_bwd(
     q: &[f32],
@@ -769,6 +843,7 @@ pub fn causal_gqa_bwd(
     }
 }
 
+/// Computes cross-entropy loss and optional logit gradients, returning `(loss_sum, valid_tokens)`.
 pub fn cross_entropy_fwd_bwd(
     logits: &[f32],
     targets: &[i32],
@@ -803,6 +878,7 @@ pub fn cross_entropy_fwd_bwd(
     (loss, valid_count as usize)
 }
 
+/// Performs a decoupled AdamW update on `param` with bias-correction factors `bc1` and `bc2`.
 #[allow(clippy::too_many_arguments)]
 pub fn adamw_step(
     param: &mut [f32],
@@ -841,6 +917,7 @@ pub fn adamw_step(
     }
 }
 
+/// Computes elementwise vector addition `out = a + b`.
 pub fn vec_add(a: &[f32], b: &[f32], out: &mut [f32]) {
     let n = a.len();
     assert_eq!(b.len(), n);
@@ -848,6 +925,7 @@ pub fn vec_add(a: &[f32], b: &[f32], out: &mut [f32]) {
     unsafe { hsf_vec_add(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n as i32) };
 }
 
+/// Computes elementwise vector axpy `y += alpha * x`.
 pub fn vec_axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
     let n = x.len();
     assert_eq!(y.len(), n);

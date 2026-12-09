@@ -1,3 +1,4 @@
+// C++20 multi-threaded CPU kernels (NEON/Accelerate/OpenBLAS dispatch) for Helium Superfluid.
 #include "helium_kernels.h"
 
 #include <algorithm>

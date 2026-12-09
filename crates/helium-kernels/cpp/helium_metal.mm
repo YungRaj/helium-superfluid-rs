@@ -1,3 +1,4 @@
+// Apple Metal GPU compute backend for Helium Superfluid (SGEMM and elementwise kernels).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstring>

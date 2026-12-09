@@ -1,14 +1,30 @@
+//! Core neural network building blocks for Helium Superfluid:
+//! Transformer model, MoE, LoRA, Q8_0 quantization, AdamW/WSD optimizers,
+//! SafeTensors & `.hsf` checkpointing, hybrid BM25+dense RAG, and sampling.
+
+/// Binary `.hsf` checkpoint serialization and optimizer-state resume.
 pub mod checkpoint;
+/// Model architecture presets and HuggingFace family configurations.
 pub mod config;
+/// Minimal zero-dependency JSON parser for Safetensors headers and HF configs.
 pub mod json;
+/// Low-Rank Adaptation (`HSFLORA1`) save/load/merge primitives.
 pub mod lora;
+/// Decoder-only Transformer forward, backward, checkpointed, and KV-cache inference.
 pub mod model;
+/// Sparse Mixture-of-Experts (`MoeLayer`) routing and expert SwiGLU layers.
 pub mod moe;
+/// AdamW optimizer with cosine and Warmup-Stable-Decay (WSD) schedules.
 pub mod optim;
+/// Symmetric `Q8_0` block quantization for low-memory inference.
 pub mod quantized;
+/// Hybrid BM25 + signed feature-hashed dense RAG index (`.hsfrag`).
 pub mod rag;
+/// HuggingFace `config.json` and `model.safetensors` shard loader/exporter.
 pub mod safetensors;
+/// Token sampling (temperature, top-k, top-p, min-p, repetition penalty).
 pub mod sampler;
+/// Contiguous FP32 tensor and deterministic xorshift64* PRNG primitives.
 pub mod tensor;
 
 pub use config::{ActFn, ModelConfig};
@@ -21,7 +37,9 @@ pub use tensor::{Rng, Tensor};
 
 /// Common inference interface for FP32 `Transformer` and `Q8_0` `QuantizedTransformer`.
 pub trait InferModel {
+    /// Return the model's architecture configuration.
     fn config(&self) -> &ModelConfig;
+    /// Run an incremental KV-cached forward pass and return next-token logits.
     fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String>;
 }
 

@@ -18,25 +18,43 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Cross-entropy target sentinel indicating masked tokens excluded from loss.
 pub const IGNORE_INDEX: i32 = -100;
 
+/// Hyperparameters and I/O configuration shared across pretraining, SFT, and LoRA runs.
 #[derive(Clone, Debug)]
 pub struct TrainConfig {
+    /// Micro-batch size per forward/backward pass.
     pub batch_size: usize,
+    /// Sequence length in tokens.
     pub seq_len: usize,
+    /// Number of micro-batches accumulated before each optimizer step.
     pub grad_accum_steps: usize,
+    /// Total optimizer steps to execute.
     pub steps: usize,
+    /// Peak learning rate.
     pub lr: f32,
+    /// Minimum cosine/WSD decay learning rate.
     pub min_lr: f32,
+    /// Linear warmup steps before decay.
     pub warmup_steps: usize,
+    /// AdamW decoupled weight decay coefficient.
     pub weight_decay: f32,
+    /// Global gradient norm clipping threshold.
     pub grad_clip: f32,
+    /// Step interval for console loss/speed logging.
     pub log_every: usize,
+    /// Step interval for validation evaluation (0 disables).
     pub eval_every: usize,
+    /// Step interval for intermediate checkpoint saves (0 saves only at end).
     pub save_every: usize,
+    /// Output `.hsf` checkpoint path.
     pub checkpoint_out: PathBuf,
+    /// Optional checkpoint path to resume weights and step counter from.
     pub resume_from: Option<PathBuf>,
+    /// Recompute layer activations during backward to reduce memory usage.
     pub grad_checkpoint: bool,
+    /// Deterministic PRNG seed for batch sampling and initialization.
     pub seed: u64,
 }
 
@@ -64,9 +82,11 @@ impl Default for TrainConfig {
 }
 
 /// Memory-mapped binary token dataset (`i32` little-endian tokens) for multi-GB pretraining.
+/// Zero-copy memory-mapped `i32` token dataset for large pretraining shards.
 pub struct MmapTokenDataset {
     ptr: *const i32,
     byte_len: usize,
+    /// Total number of `i32` tokens in the mapped file.
     pub len: usize,
 }
 
@@ -74,6 +94,7 @@ unsafe impl Send for MmapTokenDataset {}
 unsafe impl Sync for MmapTokenDataset {}
 
 impl MmapTokenDataset {
+    /// Memory-map a raw little-endian `i32` `.bin` token file read-only.
     pub fn open(path: &Path) -> Result<Self, String> {
         use std::os::unix::io::AsRawFd;
         let file = File::open(path).map_err(|e| e.to_string())?;
@@ -115,10 +136,12 @@ impl MmapTokenDataset {
         })
     }
 
+    /// Return a read-only slice over all memory-mapped token IDs.
     pub fn tokens(&self) -> &[i32] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
+    /// Sample `(inputs, targets)` of shape `[batch_size, seq_len]` from the training split.
     pub fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
         let toks = self.tokens();
         let mut inputs = Vec::with_capacity(batch_size * seq_len);
@@ -206,10 +229,12 @@ fn collect_recursive(path: &Path, buf: &mut String, max_bytes: usize) -> Result<
 
 /// Flat token dataset for causal LM pretraining.
 pub struct TokenDataset {
+    /// Contiguous sequence of encoded token IDs.
     pub tokens: Vec<i32>,
 }
 
 impl TokenDataset {
+    /// Encode `text` with `tok` wrapped in `BOS_ID` and `EOS_ID`.
     pub fn from_text(text: &str, tok: &BpeTokenizer) -> Self {
         let mut tokens = vec![BOS_ID];
         tokens.extend(tok.encode(text));
@@ -217,6 +242,7 @@ impl TokenDataset {
         Self { tokens }
     }
 
+    /// Write raw little-endian `i32` tokens to a binary `.bin` file.
     pub fn save_bin(&self, path: &Path) -> Result<(), String> {
         let f = File::create(path).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(f);
@@ -230,6 +256,7 @@ impl TokenDataset {
         Ok(())
     }
 
+    /// Load raw little-endian `i32` tokens from a binary `.bin` file.
     pub fn load_bin(path: &Path) -> Result<Self, String> {
         let mut f = File::open(path).map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
@@ -246,6 +273,7 @@ impl TokenDataset {
         Ok(Self { tokens })
     }
 
+    /// Sample random contiguous `(inputs, targets)` windows of length `seq_len`.
     pub fn sample_batch(
         &self,
         batch_size: usize,
@@ -275,11 +303,15 @@ impl TokenDataset {
 /// Only assistant tokens (excluding `<|tool_result|>...<|/tool_result|>`) contribute to loss.
 #[derive(Clone, Debug)]
 pub struct SftExample {
+    /// Input token IDs.
     pub tokens: Vec<i32>,
+    /// Next-token targets (`IGNORE_INDEX` on system, user, and `<|tool_result|>` spans).
     pub targets: Vec<i32>,
 }
 
+/// Collection of loss-masked SFT training trajectories.
 pub struct SftDataset {
+    /// Parsed and masked SFT examples.
     pub examples: Vec<SftExample>,
 }
 
@@ -353,6 +385,7 @@ impl SftDataset {
         Self { examples }
     }
 
+    /// Load and mask SFT trajectories from a file using a native `BpeTokenizer`.
     pub fn from_file(path: &Path, tok: &BpeTokenizer, max_seq_len: usize) -> Result<Self, String> {
         let records = Self::read_record_chunks(path)?;
         Ok(Self::from_chatml_records(&records, tok, max_seq_len))
@@ -364,6 +397,7 @@ impl SftDataset {
         Ok(Self::from_records_any(&records, tok, max_seq_len))
     }
 
+    /// Build masked SFT examples from pre-split records for either `.hsftok` or HF tokenizers.
     pub fn from_records_any(records: &[String], tok: &Tokenizer, max_seq_len: usize) -> Self {
         match tok {
             Tokenizer::Helium(bt) => Self::from_chatml_records(records, bt, max_seq_len),
@@ -482,6 +516,7 @@ impl SftDataset {
         Ok(records)
     }
 
+    /// Sample random contiguous `(inputs, targets)` windows of length `seq_len`.
     pub fn sample_batch(
         &self,
         batch_size: usize,
@@ -501,8 +536,11 @@ impl SftDataset {
     }
 }
 
+/// Abstract source of `(inputs, targets)` batches for pretraining and CPT loops.
 pub trait BatchSource {
+    /// Sample a training batch of shape `[batch_size, seq_len]`.
     fn sample_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>);
+    /// Sample a held-out validation batch (defaults to `sample_batch`).
     fn sample_val_batch(&self, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
         self.sample_batch(batch_size, seq_len, rng)
     }
@@ -549,11 +587,14 @@ impl BatchSource for TokenDataset {
 }
 
 /// Multi-shard memory-mapped dataset for terabyte-scale pretraining corpora.
+/// Directory of sorted memory-mapped `.bin` shards (last shard held out for validation).
 pub struct ShardedMmapDataset {
+    /// Memory-mapped shard handles in sorted filename order.
     pub shards: Vec<MmapTokenDataset>,
 }
 
 impl ShardedMmapDataset {
+    /// Open all `.bin` shards inside `dir` sorted lexicographically.
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
         let mut paths = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
@@ -586,6 +627,7 @@ impl BatchSource for ShardedMmapDataset {
     }
 }
 
+/// Run causal language-model pretraining using `CudaDeviceTrainer` (when available) or host `AdamW`.
 pub fn train_pretrain<D: BatchSource>(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
@@ -810,6 +852,7 @@ fn sync_cuda_trainer(ct: &helium_kernels::CudaDeviceTrainer, model: &mut Transfo
     }
 }
 
+/// Run loss-masked Supervised Fine-Tuning (SFT) over ChatML/agentic trajectories.
 pub fn train_sft(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
@@ -1217,6 +1260,7 @@ pub fn train_lora_adapter(
     Ok((model, lora))
 }
 
+/// Train a LoRA adapter and return the merged `Transformer`.
 pub fn train_lora(
     model: Transformer,
     lora_cfg: LoraConfig,

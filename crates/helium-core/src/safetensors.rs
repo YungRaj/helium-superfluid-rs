@@ -132,6 +132,7 @@ fn read_tensor_f32(
     }
 }
 
+/// Parse a HuggingFace `config.json` (Qwen2/2.5/3, Gemma/2, Llama) into `ModelConfig`.
 pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
     let text = fs::read_to_string(config_json_path).map_err(|e| e.to_string())?;
     let root = parse_json(&text)?;
@@ -201,6 +202,7 @@ fn adjust_gemma_norm(weights: &mut [f32], is_gemma: bool) {
 }
 
 /// Load a multi-shard or single-file set of `.safetensors` files into a `Transformer`.
+/// Load weights from one or more HuggingFace `.safetensors` shards into a new `Transformer`.
 pub fn load_safetensors_shards(
     shard_paths: &[PathBuf],
     mut config: ModelConfig,
@@ -315,6 +317,7 @@ pub fn load_safetensors_shards(
 }
 
 /// Load a single HuggingFace `model.safetensors` into a `Transformer`.
+/// Load weights from a single `.safetensors` file into a new `Transformer`.
 pub fn load_safetensors(
     safetensors_path: &Path,
     config: ModelConfig,
@@ -339,6 +342,7 @@ fn validate_shard_rel_name(dir: &Path, shard_name: &str) -> Result<PathBuf, Stri
 }
 
 /// Load a HuggingFace model directory (`config.json` + single or sharded `.safetensors`).
+/// Load a complete HuggingFace model directory (`config.json` + `.safetensors` shards).
 pub fn load_hf_dir(dir: &Path) -> Result<Transformer, String> {
     let cfg_path = dir.join("config.json");
     let config = load_hf_config(&cfg_path)?;
@@ -394,6 +398,7 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
 }
 
 /// Export a `Transformer` to a HuggingFace-compatible directory (`config.json` + `model.safetensors`).
+/// Export a `Transformer` back to HuggingFace `config.json` + `model.safetensors` (`bf16` or `fp32`).
 pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let cfg = &model.config;

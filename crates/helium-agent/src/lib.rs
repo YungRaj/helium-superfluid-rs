@@ -9,15 +9,24 @@ use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// Runtime configuration for autonomous agent loops and interactive REPL sessions.
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
+    /// Maximum tokens to generate per assistant turn.
     pub max_new_tokens: usize,
+    /// Maximum ReAct tool-call / tool-result turns before stopping.
     pub max_turns: usize,
+    /// Sampling parameters (temperature, top-k, top-p, min-p, repetition penalty).
     pub sampler: SamplerConfig,
+    /// Deterministic PRNG seed for sampling.
     pub seed: u64,
+    /// Sandboxed workspace root directory for file and command tools.
     pub workspace: PathBuf,
+    /// Optional directory containing custom `*.md` skill instructions.
     pub skills_dir: Option<PathBuf>,
+    /// Optional path to a `.hsfrag` hybrid RAG index for context retrieval.
     pub rag_index: Option<PathBuf>,
+    /// Number of top RAG chunks to inject into the prompt.
     pub rag_top_k: usize,
 }
 

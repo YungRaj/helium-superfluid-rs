@@ -1,17 +1,20 @@
 //! Lightweight, cache-aligned Tensor and deterministic PRNG utilities.
 
+/// Deterministic xorshift64* pseudo-random number generator.
 #[derive(Clone, Debug)]
 pub struct Rng {
     state: u64,
 }
 
 impl Rng {
+    /// Seed a new PRNG (zero seeds are remapped to the golden-ratio constant).
     pub fn new(seed: u64) -> Self {
         Self {
             state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed },
         }
     }
 
+    /// Advance the generator and return the next 64-bit unsigned integer.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
@@ -37,13 +40,17 @@ impl Rng {
     }
 }
 
+/// Row-major contiguous FP32 tensor with dynamic shape metadata.
 #[derive(Clone, Debug)]
 pub struct Tensor {
+    /// Flat row-major FP32 storage buffer.
     pub data: Vec<f32>,
+    /// Dimension sizes (e.g. `[out_dim, in_dim]`).
     pub shape: Vec<usize>,
 }
 
 impl Tensor {
+    /// Allocate a zero-initialized tensor with the given `shape`.
     pub fn zeros(shape: &[usize]) -> Self {
         let n: usize = shape.iter().product();
         Self {
@@ -52,6 +59,7 @@ impl Tensor {
         }
     }
 
+    /// Allocate a one-initialized tensor with the given `shape`.
     pub fn ones(shape: &[usize]) -> Self {
         let n: usize = shape.iter().product();
         Self {
@@ -60,6 +68,7 @@ impl Tensor {
         }
     }
 
+    /// Sample a tensor from `N(0, std^2)` using Box-Muller.
     pub fn randn(shape: &[usize], std: f32, rng: &mut Rng) -> Self {
         let n: usize = shape.iter().product();
         let mut data = Vec::with_capacity(n);
@@ -72,10 +81,12 @@ impl Tensor {
         }
     }
 
+    /// Total number of scalar elements in the tensor.
     pub fn numel(&self) -> usize {
         self.data.len()
     }
 
+    /// Fill all elements of the tensor buffer with `0.0`.
     pub fn zero_grad(&mut self) {
         self.data.fill(0.0);
     }

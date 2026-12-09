@@ -11,32 +11,48 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path};
 
+/// Dimensionality of the signed feature-hashed dense embedding vector.
 pub const EMBED_DIM: usize = 256;
 const RAG_MAGIC: &[u8; 8] = b"HSFRAG01";
 const MAX_RAG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RAG_CHUNKS: usize = 50_000;
 const MAX_DESERIALIZE_STR: usize = 4 * 1024 * 1024;
 
+/// A single indexed source chunk extracted from a file or symbol definition.
 #[derive(Clone, Debug)]
 pub struct RagChunk {
+    /// Unique zero-based chunk identifier within the index.
     pub id: usize,
+    /// Relative or workspace file path where this chunk originated.
     pub source: String,
+    /// Chunk category (e.g., `"fn"`, `"struct"`, `"block"`).
     pub kind: String,
+    /// Symbol name associated with this chunk, if any.
     pub symbol: String,
+    /// 1-based inclusive starting line number in `source`.
     pub start_line: usize,
+    /// 1-based inclusive ending line number in `source`.
     pub end_line: usize,
+    /// Raw text content of the chunk.
     pub text: String,
 }
 
+/// A ranked retrieval result combining BM25 lexical and dense hash-embedding scores.
 #[derive(Clone, Debug)]
 pub struct RagHit {
+    /// Matched chunk payload and provenance metadata.
     pub chunk: RagChunk,
+    /// Combined hybrid relevance score.
     pub score: f32,
+    /// Lexical BM25 score component.
     pub bm25_score: f32,
+    /// Dense cosine similarity score component.
     pub dense_score: f32,
 }
 
+/// Hybrid BM25 + dense vector index for local repository retrieval-augmented generation.
 pub struct RagIndex {
+    /// All indexed chunks ordered by `id`.
     pub chunks: Vec<RagChunk>,
     doc_vectors: Vec<[f32; EMBED_DIM]>,
     doc_lens: Vec<usize>,
@@ -135,6 +151,7 @@ pub fn embed_code_text(text: &str) -> [f32; EMBED_DIM] {
     vec
 }
 
+/// Computes the dot product (cosine similarity for unit-normalized vectors) between two embeddings.
 #[inline]
 pub fn cosine_sim(a: &[f32; EMBED_DIM], b: &[f32; EMBED_DIM]) -> f32 {
     let mut dot = 0.0f32;
@@ -344,6 +361,7 @@ pub fn verify_within_root(canon_root: &Path, candidate: &Path) -> Result<std::pa
 }
 
 impl RagIndex {
+    /// Builds a hybrid BM25 + dense vector index from a pre-chunked list of [`RagChunk`]s.
     pub fn from_chunks(mut chunks: Vec<RagChunk>) -> Self {
         if chunks.len() > MAX_RAG_CHUNKS {
             chunks.truncate(MAX_RAG_CHUNKS);
@@ -387,6 +405,7 @@ impl RagIndex {
         }
     }
 
+    /// Recursively walks `path`, chunks supported source/doc files, and builds a [`RagIndex`].
     pub fn build_from_path(path: &Path, max_chunk_chars: usize) -> Result<Self, String> {
         let canon_root = fs::canonicalize(path).map_err(|e| format!("Invalid RAG path {}: {e}", path.display()))?;
         let mut chunks = Vec::new();
@@ -554,6 +573,7 @@ impl RagIndex {
         out
     }
 
+    /// Serializes the index chunks to a binary `HSFRAG01` file at `path`.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -575,6 +595,7 @@ impl RagIndex {
         w.flush().map_err(|e| e.to_string())
     }
 
+    /// Loads an `HSFRAG01` index file from `path` and rebuilds its in-memory postings and vectors.
     pub fn load(path: &Path) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("Failed to open RAG index {}: {e}", path.display()))?;
         let mut r = BufReader::new(f);

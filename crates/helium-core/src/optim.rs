@@ -3,6 +3,7 @@
 use crate::model::Transformer;
 use crate::tensor::Tensor;
 
+/// Learning rate schedule for AdamW optimization.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LrSchedule {
     /// Standard linear warmup followed by cosine decay to `min_lr`.
@@ -10,20 +11,34 @@ pub enum LrSchedule {
     /// Warmup-Stable-Decay (WSD) for Continual Pre-Training / Mid-Training:
     /// holds peak `lr` constant after warmup, then cosine-anneals to `min_lr`
     /// during the final `decay_fraction` (e.g. `0.20`) of `total_steps`.
-    Wsd { decay_fraction: f32 },
+    Wsd {
+        /// Fraction of `total_steps` reserved for final cosine annealing (e.g. `0.20`).
+        decay_fraction: f32,
+    },
 }
 
+/// Hyperparameters for the `AdamW` optimizer.
 #[derive(Clone, Debug)]
 pub struct AdamWConfig {
+    /// Peak learning rate.
     pub lr: f32,
+    /// Minimum learning rate at the end of decay.
     pub min_lr: f32,
+    /// Exponential decay rate for first moments.
     pub beta1: f32,
+    /// Exponential decay rate for second moments.
     pub beta2: f32,
+    /// Numerical stability epsilon.
     pub eps: f32,
+    /// Decoupled weight decay coefficient.
     pub weight_decay: f32,
+    /// Global gradient norm clipping threshold.
     pub grad_clip: f32,
+    /// Linear warmup step count.
     pub warmup_steps: usize,
+    /// Total planned optimization steps.
     pub total_steps: usize,
+    /// Learning rate schedule (`Cosine` or `Wsd`).
     pub schedule: LrSchedule,
 }
 
@@ -44,14 +59,20 @@ impl Default for AdamWConfig {
     }
 }
 
+/// Decoupled AdamW optimizer state holding first (`m`) and second (`v`) moment buffers.
 pub struct AdamW {
+    /// Optimizer configuration.
     pub config: AdamWConfig,
+    /// Completed optimizer step count.
     pub step: usize,
+    /// First-moment buffers aligned with `Transformer::params()`.
     pub m: Vec<Vec<f32>>,
+    /// Second-moment buffers aligned with `Transformer::params()`.
     pub v: Vec<Vec<f32>>,
 }
 
 impl AdamW {
+    /// Allocate zero-initialized moment buffers matching `model`'s parameters.
     pub fn new(model: &Transformer, config: AdamWConfig) -> Self {
         let params = model.params();
         let m = params.iter().map(|p| vec![0.0; p.numel()]).collect();
@@ -64,6 +85,7 @@ impl AdamW {
         }
     }
 
+    /// Compute the scheduled learning rate for the current step.
     pub fn current_lr(&self) -> f32 {
         let s = self.step as f32;
         let warmup = self.config.warmup_steps as f32;
@@ -93,6 +115,7 @@ impl AdamW {
     }
 
     /// Perform one AdamW update step, returning `(grad_norm, lr)`.
+    /// Apply one clipped AdamW update step across all parameters and return `(grad_norm, lr)`.
     pub fn step(&mut self, model: &mut Transformer, grads: &[Tensor]) -> (f32, f32) {
         self.step += 1;
         let lr = self.current_lr();

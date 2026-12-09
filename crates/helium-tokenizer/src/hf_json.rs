@@ -7,18 +7,30 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+/// Parsed HuggingFace `tokenizer.json` supporting ByteLevel BPE and Metaspace vocabularies.
 #[derive(Clone, Debug)]
 pub struct HfTokenizer {
+    /// Raw byte representation for each token ID.
     pub vocab: Vec<Vec<u8>>,
+    /// Reverse lookup from token string to token ID.
     pub token_to_id: HashMap<String, i32>,
+    /// BPE merge priority table mapping `(left_id, right_id)` to `(rank, merged_id)`.
     pub merge_ranks: HashMap<(u32, u32), (usize, u32)>,
+    /// Added/special token strings sorted by descending length for greedy matching.
     pub added_tokens: Vec<(String, i32)>,
+    /// GPT-2 byte-to-Unicode lookup table.
     pub byte_to_unicode: [char; 256],
+    /// Reverse GPT-2 Unicode-to-byte lookup table.
     pub unicode_to_byte: HashMap<char, u8>,
+    /// True when the tokenizer uses SentencePiece `▁` metaspace encoding (e.g. Gemma).
     pub is_metaspace: bool,
+    /// End-of-sequence token ID.
     pub eos_id: i32,
+    /// Beginning-of-sequence token ID.
     pub bos_id: i32,
+    /// Optional `<|im_start|>` token ID for ChatML models.
     pub im_start_id: Option<i32>,
+    /// Optional `<|im_end|>` token ID for ChatML models.
     pub im_end_id: Option<i32>,
 }
 
@@ -54,11 +66,13 @@ fn parse_hex_byte_token(tok: &str) -> Option<u8> {
 }
 
 impl HfTokenizer {
+    /// Load a HuggingFace `tokenizer.json` file from disk.
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         Self::from_json_str(&text)
     }
 
+    /// Parse a HuggingFace `tokenizer.json` payload from an in-memory string.
     pub fn from_json_str(text: &str) -> Result<Self, String> {
         let (b2u, u2b) = build_gpt2_byte_map();
 
@@ -276,10 +290,12 @@ impl HfTokenizer {
         })
     }
 
+    /// Return the total vocabulary size.
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
     }
 
+    /// Encode UTF-8 text into HuggingFace token IDs (splitting on added/special tokens first).
     pub fn encode(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
         let mut rest = text;
@@ -378,6 +394,7 @@ impl HfTokenizer {
         ids.into_iter().map(|x| x as i32).collect()
     }
 
+    /// Decode token IDs back into UTF-8 text using GPT-2 byte or SentencePiece metaspace decoding.
     pub fn decode(&self, tokens: &[i32]) -> String {
         let mut bytes = Vec::new();
         for &t in tokens {

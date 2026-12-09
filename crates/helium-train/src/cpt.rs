@@ -32,8 +32,11 @@ pub fn mask_eos_boundaries(inputs: &[i32], targets: &mut [i32], eos_id: i32) {
     }
 }
 
+/// Wrapper around a `BatchSource` that masks cross-EOS token transitions with `IGNORE_INDEX`.
 pub struct BoundaryMaskedSource<D: BatchSource> {
+    /// Wrapped batch source.
     pub inner: D,
+    /// End-of-sequence token ID whose next-token target should be masked.
     pub eos_id: i32,
 }
 
@@ -51,20 +54,27 @@ impl<D: BatchSource> BatchSource for BoundaryMaskedSource<D> {
     }
 }
 
+/// Single weighted stream inside a `MixtureDataset`.
 pub struct MixtureComponent {
+    /// Human-readable stream name (for logging and validation).
     pub name: String,
+    /// Sampling weight relative to other streams.
     pub weight: f32,
+    /// Underlying batch source for this stream.
     pub source: Box<dyn BatchSource>,
 }
 
 /// Multi-domain token stream mixture (e.g. `domain:0.50,code_replay:0.30,math_replay:0.20`).
 pub struct MixtureDataset {
+    /// Ordered list of weighted mixture streams.
     pub components: Vec<MixtureComponent>,
     cdf: Vec<f32>,
+    /// Optional EOS ID for cross-document loss masking.
     pub eos_id: Option<i32>,
 }
 
 impl MixtureDataset {
+    /// Construct a normalized cumulative sampling distribution over `components`.
     pub fn new(mut components: Vec<MixtureComponent>, eos_id: Option<i32>) -> Result<Self, String> {
         if components.is_empty() {
             return Err("MixtureDataset requires at least 1 component".into());
@@ -195,13 +205,16 @@ impl BatchSource for MixtureDataset {
     }
 }
 
+/// Configuration for Continual Pre-Training (WSD schedule, frozen embeddings, L2-SP anchor).
 #[derive(Clone, Debug)]
 pub struct CptConfig {
+    /// Learning rate schedule (`Wsd` or `Cosine`).
     pub schedule: LrSchedule,
     /// Freeze `tok_embeddings` (and `lm_head` if tied) to prevent rare-token drift on large vocabs (Qwen/Gemma).
     pub freeze_embeddings: bool,
     /// L2-SP regularization strength (`alpha * (W - W_base)`) anchoring adapted weights toward the base model.
     pub l2sp_alpha: f32,
+    /// Optional EOS token ID for cross-document boundary masking.
     pub eos_id: Option<i32>,
 }
 
@@ -401,14 +414,22 @@ pub fn train_cpt<D: BatchSource>(
     Ok(model)
 }
 
+/// Options for packing source code, causal JSONL, and RAG context into `.bin` CPT shards.
 #[derive(Clone, Debug)]
 pub struct CptPackConfig {
+    /// Optional directory of source/documentation files to pack.
     pub code_dir: Option<PathBuf>,
+    /// Optional JSONL file of pre-formatted causal documents (`{"text": "..."}`).
     pub packs_jsonl: Option<PathBuf>,
+    /// Optional `.hsfrag` hybrid RAG index used to prepend retrieved context per document.
     pub rag_index: Option<PathBuf>,
+    /// Number of top RAG chunks to prepend per packed document.
     pub rag_top_k: usize,
+    /// Enable In-Context CPT (IC-CPT) similarity ordering so related files appear consecutively.
     pub ic_cpt_order: bool,
+    /// Normalize long hex/hash constants to prevent tokenizer fragmentation.
     pub normalize_hex: bool,
+    /// Maximum corpus bytes to read from `code_dir`.
     pub max_bytes: usize,
 }
 

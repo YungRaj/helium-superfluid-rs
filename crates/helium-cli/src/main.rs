@@ -1,3 +1,8 @@
+//! Helium Superfluid (`helium`) unified CLI binary.
+//! Provides end-to-end commands for tokenization, dataset preparation, CPT packing,
+//! custom architecture initialization, pretraining, SFT, LoRA, DPO, GRPO RL, RAG,
+//! HuggingFace export, OpenAI-compatible serving, agentic execution, and preflight checks.
+
 use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
 use helium_core::lora::{LoraAdapter, LoraConfig};

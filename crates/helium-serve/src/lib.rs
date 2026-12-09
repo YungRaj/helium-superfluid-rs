@@ -17,12 +17,16 @@ use std::sync::Arc;
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Model backend wrapper supporting both full-precision FP32 and quantized Q8_0 inference.
 pub enum ServeModel {
+    /// Standard FP32 `Transformer` weights.
     Fp32(Transformer),
+    /// Block-quantized `Q8_0` weights (`~3.3x` lower memory footprint).
     Q8(QuantizedTransformer),
 }
 
 impl ServeModel {
+    /// Return the underlying model architecture configuration.
     pub fn config(&self) -> &ModelConfig {
         match self {
             Self::Fp32(m) => &m.config,
@@ -30,6 +34,7 @@ impl ServeModel {
         }
     }
 
+    /// Run an incremental KV-cached forward pass for `tokens` and return next-token logits.
     pub fn forward_infer(&self, tokens: &[i32], kv: &mut KvCache) -> Result<Vec<f32>, String> {
         match self {
             Self::Fp32(m) => m.forward_infer(tokens, kv),
@@ -37,6 +42,7 @@ impl ServeModel {
         }
     }
 
+    /// Return a human-readable precision label (`"fp32"` or `"q8_0"`).
     pub fn quant_label(&self) -> &'static str {
         match self {
             Self::Fp32(_) => "fp32",
@@ -45,11 +51,17 @@ impl ServeModel {
     }
 }
 
+/// Shared immutable server state passed to HTTP worker threads.
 pub struct ServeState {
+    /// Loaded FP32 or Q8_0 model weights.
     pub model: ServeModel,
+    /// Tokenizer matching the served model.
     pub tok: Tokenizer,
+    /// Model identifier reported by `/v1/models` and completion payloads.
     pub model_id: String,
+    /// Optional hybrid BM25 + dense RAG index for retrieval-augmented chat.
     pub rag: Option<RagIndex>,
+    /// Number of RAG chunks to inject per user query.
     pub rag_top_k: usize,
 }
 
@@ -92,6 +104,7 @@ fn extract_json_str_fallback(body: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extract `(tool_name, json_body)` from `<|tool_call|>...<|/tool_call|>` or `<tool_call>...</tool_call>`.
 pub fn extract_serve_tool_call(completion: &str) -> Option<(String, String)> {
     let (after, close_tag) = if let Some(s) = completion.find("<|tool_call|>") {
         (&completion[s + "<|tool_call|>".len()..], "<|/tool_call|>")
@@ -136,10 +149,12 @@ fn format_tool_sig(t: &JsonValue) -> Option<String> {
     }
 }
 
+/// Format a list of OpenAI chat messages into a ChatML prompt string.
 pub fn format_chatml(messages: &[JsonValue]) -> String {
     format_chatml_with_tools(messages, None)
 }
 
+/// Format OpenAI chat messages (including `assistant.tool_calls`, `role: "tool"`, and `tools` schemas) into ChatML.
 pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValue]>) -> String {
     let mut prompt = String::new();
     if let Some(tlist) = tools {

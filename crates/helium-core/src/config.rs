@@ -1,6 +1,7 @@
 //! Model architecture configuration for Helium Superfluid.
 //! Supports native Helium presets as well as Llama, Qwen2/Qwen2.5/Qwen3, and Gemma/Gemma2 families.
 
+/// Gated feed-forward activation function family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActFn {
     /// SwiGLU (`silu(gate) * up`) — Helium, Llama, Qwen2/2.5/3
@@ -10,6 +11,7 @@ pub enum ActFn {
 }
 
 impl ActFn {
+    /// Return the canonical config string (`"silu"` or `"gelu_tanh"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Silu => "silu",
@@ -17,6 +19,7 @@ impl ActFn {
         }
     }
 
+    /// Parse an activation function name (treating `"gelu"` / `"gelu_tanh"` as `GeluTanh`).
     pub fn from_str_name(s: &str) -> Self {
         let clean = s.trim().trim_matches('"').to_lowercase();
         if clean.contains("gelu") {
@@ -27,28 +30,42 @@ impl ActFn {
     }
 }
 
+/// Decoder-only Transformer architecture configuration (supports Helium, Llama, Qwen2/2.5/3, Gemma/2).
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    /// Token vocabulary size.
     pub vocab_size: usize,
+    /// Model hidden dimension (`d_model`).
     pub dim: usize,
+    /// Gated FFN intermediate dimension (`d_ff`).
     pub hidden_dim: usize,
+    /// Number of Transformer decoder blocks.
     pub n_layers: usize,
+    /// Number of query attention heads.
     pub n_heads: usize,
+    /// Number of key/value heads (for Grouped-Query Attention).
     pub n_kv_heads: usize,
+    /// Per-head dimension (`dim / n_heads` for standard heads).
     pub head_dim: usize,
+    /// Maximum context sequence length.
     pub max_seq_len: usize,
+    /// Base RoPE rotary frequency `theta`.
     pub rope_theta: f32,
+    /// RMSNorm epsilon for numerical stability.
     pub rms_norm_eps: f32,
+    /// Apply per-head RMSNorm to Q and K before RoPE.
     pub qk_norm: bool,
+    /// Share input embedding weights with the output LM head.
     pub tie_word_embeddings: bool,
-    /// Number of MoE experts (1 = dense FFN)
+    /// Number of MoE experts (`1` = dense FFN).
     pub n_experts: usize,
+    /// Number of active MoE experts routed per token.
     pub n_experts_per_tok: usize,
-    /// Optional Q/K/V linear projection biases (enabled in Qwen2 / Qwen2.5)
+    /// Optional Q/K/V linear projection biases (enabled in Qwen2 / Qwen2.5).
     pub qkv_bias: bool,
-    /// Gated FFN activation (`Silu` for Llama/Qwen/Helium, `GeluTanh` for Gemma)
+    /// Gated FFN activation (`Silu` for Llama/Qwen/Helium, `GeluTanh` for Gemma).
     pub act_fn: ActFn,
-    /// Scale input token embeddings by `sqrt(dim)` (enabled in Gemma family)
+    /// Scale input token embeddings by `sqrt(dim)` (enabled in Gemma family).
     pub embed_scale: bool,
 }
 
@@ -60,6 +77,7 @@ impl Default for ModelConfig {
 
 impl ModelConfig {
     /// ~15M parameter config for fast local experimentation and testing
+    /// Tiny `nano` preset (`dim=256`, `layers=6`, `heads=4/2`) for fast local smoke tests.
     pub fn nano(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -83,6 +101,7 @@ impl ModelConfig {
     }
 
     /// ~125M parameter config (ideal for fast M4 Pro pretraining & agentic SFT)
+    /// Compact `small` preset (`dim=768`, `layers=12`, `heads=12/4`).
     pub fn small(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -106,6 +125,7 @@ impl ModelConfig {
     }
 
     /// ~350M parameter config
+    /// Balanced `medium` preset (`dim=1024`, `layers=24`, `heads=16/4`, ~287M params).
     pub fn medium(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -129,6 +149,7 @@ impl ModelConfig {
     }
 
     /// ~1.1B parameter config (fits comfortably in 48GB M4 Pro unified memory)
+    /// 1B-class `coder-1b` preset (`dim=2048`, `layers=22`, `heads=16/4`).
     pub fn coder_1b(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -152,6 +173,7 @@ impl ModelConfig {
     }
 
     /// Qwen2.5-0.5B-compatible architecture preset
+    /// Qwen2.5-0.5B compatible architecture preset (`qkv_bias=true`, tied embeddings).
     pub fn qwen25_0_5b(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -175,6 +197,7 @@ impl ModelConfig {
     }
 
     /// Gemma-style architecture preset (GeGLU + sqrt(dim) embedding scale)
+    /// Gemma-style small preset (`gelu_tanh`, `embed_scale=true`, tied embeddings).
     pub fn gemma_small(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -198,6 +221,7 @@ impl ModelConfig {
     }
 
     /// Mixture-of-Experts small config (8 experts, top-2 active per token)
+    /// Sparse Mixture-of-Experts preset (`8` experts, `top_k=2`).
     pub fn moe_small(vocab_size: usize) -> Self {
         Self {
             vocab_size,
@@ -221,6 +245,7 @@ impl ModelConfig {
     }
 
     /// True if compatible with the fixed-layout GPU-resident CUDA fast path.
+    /// Return `true` if this architecture is supported by the GPU-resident `CudaDeviceTrainer`.
     pub fn is_cuda_trainer_compatible(&self) -> bool {
         self.n_experts <= 1 && self.act_fn == ActFn::Silu && !self.embed_scale
     }
@@ -241,6 +266,7 @@ impl ModelConfig {
     }
 
     /// NTK-aware RoPE base scaling for extending context length at inference/fine-tuning.
+    /// Compute NTK-aware scaled `rope_theta` when extending beyond the base `max_seq_len`.
     pub fn effective_rope_theta(&self, context_scale: f32) -> f32 {
         if context_scale <= 1.0 || self.head_dim <= 2 {
             self.rope_theta
@@ -250,6 +276,7 @@ impl ModelConfig {
         }
     }
 
+    /// Construct a `ModelConfig` from a named preset (`nano`, `small`, `medium`, `coder-1b`, etc.).
     pub fn from_preset(name: &str, vocab_size: usize) -> Result<Self, String> {
         match name.to_lowercase().as_str() {
             "nano" => Ok(Self::nano(vocab_size)),
@@ -265,6 +292,7 @@ impl ModelConfig {
         }
     }
 
+    /// Validate architectural invariants (divisibility of `dim`, `n_heads`, `n_kv_heads`, etc.).
     pub fn validate(&self) -> Result<(), String> {
         if self.n_heads % self.n_kv_heads != 0 {
             return Err("n_heads must be divisible by n_kv_heads".into());
@@ -278,6 +306,7 @@ impl ModelConfig {
         Ok(())
     }
 
+    /// Compute total scalar parameter count for this configuration.
     pub fn param_count(&self) -> usize {
         let q_dim = self.n_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
@@ -290,6 +319,7 @@ impl ModelConfig {
         embed + lm_head + self.n_layers * (attn + ffn) + self.dim
     }
 
+    /// Serialize `ModelConfig` to a JSON string.
     pub fn to_json(&self) -> String {
         format!(
             "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{},\"qkv_bias\":{},\"act_fn\":\"{}\",\"embed_scale\":{}}}",
@@ -313,6 +343,7 @@ impl ModelConfig {
         )
     }
 
+    /// Parse a `ModelConfig` from a JSON string.
     pub fn from_json(s: &str) -> Result<Self, String> {
         fn extract(s: &str, key: &str) -> Result<String, String> {
             let pat = format!("\"{key}\":");

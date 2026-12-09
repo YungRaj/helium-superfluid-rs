@@ -2,12 +2,18 @@
 
 use crate::tensor::Rng;
 
+/// Token sampling hyperparameters for autoregressive decoding.
 #[derive(Clone, Debug)]
 pub struct SamplerConfig {
+    /// Softmax temperature (`<= 0.0` selects greedy argmax decoding).
     pub temperature: f32,
+    /// Top-K truncation (`0` disables).
     pub top_k: usize,
+    /// Nucleus (top-p) cumulative probability threshold (`>= 1.0` disables).
     pub top_p: f32,
+    /// Min-P relative probability threshold (`<= 0.0` disables).
     pub min_p: f32,
+    /// Multiplicative penalty applied to tokens already present in `history`.
     pub repetition_penalty: f32,
 }
 
@@ -23,6 +29,7 @@ impl Default for SamplerConfig {
     }
 }
 
+/// Sample the next token ID from `logits` given prior `history` and `cfg`.
 pub fn sample_token(
     logits: &[f32],
     history: &[i32],

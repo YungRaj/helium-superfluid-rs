@@ -3,9 +3,12 @@
 use crate::model::Transformer;
 use crate::tensor::{Rng, Tensor};
 
+/// Low-Rank Adaptation hyperparameters (`rank` and `alpha` scaling).
 #[derive(Clone, Debug)]
 pub struct LoraConfig {
+    /// Low-rank bottleneck dimension `r`.
     pub rank: usize,
+    /// Scaling numerator (`effective_scale = alpha / rank`).
     pub alpha: f32,
 }
 
@@ -18,13 +21,17 @@ impl Default for LoraConfig {
     }
 }
 
+/// Low-rank adapter factor pair `B @ A` for a single linear projection.
 #[derive(Clone, Debug)]
 pub struct LoraPair {
+    /// Down-projection matrix `[rank, in_dim]`.
     pub a: Tensor, // [rank, in_dim]
+    /// Up-projection matrix `[out_dim, rank]`.
     pub b: Tensor, // [out_dim, rank]
 }
 
 impl LoraPair {
+    /// Initialize `A ~ N(0, 1/r)` and `B = 0` so initial delta is zero.
     pub fn new(out_dim: usize, in_dim: usize, rank: usize, rng: &mut Rng) -> Self {
         let std = 1.0 / (rank as f32).sqrt();
         Self {
@@ -52,20 +59,28 @@ impl LoraPair {
     }
 }
 
+/// LoRA adapter factors for one Transformer layer (`wq`, `wv`, `wo`).
 #[derive(Clone, Debug)]
 pub struct LoraLayer {
+    /// Query projection adapter.
     pub wq: LoraPair,
+    /// Value projection adapter.
     pub wv: LoraPair,
+    /// Output projection adapter.
     pub wo: LoraPair,
 }
 
+/// Complete multi-layer LoRA adapter (`HSFLORA1` binary format).
 #[derive(Clone, Debug)]
 pub struct LoraAdapter {
+    /// Adapter rank and alpha configuration.
     pub config: LoraConfig,
+    /// Per-layer adapter pairs.
     pub layers: Vec<LoraLayer>,
 }
 
 impl LoraAdapter {
+    /// Allocate a zero-initialized LoRA adapter matching `model`'s attention dimensions.
     pub fn new(model: &Transformer, config: LoraConfig, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let cfg = &model.config;
@@ -81,10 +96,12 @@ impl LoraAdapter {
         Self { config, layers }
     }
 
+    /// Return the LoRA scaling factor `alpha / rank`.
     pub fn scale(&self) -> f32 {
         self.config.alpha / (self.config.rank as f32)
     }
 
+    /// Permanently fold all LoRA deltas into `model`'s `wq`, `wv`, and `wo` weights.
     pub fn merge_into(&self, model: &mut Transformer) {
         let s = self.scale();
         for (l, lora) in model.layers.iter_mut().zip(self.layers.iter()) {
@@ -94,6 +111,7 @@ impl LoraAdapter {
         }
     }
 
+    /// Total number of trainable scalar parameters across all adapter layers.
     pub fn param_count(&self) -> usize {
         self.layers
             .iter()
@@ -108,6 +126,7 @@ impl LoraAdapter {
             .sum()
     }
 
+    /// Serialize the LoRA adapter to a standalone `HSFLORA1` binary file.
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         use std::io::{BufWriter, Write};
         if let Some(p) = path.parent() {
@@ -135,6 +154,7 @@ impl LoraAdapter {
         Ok(())
     }
 
+    /// Load a standalone `HSFLORA1` LoRA adapter from disk.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         use std::io::Read;
         let mut r = std::io::BufReader::new(

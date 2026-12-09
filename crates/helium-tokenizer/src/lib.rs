@@ -10,21 +10,36 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
+/// Padding token ID.
 pub const PAD_ID: i32 = 0;
+/// Beginning-of-sequence token ID.
 pub const BOS_ID: i32 = 1;
+/// End-of-sequence token ID.
 pub const EOS_ID: i32 = 2;
+/// ChatML turn-start token ID (`<|im_start|>`).
 pub const IM_START_ID: i32 = 3;
+/// ChatML turn-end token ID (`<|im_end|>`).
 pub const IM_END_ID: i32 = 4;
+/// Reasoning block start token ID (`<|thought|>`).
 pub const THOUGHT_START_ID: i32 = 5;
+/// Reasoning block end token ID (`<|/thought|>`).
 pub const THOUGHT_END_ID: i32 = 6;
+/// Agent tool-call start token ID (`<|tool_call|>`).
 pub const TOOL_CALL_START_ID: i32 = 7;
+/// Agent tool-call end token ID (`<|/tool_call|>`).
 pub const TOOL_CALL_END_ID: i32 = 8;
+/// Tool execution result start token ID (`<|tool_result|>`).
 pub const TOOL_RESULT_START_ID: i32 = 9;
+/// Tool execution result end token ID (`<|/tool_result|>`).
 pub const TOOL_RESULT_END_ID: i32 = 10;
+/// Fill-In-the-Middle prefix token ID (`<|fim_prefix|>`).
 pub const FIM_PREFIX_ID: i32 = 11;
+/// Fill-In-the-Middle middle token ID (`<|fim_middle|>`).
 pub const FIM_MIDDLE_ID: i32 = 12;
+/// Fill-In-the-Middle suffix token ID (`<|fim_suffix|>`).
 pub const FIM_SUFFIX_ID: i32 = 13;
 
+/// Ordered table of built-in Helium Superfluid special control tokens.
 pub const SPECIAL_TOKENS: [&str; 14] = [
     "<|pad|>",
     "<|bos|>",
@@ -45,13 +60,17 @@ pub const SPECIAL_TOKENS: [&str; 14] = [
 const BYTE_OFFSET: usize = SPECIAL_TOKENS.len(); // 14
 const BASE_VOCAB: usize = BYTE_OFFSET + 256;    // 270
 
+/// Unified tokenizer supporting native `.hsftok` BPE and HuggingFace `tokenizer.json`.
 #[derive(Clone, Debug)]
 pub enum Tokenizer {
+    /// Native Helium Byte-Level BPE tokenizer (`.hsftok`).
     Helium(BpeTokenizer),
+    /// HuggingFace `tokenizer.json` BPE / Metaspace tokenizer.
     Hf(HfTokenizer),
 }
 
 impl Tokenizer {
+    /// Auto-detect and load a `.hsftok` file, `tokenizer.json`, or HF model directory.
     pub fn load_auto(path: &Path) -> Result<Self, String> {
         if path.is_dir() {
             let tj = path.join("tokenizer.json");
@@ -67,6 +86,7 @@ impl Tokenizer {
         }
     }
 
+    /// Return the beginning-of-sequence token ID.
     pub fn bos_id(&self) -> i32 {
         match self {
             Self::Helium(_) => BOS_ID,
@@ -74,6 +94,7 @@ impl Tokenizer {
         }
     }
 
+    /// Return the `<|im_start|>` token ID if defined by this tokenizer.
     pub fn im_start_id(&self) -> Option<i32> {
         match self {
             Self::Helium(_) => Some(IM_START_ID),
@@ -81,6 +102,7 @@ impl Tokenizer {
         }
     }
 
+    /// Return the total vocabulary size including special tokens.
     pub fn vocab_size(&self) -> usize {
         match self {
             Self::Helium(t) => t.vocab_size(),
@@ -88,6 +110,7 @@ impl Tokenizer {
         }
     }
 
+    /// Encode UTF-8 text into a sequence of token IDs.
     pub fn encode(&self, text: &str) -> Vec<i32> {
         match self {
             Self::Helium(t) => t.encode(text),
@@ -95,6 +118,7 @@ impl Tokenizer {
         }
     }
 
+    /// Decode a slice of token IDs back into a UTF-8 string.
     pub fn decode(&self, tokens: &[i32]) -> String {
         match self {
             Self::Helium(t) => t.decode(tokens),
@@ -102,6 +126,7 @@ impl Tokenizer {
         }
     }
 
+    /// Return the end-of-sequence token ID.
     pub fn eos_id(&self) -> i32 {
         match self {
             Self::Helium(_) => EOS_ID,
@@ -109,6 +134,7 @@ impl Tokenizer {
         }
     }
 
+    /// Return the ChatML turn-end (`<|im_end|>`) token ID, falling back to `eos_id`.
     pub fn im_end_id(&self) -> i32 {
         match self {
             Self::Helium(_) => IM_END_ID,
@@ -117,8 +143,10 @@ impl Tokenizer {
     }
 }
 
+/// Native byte-level BPE tokenizer with fast rank-ordered merges and `.hsftok` serialization.
 #[derive(Clone, Debug)]
 pub struct BpeTokenizer {
+    /// Learned BPE merge rules as `(left_id, right_id, merged_id)` triples.
     pub merges: Vec<(u32, u32, u32)>, // (left, right, new_id)
     merge_ranks: HashMap<(u32, u32), (usize, u32)>,
     vocab: Vec<Vec<u8>>,
@@ -141,6 +169,7 @@ impl BpeTokenizer {
         }
     }
 
+    /// Return the total vocabulary size including special tokens.
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
     }
@@ -197,6 +226,7 @@ impl BpeTokenizer {
     }
 
     /// Train BPE merges from a corpus up to `target_vocab_size`.
+    /// Train a Byte-Level BPE tokenizer on `corpus` up to `target_vocab_size`.
     pub fn train(corpus: &str, target_vocab_size: usize) -> Self {
         let mut tok = Self::byte_level();
         if target_vocab_size <= BASE_VOCAB {
@@ -300,6 +330,7 @@ impl BpeTokenizer {
     }
 
     /// Encode text into token IDs, recognizing special tokens.
+    /// Encode UTF-8 text into a sequence of token IDs.
     pub fn encode(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
         let mut rest = text;
@@ -339,6 +370,7 @@ impl BpeTokenizer {
         out
     }
 
+    /// Decode a slice of token IDs back into a UTF-8 string.
     pub fn decode(&self, tokens: &[i32]) -> String {
         let mut bytes = Vec::new();
         for &t in tokens {
@@ -350,6 +382,7 @@ impl BpeTokenizer {
     }
 
     /// Decode only non-special tokens (or include special tokens if `include_special` is true).
+    /// Decode token IDs, optionally omitting control/special tokens.
     pub fn decode_clean(&self, tokens: &[i32], include_special: bool) -> String {
         let mut bytes = Vec::new();
         for &t in tokens {
@@ -364,6 +397,7 @@ impl BpeTokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Save the trained BPE vocabulary and merges in binary `.hsftok` format.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -380,6 +414,7 @@ impl BpeTokenizer {
         Ok(())
     }
 
+    /// Load a `.hsftok` tokenizer from disk.
     pub fn load(path: &Path) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| e.to_string())?;
         let mut r = BufReader::new(f);

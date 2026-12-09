@@ -1,3 +1,4 @@
+// NVIDIA CUDA / cuBLAS compute kernels and device memory cache for Helium Superfluid.
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>

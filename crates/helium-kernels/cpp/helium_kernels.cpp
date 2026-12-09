@@ -260,7 +260,7 @@ int32_t hsf_cuda_available(void) { return 0; }
 extern "C" {
 void* hsf_cuda_trainer_create(
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-    float, float, int32_t, int32_t, int32_t,
+    float, float, int32_t, int32_t, int32_t, int32_t,
     const float* const*, const int64_t*, const float* const*, const float* const*, int32_t
 ) { return nullptr; }
 void hsf_cuda_trainer_destroy(void*) {}

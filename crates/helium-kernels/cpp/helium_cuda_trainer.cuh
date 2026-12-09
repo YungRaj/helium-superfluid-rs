@@ -32,6 +32,22 @@ __global__ void add_inplace_kernel(float* dst, const float* src, size_t n) {
     if (idx < n) dst[idx] += src[idx];
 }
 
+__global__ void add_bias_kernel(float* __restrict__ out, const float* __restrict__ bias, int rows, int cols) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx < total) out[idx] += bias[idx % cols];
+}
+
+__global__ void bias_bwd_kernel(const float* __restrict__ dout, float* __restrict__ dbias, int rows, int cols) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    float sum = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        sum += dout[static_cast<size_t>(r) * cols + c];
+    }
+    dbias[c] += sum;
+}
+
 __global__ void scale_kernel(float* x, float s, size_t n) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n) x[idx] *= s;
@@ -103,7 +119,7 @@ struct CudaTrainerState {
     int vocab_size, dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim;
     int q_dim, kv_dim, max_rows;
     float rope_theta, rms_norm_eps;
-    bool qk_norm, tie_word_embeddings;
+    bool qk_norm, qkv_bias, tie_word_embeddings;
     cublasHandle_t cublas = nullptr;
 
     std::vector<float*> d_params;
@@ -160,7 +176,9 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
     int kv_dim = st->kv_dim;
     int hdim = st->hidden_dim;
     float scale = 1.0f / sqrtf(static_cast<float>(st->head_dim));
-    size_t per_layer = st->qk_norm ? 11 : 9;
+    size_t bias_cnt = st->qkv_bias ? 3 : 0;
+    size_t qk_cnt = st->qk_norm ? 2 : 0;
+    size_t per_layer = 9 + bias_cnt + qk_cnt;
 
     embed_fwd_kernel<<<(rows * dim + 255) / 256, 256>>>(st->d_tokens, st->d_params[0], st->acts[0].x_in, rows, dim);
 
@@ -171,7 +189,8 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
         float* w_k = st->d_params[base + 2];
         float* w_v = st->d_params[base + 3];
         float* w_o = st->d_params[base + 4];
-        size_t ffn_off = st->qk_norm ? (base + 7) : (base + 5);
+        size_t qk_off = base + 5 + bias_cnt;
+        size_t ffn_off = qk_off + qk_cnt;
         float* w_fnorm = st->d_params[ffn_off + 0];
         float* w_gate = st->d_params[ffn_off + 1];
         float* w_up = st->d_params[ffn_off + 2];
@@ -182,10 +201,15 @@ static void trainer_forward_only(CudaTrainerState* st, int batch, int seq_len) {
         dev_sgemm(st->cublas, false, true, rows, q_dim, dim, 1.0f, a.attn_norm_out, w_q, 0.0f, a.q_raw);
         dev_sgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, a.attn_norm_out, w_k, 0.0f, a.k_raw);
         dev_sgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, a.attn_norm_out, w_v, 0.0f, a.v);
+        if (st->qkv_bias) {
+            add_bias_kernel<<<(rows * q_dim + 255) / 256, 256>>>(a.q_raw, st->d_params[base + 5], rows, q_dim);
+            add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.k_raw, st->d_params[base + 6], rows, kv_dim);
+            add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.v, st->d_params[base + 7], rows, kv_dim);
+        }
 
         if (st->qk_norm) {
-            rmsnorm_fwd_kernel<<<rows * st->n_heads, 256>>>(a.q_raw, st->d_params[base + 5], a.q_rope, a.q_inv_rms, rows * st->n_heads, st->head_dim, st->rms_norm_eps);
-            rmsnorm_fwd_kernel<<<rows * st->n_kv_heads, 256>>>(a.k_raw, st->d_params[base + 6], a.k_rope, a.k_inv_rms, rows * st->n_kv_heads, st->head_dim, st->rms_norm_eps);
+            rmsnorm_fwd_kernel<<<rows * st->n_heads, 256>>>(a.q_raw, st->d_params[qk_off + 0], a.q_rope, a.q_inv_rms, rows * st->n_heads, st->head_dim, st->rms_norm_eps);
+            rmsnorm_fwd_kernel<<<rows * st->n_kv_heads, 256>>>(a.k_raw, st->d_params[qk_off + 1], a.k_rope, a.k_inv_rms, rows * st->n_kv_heads, st->head_dim, st->rms_norm_eps);
         } else {
             cudaMemcpyAsync(a.q_rope, a.q_raw, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
             cudaMemcpyAsync(a.k_rope, a.k_raw, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -229,7 +253,7 @@ void* hsf_cuda_trainer_create(
     int32_t vocab_size, int32_t dim, int32_t hidden_dim, int32_t n_layers,
     int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
     float rope_theta, float rms_norm_eps,
-    int32_t qk_norm, int32_t tie_word_embeddings,
+    int32_t qk_norm, int32_t qkv_bias, int32_t tie_word_embeddings,
     int32_t max_rows,
     const float* const* param_ptrs, const int64_t* param_sizes,
     const float* const* m_ptrs, const float* const* v_ptrs,
@@ -249,6 +273,7 @@ void* hsf_cuda_trainer_create(
     st->rope_theta = rope_theta;
     st->rms_norm_eps = rms_norm_eps;
     st->qk_norm = (qk_norm != 0);
+    st->qkv_bias = (qkv_bias != 0);
     st->tie_word_embeddings = (tie_word_embeddings != 0);
 
     cublasCreate(&st->cublas);
@@ -433,7 +458,9 @@ int32_t hsf_cuda_trainer_forward_backward(
     int kv_dim = st->kv_dim;
     int hdim = st->hidden_dim;
     float scale = 1.0f / sqrtf(static_cast<float>(st->head_dim));
-    size_t per_layer = st->qk_norm ? 11 : 9;
+    size_t bias_cnt = st->qkv_bias ? 3 : 0;
+    size_t qk_cnt = st->qk_norm ? 2 : 0;
+    size_t per_layer = 9 + bias_cnt + qk_cnt;
     size_t norm_idx = 1 + static_cast<size_t>(st->n_layers) * per_layer;
     size_t head_idx = st->tie_word_embeddings ? 0 : (norm_idx + 1);
 
@@ -445,7 +472,8 @@ int32_t hsf_cuda_trainer_forward_backward(
 
     for (int l = st->n_layers - 1; l >= 0; --l) {
         size_t base = 1 + static_cast<size_t>(l) * per_layer;
-        size_t ffn_off = st->qk_norm ? (base + 7) : (base + 5);
+        size_t qk_off = base + 5 + bias_cnt;
+        size_t ffn_off = qk_off + qk_cnt;
         auto& a = st->acts[l];
 
         dev_sgemm(st->cublas, false, false, rows, hdim, dim, 1.0f, st->d_dx, st->d_params[ffn_off + 3], 0.0f, st->d_dswiglu);
@@ -485,11 +513,17 @@ int32_t hsf_cuda_trainer_forward_backward(
         if (st->qk_norm) {
             cudaMemsetAsync(st->d_dq_raw, 0, static_cast<size_t>(rows) * q_dim * sizeof(float));
             cudaMemsetAsync(st->d_dk_raw, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
-            rmsnorm_bwd_kernel<<<rows * st->n_heads, 256>>>(st->d_dq_rope, a.q_raw, st->d_params[base + 5], a.q_inv_rms, st->d_dq_raw, st->d_grads[base + 5], rows * st->n_heads, st->head_dim);
-            rmsnorm_bwd_kernel<<<rows * st->n_kv_heads, 256>>>(st->d_dk_rope, a.k_raw, st->d_params[base + 6], a.k_inv_rms, st->d_dk_raw, st->d_grads[base + 6], rows * st->n_kv_heads, st->head_dim);
+            rmsnorm_bwd_kernel<<<rows * st->n_heads, 256>>>(st->d_dq_rope, a.q_raw, st->d_params[qk_off + 0], a.q_inv_rms, st->d_dq_raw, st->d_grads[qk_off + 0], rows * st->n_heads, st->head_dim);
+            rmsnorm_bwd_kernel<<<rows * st->n_kv_heads, 256>>>(st->d_dk_rope, a.k_raw, st->d_params[qk_off + 1], a.k_inv_rms, st->d_dk_raw, st->d_grads[qk_off + 1], rows * st->n_kv_heads, st->head_dim);
         } else {
             cudaMemcpyAsync(st->d_dq_raw, st->d_dq_rope, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
             cudaMemcpyAsync(st->d_dk_raw, st->d_dk_rope, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);
+        }
+
+        if (st->qkv_bias) {
+            bias_bwd_kernel<<<(q_dim + 255) / 256, 256>>>(st->d_dq_raw, st->d_grads[base + 5], rows, q_dim);
+            bias_bwd_kernel<<<(kv_dim + 255) / 256, 256>>>(st->d_dk_raw, st->d_grads[base + 6], rows, kv_dim);
+            bias_bwd_kernel<<<(kv_dim + 255) / 256, 256>>>(st->d_dv, st->d_grads[base + 7], rows, kv_dim);
         }
 
         dev_sgemm(st->cublas, false, false, rows, dim, q_dim, 1.0f, st->d_dq_raw, st->d_params[base + 1], 0.0f, st->d_dattn_norm_out);

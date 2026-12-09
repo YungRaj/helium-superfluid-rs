@@ -222,7 +222,7 @@ impl ModelConfig {
 
     /// True if compatible with the fixed-layout GPU-resident CUDA fast path.
     pub fn is_cuda_trainer_compatible(&self) -> bool {
-        self.n_experts <= 1 && !self.qkv_bias && self.act_fn == ActFn::Silu && !self.embed_scale
+        self.n_experts <= 1 && self.act_fn == ActFn::Silu && !self.embed_scale
     }
 
     /// Number of parameter tensors per transformer block in `Transformer::params()`.

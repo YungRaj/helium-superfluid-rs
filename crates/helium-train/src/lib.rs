@@ -789,6 +789,7 @@ fn create_cuda_trainer(
             c.rope_theta,
             c.rms_norm_eps,
             c.qk_norm,
+            c.qkv_bias,
             c.tie_word_embeddings,
             max_rows,
             &param_ptrs,

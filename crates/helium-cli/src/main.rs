@@ -277,7 +277,11 @@ fn cmd_sft(args: &[String]) -> Result<(), String> {
     let preset = get_arg(args, "--preset").unwrap_or_else(|| "nano".into());
 
     let tok = load_tokenizer_from_args(args)?;
-    let mut model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
+    let mut model_cfg = if let Some(hf_dir) = get_arg(args, "--hf-dir") {
+        load_hf_config(&PathBuf::from(&hf_dir).join("config.json"))?
+    } else {
+        ModelConfig::from_preset(&preset, tok.vocab_size())?
+    };
     apply_arch_overrides(&mut model_cfg, args)?;
     let train_cfg = parse_train_cfg(args, "checkpoints/helium_sft.hsf")?;
 

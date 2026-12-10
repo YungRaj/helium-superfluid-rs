@@ -1,0 +1,723 @@
+//! Inference, agent, chat, serving, evaluation, inspection, export, and benchmark commands.
+
+use crate::args::{get_arg, load_model_from_args, load_tokenizer_from_args, parse_quantize_arg};
+use crate::bench;
+use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
+use helium_core::gguf::{export_gguf, GgufQuant, GgufTokenizer};
+use helium_core::safetensors::save_hf_dir;
+use helium_core::{ModelConfig, RagIndex, SamplerConfig, Transformer};
+use helium_kernels::backend_name;
+use helium_serve::{serve, ServeState};
+use helium_tokenizer::Tokenizer;
+use helium_train::{collect_corpus_text, MmapTokenDataset, TokenDataset};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub fn cmd_export_hf(args: &[String]) -> Result<(), String> {
+    let out_dir = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <hf_dir>")?);
+    let use_bf16 = get_arg(args, "--dtype").as_deref() != Some("fp32");
+    let (model, step) = load_model_from_args(args)?;
+    save_hf_dir(&out_dir, &model, use_bf16)?;
+    println!(
+        "[Helium Export-HF] exported {} params (step={}, dtype={}) -> {}",
+        model.config.param_count(),
+        step,
+        if use_bf16 { "bf16" } else { "fp32" },
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn gpt2_byte_to_unicode() -> [char; 256] {
+    let mut bs: Vec<u8> = (b'!'..=b'~').collect();
+    bs.extend(0xa1u8..=0xacu8);
+    bs.extend(0xaeu8..=0xffu8);
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut table = ['\0'; 256];
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        table[b as usize] = char::from_u32(c).unwrap_or(' ');
+    }
+    table
+}
+
+fn tokenizer_to_gguf(tok: &Tokenizer, model_vocab_size: usize) -> GgufTokenizer {
+    match tok {
+        Tokenizer::Helium(bpe) => {
+            let b2u = gpt2_byte_to_unicode();
+            let target_vocab = bpe.vocab_size().max(model_vocab_size);
+            let mut tokens = Vec::with_capacity(target_vocab);
+            let mut token_types = Vec::with_capacity(target_vocab);
+
+            for &s in &helium_tokenizer::SPECIAL_TOKENS {
+                tokens.push(s.to_string());
+                token_types.push(3i32); // control
+            }
+            for b in 0u8..=255u8 {
+                tokens.push(b2u[b as usize].to_string());
+                token_types.push(1i32); // normal
+            }
+
+            let mut merges = Vec::with_capacity(bpe.merges.len());
+            for &(l, r, new_id) in &bpe.merges {
+                let li = l as usize;
+                let ri = r as usize;
+                let ni = new_id as usize;
+                let merged = if li < tokens.len() && ri < tokens.len() {
+                    let m = format!("{} {}", tokens[li], tokens[ri]);
+                    merges.push(m);
+                    format!("{}{}", tokens[li], tokens[ri])
+                } else {
+                    format!("<|tok_{ni}|>")
+                };
+                if ni >= tokens.len() {
+                    tokens.resize(ni + 1, String::new());
+                    token_types.resize(ni + 1, 1i32);
+                }
+                tokens[ni] = merged;
+                token_types[ni] = 1i32;
+            }
+
+            while tokens.len() < target_vocab {
+                let id = tokens.len();
+                tokens.push(format!("<|extra_{id}|>"));
+                token_types.push(3i32);
+            }
+
+            GgufTokenizer {
+                model: "gpt2".into(),
+                tokens,
+                scores: Vec::new(),
+                token_types,
+                merges,
+                bos_token_id: helium_tokenizer::BOS_ID as u32,
+                eos_token_id: helium_tokenizer::EOS_ID as u32,
+            }
+        }
+        Tokenizer::Hf(hf) => {
+            let target_vocab = hf.vocab_size().max(model_vocab_size);
+            let mut tokens = vec![String::new(); target_vocab];
+            let mut token_types = vec![1i32; target_vocab];
+
+            for (s, &id) in &hf.token_to_id {
+                if id >= 0 && (id as usize) < target_vocab {
+                    tokens[id as usize] = s.clone();
+                }
+            }
+            for (s, id) in &hf.added_tokens {
+                if *id >= 0 && (*id as usize) < target_vocab {
+                    tokens[*id as usize] = s.clone();
+                    token_types[*id as usize] = 3i32;
+                }
+            }
+            for i in 0..target_vocab {
+                if tokens[i].is_empty() {
+                    if i < hf.vocab.len() && !hf.vocab[i].is_empty() {
+                        tokens[i] = hf.vocab[i]
+                            .iter()
+                            .map(|&b| hf.byte_to_unicode[b as usize])
+                            .collect();
+                    } else {
+                        tokens[i] = format!("<|extra_{i}|>");
+                        token_types[i] = 3i32;
+                    }
+                }
+            }
+
+            let mut ranked: Vec<(usize, u32, u32)> = hf
+                .merge_ranks
+                .iter()
+                .map(|(&(l, r), &(rank, _))| (rank, l, r))
+                .collect();
+            ranked.sort_unstable_by_key(|&(rank, _, _)| rank);
+            let merges: Vec<String> = ranked
+                .into_iter()
+                .filter_map(|(_, l, r)| {
+                    let (li, ri) = (l as usize, r as usize);
+                    if li < tokens.len() && ri < tokens.len() {
+                        Some(format!("{} {}", tokens[li], tokens[ri]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            GgufTokenizer {
+                model: if hf.is_metaspace { "llama".into() } else { "gpt2".into() },
+                tokens,
+                scores: Vec::new(),
+                token_types,
+                merges,
+                bos_token_id: hf.bos_id.max(0) as u32,
+                eos_token_id: hf.eos_id.max(0) as u32,
+            }
+        }
+    }
+}
+
+pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
+    let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <model.gguf>")?);
+    let quant_str = get_arg(args, "--quant").unwrap_or_else(|| "q8_0".into());
+    let quant = GgufQuant::from_str_name(&quant_str)?;
+    let model_name = get_arg(args, "--name");
+
+    let t0 = Instant::now();
+    let (model, step) = load_model_from_args(args)?;
+
+    let gguf_tok = if get_arg(args, "--tok").is_some() || get_arg(args, "--hf-dir").is_some() {
+        let tok = load_tokenizer_from_args(args)?;
+        Some(tokenizer_to_gguf(&tok, model.config.vocab_size))
+    } else {
+        None
+    };
+
+    let report = export_gguf(
+        &out_path,
+        &model,
+        gguf_tok.as_ref(),
+        quant,
+        model_name.as_deref(),
+    )?;
+    println!(
+        "[Helium Export-GGUF] exported {} params (step={}, quant={}, tensors={}, kv={}, tok_vocab={}) -> {} ({:.2} MB) in {:.2}s",
+        model.config.param_count(),
+        step,
+        quant.as_str(),
+        report.tensor_count,
+        report.metadata_kv_count,
+        gguf_tok.as_ref().map(|t| t.tokens.len()).unwrap_or(0),
+        out_path.display(),
+        report.total_bytes as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f32(),
+    );
+    Ok(())
+}
+
+pub fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let port: u16 = get_arg(args, "--port")
+        .unwrap_or_else(|| "8080".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let model_id = get_arg(args, "--model-id").unwrap_or_else(|| "helium-superfluid".into());
+    let quant_scheme = parse_quantize_arg(args)?;
+    let rag = match get_arg(args, "--rag") {
+        Some(p) => Some(RagIndex::load(&PathBuf::from(p))?),
+        None => None,
+    };
+    let rag_top_k: usize = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, _) = load_model_from_args(args)?;
+    let serve_model = match quant_scheme {
+        Some(helium_core::QuantScheme::Q8_0) => {
+            let q = helium_core::QuantizedTransformer::from_transformer(&model);
+            drop(model);
+            helium_serve::ServeModel::Q8(q)
+        }
+        Some(helium_core::QuantScheme::Q4_0) => {
+            let q = helium_core::QuantizedTransformer::from_transformer_q4(&model);
+            drop(model);
+            helium_serve::ServeModel::Q4(q)
+        }
+        None => helium_serve::ServeModel::Fp32(model),
+    };
+    let addr = format!("127.0.0.1:{port}");
+    serve(
+        &addr,
+        ServeState {
+            model: serve_model,
+            tok,
+            model_id,
+            rag,
+            rag_top_k,
+        },
+    )
+}
+
+pub fn cmd_generate(args: &[String]) -> Result<(), String> {
+    let raw_prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
+    let max_tokens: usize = get_arg(args, "--max-tokens")
+        .unwrap_or_else(|| "256".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let temp: f32 = get_arg(args, "--temp")
+        .unwrap_or_else(|| "0.7".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let quant_scheme = parse_quantize_arg(args)?;
+    let rag_top_k: usize = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let prompt = if let Some(rag_path) = get_arg(args, "--rag") {
+        let idx = RagIndex::load(&PathBuf::from(rag_path))?;
+        let ctx = idx.format_context(&raw_prompt, rag_top_k, 1500);
+        format!("{ctx}\n{raw_prompt}")
+    } else {
+        raw_prompt
+    };
+
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
+    let sampler = SamplerConfig {
+        temperature: temp,
+        ..Default::default()
+    };
+    if let Some(scheme) = quant_scheme {
+        let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
+        let params = model.config.param_count();
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        drop(model);
+        println!(
+            "[Helium Generate] backend={} | quant={} ({:.1} MB) | step={} | params={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            step,
+            params
+        );
+        print!("{prompt}");
+        generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+    } else {
+        println!(
+            "[Helium Generate] backend={} | quant=fp32 | step={} | params={}",
+            backend_name(),
+            step,
+            model.config.param_count()
+        );
+        print!("{prompt}");
+        generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+    }
+    Ok(())
+}
+
+pub fn cmd_agent(args: &[String]) -> Result<(), String> {
+    let prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
+    let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
+    let temp: f32 = get_arg(args, "--temp")
+        .unwrap_or_else(|| "0.3".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let quant_scheme = parse_quantize_arg(args)?;
+
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
+    let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
+    let rag_index = get_arg(args, "--rag").map(PathBuf::from);
+    let rag_top_k = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut cfg = AgentConfig {
+        workspace: workspace.clone(),
+        skills_dir,
+        rag_index,
+        rag_top_k,
+        ..Default::default()
+    };
+    cfg.sampler.temperature = temp;
+    if let Some(scheme) = quant_scheme {
+        let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        drop(model);
+        println!(
+            "[Helium Agent] backend={} | quant={} ({:.1} MB) | step={} | temp={} | workspace={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            step,
+            temp,
+            workspace.display()
+        );
+        run_agent(&q, &tok, &prompt, &cfg)?;
+    } else {
+        println!(
+            "[Helium Agent] backend={} | quant=fp32 | step={} | temp={} | workspace={}",
+            backend_name(),
+            step,
+            temp,
+            workspace.display()
+        );
+        run_agent(&model, &tok, &prompt, &cfg)?;
+    }
+    Ok(())
+}
+
+pub fn cmd_chat(args: &[String]) -> Result<(), String> {
+    let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
+    let temp: f32 = get_arg(args, "--temp")
+        .unwrap_or_else(|| "0.3".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let quant_scheme = parse_quantize_arg(args)?;
+
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
+    let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
+    let rag_index = get_arg(args, "--rag").map(PathBuf::from);
+    let rag_top_k = get_arg(args, "--rag-top-k")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut cfg = AgentConfig {
+        workspace: workspace.clone(),
+        skills_dir,
+        rag_index,
+        rag_top_k,
+        ..Default::default()
+    };
+    cfg.sampler.temperature = temp;
+    if let Some(scheme) = quant_scheme {
+        let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
+        let params = model.config.param_count();
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        drop(model);
+        println!(
+            "[Helium Chat REPL] backend={} | quant={} ({:.1} MB) | step={} | params={} | workspace={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            step,
+            params,
+            workspace.display()
+        );
+        run_repl(&q, &tok, &cfg)?;
+    } else {
+        println!(
+            "[Helium Chat REPL] backend={} | quant=fp32 | step={} | params={} | workspace={}",
+            backend_name(),
+            step,
+            model.config.param_count(),
+            workspace.display()
+        );
+        run_repl(&model, &tok, &cfg)?;
+    }
+    Ok(())
+}
+
+pub fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let (model, step) = load_model_from_args(args)?;
+    let cfg = &model.config;
+    let total = cfg.param_count();
+    let embed = cfg.vocab_size * cfg.dim;
+    let lm_head = if cfg.tie_word_embeddings { 0 } else { embed };
+    let q_dim = cfg.n_heads * cfg.head_dim;
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    let per_layer_attn = cfg.dim * q_dim + 2 * cfg.dim * kv_dim + q_dim * cfg.dim;
+    let per_layer_mlp = 3 * cfg.dim * cfg.hidden_dim * cfg.n_experts.max(1);
+    let per_layer_norm = 2 * cfg.dim;
+    let fp32_mb = (total * 4) as f64 / (1024.0 * 1024.0);
+    let bf16_mb = (total * 2) as f64 / (1024.0 * 1024.0);
+    let q8_mb = helium_core::QuantizedTransformer::from_transformer(&model).memory_bytes() as f64
+        / (1024.0 * 1024.0);
+    let q4_mb = helium_core::QuantizedTransformer::from_transformer_q4(&model).memory_bytes() as f64
+        / (1024.0 * 1024.0);
+
+    println!("=== Helium Superfluid Model Inspection ===");
+    println!("  step                : {step}");
+    println!("  total_params        : {total} ({:.2}M)", total as f64 / 1e6);
+    println!(
+        "  architecture        : dim={}, hidden_dim={}, layers={}, heads={}/{} (GQA {}x), head_dim={}",
+        cfg.dim,
+        cfg.hidden_dim,
+        cfg.n_layers,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.n_heads / cfg.n_kv_heads.max(1),
+        cfg.head_dim
+    );
+    println!(
+        "  vocab / seq_len     : vocab={}, max_seq_len={}, rope_theta={:.1} (2x={:.1}, 4x={:.1})",
+        cfg.vocab_size,
+        cfg.max_seq_len,
+        cfg.rope_theta,
+        cfg.effective_rope_theta(2.0),
+        cfg.effective_rope_theta(4.0)
+    );
+    println!(
+        "  features            : act={}, qk_norm={}, qkv_bias={}, tie_emb={}, experts={}/{} top-k",
+        cfg.act_fn.as_str(),
+        cfg.qk_norm,
+        cfg.qkv_bias,
+        cfg.tie_word_embeddings,
+        cfg.n_experts,
+        cfg.n_experts_per_tok
+    );
+    println!(
+        "  param_breakdown     : embed={:.2}M, attn={:.2}M, mlp/moe={:.2}M, norms={:.3}M, lm_head={:.2}M",
+        embed as f64 / 1e6,
+        (per_layer_attn * cfg.n_layers) as f64 / 1e6,
+        (per_layer_mlp * cfg.n_layers) as f64 / 1e6,
+        ((per_layer_norm * cfg.n_layers + cfg.dim) as f64) / 1e6,
+        lm_head as f64 / 1e6
+    );
+    println!(
+        "  memory_footprint    : fp32={fp32_mb:.1} MB | bf16={bf16_mb:.1} MB | q8_0={q8_mb:.1} MB | q4_0={q4_mb:.1} MB"
+    );
+    Ok(())
+}
+
+fn eval_suite_line<M: helium_core::InferModel>(
+    model: &M,
+    tok: &Tokenizer,
+    line: &str,
+    max_tokens: usize,
+    sampler: &SamplerConfig,
+    idx: usize,
+) -> Result<(bool, bool, bool, usize), String> {
+    let v = helium_core::json::parse_json(line)?;
+    let prompt = v
+        .get("prompt")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| format!("Suite line {}: missing \"prompt\"", idx + 1))?;
+    let expected_tool = v.get("expected_tool").and_then(|x| x.as_str());
+    let expected_contains = v.get("expected_contains").and_then(|x| x.as_str());
+
+    let sys = if expected_tool.is_some() {
+        "<|im_start|>system\nYou are Helium Superfluid, an autonomous coding AI.\nTools: read_file, write_file, edit_file, list_dir, grep_search, find_files, run_command.\nTo call a tool, output ONLY:\n<|tool_call|>{\"name\":\"list_dir\",\"path\":\".\"}<|/tool_call|>\nWait for <|tool_result|> before answering.<|im_end|>\n"
+    } else {
+        ""
+    };
+    let chat_prompt = format!("{sys}<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+    let out = generate_text(model, tok, &chat_prompt, max_tokens, sampler, 42 + idx as u64, false)?;
+    let gen_toks = tok.encode(&out).len().max(1);
+
+    let mut tool_json_ok = false;
+    let mut tool_name_ok = expected_tool.is_none();
+    if let (Some(s), Some(e)) = (out.find("<|tool_call|>"), out.find("<|/tool_call|>")) {
+        if e > s + 13 {
+            let body = out[s + 13..e].trim();
+            if let Ok(tc) = helium_core::json::parse_json(body) {
+                tool_json_ok = true;
+                if let Some(exp) = expected_tool {
+                    tool_name_ok = tc.get("name").and_then(|x| x.as_str()) == Some(exp);
+                }
+            }
+        }
+    }
+    let contains_ok = expected_contains.is_none_or(|sub| out.contains(sub));
+    Ok((tool_json_ok, tool_name_ok, contains_ok, gen_toks))
+}
+
+pub fn cmd_eval(args: &[String]) -> Result<(), String> {
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
+    let quant_scheme = parse_quantize_arg(args)?;
+
+    if let Some(suite_path) = get_arg(args, "--suite") {
+        let raw = fs::read_to_string(&suite_path).map_err(|e| e.to_string())?;
+        let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return Err("Eval suite JSONL is empty".into());
+        }
+        let max_tokens: usize = get_arg(args, "--max-tokens")
+            .unwrap_or_else(|| "160".into())
+            .parse()
+            .map_err(|e| format!("{e}"))?;
+        let temp: f32 = get_arg(args, "--temp")
+            .unwrap_or_else(|| "0.2".into())
+            .parse()
+            .map_err(|e| format!("{e}"))?;
+        let sampler = SamplerConfig {
+            temperature: temp,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let (mut json_ok, mut tool_ok, mut cont_ok, mut total_toks) = (0usize, 0usize, 0usize, 0usize);
+        let quant_label = if let Some(scheme) = quant_scheme {
+            let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
+            let label = q.quant_label();
+            drop(model);
+            for (i, line) in lines.iter().enumerate() {
+                let (j, t, c, nt) = eval_suite_line(&q, &tok, line, max_tokens, &sampler, i)?;
+                json_ok += usize::from(j);
+                tool_ok += usize::from(t);
+                cont_ok += usize::from(c);
+                total_toks += nt;
+            }
+            label
+        } else {
+            for (i, line) in lines.iter().enumerate() {
+                let (j, t, c, nt) = eval_suite_line(&model, &tok, line, max_tokens, &sampler, i)?;
+                json_ok += usize::from(j);
+                tool_ok += usize::from(t);
+                cont_ok += usize::from(c);
+                total_toks += nt;
+            }
+            "fp32"
+        };
+        let dt = t0.elapsed().as_secs_f32().max(1e-4);
+        let n = lines.len() as f32;
+        println!(
+            "[Helium Eval Suite] step={} | quant={} | cases={} | tool_json={:.1}% | tool_name={:.1}% | match={:.1}% | {:.1} tok/s",
+            step,
+            quant_label,
+            lines.len(),
+            100.0 * json_ok as f32 / n,
+            100.0 * tool_ok as f32 / n,
+            100.0 * cont_ok as f32 / n,
+            total_toks as f32 / dt
+        );
+        return Ok(());
+    }
+
+    let seq_len: usize = get_arg(args, "--seq-len")
+        .unwrap_or_else(|| "256".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let batch: usize = get_arg(args, "--batch-size")
+        .unwrap_or_else(|| "4".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let batches: usize = get_arg(args, "--batches")
+        .unwrap_or_else(|| "16".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+
+    let mut rng = helium_core::Rng::new(42);
+    let mut loss_sum = 0.0f64;
+    let mut total_valid = 0usize;
+    let t0 = Instant::now();
+    if let Some(bin_path) = get_arg(args, "--bin") {
+        let ds = MmapTokenDataset::open(&PathBuf::from(bin_path))?;
+        for _ in 0..batches {
+            let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
+            let (l, v) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
+            loss_sum += l as f64 * v as f64;
+            total_valid += v;
+        }
+    } else {
+        let data_path = PathBuf::from(get_arg(args, "--data").ok_or("Missing --data, --bin, or --suite")?);
+        let text = collect_corpus_text(&data_path, 8 * 1024 * 1024)?;
+        let ds = TokenDataset { tokens: tok.encode_parallel(&text, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)) };
+        for _ in 0..batches {
+            let (inputs, targets) = ds.sample_batch(batch, seq_len, &mut rng);
+            let (l, v) = model.forward_loss(&inputs, &targets, batch, seq_len, -100);
+            loss_sum += l as f64 * v as f64;
+            total_valid += v;
+        }
+    }
+    let dt = t0.elapsed().as_secs_f32().max(1e-4);
+    let avg_loss = (loss_sum / total_valid.max(1) as f64) as f32;
+    println!(
+        "[Helium Eval] step={} | params={} | batches={} | tokens={} | loss={:.4} | ppl={:.2} | {:.0} tok/s",
+        step,
+        model.config.param_count(),
+        batches,
+        total_valid,
+        avg_loss,
+        avg_loss.exp().min(99999.9),
+        total_valid as f32 / dt
+    );
+    Ok(())
+}
+
+pub fn cmd_eval_base(args: &[String]) -> Result<(), String> {
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
+    let limit: usize = get_arg(args, "--limit")
+        .unwrap_or_else(|| "500".into())
+        .parse()
+        .map_err(|e| format!("--limit: {e}"))?;
+    let seq_len: usize = get_arg(args, "--seq-len")
+        .unwrap_or_else(|| "512".into())
+        .parse()
+        .map_err(|e| format!("--seq-len: {e}"))?;
+    // --bpb may be repeated.
+    let bpb_paths: Vec<PathBuf> = args
+        .windows(2)
+        .filter(|w| w[0] == "--bpb")
+        .map(|w| PathBuf::from(&w[1]))
+        .collect();
+    let tasks = get_arg(args, "--tasks").map(PathBuf::from).or_else(|| {
+        let d = PathBuf::from("artifacts/bench");
+        d.is_dir().then_some(d)
+    });
+    if tasks.is_none() && bpb_paths.is_empty() {
+        return Err("Nothing to evaluate: pass --tasks <dir|file.jsonl> (see `helium fetch-bench`) and/or --bpb <text>".into());
+    }
+    let json_out = get_arg(args, "--json-out").map(PathBuf::from);
+    bench::cmd_eval_base(&model, &tok, step, tasks.as_deref(), limit, &bpb_paths, seq_len, json_out.as_deref())
+}
+
+pub fn cmd_cuda_selftest(_args: &[String]) -> Result<(), String> {
+    // Attention kernels first: tensor-core (mma) vs FP32 tiled on random inputs.
+    println!("=== CUDA attention kernel selftest (mma vs tiled) ===");
+    print!("{}", helium_train::cuda_attn_selftest()?);
+    // Cover every CUDA-trainer layout variant: QK-norm on/off, QKV bias on/off, tied/untied head.
+    let variants = [(true, false, false, 64), (false, true, true, 32), (true, true, false, 128)];
+    for (qk, bias, tie, hd) in variants {
+        println!("=== CUDA trainer selftest: qk_norm={qk} qkv_bias={bias} tie_embeddings={tie} head_dim={hd} ===");
+        let report = helium_train::cuda_selftest(qk, bias, tie, hd)?;
+        print!("{report}");
+    }
+    println!("[cuda-selftest] all variants PASS");
+    Ok(())
+}
+
+pub fn cmd_cuda_attn_bench(args: &[String]) -> Result<(), String> {
+    let num = |flag: &str, default: usize| -> Result<usize, String> {
+        match get_arg(args, flag) {
+            Some(v) => v.parse::<usize>().map_err(|_| format!("invalid {flag}: {v}")),
+            None => Ok(default),
+        }
+    };
+    let batch = num("--batch-size", 64)?;
+    let seq = num("--seq-len", 512)?;
+    let heads = num("--heads", 8)?;
+    let kv_heads = num("--kv-heads", 2)?;
+    let head_dim = num("--head-dim", 64)?;
+    let iters = num("--iters", 10)?;
+    let naive = args.iter().any(|a| a == "--naive");
+    print!("{}", helium_train::cuda_attn_bench(batch, seq, heads, kv_heads, head_dim, iters, naive)?);
+    Ok(())
+}
+
+pub fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let preset = get_arg(args, "--preset").unwrap_or_else(|| "nano".into());
+    let steps: usize = get_arg(args, "--steps")
+        .unwrap_or_else(|| "5".into())
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+
+    let cfg = ModelConfig::from_preset(&preset, 2048)?;
+    let model = Transformer::new(cfg.clone(), 42)?;
+    let mut grads = model.alloc_grads();
+    let seq_len = 128;
+    let batch = 4;
+    let tokens = vec![42i32; batch * seq_len];
+    let targets = vec![43i32; batch * seq_len];
+
+    println!(
+        "[Helium Bench] backend={} | preset={} | params={} | threads={} | batch={} | seq_len={}",
+        backend_name(),
+        preset,
+        cfg.param_count(),
+        helium_kernels::get_num_threads(),
+        batch,
+        seq_len
+    );
+
+    let t0 = Instant::now();
+    for _ in 0..steps {
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let _ = model.forward_backward(&tokens, &targets, batch, seq_len, -100, &mut grads);
+    }
+    let dt = t0.elapsed().as_secs_f32();
+    let total_toks = steps * batch * seq_len;
+    println!(
+        "Done in {:.2}s -> {:.0} train tok/s",
+        dt,
+        total_toks as f32 / dt
+    );
+    Ok(())
+}

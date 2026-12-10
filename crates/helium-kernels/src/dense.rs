@@ -1,0 +1,1256 @@
+//! Dense CPU/Metal/CUDA FFI bindings, quantized (`Q8_0`/`Q4_0`) matmuls,
+//! [`CudaDeviceTrainer`], and attention selftest/benchmark wrappers.
+
+unsafe extern "C" {
+    /// Allocates and initializes a resident CUDA full-model trainer handle on a specific GPU device
+    /// with optional activation checkpointing.
+    pub fn hsf_cuda_trainer_create_on_device(
+        vocab_size: i32,
+        dim: i32,
+        hidden_dim: i32,
+        n_layers: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: i32,
+        qkv_bias: i32,
+        tie_word_embeddings: i32,
+        max_rows: i32,
+        param_ptrs: *const *const f32,
+        param_sizes: *const i64,
+        m_ptrs: *const *const f32,
+        v_ptrs: *const *const f32,
+        n_params: i32,
+        device_id: i32,
+        grad_checkpoint: i32,
+    ) -> *mut std::ffi::c_void;
+    /// Allocates and initializes a resident CUDA full-model trainer handle (device 0, no checkpointing).
+    pub fn hsf_cuda_trainer_create(
+        vocab_size: i32,
+        dim: i32,
+        hidden_dim: i32,
+        n_layers: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: i32,
+        qkv_bias: i32,
+        tie_word_embeddings: i32,
+        max_rows: i32,
+        param_ptrs: *const *const f32,
+        param_sizes: *const i64,
+        m_ptrs: *const *const f32,
+        v_ptrs: *const *const f32,
+        n_params: i32,
+    ) -> *mut std::ffi::c_void;
+    /// Frees a CUDA trainer handle created by [`hsf_cuda_trainer_create`].
+    pub fn hsf_cuda_trainer_destroy(handle: *mut std::ffi::c_void);
+    /// Zeros all device-resident gradient buffers on `handle`.
+    pub fn hsf_cuda_trainer_zero_grad(handle: *mut std::ffi::c_void);
+    /// Evaluates cross-entropy loss on device without accumulating gradients.
+    pub fn hsf_cuda_trainer_eval_loss(
+        handle: *mut std::ffi::c_void,
+        tokens: *const i32,
+        targets: *const i32,
+        batch: i32,
+        seq_len: i32,
+        ignore_index: i32,
+        loss_out: *mut f32,
+        valid_out: *mut i32,
+    ) -> i32;
+    /// Runs device-resident forward + backward pass and accumulates parameter gradients.
+    pub fn hsf_cuda_trainer_forward_backward(
+        handle: *mut std::ffi::c_void,
+        tokens: *const i32,
+        targets: *const i32,
+        batch: i32,
+        seq_len: i32,
+        ignore_index: i32,
+        loss_out: *mut f32,
+        valid_out: *mut i32,
+    ) -> i32;
+    /// Runs fused AdamW optimizer update with gradient clipping on device.
+    pub fn hsf_cuda_trainer_adamw_step(
+        handle: *mut std::ffi::c_void,
+        grad_scale: f32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        step_num: i32,
+        gnorm_out: *mut f32,
+    ) -> i32;
+    /// Copies device-resident parameters and AdamW moments back to host slices.
+    pub fn hsf_cuda_trainer_sync_to_host(
+        handle: *mut std::ffi::c_void,
+        param_ptrs: *const *mut f32,
+        m_ptrs: *const *mut f32,
+        v_ptrs: *const *mut f32,
+        n_params: i32,
+    );
+    /// Averages FP32 gradients across multiple device-resident CUDA trainers (sum -> scale 1/N -> broadcast).
+    pub fn hsf_cuda_trainer_allreduce_grads(
+        handles: *const *mut std::ffi::c_void,
+        n_devices: i32,
+    ) -> i32;
+
+    /// Cross-checks the tensor-core (mma) training attention kernels against the FP32 tiled ones on
+    /// random inputs; writes `[out rel, lse abs, dq rel, dk rel, dv rel]` errors to `errs_out`.
+    /// Returns 1 if run, 0 if the mma path is unsupported (device < sm_80 / head_dim), -1 on failure.
+    pub fn hsf_cuda_attn_selftest(
+        batch: i32,
+        seq: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        seed: u64,
+        errs_out: *mut f32,
+    ) -> i32;
+    /// Times training attention fwd/bwd per kernel family; writes ms
+    /// `[naive fwd, naive bwd, tiled fwd, tiled bwd, mma fwd, mma bwd]` (-1 = unsupported/skipped).
+    pub fn hsf_cuda_attn_bench(
+        batch: i32,
+        seq: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        iters: i32,
+        include_naive: i32,
+        ms_out: *mut f32,
+    ) -> i32;
+
+    /// Converts `n` IEEE-754 BF16 values (`u16`) to F32.
+    pub fn hsf_bf16_to_f32(src: *const u16, dst: *mut f32, n: i32);
+    /// Converts `n` F32 values to IEEE-754 BF16 (`u16`).
+    pub fn hsf_f32_to_bf16(src: *const f32, dst: *mut u16, n: i32);
+    /// Converts `n` IEEE-754 FP16 values (`u16`) to F32.
+    pub fn hsf_f16_to_f32(src: *const u16, dst: *mut f32, n: i32);
+    /// Quantizes `n` F32 values into symmetric `Q8_0` (`i8` + per-block `f32` scale).
+    pub fn hsf_quantize_q8_0(src: *const f32, q: *mut i8, scales: *mut f32, n: i32, block_size: i32);
+    /// Computes matrix multiplication `C = A * B^T` with `Q8_0`-quantized `B`.
+    pub fn hsf_sgemm_q8_0(
+        m: i32,
+        n: i32,
+        k: i32,
+        a: *const f32,
+        b_q: *const i8,
+        b_scales: *const f32,
+        block_size: i32,
+        c: *mut f32,
+    );
+    /// Quantizes a `[rows, cols]` F32 matrix into symmetric block-32 `Q4_0` (`u8` packed nibbles + `f32` scales).
+    pub fn hsf_quantize_q4_0(
+        src: *const f32,
+        packed: *mut u8,
+        scales: *mut f32,
+        rows: i32,
+        cols: i32,
+    );
+    /// Computes matrix multiplication `C = A * B^T` with block-32 `Q4_0`-quantized `B`.
+    pub fn hsf_sgemm_q4_0(
+        a: *const f32,
+        b_packed: *const u8,
+        b_scales: *const f32,
+        c: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+    );
+
+    /// Row-major single-precision matrix multiplication (`C = alpha * op(A) * op(B) + beta * C`).
+    pub fn hsf_sgemm(
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+
+    /// Forward RMSNorm over `rows` vectors of width `dim`.
+    pub fn hsf_rmsnorm_fwd(
+        x: *const f32,
+        weight: *const f32,
+        out: *mut f32,
+        inv_rms: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    );
+
+    /// Backward pass for RMSNorm, accumulating `dx` and `dweight`.
+    pub fn hsf_rmsnorm_bwd(
+        dout: *const f32,
+        x: *const f32,
+        weight: *const f32,
+        inv_rms: *const f32,
+        dx: *mut f32,
+        dweight: *mut f32,
+        rows: i32,
+        dim: i32,
+    );
+
+    /// Applies Rotary Position Embeddings (RoPE) in-place to `q` and optionally `k`.
+    pub fn hsf_rope_fwd(
+        q: *mut f32,
+        k: *mut f32,
+        batch: i32,
+        seq_len: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        theta: f32,
+    );
+
+    /// Backward pass for Rotary Position Embeddings (RoPE) on `dq` and optionally `dk`.
+    pub fn hsf_rope_bwd(
+        dq: *mut f32,
+        dk: *mut f32,
+        batch: i32,
+        seq_len: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        theta: f32,
+    );
+
+    /// Computes SwiGLU activation `silu(gate) * up` into `out`.
+    pub fn hsf_swiglu_fwd(gate: *const f32, up: *const f32, out: *mut f32, n: i32);
+
+    /// Backward pass for SwiGLU activation into `dgate` and `dup`.
+    pub fn hsf_swiglu_bwd(
+        dout: *const f32,
+        gate: *const f32,
+        up: *const f32,
+        dgate: *mut f32,
+        dup: *mut f32,
+        n: i32,
+    );
+
+    /// Forward causal Grouped-Query Attention (GQA) with online softmax and optional LSE output.
+    pub fn hsf_causal_gqa_fwd(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        lse: *mut f32,
+        batch: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        scale: f32,
+    );
+
+    /// Backward pass for causal Grouped-Query Attention (GQA).
+    pub fn hsf_causal_gqa_bwd(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *const f32,
+        lse: *const f32,
+        dout: *const f32,
+        dq: *mut f32,
+        dk: *mut f32,
+        dv: *mut f32,
+        batch: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        scale: f32,
+    );
+
+    /// Fused numerically-stable cross-entropy loss and optional gradient `dlogits`.
+    pub fn hsf_cross_entropy_fwd_bwd(
+        logits: *const f32,
+        targets: *const i32,
+        dlogits: *mut f32,
+        loss_out: *mut f32,
+        valid_count_out: *mut i32,
+        rows: i32,
+        vocab_size: i32,
+        ignore_index: i32,
+    );
+
+    /// In-place decoupled AdamW optimizer update for a parameter slice.
+    pub fn hsf_adamw_step(
+        param: *mut f32,
+        grad: *const f32,
+        m: *mut f32,
+        v: *mut f32,
+        n: i32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        bc1: f32,
+        bc2: f32,
+        grad_scale: f32,
+    );
+
+    /// Elementwise vector addition `out = a + b`.
+    pub fn hsf_vec_add(a: *const f32, b: *const f32, out: *mut f32, n: i32);
+    /// Elementwise fused multiply-add `y += alpha * x`.
+    pub fn hsf_vec_axpy(alpha: f32, x: *const f32, y: *mut f32, n: i32);
+}
+
+/// RAII wrapper around a device-resident CUDA transformer training context.
+pub struct CudaDeviceTrainer {
+    handle: *mut std::ffi::c_void,
+    device_id: i32,
+}
+
+// Each `CudaDeviceTrainer` owns an independent device context and sets `cudaSetDevice(device_id)`
+// at the start of every C API call, so distinct trainers can execute concurrently on separate GPUs.
+unsafe impl Send for CudaDeviceTrainer {}
+unsafe impl Sync for CudaDeviceTrainer {}
+
+impl CudaDeviceTrainer {
+    /// Creates a new CUDA-resident trainer on `device_id` with optional activation checkpointing.
+    ///
+    /// # Safety
+    /// All pointer slices must point to valid contiguous buffers matching `param_sizes` for the
+    /// duration of initialization.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_on_device(
+        vocab_size: usize,
+        dim: usize,
+        hidden_dim: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: bool,
+        qkv_bias: bool,
+        tie_word_embeddings: bool,
+        max_rows: usize,
+        param_ptrs: &[*const f32],
+        param_sizes: &[i64],
+        m_ptrs: &[*const f32],
+        v_ptrs: &[*const f32],
+        device_id: i32,
+        grad_checkpoint: bool,
+    ) -> Option<Self> {
+        let handle = unsafe {
+            hsf_cuda_trainer_create_on_device(
+                vocab_size as i32,
+                dim as i32,
+                hidden_dim as i32,
+                n_layers as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                rope_theta,
+                rms_norm_eps,
+                qk_norm as i32,
+                qkv_bias as i32,
+                tie_word_embeddings as i32,
+                max_rows as i32,
+                param_ptrs.as_ptr(),
+                param_sizes.as_ptr(),
+                m_ptrs.as_ptr(),
+                v_ptrs.as_ptr(),
+                param_ptrs.len() as i32,
+                device_id,
+                grad_checkpoint as i32,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle, device_id })
+        }
+    }
+
+    /// Creates a new CUDA-resident trainer on device 0 without activation checkpointing.
+    ///
+    /// # Safety
+    /// All pointer slices must point to valid contiguous buffers matching `param_sizes` for the
+    /// duration of initialization.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(
+        vocab_size: usize,
+        dim: usize,
+        hidden_dim: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: bool,
+        qkv_bias: bool,
+        tie_word_embeddings: bool,
+        max_rows: usize,
+        param_ptrs: &[*const f32],
+        param_sizes: &[i64],
+        m_ptrs: &[*const f32],
+        v_ptrs: &[*const f32],
+    ) -> Option<Self> {
+        unsafe {
+            Self::new_on_device(
+                vocab_size,
+                dim,
+                hidden_dim,
+                n_layers,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                rope_theta,
+                rms_norm_eps,
+                qk_norm,
+                qkv_bias,
+                tie_word_embeddings,
+                max_rows,
+                param_ptrs,
+                param_sizes,
+                m_ptrs,
+                v_ptrs,
+                0,
+                false,
+            )
+        }
+    }
+
+    /// Returns the CUDA device index this trainer is bound to.
+    pub fn device_id(&self) -> i32 {
+        self.device_id
+    }
+
+    /// Averages FP32 gradients across all `trainers` (sum into device 0, scale by `1/N`, broadcast).
+    pub fn allreduce_grads(trainers: &[Self]) -> bool {
+        if trainers.len() <= 1 {
+            return true;
+        }
+        let handles: Vec<*mut std::ffi::c_void> = trainers.iter().map(|t| t.handle).collect();
+        unsafe { hsf_cuda_trainer_allreduce_grads(handles.as_ptr(), handles.len() as i32) != 0 }
+    }
+
+    /// Zeros all device-resident gradient buffers.
+    pub fn zero_grad(&self) {
+        unsafe { hsf_cuda_trainer_zero_grad(self.handle) };
+    }
+
+    /// Evaluates cross-entropy loss on device and returns `(loss_sum, valid_token_count)`.
+    pub fn eval_loss(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
+        let mut loss = 0.0f32;
+        let mut valid = 0i32;
+        unsafe {
+            hsf_cuda_trainer_eval_loss(
+                self.handle,
+                tokens.as_ptr(),
+                targets.as_ptr(),
+                batch as i32,
+                seq_len as i32,
+                ignore_index,
+                &mut loss,
+                &mut valid,
+            );
+        }
+        (loss, valid as usize)
+    }
+
+    /// Runs device forward + backward pass and returns `(loss_sum, valid_token_count)`.
+    pub fn forward_backward(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
+        let mut loss = 0.0f32;
+        let mut valid = 0i32;
+        unsafe {
+            hsf_cuda_trainer_forward_backward(
+                self.handle,
+                tokens.as_ptr(),
+                targets.as_ptr(),
+                batch as i32,
+                seq_len as i32,
+                ignore_index,
+                &mut loss,
+                &mut valid,
+            );
+        }
+        (loss, valid as usize)
+    }
+
+    /// Applies an AdamW optimizer step on device with optional global gradient norm clipping, returning the pre-clip gradient norm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_step(
+        &self,
+        grad_scale: f32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        step_num: usize,
+    ) -> f32 {
+        let mut gnorm = 0.0f32;
+        unsafe {
+            hsf_cuda_trainer_adamw_step(
+                self.handle,
+                grad_scale,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                grad_clip,
+                step_num as i32,
+                &mut gnorm,
+            );
+        }
+        gnorm
+    }
+
+    /// Copies device parameters and AdamW moment buffers back to host memory.
+    ///
+    /// # Safety
+    /// Each pointer in `param_ptrs`, `m_ptrs`, and `v_ptrs` must be valid and writable for the
+    /// full size of the corresponding parameter tensor.
+    pub unsafe fn sync_to_host(&self, param_ptrs: &mut [*mut f32], m_ptrs: &mut [*mut f32], v_ptrs: &mut [*mut f32]) {
+        unsafe {
+            hsf_cuda_trainer_sync_to_host(
+                self.handle,
+                param_ptrs.as_ptr(),
+                m_ptrs.as_ptr(),
+                v_ptrs.as_ptr(),
+                param_ptrs.len() as i32,
+            );
+        }
+    }
+}
+
+impl Drop for CudaDeviceTrainer {
+    fn drop(&mut self) {
+        unsafe { hsf_cuda_trainer_destroy(self.handle) };
+    }
+}
+
+/// Compares the tensor-core (mma) CUDA training attention kernels with the FP32 tiled kernels on
+/// random inputs. Returns `Ok(Some([out_rel, lse_abs, dq_rel, dk_rel, dv_rel]))`, `Ok(None)` if the
+/// mma path is unsupported on this device/head_dim, or `Err` on a CUDA failure.
+pub fn cuda_attn_selftest(
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    seed: u64,
+) -> Result<Option<[f32; 5]>, String> {
+    let mut errs = [0.0f32; 5];
+    let rc = unsafe {
+        hsf_cuda_attn_selftest(batch as i32, seq as i32, n_heads as i32, n_kv_heads as i32, head_dim as i32, seed, errs.as_mut_ptr())
+    };
+    match rc {
+        1 => Ok(Some(errs)),
+        0 => Ok(None),
+        _ => Err("CUDA attention selftest failed (allocation or kernel error)".into()),
+    }
+}
+
+/// Benchmarks CUDA training attention (forward, backward ms per call) for each kernel family:
+/// `[naive, tiled, mma]`, each `Some((fwd_ms, bwd_ms))` or `None` if unsupported/skipped.
+pub fn cuda_attn_bench(
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    iters: usize,
+    include_naive: bool,
+) -> Result<[Option<(f32, f32)>; 3], String> {
+    let mut ms = [-1.0f32; 6];
+    let rc = unsafe {
+        hsf_cuda_attn_bench(
+            batch as i32,
+            seq as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            iters as i32,
+            include_naive as i32,
+            ms.as_mut_ptr(),
+        )
+    };
+    if rc != 1 {
+        return Err("CUDA attention benchmark failed (allocation or kernel error)".into());
+    }
+    let pick = |i: usize| if ms[2 * i] >= 0.0 { Some((ms[2 * i], ms[2 * i + 1])) } else { None };
+    Ok([pick(0), pick(1), pick(2)])
+}
+
+/// Converts a slice of BF16 (`u16`) values into F32.
+pub fn bf16_to_f32(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    unsafe { hsf_bf16_to_f32(src.as_ptr(), dst.as_mut_ptr(), src.len() as i32) };
+}
+
+/// Converts a slice of FP16 (`u16`) values into F32.
+pub fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    unsafe { hsf_f16_to_f32(src.as_ptr(), dst.as_mut_ptr(), src.len() as i32) };
+}
+
+/// Quantizes an F32 slice into symmetric `Q8_0` blocks, returning `(quantized_i8, block_scales)`.
+pub fn quantize_q8_0(src: &[f32], block_size: usize) -> (Vec<i8>, Vec<f32>) {
+    let n = src.len();
+    let num_blocks = (n + block_size - 1) / block_size;
+    let mut q = vec![0i8; n];
+    let mut scales = vec![0.0f32; num_blocks];
+    unsafe {
+        hsf_quantize_q8_0(
+            src.as_ptr(),
+            q.as_mut_ptr(),
+            scales.as_mut_ptr(),
+            n as i32,
+            block_size as i32,
+        );
+    }
+    (q, scales)
+}
+
+/// Computes `C = A * B^T` where `B` is `Q8_0`-quantized with `block_size`.
+pub fn sgemm_q8_0(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b_q: &[i8],
+    b_scales: &[f32],
+    block_size: usize,
+    c: &mut [f32],
+) {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b_q.len(), n * k);
+    assert_eq!(c.len(), m * n);
+    unsafe {
+        hsf_sgemm_q8_0(
+            m as i32,
+            n as i32,
+            k as i32,
+            a.as_ptr(),
+            b_q.as_ptr(),
+            b_scales.as_ptr(),
+            block_size as i32,
+            c.as_mut_ptr(),
+        );
+    }
+}
+
+/// Number of weights per symmetric `Q4_0` quantization block.
+pub const Q4_0_BLOCK_SIZE: usize = 32;
+
+/// Quantizes a row-major `[rows, cols]` F32 matrix into symmetric block-32 `Q4_0` format.
+///
+/// Each block of 32 weights stores one `f32` scale (`amax / 7.0`) and 16 packed bytes where:
+/// - low nibble  (`byte & 0x0F`): `q[0..16] + 8` in `0..=15`
+/// - high nibble (`byte >> 4`):   `q[16..32] + 8` in `0..=15`
+///
+/// Returns `(packed_bytes, scales)` with lengths `rows * ceil(cols / 32) * 16` and `rows * ceil(cols / 32)`.
+pub fn quantize_q4_0(src: &[f32], rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
+    assert_eq!(src.len(), rows * cols);
+    let blocks_per_row = cols.div_ceil(Q4_0_BLOCK_SIZE);
+    let mut packed = vec![0u8; rows * blocks_per_row * 16];
+    let mut scales = vec![0.0f32; rows * blocks_per_row];
+    unsafe {
+        hsf_quantize_q4_0(
+            src.as_ptr(),
+            packed.as_mut_ptr(),
+            scales.as_mut_ptr(),
+            rows as i32,
+            cols as i32,
+        );
+    }
+    (packed, scales)
+}
+
+/// Computes `C = A * B^T` (`[m, k] * [n, k]^T -> [m, n]`) where `B` is block-32 `Q4_0`-quantized.
+pub fn sgemm_q4_0(
+    a: &[f32],
+    b_packed: &[u8],
+    b_scales: &[f32],
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let blocks_per_row = k.div_ceil(Q4_0_BLOCK_SIZE);
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b_packed.len(), n * blocks_per_row * 16);
+    assert_eq!(b_scales.len(), n * blocks_per_row);
+    assert_eq!(c.len(), m * n);
+    unsafe {
+        hsf_sgemm_q4_0(
+            a.as_ptr(),
+            b_packed.as_ptr(),
+            b_scales.as_ptr(),
+            c.as_mut_ptr(),
+            m as i32,
+            n as i32,
+            k as i32,
+        );
+    }
+}
+
+/// Row-major SGEMM: C = alpha * op(A) * op(B) + beta * C
+pub fn sgemm(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    b: &[f32],
+    beta: f32,
+    c: &mut [f32],
+) {
+    let lda = if trans_a { m } else { k };
+    let ldb = if trans_b { k } else { n };
+    let ldc = n;
+    assert!(a.len() >= if trans_a { k * m } else { m * k });
+    assert!(b.len() >= if trans_b { n * k } else { k * n });
+    assert!(c.len() >= m * n);
+    unsafe {
+        hsf_sgemm(
+            trans_a as i32,
+            trans_b as i32,
+            m as i32,
+            n as i32,
+            k as i32,
+            alpha,
+            a.as_ptr(),
+            lda as i32,
+            b.as_ptr(),
+            ldb as i32,
+            beta,
+            c.as_mut_ptr(),
+            ldc as i32,
+        );
+    }
+}
+
+/// Applies forward RMSNorm across `rows` of length `dim`, optionally recording `inv_rms`.
+pub fn rmsnorm_fwd(
+    x: &[f32],
+    weight: &[f32],
+    out: &mut [f32],
+    inv_rms: Option<&mut [f32]>,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(out.len(), rows * dim);
+    let inv_ptr = match inv_rms {
+        Some(buf) => {
+            assert_eq!(buf.len(), rows);
+            buf.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_rmsnorm_fwd(
+            x.as_ptr(),
+            weight.as_ptr(),
+            out.as_mut_ptr(),
+            inv_ptr,
+            rows as i32,
+            dim as i32,
+            eps,
+        );
+    }
+}
+
+/// Computes backward RMSNorm gradients `dx` and `dweight`.
+pub fn rmsnorm_bwd(
+    dout: &[f32],
+    x: &[f32],
+    weight: &[f32],
+    inv_rms: &[f32],
+    dx: &mut [f32],
+    dweight: &mut [f32],
+    rows: usize,
+    dim: usize,
+) {
+    assert_eq!(dout.len(), rows * dim);
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(inv_rms.len(), rows);
+    assert_eq!(dx.len(), rows * dim);
+    assert_eq!(dweight.len(), dim);
+    unsafe {
+        hsf_rmsnorm_bwd(
+            dout.as_ptr(),
+            x.as_ptr(),
+            weight.as_ptr(),
+            inv_rms.as_ptr(),
+            dx.as_mut_ptr(),
+            dweight.as_mut_ptr(),
+            rows as i32,
+            dim as i32,
+        );
+    }
+}
+
+/// Applies forward Rotary Position Embeddings (RoPE) in-place to `q` and optionally `k`.
+pub fn rope_fwd(
+    q: &mut [f32],
+    k: Option<&mut [f32]>,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    theta: f32,
+) {
+    assert_eq!(q.len(), batch * seq_len * n_heads * head_dim);
+    let k_ptr = match k {
+        Some(kb) => {
+            assert_eq!(kb.len(), batch * seq_len * n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_rope_fwd(
+            q.as_mut_ptr(),
+            k_ptr,
+            batch as i32,
+            seq_len as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            theta,
+        );
+    }
+}
+
+/// Applies backward Rotary Position Embeddings (RoPE) in-place to `dq` and optionally `dk`.
+pub fn rope_bwd(
+    dq: &mut [f32],
+    dk: Option<&mut [f32]>,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    theta: f32,
+) {
+    assert_eq!(dq.len(), batch * seq_len * n_heads * head_dim);
+    let dk_ptr = match dk {
+        Some(kb) => {
+            assert_eq!(kb.len(), batch * seq_len * n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_rope_bwd(
+            dq.as_mut_ptr(),
+            dk_ptr,
+            batch as i32,
+            seq_len as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            theta,
+        );
+    }
+}
+
+/// Computes SwiGLU forward pass `silu(gate) * up` into `out`.
+pub fn swiglu_fwd(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len();
+    assert_eq!(up.len(), n);
+    assert_eq!(out.len(), n);
+    unsafe { hsf_swiglu_fwd(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n as i32) };
+}
+
+/// Computes SwiGLU backward pass into `dgate` and `dup`.
+pub fn swiglu_bwd(
+    dout: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    dgate: &mut [f32],
+    dup: &mut [f32],
+) {
+    let n = dout.len();
+    assert_eq!(gate.len(), n);
+    assert_eq!(up.len(), n);
+    assert_eq!(dgate.len(), n);
+    assert_eq!(dup.len(), n);
+    unsafe {
+        hsf_swiglu_bwd(
+            dout.as_ptr(),
+            gate.as_ptr(),
+            up.as_ptr(),
+            dgate.as_mut_ptr(),
+            dup.as_mut_ptr(),
+            n as i32,
+        );
+    }
+}
+
+/// Computes forward causal Grouped-Query Attention (GQA) with optional log-sum-exp output.
+#[allow(clippy::too_many_arguments)]
+pub fn causal_gqa_fwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    lse: Option<&mut [f32]>,
+    batch: usize,
+    seq_q: usize,
+    seq_kv: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    scale: f32,
+) {
+    let lse_ptr = match lse {
+        Some(buf) => {
+            assert_eq!(buf.len(), batch * n_heads * seq_q);
+            buf.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        hsf_causal_gqa_fwd(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_mut_ptr(),
+            lse_ptr,
+            batch as i32,
+            seq_q as i32,
+            seq_kv as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            scale,
+        );
+    }
+}
+
+/// Computes backward causal Grouped-Query Attention (GQA) gradients `dq`, `dk`, and `dv`.
+#[allow(clippy::too_many_arguments)]
+pub fn causal_gqa_bwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &[f32],
+    lse: &[f32],
+    dout: &[f32],
+    dq: &mut [f32],
+    dk: &mut [f32],
+    dv: &mut [f32],
+    batch: usize,
+    seq_q: usize,
+    seq_kv: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    scale: f32,
+) {
+    unsafe {
+        hsf_causal_gqa_bwd(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_ptr(),
+            lse.as_ptr(),
+            dout.as_ptr(),
+            dq.as_mut_ptr(),
+            dk.as_mut_ptr(),
+            dv.as_mut_ptr(),
+            batch as i32,
+            seq_q as i32,
+            seq_kv as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            scale,
+        );
+    }
+}
+
+/// Computes cross-entropy loss and optional logit gradients, returning `(loss_sum, valid_tokens)`.
+pub fn cross_entropy_fwd_bwd(
+    logits: &[f32],
+    targets: &[i32],
+    mut dlogits: Option<&mut [f32]>,
+    rows: usize,
+    vocab_size: usize,
+    ignore_index: i32,
+) -> (f32, usize) {
+    assert_eq!(logits.len(), rows * vocab_size);
+    assert_eq!(targets.len(), rows);
+    let dptr = match dlogits.as_deref_mut() {
+        Some(buf) => {
+            assert_eq!(buf.len(), rows * vocab_size);
+            buf.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let mut loss = 0.0f32;
+    let mut valid_count = 0i32;
+    unsafe {
+        hsf_cross_entropy_fwd_bwd(
+            logits.as_ptr(),
+            targets.as_ptr(),
+            dptr,
+            &mut loss,
+            &mut valid_count,
+            rows as i32,
+            vocab_size as i32,
+            ignore_index,
+        );
+    }
+    (loss, valid_count as usize)
+}
+
+/// Performs a decoupled AdamW update on `param` with bias-correction factors `bc1` and `bc2`.
+#[allow(clippy::too_many_arguments)]
+pub fn adamw_step(
+    param: &mut [f32],
+    grad: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    bc1: f32,
+    bc2: f32,
+    grad_scale: f32,
+) {
+    let n = param.len();
+    assert_eq!(grad.len(), n);
+    assert_eq!(m.len(), n);
+    assert_eq!(v.len(), n);
+    unsafe {
+        hsf_adamw_step(
+            param.as_mut_ptr(),
+            grad.as_ptr(),
+            m.as_mut_ptr(),
+            v.as_mut_ptr(),
+            n as i32,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            bc1,
+            bc2,
+            grad_scale,
+        );
+    }
+}
+
+/// Computes elementwise vector addition `out = a + b`.
+pub fn vec_add(a: &[f32], b: &[f32], out: &mut [f32]) {
+    let n = a.len();
+    assert_eq!(b.len(), n);
+    assert_eq!(out.len(), n);
+    unsafe { hsf_vec_add(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n as i32) };
+}
+
+/// Computes elementwise vector axpy `y += alpha * x`.
+pub fn vec_axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len();
+    assert_eq!(y.len(), n);
+    unsafe { hsf_vec_axpy(alpha, x.as_ptr(), y.as_mut_ptr(), n as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{get_backend, set_backend, DeviceBackend};
+
+    #[test]
+    fn test_sgemm() {
+        let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]; // 2x3
+        let b = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0]; // 3x2
+        let mut c = [0.0f32; 4]; // 2x2
+        sgemm(false, false, 2, 2, 3, 1.0, &a, &b, 0.0, &mut c);
+        assert!((c[0] - 58.0).abs() < 1e-4);
+        assert!((c[1] - 64.0).abs() < 1e-4);
+        assert!((c[2] - 139.0).abs() < 1e-4);
+        assert!((c[3] - 154.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_rope_roundtrip() {
+        let orig_q = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let mut q = orig_q.clone();
+        rope_fwd(&mut q, None, 1, 2, 1, 1, 4, 3, 10000.0);
+        assert!((q[0] - orig_q[0]).abs() > 1e-3);
+        rope_bwd(&mut q, None, 1, 2, 1, 1, 4, 3, 10000.0);
+        for (a, b) in q.iter().zip(orig_q.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_rmsnorm_grad_check() {
+        let x = vec![0.5f32, -1.2, 0.8, 1.5, -0.3, 0.9, 2.1, -0.7];
+        let w = vec![1.1f32, 0.9, 1.2, 0.8];
+        let dout = vec![0.3f32, -0.5, 0.7, 0.2, 0.1, 0.4, -0.6, 0.8];
+        let mut out = vec![0.0f32; 8];
+        let mut inv_rms = vec![0.0f32; 2];
+        rmsnorm_fwd(&x, &w, &mut out, Some(&mut inv_rms), 2, 4, 1e-5);
+
+        let mut dx = vec![0.0f32; 8];
+        let mut dw = vec![0.0f32; 4];
+        rmsnorm_bwd(&dout, &x, &w, &inv_rms, &mut dx, &mut dw, 2, 4);
+
+        let eps = 1e-3f32;
+        for i in 0..8 {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[i] += eps;
+            xm[i] -= eps;
+            let mut op = vec![0.0f32; 8];
+            let mut om = vec![0.0f32; 8];
+            rmsnorm_fwd(&xp, &w, &mut op, None, 2, 4, 1e-5);
+            rmsnorm_fwd(&xm, &w, &mut om, None, 2, 4, 1e-5);
+            let num: f32 = op.iter().zip(om.iter()).zip(dout.iter())
+                .map(|((p, m), d)| (p - m) * d / (2.0 * eps))
+                .sum();
+            assert!((dx[i] - num).abs() < 1e-2, "dx[{i}]={} vs {num}", dx[i]);
+        }
+    }
+
+    #[test]
+    fn test_q8_and_bf16_and_metal() {
+        // bf16: 1.0f32 is 0x3f80_0000 -> bf16 0x3f80
+        let bf = [0x3f80u16, 0xc000u16]; // 1.0, -2.0
+        let mut f = [0.0f32; 2];
+        bf16_to_f32(&bf, &mut f);
+        assert!((f[0] - 1.0).abs() < 1e-6);
+        assert!((f[1] + 2.0).abs() < 1e-6);
+
+        // Q8_0 quantized matmul vs float sgemm
+        let a: Vec<f32> = (0..64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect(); // 2x32
+        let b: Vec<f32> = (0..96).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect(); // 3x32
+        let (bq, bsc) = quantize_q8_0(&b, 32);
+        let mut c_ref = [0.0f32; 6];
+        let mut c_q8 = [0.0f32; 6];
+        sgemm(false, true, 2, 3, 32, 1.0, &a, &b, 0.0, &mut c_ref);
+        sgemm_q8_0(2, 3, 32, &a, &bq, &bsc, 32, &mut c_q8);
+        for (r, q) in c_ref.iter().zip(c_q8.iter()) {
+            assert!((r - q).abs() < 0.05, "ref={r} vs q8={q}");
+        }
+
+        // Metal GPU check if on Apple Silicon
+        let prev = get_backend();
+        set_backend(DeviceBackend::Metal);
+        let a_big = vec![1.0f32; 64 * 64];
+        let b_big = vec![2.0f32; 64 * 64];
+        let mut c_big = vec![0.0f32; 64 * 64];
+        sgemm(false, false, 64, 64, 64, 1.0, &a_big, &b_big, 0.0, &mut c_big);
+        assert!((c_big[0] - 128.0).abs() < 1e-3);
+        set_backend(prev);
+    }
+}
+
+#[cfg(test)]
+mod q4_tests {
+    use super::*;
+    use crate::{get_backend, metal_available, set_backend, DeviceBackend};
+
+    fn lcg_vec(len: usize, mut state: u64) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+            out.push(u * 0.5);
+        }
+        out
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+    }
+
+    #[test]
+    fn test_q4_0_cpu_and_metal_sgemm_accuracy() {
+        // Test both exact multiple of 32 (k=128) and partial tail block (k=77), plus M=1 GEMV and M=4 SGEMM.
+        let prev_backend = get_backend();
+        for &(m, n, k) in &[(1usize, 64usize, 128usize), (4, 64, 128), (3, 48, 77)] {
+            let a = lcg_vec(m * k, 0x1234_5678 ^ (k as u64));
+            let b = lcg_vec(n * k, 0x9abc_def0 ^ (n as u64));
+            let mut c_ref = vec![0.0f32; m * n];
+            set_backend(DeviceBackend::Cpu);
+            sgemm(false, true, m, n, k, 1.0, &a, &b, 0.0, &mut c_ref);
+
+            let (b_packed, b_scales) = quantize_q4_0(&b, n, k);
+            let mut c_cpu = vec![0.0f32; m * n];
+            set_backend(DeviceBackend::Cpu);
+            sgemm_q4_0(&a, &b_packed, &b_scales, &mut c_cpu, m, n, k);
+
+            let sim_cpu = cosine_sim(&c_ref, &c_cpu);
+            assert!(
+                sim_cpu > 0.99,
+                "Q4_0 CPU cosine similarity too low for ({m},{n},{k}): {sim_cpu}"
+            );
+
+            if metal_available() {
+                let mut c_metal = vec![0.0f32; m * n];
+                set_backend(DeviceBackend::Metal);
+                sgemm_q4_0(&a, &b_packed, &b_scales, &mut c_metal, m, n, k);
+
+                let max_diff = c_cpu
+                    .iter()
+                    .zip(c_metal.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "Q4_0 Metal vs CPU mismatch for ({m},{n},{k}): max_diff={max_diff}"
+                );
+            }
+        }
+        set_backend(prev_backend);
+    }
+}

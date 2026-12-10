@@ -49,7 +49,14 @@ jobs:
         run: cargo build --workspace --release
 
       - name: Run Workspace Test Suite (Release)
-        run: cargo test --workspace --release
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --release --no-fail-fast 2>&1 | tee /tmp/test.log; then
+            grep -E "^test .* FAILED$|^thread .* panicked|assertion" /tmp/test.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Check CUDA Feature Graph (Stubs)
         env:

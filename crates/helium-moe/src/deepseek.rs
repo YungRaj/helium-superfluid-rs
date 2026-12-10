@@ -2064,6 +2064,50 @@ impl DeepSeekV3Model {
         generated
     }
 
+    /// Autoregressive generation with compressed `MlaKvCache`, configurable sampling
+    /// (`helium_core::SamplerConfig`), early stop on `stop_tokens`, and a per-token callback
+    /// (`on_token`) for streaming.
+    pub fn generate_with_sampler(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &helium_core::SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, String> {
+        if prompt.is_empty() {
+            return Err("deepseek generate: empty prompt".into());
+        }
+        let v = self.cfg.vocab_size;
+        if let Some(&bad) = prompt.iter().find(|&&t| (t as usize) >= v) {
+            return Err(format!("deepseek generate: prompt token {bad} out of range (vocab {v})"));
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let mut cache = MlaKvCache::new(&self.cfg);
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut logits = self.forward_with_cache(prompt, &mut cache, None);
+        let mut generated = Vec::with_capacity(max_new);
+
+        for step in 0..max_new {
+            let last = &logits[logits.len() - v..];
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache, None);
+            }
+        }
+        Ok(generated)
+    }
+
     /// Forward + backward pass computing mean cross-entropy loss and exact LoRA adapter gradients.
     pub fn forward_backward_lora(
         &self,
@@ -2612,5 +2656,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generate_with_sampler_matches_greedy_and_honors_stops_and_callback() {
+        let cfg = tiny_v3_config();
+        let model = DeepSeekV3Model::random_tiny(cfg, 19);
+        let prompt = [2u32, 5, 9, 12];
+        let greedy_ref = model.generate_greedy(&prompt, 6, None);
+
+        let greedy_cfg = helium_core::SamplerConfig {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+        };
+        let mut streamed = Vec::new();
+        let out = model
+            .generate_with_sampler(&prompt, 6, &greedy_cfg, 42, &[], |t| streamed.push(t))
+            .unwrap();
+        assert_eq!(out, greedy_ref);
+        assert_eq!(streamed, greedy_ref);
+
+        // Stop immediately when stop_token is produced
+        let stop_tok = greedy_ref[2];
+        let mut stopped_stream = Vec::new();
+        let stopped = model
+            .generate_with_sampler(&prompt, 6, &greedy_cfg, 42, &[stop_tok], |t| stopped_stream.push(t))
+            .unwrap();
+        assert_eq!(stopped, &greedy_ref[..=2]);
+        assert_eq!(stopped_stream, stopped);
+
+        // Sampling with temperature > 0 is deterministic for the same seed
+        let samp_cfg = helium_core::SamplerConfig {
+            temperature: 0.8,
+            top_k: 16,
+            top_p: 0.9,
+            min_p: 0.0,
+            repetition_penalty: 1.05,
+        };
+        let s1 = model.generate_with_sampler(&prompt, 5, &samp_cfg, 123, &[], |_| {}).unwrap();
+        let s2 = model.generate_with_sampler(&prompt, 5, &samp_cfg, 123, &[], |_| {}).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(s1.len(), 5);
     }
 }

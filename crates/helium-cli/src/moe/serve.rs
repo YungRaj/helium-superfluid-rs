@@ -10,6 +10,7 @@ use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, Th
 use super::data::augment_with_rag;
 use super::engine::Engine;
 use helium_core::{RagIndex, SamplerConfig};
+use helium_moe::deepseek::DeepSeekV3Model;
 use helium_moe::gpu::Backend;
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -355,6 +356,65 @@ impl MoeChat {
     }
 }
 
+fn build_chat_prompt(
+    req: &ChatRequest,
+    system: Option<&str>,
+    rag: Option<&RagIndex>,
+    rag_top_k: usize,
+    tmpl: &ChatTemplate,
+    default_think: bool,
+) -> String {
+    let mut msgs: Vec<Msg> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let mut content = m.content.clone();
+            if m.role == "assistant" && !m.tool_calls.is_empty() {
+                for tc in &m.tool_calls {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    let args_val = if helium_core::json::parse_json(&tc.arguments).is_ok() {
+                        tc.arguments.clone()
+                    } else {
+                        format!(
+                            "\"{}\"",
+                            tc.arguments.replace('\\', "\\\\").replace('"', "\\\"")
+                        )
+                    };
+                    content.push_str(&format!(
+                        "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
+                        tc.name.replace('\\', "\\\\").replace('"', "\\\""),
+                        args_val
+                    ));
+                }
+            }
+            Msg { role: m.role.clone(), content, reasoning: m.reasoning.clone() }
+        })
+        .collect();
+    if let Some(s) = system {
+        if msgs.first().is_none_or(|m| m.role != "system") {
+            msgs.insert(0, Msg::new("system", s));
+        }
+    }
+    if !req.tools.is_empty() {
+        let tools_block = render_tools_system_block(&req.tools);
+        if !tools_block.is_empty() {
+            if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
+                if !sys.content.is_empty() {
+                    sys.content.push_str("\n\n");
+                }
+                sys.content.push_str(&tools_block);
+            } else {
+                msgs.insert(0, Msg::new("system", &tools_block));
+            }
+        }
+    }
+    augment_with_rag(&mut msgs, rag, rag_top_k, 1500);
+    let think = req.enable_thinking.unwrap_or(default_think);
+    tmpl.prompt(&msgs, think)
+}
+
 impl ChatEngine for MoeChat {
     fn model_id(&self) -> String {
         self.model_id.clone()
@@ -363,55 +423,169 @@ impl ChatEngine for MoeChat {
         format!("\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{}", self.backend, self.max_ctx)
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        let mut msgs: Vec<Msg> = req
-            .messages
-            .iter()
-            .map(|m| {
-                let mut content = m.content.clone();
-                if m.role == "assistant" && !m.tool_calls.is_empty() {
-                    for tc in &m.tool_calls {
-                        if !content.is_empty() {
-                            content.push('\n');
-                        }
-                        let args_val = if helium_core::json::parse_json(&tc.arguments).is_ok() {
-                            tc.arguments.clone()
-                        } else {
-                            format!(
-                                "\"{}\"",
-                                tc.arguments.replace('\\', "\\\\").replace('"', "\\\"")
-                            )
-                        };
-                        content.push_str(&format!(
-                            "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
-                            tc.name.replace('\\', "\\\\").replace('"', "\\\""),
-                            args_val
-                        ));
-                    }
-                }
-                Msg { role: m.role.clone(), content, reasoning: m.reasoning.clone() }
-            })
-            .collect();
-        if let Some(s) = &self.system {
-            if msgs.first().is_none_or(|m| m.role != "system") {
-                msgs.insert(0, Msg::new("system", s));
-            }
+        let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
+        let ids = self.tok.encode(&prompt);
+        let enabled = self.tmpl.mode != ThinkMode::Off;
+        self.run(ids, &req.params, Some((self.tmpl.starts_in_think(), enabled)), on_delta)
+    }
+    fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+        self.run(self.tok.encode(prompt), params, None, on_delta)
+    }
+}
+
+/// HTTP-side handle implementing [`ChatEngine`] for DeepSeek-V2 / V3 / R1 models (compressed MLA KV cache).
+pub struct DeepSeekChat {
+    pub model: DeepSeekV3Model,
+    pub tok: MoeTokenizer,
+    pub tmpl: ChatTemplate,
+    pub stops: Vec<i32>,
+    pub model_id: String,
+    pub max_ctx: usize,
+    pub default_think: bool,
+    pub rag: Option<RagIndex>,
+    pub rag_top_k: usize,
+    pub system: Option<String>,
+}
+
+impl DeepSeekChat {
+    fn run(
+        &self,
+        prompt_ids: Vec<i32>,
+        p: &GenParams,
+        think: Option<(bool, bool)>,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".into());
         }
-        if !req.tools.is_empty() {
-            let tools_block = render_tools_system_block(&req.tools);
-            if !tools_block.is_empty() {
-                if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
-                    if !sys.content.is_empty() {
-                        sys.content.push_str("\n\n");
+        if prompt_ids.len() >= self.max_ctx {
+            return Err(format!(
+                "prompt has {} tokens; context limit is {}",
+                prompt_ids.len(),
+                self.max_ctx
+            ));
+        }
+        let vocab = self.model.cfg.vocab_size as i32;
+        if let Some(&bad) = prompt_ids.iter().find(|&&t| t < 0 || t >= vocab) {
+            return Err(format!("prompt token {bad} out of range (vocab {vocab})"));
+        }
+        let max_new = p.max_tokens.max(1).min(self.max_ctx - prompt_ids.len());
+        let sampler = SamplerConfig {
+            temperature: p.temperature,
+            top_k: p.top_k,
+            top_p: p.top_p,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+        };
+        let prompt_u32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
+        let stops_u32: Vec<u32> = self.stops.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+
+        let (starts_in, enabled) = think.unwrap_or((false, false));
+        let mut split = ThinkSplitter::new(starts_in, enabled);
+        let mut toks: Vec<i32> = Vec::new();
+        let mut emitted = 0usize;
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        let hold = p.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut pending = String::new();
+        let mut alive = true;
+        let mut stop_hit = false;
+        let mut finished_by_stop_tok = false;
+
+        let mut emit = |pieces: Vec<(bool, String)>,
+                        flush: bool,
+                        content: &mut String,
+                        reasoning: &mut String,
+                        pending: &mut String,
+                        stop_hit: &mut bool,
+                        alive: &mut bool| {
+            for (is_r, t) in pieces {
+                if is_r {
+                    reasoning.push_str(&t);
+                    if *alive {
+                        *alive = on_delta(Delta::Reasoning(&t));
                     }
-                    sys.content.push_str(&tools_block);
                 } else {
-                    msgs.insert(0, Msg::new("system", &tools_block));
+                    pending.push_str(&t);
                 }
             }
+            if let Some(pos) = p.stop.iter().filter_map(|s| pending.find(s.as_str())).min() {
+                pending.truncate(pos);
+                *stop_hit = true;
+            }
+            let keep = if *stop_hit || flush { 0 } else { hold.saturating_sub(1) };
+            let mut cut = pending.len().saturating_sub(keep);
+            while cut > 0 && !pending.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut > 0 {
+                let out: String = pending.drain(..cut).collect();
+                content.push_str(&out);
+                if *alive {
+                    *alive = on_delta(Delta::Content(&out));
+                }
+            }
+        };
+
+        self.model.generate_with_sampler(&prompt_u32, max_new, &sampler, p.seed, &stops_u32, |tok| {
+            if stop_hit || !alive {
+                return;
+            }
+            let ti = tok as i32;
+            toks.push(ti);
+            if self.stops.contains(&ti) {
+                finished_by_stop_tok = true;
+                return;
+            }
+            let text = self.tok.decode(&toks);
+            let mut safe = text.len();
+            if text.ends_with('\u{FFFD}') {
+                safe = text.trim_end_matches('\u{FFFD}').len();
+            }
+            if safe > emitted && text.is_char_boundary(emitted) {
+                let pieces = split.feed(&text[emitted..safe]);
+                emitted = safe;
+                emit(pieces, false, &mut content, &mut reasoning, &mut pending, &mut stop_hit, &mut alive);
+            }
+        })?;
+
+        if !stop_hit {
+            let pieces = split.finish();
+            emit(pieces, true, &mut content, &mut reasoning, &mut pending, &mut stop_hit, &mut alive);
         }
-        augment_with_rag(&mut msgs, self.rag.as_ref(), self.rag_top_k, 1500);
-        let think = req.enable_thinking.unwrap_or(self.default_think);
-        let prompt = self.tmpl.prompt(&msgs, think);
+        let finish = if finished_by_stop_tok || stop_hit || !alive {
+            "stop".to_string()
+        } else {
+            "length".to_string()
+        };
+        let reasoning = if enabled && !reasoning.trim().is_empty() {
+            Some(reasoning.trim_matches('\n').to_string())
+        } else {
+            None
+        };
+        Ok(ChatResult {
+            content,
+            reasoning,
+            prompt_tokens: prompt_ids.len(),
+            completion_tokens: toks.len(),
+            finish_reason: finish,
+        })
+    }
+}
+
+impl ChatEngine for DeepSeekChat {
+    fn model_id(&self) -> String {
+        self.model_id.clone()
+    }
+    fn health_fields(&self) -> String {
+        format!(
+            "\"backend\":\"cpu\",\"family\":\"{}\",\"max_context\":{},\"mla_kv_compression\":{:.2}",
+            self.model.cfg.model_type,
+            self.max_ctx,
+            self.model.cfg.kv_compression_ratio()
+        )
+    }
+    fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+        let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
         let ids = self.tok.encode(&prompt);
         let enabled = self.tmpl.mode != ThinkMode::Off;
         self.run(ids, &req.params, Some((self.tmpl.starts_in_think(), enabled)), on_delta)

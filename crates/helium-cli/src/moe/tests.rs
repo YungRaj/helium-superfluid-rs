@@ -668,3 +668,149 @@ fn tools_system_block_and_serve_http_with_tools() {
     );
     th.join().unwrap();
 }
+
+#[test]
+fn deepseek_fixture_generate_and_serve_e2e() {
+    // 1. Create tiny DeepSeek-V3 fixture via CLI (`helium moe fixture --deepseek --out <dir>`)
+    let ds_dir = tmp("ds_v3_fixture");
+    super::cmd_moe(&[
+        "fixture".into(),
+        "--deepseek".into(),
+        "--out".into(),
+        ds_dir.display().to_string(),
+        "--seed".into(),
+        "42".into(),
+    ])
+    .unwrap();
+    assert!(super::is_deepseek_dir(&ds_dir), "DeepSeek-V3 fixture dir must be auto-detected");
+    assert!(!super::is_deepseek_dir(&fixture_dir()), "Qwen3-MoE fixture dir must not be detected as DeepSeek");
+    assert!(ds_dir.join("config.json").is_file());
+    assert!(ds_dir.join("model.safetensors").is_file());
+    assert!(ds_dir.join("tokenizer.json").is_file());
+    assert!(ds_dir.join("tokenizer_config.json").is_file());
+
+    // Also verify --deepseek-v2-lite fixture creation and auto-detection
+    let v2_dir = tmp("ds_v2_lite_fixture");
+    super::cmd_moe(&[
+        "fixture".into(),
+        "--deepseek-v2-lite".into(),
+        "--out".into(),
+        v2_dir.display().to_string(),
+        "--seed".into(),
+        "17".into(),
+    ])
+    .unwrap();
+    assert!(super::is_deepseek_dir(&v2_dir), "DeepSeek-V2-Lite fixture dir must be auto-detected");
+
+    // 2. Run `helium moe generate --model <dir> --prompt "hello" --max-new 8 --temperature 0`
+    super::cmd_moe(&[
+        "generate".into(),
+        "--model".into(),
+        ds_dir.display().to_string(),
+        "--prompt".into(),
+        "hello".into(),
+        "--max-new".into(),
+        "8".into(),
+        "--temperature".into(),
+        "0".into(),
+        "--no-think".into(),
+    ])
+    .unwrap();
+
+    // Verify deterministic greedy output directly from loaded model
+    let ds_model = helium_moe::deepseek::DeepSeekV3Model::load_hf_dir(&ds_dir).unwrap();
+    let ds_tok = super::chat::MoeTokenizer::load(&ds_dir).unwrap();
+    let prompt_u32: Vec<u32> = ds_tok.encode("hello").into_iter().map(|t| t as u32).collect();
+    let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+    let g1 = ds_model.generate_with_sampler(&prompt_u32, 8, &greedy, 1, &[], |_| {}).unwrap();
+    let g2 = ds_model.generate_with_sampler(&prompt_u32, 8, &greedy, 999, &[], |_| {}).unwrap();
+    assert_eq!(g1, g2, "greedy DeepSeek generation must be deterministic across seeds");
+    assert_eq!(g1.len(), 8);
+
+    // 3. Start DeepSeekChat behind helium_serve::serve_engine_listener on 127.0.0.1:0
+    let serve_args = Args(vec![
+        "--model".into(),
+        ds_dir.display().to_string(),
+        "--model-id".into(),
+        "tiny-ds-v3".into(),
+        "--max-ctx".into(),
+        "512".into(),
+    ]);
+    let engine = super::start_deepseek_serve_engine(&serve_args).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let th = std::thread::spawn(move || helium_serve::serve_engine_listener(l, engine, Some(4)).unwrap());
+
+    let post = |path: &str, body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+
+    // 3a. Non-streaming /v1/chat/completions
+    let r_chat = post(
+        "/v1/chat/completions",
+        r#"{"model":"tiny-ds-v3","messages":[{"role":"user","content":"hello"}],"max_tokens":8,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_chat.starts_with("HTTP/1.1 200 OK"), "{r_chat}");
+    let j_chat = parse_json(&r_chat[r_chat.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(j_chat.get("object").and_then(JsonValue::as_str), Some("chat.completion"));
+    assert_eq!(j_chat.get("model").and_then(JsonValue::as_str), Some("tiny-ds-v3"));
+    let ch = &j_chat.get("choices").and_then(JsonValue::as_arr).unwrap()[0];
+    let content = ch.get("message").and_then(|m| m.get("content")).and_then(JsonValue::as_str).unwrap().to_string();
+    let fr = ch.get("finish_reason").and_then(JsonValue::as_str).unwrap();
+    assert!(fr == "stop" || fr == "length");
+    let u = j_chat.get("usage").unwrap();
+    let pt_plain = u.get("prompt_tokens").and_then(JsonValue::as_usize).unwrap();
+    let ct = u.get("completion_tokens").and_then(JsonValue::as_usize).unwrap();
+    assert!((1..=8).contains(&ct), "completion tokens {ct}");
+
+    // 3b. SSE streaming /v1/chat/completions matches greedy output
+    let r_sse = post(
+        "/v1/chat/completions",
+        r#"{"stream":true,"model":"tiny-ds-v3","messages":[{"role":"user","content":"hello"}],"max_tokens":8,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_sse.starts_with("HTTP/1.1 200 OK"), "{r_sse}");
+    let datas: Vec<&str> = r_sse.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+    assert_eq!(*datas.last().unwrap(), "[DONE]");
+    let mut streamed = String::new();
+    for d in &datas[..datas.len() - 1] {
+        let j = parse_json(d).unwrap();
+        assert_eq!(j.get("object").and_then(JsonValue::as_str), Some("chat.completion.chunk"));
+        let delta = j.get("choices").and_then(JsonValue::as_arr).unwrap()[0].get("delta").unwrap();
+        if let Some(c) = delta.get("content").and_then(JsonValue::as_str) {
+            streamed.push_str(c);
+        }
+    }
+    assert_eq!(streamed, content, "DeepSeek streamed and non-streamed greedy outputs differ");
+
+    // 3c. /v1/completions
+    let r_comp = post("/v1/completions", r#"{"model":"tiny-ds-v3","prompt":"hello","max_tokens":6,"temperature":0}"#);
+    assert!(r_comp.starts_with("HTTP/1.1 200 OK"), "{r_comp}");
+    let j_comp = parse_json(&r_comp[r_comp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(j_comp.get("object").and_then(JsonValue::as_str), Some("text_completion"));
+    assert!(j_comp.get("usage").is_some());
+
+    // 3d. /v1/chat/completions with OpenAI tools block
+    let r_tools = post(
+        "/v1/chat/completions",
+        r#"{"model":"tiny-ds-v3","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"read","description":"read","parameters":{"type":"object","properties":{"p":{"type":"string"}}}}}],"max_tokens":4,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_tools.starts_with("HTTP/1.1 200 OK"), "{r_tools}");
+    let j_tools = parse_json(&r_tools[r_tools.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let pt_tools = j_tools.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(JsonValue::as_usize).unwrap();
+    assert!(pt_tools > pt_plain + 100, "tools block should increase prompt_tokens: plain={pt_plain}, with_tools={pt_tools}");
+
+    th.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ds_dir);
+    let _ = std::fs::remove_dir_all(&v2_dir);
+}

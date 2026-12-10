@@ -24,12 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const USAGE: &str = r#"helium moe — Qwen3-MoE QLoRA (Qwen3-30B-A3B .. Qwen3-235B-A22B, 1-2 GPUs)
+pub const USAGE: &str = r#"helium moe — Qwen3-MoE & DeepSeek-V2/V3 QLoRA / Inference (auto-detects deepseek_v2 / deepseek_v3)
 
 USAGE: helium moe <command> [flags]
 
 COMMANDS
-  fixture   --out <dir> [--variant 0|1] [--seed N]          tiny random Qwen3-MoE + tokenizer (tests / smoke runs)
+  fixture   --out <dir> [--variant 0|1] [--deepseek | --deepseek-v2-lite] [--seed N]   tiny random Qwen3-MoE or DeepSeek + tokenizer
   convert   --model <hf_dir> --out <model.hsfq> [--format nf4|bf16|f32] [--jobs N]   HF safetensors -> Helium NF4 file
             --hf-repo <org/repo> [--revision main] --out <model.hsfq> [--download-dir d] [--keep 3] [--dl-jobs 3]
             [--jobs N] [--keep-shards] [--plan-only]   stream: download shards with curl, convert as they arrive,
@@ -39,7 +39,9 @@ COMMANDS
   eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
   generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
+            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs and runs MLA KV-cached generation)
   chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
+            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
   sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
             [--batch 4] [--grad-accum 4] [--seq 2048] [--pack] [--train-on all|last] [--eval-every 50] [--save-every 100]
   dpo       --data <pairs.jsonl> --out <dir> [--steps 100] [--pairs 2] [--grad-accum 4] [--seq 2048] [--beta 0.1]
@@ -52,6 +54,7 @@ COMMANDS
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
+            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
 
 MODEL FLAGS (all commands except fixture/convert/plan)
   --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)
@@ -200,6 +203,72 @@ pub fn cmd_moe(argv: &[String]) -> Result<(), String> {
 
 // ------------------------------------------------------------------------------------------------ fixture / convert / plan
 
+/// Return `true` if `path` is a HuggingFace checkpoint directory whose `config.json` has
+/// `"model_type"` equal to `"deepseek_v3"` or `"deepseek_v2"`.
+pub fn is_deepseek_dir(path: &Path) -> bool {
+    let cfg_path = path.join("config.json");
+    if !cfg_path.is_file() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(v) = helium_core::json::parse_json(&text) else {
+        return false;
+    };
+    matches!(
+        v.get("model_type").and_then(|x| x.as_str()),
+        Some("deepseek_v3" | "deepseek_v2")
+    )
+}
+
+/// Write a tiny randomly initialized DeepSeek-V3 (or DeepSeek-V2-Lite when `v2_lite == true`)
+/// HuggingFace directory (`config.json` + `model.safetensors` + tiny tokenizer) into `dir`.
+pub fn write_deepseek_fixture(dir: &Path, v2_lite: bool, seed: u64) -> Result<(), String> {
+    use helium_moe::deepseek::{DeepSeekV3Config, DeepSeekV3Model, ScoringFunc};
+    let mut cfg = DeepSeekV3Config {
+        model_type: "deepseek_v3".into(),
+        vocab_size: 384,
+        hidden_size: 32,
+        num_hidden_layers: 3,
+        intermediate_size: 48,
+        moe_intermediate_size: 24,
+        num_attention_heads: 4,
+        num_key_value_heads: 4,
+        q_lora_rank: Some(16),
+        kv_lora_rank: 12,
+        qk_nope_head_dim: 8,
+        qk_rope_head_dim: 4,
+        v_head_dim: 8,
+        n_routed_experts: 8,
+        n_shared_experts: 1,
+        num_experts_per_tok: 2,
+        first_k_dense_replace: 1,
+        routed_scaling_factor: 2.5,
+        n_group: 2,
+        topk_group: 1,
+        scoring_func: ScoringFunc::Sigmoid,
+        norm_topk_prob: true,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        max_position_embeddings: 1024,
+        tie_word_embeddings: false,
+    };
+    if v2_lite {
+        cfg.model_type = "deepseek_v2".into();
+        cfg.q_lora_rank = None;
+        cfg.scoring_func = ScoringFunc::Softmax;
+        cfg.n_group = 1;
+        cfg.topk_group = 1;
+        cfg.norm_topk_prob = false;
+        cfg.routed_scaling_factor = 1.0;
+        cfg.n_shared_experts = 2;
+    }
+    let model = DeepSeekV3Model::random_tiny(cfg, seed);
+    model.save_hf_dir(dir, helium_moe::st::Dtype::F32)?;
+    chat::write_tiny_tokenizer(dir)
+}
+
 /// Write the tiny GPU-compatible fixture model + tokenizer into `dir`.
 pub fn write_fixture(dir: &Path, variant: u32, seed: u64) -> Result<(), String> {
     let json = helium_moe::gpu::selftest::gpu_tiny_config_json(variant);
@@ -209,7 +278,15 @@ pub fn write_fixture(dir: &Path, variant: u32, seed: u64) -> Result<(), String> 
 
 fn cmd_fixture(a: &Args) -> Result<(), String> {
     let dir = a.path("--out")?;
-    write_fixture(&dir, a.num("--variant", 0)?, a.num("--seed", 7)?)?;
+    let seed = a.num("--seed", 7)?;
+    if a.has("--deepseek") || a.has("--deepseek-v2-lite") {
+        let v2_lite = a.has("--deepseek-v2-lite");
+        write_deepseek_fixture(&dir, v2_lite, seed)?;
+        let label = if v2_lite { "DeepSeek-V2-Lite" } else { "DeepSeek-V3" };
+        println!("wrote tiny {label} fixture (model + tokenizer + chat template) to {}", dir.display());
+        return Ok(());
+    }
+    write_fixture(&dir, a.num("--variant", 0)?, seed)?;
     println!("wrote tiny Qwen3-MoE fixture (model + tokenizer + chat template) to {}", dir.display());
     Ok(())
 }
@@ -436,9 +513,16 @@ fn format_opts<'a, B: Backend>(a: &'a Args, eng: &'a Engine<B>, rag: Option<&'a 
 }
 
 /// Encode a user prompt with the chat template (or raw), optional system prompt / RAG / history.
-fn prompt_ids<B: Backend>(a: &Args, eng: &Engine<B>, user: &str, history: Option<&[Msg]>, rag: Option<&RagIndex>) -> Result<Vec<i32>, String> {
+fn render_prompt_ids(
+    a: &Args,
+    tok: &chat::MoeTokenizer,
+    tmpl: &chat::ChatTemplate,
+    user: &str,
+    history: Option<&[Msg]>,
+    rag: Option<&RagIndex>,
+) -> Result<Vec<i32>, String> {
     if a.has("--raw") {
-        return Ok(eng.tok.encode(user));
+        return Ok(tok.encode(user));
     }
     let mut msgs: Vec<Msg> = Vec::new();
     if let Some(s) = a.get("--system") {
@@ -449,7 +533,169 @@ fn prompt_ids<B: Backend>(a: &Args, eng: &Engine<B>, user: &str, history: Option
     }
     msgs.push(Msg::new("user", user));
     data::augment_with_rag(&mut msgs, rag, a.num("--rag-top-k", 3)?, a.num("--rag-max-chars", 1500)?);
-    Ok(eng.tok.encode(&eng.tmpl.prompt(&msgs, !a.has("--no-think"))))
+    Ok(tok.encode(&tmpl.prompt(&msgs, !a.has("--no-think"))))
+}
+
+fn prompt_ids<B: Backend>(a: &Args, eng: &Engine<B>, user: &str, history: Option<&[Msg]>, rag: Option<&RagIndex>) -> Result<Vec<i32>, String> {
+    render_prompt_ids(a, &eng.tok, &eng.tmpl, user, history, rag)
+}
+
+fn decode_completion_tokens(tok: &chat::MoeTokenizer, stops: &[i32], toks: &[i32]) -> String {
+    let end = if toks.last().is_some_and(|t| stops.contains(t)) {
+        toks.len() - 1
+    } else {
+        toks.len()
+    };
+    tok.decode(&toks[..end])
+}
+
+fn load_deepseek_bundle(
+    o: &ModelOpts,
+) -> Result<(helium_moe::deepseek::DeepSeekV3Model, chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String> {
+    let t0 = Instant::now();
+    let tok = chat::MoeTokenizer::load(&o.tokenizer)?;
+    let aux = model_aux_dir(&o.model);
+    let tdir = if o.tokenizer.is_dir() {
+        o.tokenizer.clone()
+    } else {
+        o.tokenizer.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| aux.clone())
+    };
+    let tmpl = chat::ChatTemplate::from_dir(&tdir)
+        .or_else(|_| chat::ChatTemplate::from_dir(&aux))
+        .unwrap_or_default();
+    let model = helium_moe::deepseek::DeepSeekV3Model::load_hf_dir(&o.model)?;
+    if tok.vocab_size() > model.cfg.vocab_size {
+        return Err(format!(
+            "tokenizer has {} tokens but the DeepSeek model vocab is {}",
+            tok.vocab_size(),
+            model.cfg.vocab_size
+        ));
+    }
+    let mut stops = chat::stop_ids(&tok, Some(&aux), &[]);
+    for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
+        if let Some(id) = tok.token_id(s) {
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+    }
+    stops.sort_unstable();
+    stops.dedup();
+    eprintln!(
+        "[moe] loaded DeepSeek ({}) {} ({} layers, {} routed + {} shared experts, top-{}, vocab {}, MLA KV compression {:.1}x) in {:.2}s | template: {:?} ({}) | stops {:?}",
+        model.cfg.model_type,
+        o.model.display(),
+        model.cfg.num_hidden_layers,
+        model.cfg.n_routed_experts,
+        model.cfg.n_shared_experts,
+        model.cfg.num_experts_per_tok,
+        model.cfg.vocab_size,
+        model.cfg.kv_compression_ratio(),
+        t0.elapsed().as_secs_f64(),
+        tmpl.mode,
+        tmpl.source,
+        stops
+    );
+    Ok((model, tok, tmpl, stops))
+}
+
+fn cmd_generate_deepseek(a: &Args, o: &ModelOpts) -> Result<(), String> {
+    let p = a.get("--prompt").ok_or("missing --prompt")?;
+    let (model, tok, tmpl, stops) = load_deepseek_bundle(o)?;
+    let rag = load_rag(a)?;
+    let ids = render_prompt_ids(a, &tok, &tmpl, &p, None, rag.as_ref())?;
+    let prompt_u32: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
+    let stops_u32: Vec<u32> = stops.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+    let sampler = sampler_from(a, 0.7)?;
+    let n: usize = a.num("--n", 1)?;
+    let max_new: usize = a.num("--max-new", 256)?;
+    let seed = eng_seed(a);
+    let t0 = Instant::now();
+    let mut outs: Vec<(Vec<i32>, bool)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let toks_u32 = model.generate_with_sampler(&prompt_u32, max_new, &sampler, seed.wrapping_add(i as u64), &stops_u32, |_| {})?;
+        let toks: Vec<i32> = toks_u32.into_iter().map(|t| t as i32).collect();
+        let finished = toks.last().is_some_and(|t| stops.contains(t));
+        outs.push((toks, finished));
+    }
+    let el = t0.elapsed().as_secs_f64();
+    let total: usize = outs.iter().map(|(t, _)| t.len()).sum();
+    for (i, (toks, finished)) in outs.iter().enumerate() {
+        if n > 1 {
+            println!("--- sample {i} ({} tokens, {}):", toks.len(), if *finished { "stop" } else { "length" });
+        }
+        let text = decode_completion_tokens(&tok, &stops, toks);
+        let content = if a.has("--raw") {
+            text
+        } else {
+            print_split(tmpl.mode, a.has("--show-think"), &text)
+        };
+        println!("{content}");
+    }
+    eprintln!(
+        "[moe deepseek] prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | MLA KV compression {:.1}x ({} B/tok vs {} B/tok uncompressed bf16)",
+        ids.len(),
+        total as f64 / el.max(1e-9),
+        model.cfg.kv_compression_ratio(),
+        model.cfg.mla_kv_cache_bytes_per_token_bf16(),
+        model.cfg.uncompressed_mha_kv_cache_bytes_per_token_bf16(),
+    );
+    Ok(())
+}
+
+fn cmd_chat_deepseek(a: &Args, o: &ModelOpts) -> Result<(), String> {
+    let (model, tok, tmpl, stops) = load_deepseek_bundle(o)?;
+    let stops_u32: Vec<u32> = stops.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+    let sampler = sampler_from(a, 0.7)?;
+    let max_new: usize = a.num("--max-new", 1024)?;
+    let mut history: Vec<Msg> = Vec::new();
+    let rag = load_rag(a)?;
+    println!(
+        "[moe chat] DeepSeek ({}) MLA KV compression {:.1}x; template {:?}; thinking {}. /reset clears history, /exit quits.",
+        model.cfg.model_type,
+        model.cfg.kv_compression_ratio(),
+        tmpl.mode,
+        if a.has("--no-think") { "off" } else { "on" }
+    );
+    let stdin = std::io::stdin();
+    let mut turn = 0u64;
+    loop {
+        print!("\nuser> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        match line.trim() {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/reset" => {
+                history.clear();
+                println!("(history cleared)");
+                continue;
+            }
+            _ => {}
+        }
+        let ids = render_prompt_ids(a, &tok, &tmpl, line, Some(&history), rag.as_ref())?;
+        let prompt_u32: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
+        let t0 = Instant::now();
+        let toks_u32 = model.generate_with_sampler(&prompt_u32, max_new, &sampler, eng_seed(a).wrapping_add(turn), &stops_u32, |_| {})?;
+        turn += 1;
+        let toks: Vec<i32> = toks_u32.into_iter().map(|t| t as i32).collect();
+        let text = decode_completion_tokens(&tok, &stops, &toks);
+        print!("assistant> ");
+        let content = if a.has("--raw") {
+            text
+        } else {
+            print_split(tmpl.mode, a.has("--show-think"), &text)
+        };
+        println!("{content}");
+        eprintln!("({} tokens, {:.1} tok/s)", toks.len(), toks.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9));
+        history.push(Msg::new("user", line));
+        history.push(Msg::new("assistant", &content));
+    }
+    Ok(())
 }
 
 fn print_split(eng_mode: ThinkMode, show_think: bool, text: &str) -> String {
@@ -591,11 +837,17 @@ fn cmd_eval(a: &Args) -> Result<(), String> {
 
 fn cmd_generate(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
+    if is_deepseek_dir(&o.model) {
+        return cmd_generate_deepseek(a, &o);
+    }
     dispatch(&o, a.num("--max-batch", 1)?, a.num("--max-seq", 1024)?, GenerateCmd { a: a.clone() })
 }
 
 fn cmd_chat(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
+    if is_deepseek_dir(&o.model) {
+        return cmd_chat_deepseek(a, &o);
+    }
     dispatch(&o, a.num("--max-batch", 1)?, a.num("--max-seq", 1024)?, ChatCmd { a: a.clone() })
 }
 
@@ -836,8 +1088,33 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
     Ok((Arc::new(engine), h))
 }
 
+/// Load a DeepSeek-V2 / V3 / R1 model and build the HTTP-side engine handle.
+pub fn start_deepseek_serve_engine(a: &Args) -> Result<Arc<serve::DeepSeekChat>, String> {
+    let o = ModelOpts::parse(a)?;
+    let (model, tok, tmpl, stops) = load_deepseek_bundle(&o)?;
+    let max_ctx = a.num("--max-ctx", model.cfg.max_position_embeddings.min(32768))?;
+    let engine = serve::DeepSeekChat {
+        model,
+        tok,
+        tmpl,
+        stops,
+        model_id: a.get("--model-id").unwrap_or_else(|| o.base_model_name()),
+        max_ctx,
+        default_think: !a.has("--no-think"),
+        rag: load_rag(a)?,
+        rag_top_k: a.num("--rag-top-k", 3)?,
+        system: a.get("--system"),
+    };
+    Ok(Arc::new(engine))
+}
+
 fn cmd_serve(a: &Args) -> Result<(), String> {
-    let (engine, _h) = start_serve_engine(a)?;
+    let o = ModelOpts::parse(a)?;
     let addr = format!("{}:{}", a.get("--host").unwrap_or_else(|| "127.0.0.1".into()), a.num("--port", 8080u16)?);
+    if is_deepseek_dir(&o.model) {
+        let engine = start_deepseek_serve_engine(a)?;
+        return helium_serve::serve_engine(&addr, engine);
+    }
+    let (engine, _h) = start_serve_engine(a)?;
     helium_serve::serve_engine(&addr, engine)
 }

@@ -34,8 +34,8 @@ COMMANDS
             --hf-repo <org/repo> [--revision main] --out <model.hsfq> [--download-dir d] [--keep 3] [--dl-jobs 3]
             [--jobs N] [--keep-shards] [--plan-only]   stream: download shards with curl, convert as they arrive,
             delete consumed shards (peak disk ~ .hsfq + a few shards; HF_TOKEN honoured)
-  plan      --model <hf_dir|config.json|model.hsfq|30b|235b> [--batch 1] [--seq 2048] [--devices 0,1]
-            [--split a,b] [--gpu-mem-gb 80[,80]]               per-device memory estimate (no GPU needed)
+  plan      --model <hf_dir|config.json|model.hsfq|30b|235b|qwen3-8b|qwen3-32b|llama3-8b|llama3-70b|qwen2.5-7b|mistral-7b>
+            [--batch 1] [--seq 2048] [--devices 0,1] [--split a,b] [--gpu-mem-gb 80[,80]]  per-device memory estimate (no GPU needed)
   eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
   generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
   chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
@@ -307,7 +307,11 @@ fn cmd_convert_stream(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_plan(a: &Args) -> Result<(), String> {
-    let cfg = model_config(Path::new(&a.get("--model").unwrap_or_else(|| "30b".into())))?;
+    let model_arg = a.get("--model").unwrap_or_else(|| "30b".into());
+    let cfg = match plan::preset_config_json(&model_arg) {
+        Some(json) => helium_moe::Qwen3MoeConfig::from_json_str(&json)?,
+        None => model_config(Path::new(&model_arg))?,
+    };
     let r: usize = a.num("--lora-r", 16)?;
     let lc = helium_moe::LoraConfig {
         r,

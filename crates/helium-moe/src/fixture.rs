@@ -72,6 +72,88 @@ pub fn tiny_config_json(variant: u32) -> String {
     )
 }
 
+/// Tiny dense Qwen3 `config.json` (`model_type = "qwen3"`, `has_qk_norm = true`, `num_experts = 0`).
+pub fn tiny_qwen3_dense_config_json() -> String {
+    r#"{
+  "architectures": ["Qwen3ForCausalLM"],
+  "model_type": "qwen3",
+  "vocab_size": 256,
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 4,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 16,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 10000.0,
+  "rope_scaling": null,
+  "max_position_embeddings": 512,
+  "tie_word_embeddings": false,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "use_sliding_window": false,
+  "sliding_window": null,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "torch_dtype": "bfloat16"
+}
+"#
+    .to_string()
+}
+
+/// Tiny dense Llama-3 `config.json` (`model_type = "llama"`, `has_qk_norm = false`, `num_experts = 0`).
+pub fn tiny_llama3_config_json() -> String {
+    r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "vocab_size": 256,
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 4,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 500000.0,
+  "rope_scaling": null,
+  "max_position_embeddings": 512,
+  "tie_word_embeddings": false,
+  "attention_bias": false,
+  "mlp_bias": false,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "torch_dtype": "bfloat16"
+}
+"#
+    .to_string()
+}
+
+/// Tiny dense Qwen2.5 `config.json` (`model_type = "qwen2"`, `has_qk_norm = false`, QKV bias, no `o_proj` bias).
+pub fn tiny_qwen2_config_json() -> String {
+    r#"{
+  "architectures": ["Qwen2ForCausalLM"],
+  "model_type": "qwen2",
+  "vocab_size": 256,
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 4,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 1000000.0,
+  "max_position_embeddings": 512,
+  "tie_word_embeddings": false,
+  "use_sliding_window": false,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "torch_dtype": "bfloat16"
+}
+"#
+    .to_string()
+}
+
 fn hash_name(seed: u64, name: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64 ^ seed.wrapping_mul(0x9E3779B97F4A7C15);
     for b in name.bytes() {

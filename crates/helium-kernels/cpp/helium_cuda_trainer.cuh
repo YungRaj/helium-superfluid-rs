@@ -179,6 +179,168 @@ inline void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n) {
     f32_to_bf16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(src, dst, n);
 }
 
+// Fused RMSNorm forward with optional BF16 shadow output in a single pass over x.
+// Uses warp-shuffle block_sum and caches up to 16 floats/thread (dim <= 4096 at 256 threads)
+// in registers to avoid a second HBM read of x and eliminate a separate f32_to_bf16 launch.
+__global__ void rmsnorm_bf16_fwd_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ norm_out,
+    float* __restrict__ inv_rms,
+    uint16_t* __restrict__ bf16_out,
+    int rows, int dim, float eps
+) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    size_t row_off = static_cast<size_t>(r) * dim;
+    const float* xr = x + row_off;
+    float* out = norm_out + row_off;
+    uint16_t* bf_out = bf16_out ? (bf16_out + row_off) : nullptr;
+
+    __shared__ float red[32];
+    float reg[16];
+    float local = 0.0f;
+    int k = 0;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x, ++k) {
+        float val = xr[d];
+        if (k < 16) reg[k] = val;
+        local += val * val;
+    }
+    float sum_sq = block_sum(local, red);
+    float inv = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+    if (inv_rms && threadIdx.x == 0) inv_rms[r] = inv;
+
+    k = 0;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x, ++k) {
+        float val = (k < 16) ? reg[k] : xr[d];
+        float y = val * inv * w[d];
+        out[d] = y;
+        if (bf_out) bf_out[d] = static_cast<uint16_t>(mma_f2bf(y));
+    }
+}
+
+// Fused residual add (x_mid += x_in) + RMSNorm forward + optional BF16 shadow output.
+// Eliminates one full [rows, dim] HBM round-trip and the separate f32_to_bf16 launch per layer.
+__global__ void add_rmsnorm_fwd_kernel(
+    float* __restrict__ x_mid,
+    const float* __restrict__ x_in,
+    const float* __restrict__ w,
+    float* __restrict__ norm_out,
+    float* __restrict__ inv_rms,
+    uint16_t* __restrict__ bf16_out,
+    int rows, int dim, float eps
+) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    size_t row_off = static_cast<size_t>(r) * dim;
+    float* xm = x_mid + row_off;
+    const float* xi = x_in + row_off;
+    float* out = norm_out + row_off;
+    uint16_t* bf_out = bf16_out ? (bf16_out + row_off) : nullptr;
+
+    __shared__ float red[32];
+    float reg[16];
+    float local = 0.0f;
+    int k = 0;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x, ++k) {
+        float val = xm[d] + xi[d];
+        xm[d] = val;
+        if (k < 16) reg[k] = val;
+        local += val * val;
+    }
+    float sum_sq = block_sum(local, red);
+    float inv = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+    if (inv_rms && threadIdx.x == 0) inv_rms[r] = inv;
+
+    k = 0;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x, ++k) {
+        float val = (k < 16) ? reg[k] : xm[d];
+        float y = val * inv * w[d];
+        out[d] = y;
+        if (bf_out) bf_out[d] = static_cast<uint16_t>(mma_f2bf(y));
+    }
+}
+
+// Warp-per-head fused QK-Norm + RoPE forward (4 warps / 128 threads per block).
+// Uses warp-shuffle reductions with zero shared memory and zero __syncthreads(), and matches
+// rope_kernel's exact (i, i + head_dim / 2) pairing and frequency math. When w == nullptr,
+// skips RMSNorm and performs copy + RoPE in a single pass.
+__global__ void qk_norm_rope_fwd_kernel(
+    const float* __restrict__ x_in,
+    const float* __restrict__ w,
+    float* __restrict__ x_out,
+    float* __restrict__ inv_rms,
+    int rows, int seq_len, int n_heads, int head_dim,
+    float eps, float theta
+) {
+    int warp_in_block = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int head_idx = (blockIdx.x << 2) + warp_in_block;
+    int total_heads = rows * n_heads;
+    if (head_idx >= total_heads) return;
+
+    int r = head_idx / n_heads;
+    int s = r % seq_len;
+    float pos = static_cast<float>(s);
+    int half = head_dim >> 1;
+
+    size_t off = static_cast<size_t>(head_idx) * head_dim;
+    const float* in_h = x_in + off;
+    float* out_h = x_out + off;
+
+    float r0[4], r1[4];
+    float inv = 1.0f;
+    if (w) {
+        float local = 0.0f;
+        int k = 0;
+        for (int i = lane; i < half; i += 32, ++k) {
+            float v0 = in_h[i];
+            float v1 = in_h[i + half];
+            if (k < 4) { r0[k] = v0; r1[k] = v1; }
+            local += v0 * v0 + v1 * v1;
+        }
+        if ((head_dim & 1) && lane == 0) {
+            float vt = in_h[head_dim - 1];
+            local += vt * vt;
+        }
+        float sum_sq = warp_sum_bcast(local);
+        inv = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+        if (inv_rms && lane == 0) inv_rms[head_idx] = inv;
+    }
+
+    int k = 0;
+    for (int i = lane; i < half; i += 32, ++k) {
+        float x0 = (w && k < 4) ? r0[k] : in_h[i];
+        float x1 = (w && k < 4) ? r1[k] : in_h[i + half];
+        if (w) {
+            x0 = x0 * inv * w[i];
+            x1 = x1 * inv * w[i + half];
+        }
+        float freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+        float angle = pos * freq;
+        float c = cosf(angle);
+        float sn = sinf(angle);
+        out_h[i] = x0 * c - x1 * sn;
+        out_h[i + half] = x0 * sn + x1 * c;
+    }
+    if ((head_dim & 1) && lane == 0) {
+        float vt = in_h[head_dim - 1];
+        out_h[head_dim - 1] = w ? (vt * inv * w[head_dim - 1]) : vt;
+    }
+}
+
+// RMSNorm backward launcher sized to small head_dim (32/64/128) for QK-Norm to avoid idle threads.
+inline void launch_qk_rmsnorm_bwd(
+    const float* dout, const float* x, const float* w, const float* inv_rms,
+    float* dx, float* dweight, int rows, int dim
+) {
+    int blocks = rows < 1024 ? rows : 1024;
+    if (blocks <= 0) return;
+    int threads = (dim <= 32) ? 32 : ((dim <= 64) ? 64 : ((dim <= 128) ? 128 : 256));
+    rmsnorm_bwd_kernel<<<blocks, threads, static_cast<size_t>(dim) * sizeof(float)>>>(
+        dout, x, w, inv_rms, dx, dweight, rows, dim);
+}
+
 // Exact OCP FP8 E4M3FN conversion (round-to-nearest-even, saturate finite to 448.0f, no infinities).
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float x) {
     uint32_t bits = __float_as_uint(x);
@@ -720,17 +882,20 @@ static void run_layer_forward(
     size_t ffn_off = qk_off + qk_cnt;
     float* w_fnorm = st->d_params[ffn_off + 0];
 
-    rmsnorm_fwd_kernel<<<rows, 256>>>(x_in, w_anorm, a.attn_norm_out, a.attn_inv_rms, rows, dim, st->rms_norm_eps);
-    if (st->use_fp8_gemm &&
-        (fp8_gemm_shape_ok(false, true, rows, q_dim, dim) || fp8_gemm_shape_ok(false, true, rows, kv_dim, dim))) {
+    bool qkv_fp8 = st->use_fp8_gemm &&
+        (fp8_gemm_shape_ok(false, true, rows, q_dim, dim) || fp8_gemm_shape_ok(false, true, rows, kv_dim, dim));
+    uint16_t* attn_bf16 = (!qkv_fp8 && st->use_bf16_gemm) ? st->d_bf16_a : nullptr;
+    rmsnorm_bf16_fwd_kernel<<<rows, 256>>>(
+        x_in, w_anorm, a.attn_norm_out, a.attn_inv_rms, attn_bf16,
+        rows, dim, st->rms_norm_eps);
+    if (qkv_fp8) {
         // Quantize attn_norm_out to FP8 once and reuse across Q, K, V projections.
         launch_f32_to_fp8_e4m3(a.attn_norm_out, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(rows) * dim);
         trainer_fwd_gemm_prequant(st, rows, q_dim, dim, a.attn_norm_out, true, base + 1, a.q_raw);
         trainer_fwd_gemm_prequant(st, rows, kv_dim, dim, a.attn_norm_out, true, base + 2, a.k_raw);
         trainer_fwd_gemm_prequant(st, rows, kv_dim, dim, a.attn_norm_out, true, base + 3, a.v);
     } else if (st->use_bf16_gemm) {
-        // Cast attn_norm_out to BF16 once and reuse across Q, K, V projections.
-        launch_f32_to_bf16(a.attn_norm_out, st->d_bf16_a, static_cast<size_t>(rows) * dim);
+        // st->d_bf16_a was populated in-place by rmsnorm_bf16_fwd_kernel; reuse across Q, K, V.
         dev_bgemm(st->cublas, false, true, rows, q_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 1], 0.0f, a.q_raw);
         dev_bgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 2], 0.0f, a.k_raw);
         dev_bgemm(st->cublas, false, true, rows, kv_dim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[base + 3], 0.0f, a.v);
@@ -745,16 +910,18 @@ static void run_layer_forward(
         add_bias_kernel<<<(rows * kv_dim + 255) / 256, 256>>>(a.v, st->d_params[base + 7], rows, kv_dim);
     }
 
-    if (st->qk_norm) {
-        rmsnorm_fwd_kernel<<<rows * st->n_heads, 256>>>(a.q_raw, st->d_params[qk_off + 0], a.q_rope, a.q_inv_rms, rows * st->n_heads, st->head_dim, st->rms_norm_eps);
-        rmsnorm_fwd_kernel<<<rows * st->n_kv_heads, 256>>>(a.k_raw, st->d_params[qk_off + 1], a.k_rope, a.k_inv_rms, rows * st->n_kv_heads, st->head_dim, st->rms_norm_eps);
-    } else {
-        cudaMemcpyAsync(a.q_rope, a.q_raw, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
-        cudaMemcpyAsync(a.k_rope, a.k_raw, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);
+    {
+        int q_heads_total = rows * st->n_heads;
+        int k_heads_total = rows * st->n_kv_heads;
+        qk_norm_rope_fwd_kernel<<<(q_heads_total + 3) / 4, 128>>>(
+            a.q_raw, st->qk_norm ? st->d_params[qk_off + 0] : nullptr,
+            a.q_rope, st->qk_norm ? a.q_inv_rms : nullptr,
+            rows, seq_len, st->n_heads, st->head_dim, st->rms_norm_eps, st->rope_theta);
+        qk_norm_rope_fwd_kernel<<<(k_heads_total + 3) / 4, 128>>>(
+            a.k_raw, st->qk_norm ? st->d_params[qk_off + 1] : nullptr,
+            a.k_rope, st->qk_norm ? a.k_inv_rms : nullptr,
+            rows, seq_len, st->n_kv_heads, st->head_dim, st->rms_norm_eps, st->rope_theta);
     }
-
-    dim3 rblock(32, 4);
-    rope_kernel<<<rows, rblock>>>(a.q_rope, a.k_rope, rows, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, 0, st->rope_theta, 0);
 
     if (profile_attn) st->prof.mark_attn(st->prof.attn_f0, l);
     attn_train_fwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
@@ -770,17 +937,19 @@ static void run_layer_forward(
     } else {
         dev_sgemm(st->cublas, false, true, rows, dim, q_dim, 1.0f, a.attn_out, st->d_params[base + 4], 0.0f, a.x_mid);
     }
-    add_inplace_kernel<<<(static_cast<size_t>(rows) * dim + 255) / 256, 256>>>(a.x_mid, x_in, static_cast<size_t>(rows) * dim);
 
-    rmsnorm_fwd_kernel<<<rows, 256>>>(a.x_mid, w_fnorm, a.ffn_norm_out, a.ffn_inv_rms, rows, dim, st->rms_norm_eps);
-    if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, rows, hdim, dim)) {
+    bool ffn_fp8 = st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, rows, hdim, dim);
+    uint16_t* ffn_bf16 = (!ffn_fp8 && st->use_bf16_gemm) ? st->d_bf16_a : nullptr;
+    add_rmsnorm_fwd_kernel<<<rows, 256>>>(
+        a.x_mid, x_in, w_fnorm, a.ffn_norm_out, a.ffn_inv_rms, ffn_bf16,
+        rows, dim, st->rms_norm_eps);
+    if (ffn_fp8) {
         // Quantize ffn_norm_out to FP8 once and reuse across gate and up projections.
         launch_f32_to_fp8_e4m3(a.ffn_norm_out, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(rows) * dim);
         trainer_fwd_gemm_prequant(st, rows, hdim, dim, a.ffn_norm_out, true, ffn_off + 1, a.gate);
         trainer_fwd_gemm_prequant(st, rows, hdim, dim, a.ffn_norm_out, true, ffn_off + 2, a.up);
     } else if (st->use_bf16_gemm) {
-        // Cast ffn_norm_out to BF16 once and reuse across gate and up projections.
-        launch_f32_to_bf16(a.ffn_norm_out, st->d_bf16_a, static_cast<size_t>(rows) * dim);
+        // st->d_bf16_a was populated in-place by add_rmsnorm_fwd_kernel; reuse across gate and up.
         dev_bgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 1], 0.0f, a.gate);
         dev_bgemm(st->cublas, false, true, rows, hdim, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[ffn_off + 2], 0.0f, a.up);
     } else {
@@ -820,7 +989,10 @@ static void trainer_forward_to_final_norm(CudaTrainerState* st, int batch, int s
     }
 
     size_t norm_idx = 1 + static_cast<size_t>(st->n_layers) * per_layer;
-    rmsnorm_fwd_kernel<<<rows, 256>>>(st->d_x_last, st->d_params[norm_idx], st->d_final_norm_out, st->d_final_inv_rms, rows, dim, st->rms_norm_eps);
+    uint16_t* final_bf16 = (!st->use_fp8_gemm && st->use_bf16_gemm) ? st->d_bf16_a : nullptr;
+    rmsnorm_bf16_fwd_kernel<<<rows, 256>>>(
+        st->d_x_last, st->d_params[norm_idx], st->d_final_norm_out, st->d_final_inv_rms,
+        final_bf16, rows, dim, st->rms_norm_eps);
 }
 
 } // namespace
@@ -1184,8 +1356,12 @@ int32_t hsf_cuda_trainer_eval_loss(
             launch_f32_to_fp8_e4m3(h_chunk, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(c) * st->dim);
             trainer_fwd_gemm_prequant(st, c, st->vocab_size, st->dim, h_chunk, true, head_idx, st->d_logits_chunk);
         } else if (st->use_bf16_gemm) {
-            launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * st->dim);
-            dev_bgemm(st->cublas, false, true, c, st->vocab_size, st->dim, 1.0f, st->d_bf16_a, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
+            const uint16_t* h_bf16 = st->d_bf16_a + static_cast<size_t>(r0) * st->dim;
+            if (st->use_fp8_gemm) {
+                launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * st->dim);
+                h_bf16 = st->d_bf16_a;
+            }
+            dev_bgemm(st->cublas, false, true, c, st->vocab_size, st->dim, 1.0f, h_bf16, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
         } else {
             dev_sgemm(st->cublas, false, true, c, st->vocab_size, st->dim, 1.0f, h_chunk, st->d_params[head_idx], 0.0f, st->d_logits_chunk);
         }
@@ -1258,12 +1434,16 @@ int32_t hsf_cuda_trainer_forward_backward(
                 dev_sgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_logits_chunk, h_chunk, 1.0f, st->d_grads[head_idx]);
             }
         } else if (st->use_bf16_gemm) {
-            launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
-            dev_bgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, st->d_bf16_a, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
+            const uint16_t* h_bf16 = st->d_bf16_a + static_cast<size_t>(r0) * dim;
+            if (st->use_fp8_gemm) {
+                launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
+                h_bf16 = st->d_bf16_a;
+            }
+            dev_bgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, h_bf16, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
             cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
             launch_f32_to_bf16(st->d_logits_chunk, st->d_bf16_b, static_cast<size_t>(c) * st->vocab_size);
             dev_bgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_bf16_b, st->d_params_bf16[head_idx], 0.0f, dh_chunk);
-            dev_bgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_bf16_b, st->d_bf16_a, 1.0f, st->d_grads[head_idx]);
+            dev_bgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_bf16_b, h_bf16, 1.0f, st->d_grads[head_idx]);
         } else {
             dev_sgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, h_chunk, st->d_params[head_idx], 0.0f, st->d_logits_chunk);
             cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
@@ -1342,8 +1522,8 @@ int32_t hsf_cuda_trainer_forward_backward(
         if (st->qk_norm) {
             cudaMemsetAsync(st->d_dq_raw, 0, static_cast<size_t>(rows) * q_dim * sizeof(float));
             cudaMemsetAsync(st->d_dk_raw, 0, static_cast<size_t>(rows) * kv_dim * sizeof(float));
-            launch_rmsnorm_bwd(st->d_dq_rope, a.q_raw, st->d_params[qk_off + 0], a.q_inv_rms, st->d_dq_raw, st->d_grads[qk_off + 0], rows * st->n_heads, st->head_dim);
-            launch_rmsnorm_bwd(st->d_dk_rope, a.k_raw, st->d_params[qk_off + 1], a.k_inv_rms, st->d_dk_raw, st->d_grads[qk_off + 1], rows * st->n_kv_heads, st->head_dim);
+            launch_qk_rmsnorm_bwd(st->d_dq_rope, a.q_raw, st->d_params[qk_off + 0], a.q_inv_rms, st->d_dq_raw, st->d_grads[qk_off + 0], rows * st->n_heads, st->head_dim);
+            launch_qk_rmsnorm_bwd(st->d_dk_rope, a.k_raw, st->d_params[qk_off + 1], a.k_inv_rms, st->d_dk_raw, st->d_grads[qk_off + 1], rows * st->n_kv_heads, st->head_dim);
         } else {
             cudaMemcpyAsync(st->d_dq_raw, st->d_dq_rope, static_cast<size_t>(rows) * q_dim * sizeof(float), cudaMemcpyDeviceToDevice);
             cudaMemcpyAsync(st->d_dk_raw, st->d_dk_rope, static_cast<size_t>(rows) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice);

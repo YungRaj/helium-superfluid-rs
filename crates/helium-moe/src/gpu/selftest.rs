@@ -10,23 +10,48 @@ use crate::lora::{LoraAdamW, LoraConfig, LoraSet, LoraTargets};
 use crate::model::{cross_entropy, Qwen3MoeModel};
 use crate::weights::{LinearFormat, Qwen3MoeWeights};
 
-/// Tiny GPU-compatible Qwen3-MoE config. Variant 0: 4 layers (layer 0 dense via `mlp_only_layers`), hidden
-/// 128, 4/2 heads of dim 64, 8 experts top-2 renormalized, untied, no bias. Variant 1: 2/1 heads of dim 128,
-/// `norm_topk_prob=false`, tied embeddings, attention bias, `decoder_sparse_step=2` (layers 0, 2 dense).
+/// Tiny GPU-compatible config:
+/// - Variant 0: Qwen3-MoE (4 layers, layer 0 dense via `mlp_only_layers`, hidden 128, 4/2 heads of dim 64, 8 experts top-2).
+/// - Variant 1: Qwen3-MoE (2/1 heads of dim 128, `norm_topk_prob=false`, tied embeddings, attention bias, `decoder_sparse_step=2`).
+/// - Variant 2: Qwen3-Dense (`model_type="qwen3"`, `has_qk_norm=true`, 4 dense layers, 4/2 heads of dim 64, untied, no bias).
+/// - Variant 3: Llama-3 (`model_type="llama"`, `has_qk_norm=false`, 4 dense layers, 2/1 heads of dim 128, untied, no bias).
+/// - Variant 4: Qwen2.5 (`model_type="qwen2"`, `has_qk_norm=false`, 4 dense layers, 4/2 heads of dim 64, QKV bias without `o_proj` bias).
 pub fn gpu_tiny_config_json(variant: u32) -> String {
-    let (heads, kv, hd, norm_topk, tie, bias, step, mlp_only) = match variant {
-        0 => (4, 2, 64, true, false, false, 1, "[0]"),
-        _ => (2, 1, 128, false, true, true, 2, "[]"),
-    };
-    format!(
-        r#"{{"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "vocab_size": 384, "hidden_size": 128,
+    match variant {
+        2 => r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "vocab_size": 384, "hidden_size": 128,
+  "intermediate_size": 256, "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+  "head_dim": 64, "hidden_act": "silu", "rms_norm_eps": 1e-06, "rope_theta": 10000.0, "rope_scaling": null,
+  "max_position_embeddings": 512, "tie_word_embeddings": false, "attention_bias": false, "attention_dropout": 0.0,
+  "use_sliding_window": false, "sliding_window": null, "bos_token_id": 1, "eos_token_id": 2, "torch_dtype": "bfloat16"}"#
+            .to_string(),
+        3 => r#"{"architectures": ["LlamaForCausalLM"], "model_type": "llama", "vocab_size": 384, "hidden_size": 128,
+  "intermediate_size": 256, "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
+  "head_dim": 128, "hidden_act": "silu", "rms_norm_eps": 1e-05, "rope_theta": 500000.0, "rope_scaling": null,
+  "max_position_embeddings": 512, "tie_word_embeddings": false, "attention_bias": false, "mlp_bias": false,
+  "bos_token_id": 1, "eos_token_id": 2, "torch_dtype": "bfloat16"}"#
+            .to_string(),
+        4 => r#"{"architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "vocab_size": 384, "hidden_size": 128,
+  "intermediate_size": 256, "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+  "head_dim": 64, "hidden_act": "silu", "rms_norm_eps": 1e-06, "rope_theta": 1000000.0,
+  "max_position_embeddings": 512, "tie_word_embeddings": false, "use_sliding_window": false,
+  "bos_token_id": 1, "eos_token_id": 2, "torch_dtype": "bfloat16"}"#
+            .to_string(),
+        _ => {
+            let (heads, kv, hd, norm_topk, tie, bias, step, mlp_only) = match variant {
+                0 => (4, 2, 64, true, false, false, 1, "[0]"),
+                _ => (2, 1, 128, false, true, true, 2, "[]"),
+            };
+            format!(
+                r#"{{"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "vocab_size": 384, "hidden_size": 128,
   "intermediate_size": 256, "moe_intermediate_size": 64, "num_hidden_layers": 4, "num_attention_heads": {heads},
   "num_key_value_heads": {kv}, "head_dim": {hd}, "hidden_act": "silu", "num_experts": 8, "num_experts_per_tok": 2,
   "norm_topk_prob": {norm_topk}, "decoder_sparse_step": {step}, "mlp_only_layers": {mlp_only}, "rms_norm_eps": 1e-06,
   "rope_theta": 10000.0, "rope_scaling": null, "max_position_embeddings": 512, "tie_word_embeddings": {tie},
   "attention_bias": {bias}, "attention_dropout": 0.0, "use_sliding_window": false, "sliding_window": null,
   "router_aux_loss_coef": 0.001, "bos_token_id": 1, "eos_token_id": 2, "torch_dtype": "bfloat16"}}"#
-    )
+            )
+        }
+    }
 }
 
 /// Write the tiny checkpoint (real HF layout, sharded BF16) to a temp dir and load it with NF4 linears.

@@ -516,3 +516,54 @@ fn stream_emulation_detects_missing_dependency() {
     }
     assert!((0..40).any(|seed| run(seed, false) != vec![4.0f32; 64]), "without the wait some interleaving must expose the race");
 }
+
+// ------------------------------------------------------------------------------------- dense models (Qwen3-Dense, Llama-3, Qwen2.5)
+
+#[test]
+fn host_selftest_dense_qwen3() {
+    run(SelftestOptions { variant: 2, seq: 48, lm_chunk: 16, ..Default::default() }, 1);
+}
+
+#[test]
+fn host_selftest_dense_llama3_two_devices() {
+    run(SelftestOptions { devices: vec![0, 1], split: Some(vec![2, 2]), variant: 3, seq: 40, lm_chunk: 11, ..Default::default() }, 2);
+}
+
+#[test]
+fn host_selftest_dense_qwen2_qkv_bias() {
+    run(SelftestOptions { variant: 4, seq: 40, lm_chunk: 16, ..Default::default() }, 1);
+}
+
+#[test]
+fn dense_estimator_and_hsfq_feed() {
+    use crate::fixture::{write_tiny_checkpoint, TinyCheckpointOpts};
+    use crate::weights::{convert_hf_to_hsfq, LinearFormat, Qwen3MoeWeights};
+    for variant in [2u32, 3, 4] {
+        let tmp = std::env::temp_dir().join(format!("helium_gpu_dense_{}_{variant}", std::process::id()));
+        let hf = tmp.join("hf");
+        write_tiny_checkpoint(&hf, &super::selftest::gpu_tiny_config_json(variant), &TinyCheckpointOpts { seed: 19, ..Default::default() }).unwrap();
+        let out = tmp.join("m.hsfq");
+        convert_hf_to_hsfq(&hf, &out, LinearFormat::Nf4).unwrap();
+        let w = Qwen3MoeWeights::load_hf_dir(&hf, LinearFormat::Nf4).unwrap();
+        assert!(w.config.is_dense());
+        let lora = test_lora(&w.config, 23);
+        let devices = vec![0, 1];
+        let split = vec![2, 2];
+        let opts = GpuOptions { devices: devices.clone(), split: Some(split.clone()), max_batch: 1, max_seq: 24, lm_chunk: 0, capacities: None, micro_batches: 1 };
+        let toks: Vec<u32> = (0..24).map(|i| (i * 29 % 384) as u32).collect();
+        let mut a = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
+        let mut feed = super::HsfqFeed::open(&out).unwrap();
+        let mut b = GpuQwen3Moe::with_feed(HostBackend::new(2), &mut feed, &lora, &opts).unwrap();
+        let la = a.forward_logits(super::Input::Tokens(&toks), 1, 24).unwrap();
+        let lb = b.forward_logits(super::Input::Tokens(&toks), 1, 24).unwrap();
+        assert_eq!(la, lb, "dense variant {variant} hsfq feed != in-memory");
+        // Memory estimator matches actual allocations byte-for-byte
+        let geo = Geometry::new(&w.config, 1, 24, 0);
+        let est = plan::estimate(&w.config, &lora.config, &geo, &devices, &split).unwrap();
+        for d in 0..2 {
+            let want: u64 = est.iter().filter(|p| p.device == d).map(|p| p.total()).sum();
+            assert_eq!(a.backend().used_bytes(d), want, "dense variant {variant} device {d} estimate mismatch");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

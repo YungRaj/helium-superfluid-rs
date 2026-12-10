@@ -1,26 +1,30 @@
-//! Qwen3-MoE configuration parsed from a HuggingFace `config.json`.
+//! Model configuration parsed from a HuggingFace `config.json`.
 //!
-//! Field semantics follow `transformers/models/qwen3_moe/{configuration,modeling}_qwen3_moe.py`
-//! (verified against transformers 5.25). Unsupported features are rejected loudly instead of being
-//! silently ignored.
+//! Supports Qwen3-MoE (`qwen3_moe`) and dense open-weight causal LMs (`qwen3`, `qwen2`, `llama`,
+//! `mistral`). Field semantics follow HuggingFace `transformers`. Unsupported features are rejected
+//! loudly instead of being silently ignored.
 
 use helium_core::json::{parse_json, JsonValue};
 use std::path::Path;
 
-/// Architecture hyper-parameters of a Qwen3-MoE causal LM.
+/// Architecture hyper-parameters of a Qwen3-MoE or dense (Qwen3, Qwen2.5, Llama-3, Mistral) causal LM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen3MoeConfig {
+    /// HuggingFace `model_type` (`"qwen3_moe"`, `"qwen3"`, `"qwen2"`, `"llama"`, `"mistral"`).
+    pub model_type: String,
     pub vocab_size: usize,
     pub hidden_size: usize,
-    /// Dense SwiGLU MLP width (used on non-sparse layers).
+    /// Dense SwiGLU MLP width (used on non-sparse layers and all layers of dense models).
     pub intermediate_size: usize,
-    /// Per-expert SwiGLU width.
+    /// Per-expert SwiGLU width (0 for dense models).
     pub moe_intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
+    /// Number of routed experts per MoE layer (0 for dense models).
     pub num_experts: usize,
+    /// Experts activated per token (0 for dense models).
     pub num_experts_per_tok: usize,
     pub norm_topk_prob: bool,
     pub decoder_sparse_step: usize,
@@ -30,6 +34,8 @@ pub struct Qwen3MoeConfig {
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
     pub attention_bias: bool,
+    /// Per-head Q/K RMSNorm before RoPE (`true` for `qwen3_moe` and `qwen3`; `false` for `llama`, `qwen2`, `mistral`).
+    pub has_qk_norm: bool,
     pub router_aux_loss_coef: f32,
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
@@ -77,17 +83,23 @@ impl Qwen3MoeConfig {
             }
         }
         let model_type = v.get("model_type").and_then(|x| x.as_str()).unwrap_or("");
-        if model_type != "qwen3_moe" {
+        if !matches!(model_type, "qwen3_moe" | "qwen3" | "qwen2" | "llama" | "mistral") {
             return Err(format!(
-                "config.json: model_type '{model_type}' is not supported (expected 'qwen3_moe')"
+                "config.json: model_type '{model_type}' is not supported \
+                 (expected one of 'qwen3_moe', 'qwen3', 'qwen2', 'llama', 'mistral')"
             ));
         }
+        let is_moe = model_type == "qwen3_moe";
+        let has_qk_norm = matches!(model_type, "qwen3_moe" | "qwen3");
         let hidden_act = v.get("hidden_act").and_then(|x| x.as_str()).unwrap_or("silu");
         if hidden_act != "silu" {
             return Err(format!("config.json: hidden_act '{hidden_act}' unsupported (only 'silu')"));
         }
         if v.get("use_sliding_window").and_then(|x| x.as_bool()).unwrap_or(false) {
             return Err("config.json: use_sliding_window=true is not supported".into());
+        }
+        if v.get("mlp_bias").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return Err("config.json: mlp_bias=true is not supported".into());
         }
         if let Some(q) = get_opt(&v, "quantization_config") {
             return Err(format!(
@@ -108,10 +120,33 @@ impl Qwen3MoeConfig {
             None => hidden_size / num_attention_heads,
         };
         // transformers serializes `num_experts` as `num_local_experts` via attribute_map in v5.
-        let num_experts = match (get_opt(&v, "num_experts"), get_opt(&v, "num_local_experts")) {
-            (Some(x), _) | (None, Some(x)) => x.as_usize().ok_or("config.json: bad num_experts")?,
-            (None, None) => return Err("config.json: missing num_experts / num_local_experts".into()),
-        };
+        let (num_experts, num_experts_per_tok, moe_intermediate_size, norm_topk_prob, decoder_sparse_step, mlp_only_layers, router_aux_loss_coef) =
+            if is_moe {
+                let ne = match (get_opt(&v, "num_experts"), get_opt(&v, "num_local_experts")) {
+                    (Some(x), _) | (None, Some(x)) => x.as_usize().ok_or("config.json: bad num_experts")?,
+                    (None, None) => return Err("config.json: missing num_experts / num_local_experts".into()),
+                };
+                let mlp_only = match get_opt(&v, "mlp_only_layers") {
+                    Some(x) => x
+                        .as_arr()
+                        .ok_or("config.json: mlp_only_layers must be an array")?
+                        .iter()
+                        .map(|e| e.as_usize().ok_or("config.json: bad mlp_only_layers entry".to_string()))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => vec![],
+                };
+                (
+                    ne,
+                    get_usize(&v, "num_experts_per_tok")?,
+                    get_usize(&v, "moe_intermediate_size")?,
+                    v.get("norm_topk_prob").and_then(|x| x.as_bool()).unwrap_or(false),
+                    get_opt(&v, "decoder_sparse_step").and_then(|x| x.as_usize()).unwrap_or(1),
+                    mlp_only,
+                    get_opt(&v, "router_aux_loss_coef").and_then(|x| x.as_f64()).unwrap_or(0.001) as f32,
+                )
+            } else {
+                (0, 0, 0, false, 1, vec![], 0.0)
+            };
 
         // RoPE: v5 uses `rope_parameters`, v4 uses `rope_theta` + `rope_scaling`.
         let mut rope_theta = None;
@@ -140,15 +175,6 @@ impl Qwen3MoeConfig {
         }
         let rope_theta = rope_theta.unwrap_or(10000.0);
 
-        let mlp_only_layers = match get_opt(&v, "mlp_only_layers") {
-            Some(x) => x
-                .as_arr()
-                .ok_or("config.json: mlp_only_layers must be an array")?
-                .iter()
-                .map(|e| e.as_usize().ok_or("config.json: bad mlp_only_layers entry".to_string()))
-                .collect::<Result<Vec<_>, _>>()?,
-            None => vec![],
-        };
         let eos_token_ids = match get_opt(&v, "eos_token_id") {
             Some(JsonValue::Array(a)) => a.iter().filter_map(|e| e.as_usize()).map(|x| x as u32).collect(),
             Some(x) => x.as_usize().map(|t| vec![t as u32]).unwrap_or_default(),
@@ -156,18 +182,19 @@ impl Qwen3MoeConfig {
         };
 
         let cfg = Self {
+            model_type: model_type.to_string(),
             vocab_size: get_usize(&v, "vocab_size")?,
             hidden_size,
             intermediate_size: get_usize(&v, "intermediate_size")?,
-            moe_intermediate_size: get_usize(&v, "moe_intermediate_size")?,
+            moe_intermediate_size,
             num_hidden_layers: get_usize(&v, "num_hidden_layers")?,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
             num_experts,
-            num_experts_per_tok: get_usize(&v, "num_experts_per_tok")?,
-            norm_topk_prob: v.get("norm_topk_prob").and_then(|x| x.as_bool()).unwrap_or(false),
-            decoder_sparse_step: get_opt(&v, "decoder_sparse_step").and_then(|x| x.as_usize()).unwrap_or(1),
+            num_experts_per_tok,
+            norm_topk_prob,
+            decoder_sparse_step,
             mlp_only_layers,
             rms_norm_eps: get_opt(&v, "rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(1e-6) as f32,
             rope_theta,
@@ -176,8 +203,8 @@ impl Qwen3MoeConfig {
                 .unwrap_or(32768),
             tie_word_embeddings: v.get("tie_word_embeddings").and_then(|x| x.as_bool()).unwrap_or(false),
             attention_bias: v.get("attention_bias").and_then(|x| x.as_bool()).unwrap_or(false),
-            router_aux_loss_coef: get_opt(&v, "router_aux_loss_coef").and_then(|x| x.as_f64()).unwrap_or(0.001)
-                as f32,
+            has_qk_norm,
+            router_aux_loss_coef,
             bos_token_id: get_opt(&v, "bos_token_id").and_then(|x| x.as_usize()).map(|x| x as u32),
             eos_token_ids,
             raw_json: text.to_string(),
@@ -226,6 +253,22 @@ impl Qwen3MoeConfig {
         !self.mlp_only_layers.contains(&i)
             && self.num_experts > 0
             && (i + 1) % self.decoder_sparse_step == 0
+    }
+
+    /// True if the model has no MoE layers (pure dense model: `qwen3`, `qwen2`, `llama`, `mistral`).
+    pub fn is_dense(&self) -> bool {
+        self.num_experts == 0
+    }
+
+    /// Whether `q_proj`, `k_proj`, `v_proj` have additive biases.
+    /// Qwen2 / Qwen2.5 always have QKV biases (without an `o_proj` bias); other architectures use `attention_bias`.
+    pub fn has_qkv_bias(&self) -> bool {
+        self.attention_bias || self.model_type == "qwen2"
+    }
+
+    /// Whether `o_proj` has an additive bias.
+    pub fn has_o_bias(&self) -> bool {
+        self.attention_bias && self.model_type != "qwen2"
     }
 
     pub fn q_dim(&self) -> usize {
@@ -299,5 +342,65 @@ mod tests {
         let c = Qwen3MoeConfig::from_json_str(&s).unwrap();
         assert_eq!(c.num_experts, 128);
         assert_eq!(c.rope_theta, 5000.0);
+    }
+
+    #[test]
+    fn parse_dense_models() {
+        let llama = r#"{
+          "model_type": "llama", "vocab_size": 128256, "hidden_size": 4096, "intermediate_size": 14336,
+          "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+          "hidden_act": "silu", "rms_norm_eps": 1e-05, "rope_theta": 500000.0,
+          "max_position_embeddings": 8192, "tie_word_embeddings": false, "attention_bias": false, "mlp_bias": false
+        }"#;
+        let cl = Qwen3MoeConfig::from_json_str(llama).unwrap();
+        assert_eq!(cl.model_type, "llama");
+        assert!(cl.is_dense());
+        assert!(!cl.has_qk_norm);
+        assert!(!cl.has_qkv_bias());
+        assert!(!cl.has_o_bias());
+        assert_eq!(cl.head_dim, 128);
+        assert_eq!(cl.num_experts, 0);
+        assert!((0..32).all(|i| !cl.is_sparse_layer(i)));
+        assert!(Qwen3MoeConfig::from_json_str(&llama.replace("\"mlp_bias\": false", "\"mlp_bias\": true")).is_err());
+
+        let qwen3 = r#"{
+          "model_type": "qwen3", "vocab_size": 151936, "hidden_size": 5120, "intermediate_size": 25600,
+          "num_hidden_layers": 64, "num_attention_heads": 64, "num_key_value_heads": 8, "head_dim": 128,
+          "hidden_act": "silu", "rms_norm_eps": 1e-06, "rope_theta": 1000000.0,
+          "max_position_embeddings": 40960, "tie_word_embeddings": false, "attention_bias": false
+        }"#;
+        let cq3 = Qwen3MoeConfig::from_json_str(qwen3).unwrap();
+        assert_eq!(cq3.model_type, "qwen3");
+        assert!(cq3.is_dense());
+        assert!(cq3.has_qk_norm);
+        assert!(!cq3.has_qkv_bias());
+        assert_eq!(cq3.q_dim(), 8192);
+        assert_eq!(cq3.kv_dim(), 1024);
+
+        let qwen2 = r#"{
+          "model_type": "qwen2", "vocab_size": 152064, "hidden_size": 3584, "intermediate_size": 18944,
+          "num_hidden_layers": 28, "num_attention_heads": 28, "num_key_value_heads": 4,
+          "hidden_act": "silu", "rms_norm_eps": 1e-06, "rope_theta": 1000000.0,
+          "max_position_embeddings": 32768, "tie_word_embeddings": false
+        }"#;
+        let cq2 = Qwen3MoeConfig::from_json_str(qwen2).unwrap();
+        assert_eq!(cq2.model_type, "qwen2");
+        assert!(cq2.is_dense());
+        assert!(!cq2.has_qk_norm);
+        assert!(cq2.has_qkv_bias());
+        assert!(!cq2.has_o_bias());
+
+        let mistral = r#"{
+          "model_type": "mistral", "vocab_size": 32768, "hidden_size": 4096, "intermediate_size": 14336,
+          "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+          "hidden_act": "silu", "rms_norm_eps": 1e-05, "rope_theta": 1000000.0,
+          "max_position_embeddings": 32768, "tie_word_embeddings": false
+        }"#;
+        let cm = Qwen3MoeConfig::from_json_str(mistral).unwrap();
+        assert_eq!(cm.model_type, "mistral");
+        assert!(cm.is_dense());
+        assert!(!cm.has_qk_norm);
+        assert!(!cm.has_qkv_bias());
+        assert!(!cm.has_o_bias());
     }
 }

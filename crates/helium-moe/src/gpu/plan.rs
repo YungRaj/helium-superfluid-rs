@@ -101,10 +101,16 @@ pub fn layer_weight_bytes(cfg: &Qwen3MoeConfig, li: usize) -> usize {
         let (c, s) = nf4_bytes(o, i);
         c + s
     };
-    let mut b = 2 * h * 4 + 2 * hd * 4;
+    let mut b = 2 * h * 4;
+    if cfg.has_qk_norm {
+        b += 2 * hd * 4;
+    }
     b += nf(cfg.q_dim(), h) + 2 * nf(cfg.kv_dim(), h) + nf(h, cfg.q_dim());
-    if cfg.attention_bias {
-        b += (cfg.q_dim() + 2 * cfg.kv_dim() + h) * 4;
+    if cfg.has_qkv_bias() {
+        b += (cfg.q_dim() + 2 * cfg.kv_dim()) * 4;
+    }
+    if cfg.has_o_bias() {
+        b += h * 4;
     }
     if cfg.is_sparse_layer(li) {
         let (e, im) = (cfg.num_experts, cfg.moe_intermediate_size);
@@ -327,13 +333,16 @@ pub fn auto_split(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, capacitie
 /// Human-readable report.
 pub fn format_report(cfg: &Qwen3MoeConfig, g: &Geometry, parts: &[PartEstimate]) -> String {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let ffn_desc = if cfg.is_dense() {
+        format!("dense mlp {}", cfg.intermediate_size)
+    } else {
+        format!("experts {}x{} (top {})", cfg.num_experts, cfg.moe_intermediate_size, cfg.num_experts_per_tok)
+    };
     let mut s = format!(
-        "model: hidden {} layers {} experts {}x{} (top {}) vocab {} | tokens/step {} ({} micro-batches of batch {} x seq {}) lm_chunk {}\n",
+        "model ({}): hidden {} layers {} {ffn_desc} vocab {} | tokens/step {} ({} micro-batches of batch {} x seq {}) lm_chunk {}\n",
+        cfg.model_type,
         cfg.hidden_size,
         cfg.num_hidden_layers,
-        cfg.num_experts,
-        cfg.moe_intermediate_size,
-        cfg.num_experts_per_tok,
         cfg.vocab_size,
         g.micro_batches * g.max_tokens(),
         g.micro_batches,
@@ -369,6 +378,67 @@ pub fn qwen3_30b_a3b_config_json() -> String {
 /// HF `config.json` of Qwen3-235B-A22B.
 pub fn qwen3_235b_a22b_config_json() -> String {
     preset_json(4096, 12288, 1536, 94, 64)
+}
+
+/// HF `config.json` of Meta-Llama-3-8B (dense, no QK-norm).
+pub fn llama3_8b_config_json() -> String {
+    dense_preset_json("llama", "LlamaForCausalLM", 128256, 4096, 14336, 32, 32, 8, 128, 1e-5, 500000.0, 8192, false)
+}
+
+/// HF `config.json` of Meta-Llama-3-70B (dense, no QK-norm).
+pub fn llama3_70b_config_json() -> String {
+    dense_preset_json("llama", "LlamaForCausalLM", 128256, 8192, 28672, 80, 64, 8, 128, 1e-5, 500000.0, 8192, false)
+}
+
+/// HF `config.json` of Qwen3-8B (dense, QK-norm).
+pub fn qwen3_8b_config_json() -> String {
+    dense_preset_json("qwen3", "Qwen3ForCausalLM", 151936, 4096, 12288, 36, 32, 8, 128, 1e-6, 1000000.0, 40960, false)
+}
+
+/// HF `config.json` of Qwen3-32B (dense, QK-norm).
+pub fn qwen3_32b_config_json() -> String {
+    dense_preset_json("qwen3", "Qwen3ForCausalLM", 151936, 5120, 25600, 64, 64, 8, 128, 1e-6, 1000000.0, 40960, false)
+}
+
+/// HF `config.json` of Qwen2.5-7B (dense, no QK-norm, QKV biases).
+pub fn qwen25_7b_config_json() -> String {
+    dense_preset_json("qwen2", "Qwen2ForCausalLM", 152064, 3584, 18944, 28, 28, 4, 128, 1e-6, 1000000.0, 32768, false)
+}
+
+/// HF `config.json` of Mistral-7B-v0.3 (dense, no QK-norm).
+pub fn mistral_7b_config_json() -> String {
+    dense_preset_json("mistral", "MistralForCausalLM", 32768, 4096, 14336, 32, 32, 8, 128, 1e-5, 1000000.0, 32768, false)
+}
+
+/// Look up a built-in planning preset by short name (case-insensitive).
+pub fn preset_config_json(name: &str) -> Option<String> {
+    match name.to_ascii_lowercase().as_str() {
+        "30b" | "30b-a3b" | "qwen3-30b-a3b" => Some(qwen3_30b_a3b_config_json()),
+        "235b" | "235b-a22b" | "qwen3-235b-a22b" => Some(qwen3_235b_a22b_config_json()),
+        "llama3-8b" => Some(llama3_8b_config_json()),
+        "llama3-70b" => Some(llama3_70b_config_json()),
+        "qwen3-8b" => Some(qwen3_8b_config_json()),
+        "qwen3-32b" => Some(qwen3_32b_config_json()),
+        "qwen2.5-7b" | "qwen25-7b" => Some(qwen25_7b_config_json()),
+        "mistral-7b" => Some(mistral_7b_config_json()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dense_preset_json(
+    model_type: &str, arch: &str, vocab: usize, hidden: usize, inter: usize, layers: usize, heads: usize, kv_heads: usize, head_dim: usize,
+    eps: f64, rope_theta: f64, max_pos: usize, tie: bool,
+) -> String {
+    format!(
+        r#"{{"architectures": ["{arch}"], "model_type": "{model_type}", "vocab_size": {vocab},
+  "hidden_size": {hidden}, "intermediate_size": {inter},
+  "num_hidden_layers": {layers}, "num_attention_heads": {heads}, "num_key_value_heads": {kv_heads}, "head_dim": {head_dim},
+  "hidden_act": "silu", "rms_norm_eps": {eps:e}, "rope_theta": {rope_theta:.1},
+  "rope_scaling": null, "max_position_embeddings": {max_pos}, "tie_word_embeddings": {tie}, "attention_bias": false,
+  "attention_dropout": 0.0, "use_sliding_window": false, "sliding_window": null,
+  "bos_token_id": 1, "eos_token_id": 2, "torch_dtype": "bfloat16"}}"#
+    )
 }
 
 fn preset_json(hidden: usize, inter: usize, moe_inter: usize, layers: usize, heads: usize) -> String {
@@ -415,6 +485,38 @@ mod tests {
         for (_, t) in per_device_totals(&est) {
             assert!(t <= 80 << 30);
         }
+    }
+
+    #[test]
+    fn dense_presets_parse_and_estimates_are_sane() {
+        for name in ["llama3-8b", "llama3-70b", "qwen3-8b", "qwen3-32b", "qwen2.5-7b", "mistral-7b"] {
+            let json = preset_config_json(name).unwrap_or_else(|| panic!("missing preset {name}"));
+            let cfg = Qwen3MoeConfig::from_json_str(&json).unwrap();
+            assert!(cfg.is_dense(), "{name} should be dense");
+            super::super::check_supported(&cfg).unwrap_or_else(|e| panic!("{name} not GPU-supported: {e}"));
+        }
+        // Qwen3-32B: ~17.5 GB NF4 layers + ~3.1 GB embed/lm_head -> fits in 32 GiB at seq 2048
+        let c32 = Qwen3MoeConfig::from_json_str(&preset_config_json("qwen3-32b").unwrap()).unwrap();
+        assert!(c32.has_qk_norm);
+        let w32: usize = (0..c32.num_hidden_layers).map(|i| layer_weight_bytes(&c32, i)).sum();
+        assert!((16.0..19.5).contains(&(w32 as f64 / 1e9)), "qwen3-32b weights {w32}");
+        let g32 = Geometry::new(&c32, 1, 2048, 0);
+        let s32 = auto_split(&c32, &lc(), &g32, &[32 << 30]).unwrap();
+        assert_eq!(s32, vec![64]);
+        let est32 = estimate(&c32, &lc(), &g32, &[0], &s32).unwrap();
+        assert!(per_device_totals(&est32)[0].1 <= 32 << 30);
+
+        // Llama3-70B: ~38.5 GB NF4 layers + ~4.2 GB embed/lm_head -> fits in 80 GiB at seq 2048 (and 2x 32 GiB)
+        let c70 = Qwen3MoeConfig::from_json_str(&preset_config_json("llama3-70b").unwrap()).unwrap();
+        assert!(!c70.has_qk_norm);
+        let w70: usize = (0..c70.num_hidden_layers).map(|i| layer_weight_bytes(&c70, i)).sum();
+        assert!((36.0..41.0).contains(&(w70 as f64 / 1e9)), "llama3-70b weights {w70}");
+        let g70 = Geometry::new(&c70, 1, 2048, 0);
+        assert!(auto_split(&c70, &lc(), &g70, &[32 << 30]).is_err());
+        let s70 = auto_split(&c70, &lc(), &g70, &[80 << 30]).unwrap();
+        assert_eq!(s70, vec![80]);
+        let s70_2 = auto_split(&c70, &lc(), &g70, &[32 << 30, 32 << 30]).unwrap();
+        assert_eq!(s70_2.iter().sum::<usize>(), 80);
     }
 
     #[test]

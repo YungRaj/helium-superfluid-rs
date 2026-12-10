@@ -286,12 +286,18 @@ impl<'a> RefModel<'a> {
                 let pos = row % seq;
                 for hh in 0..nh {
                     let base = row * nh * hd + hh * hd;
-                    let nv = Self::rmsnorm(&mut t, &q[base..base + hd], &a.q_norm, eps);
+                    let nv = match &a.q_norm {
+                        Some(qn) => Self::rmsnorm(&mut t, &q[base..base + hd], qn, eps),
+                        None => q[base..base + hd].to_vec(),
+                    };
                     qh[row * nh + hh] = rope(&mut t, nv, pos);
                 }
                 for hh in 0..nkv {
                     let base = row * nkv * hd + hh * hd;
-                    let nv = Self::rmsnorm(&mut t, &k[base..base + hd], &a.k_norm, eps);
+                    let nv = match &a.k_norm {
+                        Some(kn) => Self::rmsnorm(&mut t, &k[base..base + hd], kn, eps),
+                        None => k[base..base + hd].to_vec(),
+                    };
                     kh[row * nkv + hh] = rope(&mut t, nv, pos);
                 }
             }

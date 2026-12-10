@@ -370,12 +370,24 @@ impl<'a> Qwen3MoeModel<'a> {
         let q_raw = Lin { lin: &a.q_proj, lora: ll.and_then(|l| l.q.as_ref()), scale: s }.fwd(h1, n);
         let k_raw = Lin { lin: &a.k_proj, lora: ll.and_then(|l| l.k.as_ref()), scale: s }.fwd(h1, n);
         let v = Lin { lin: &a.v_proj, lora: ll.and_then(|l| l.v.as_ref()), scale: s }.fwd(h1, n);
-        let mut q = vec![0.0f32; n * qd];
-        let mut k = vec![0.0f32; n * kd];
-        let mut q_inv = vec![0.0f32; n * nh];
-        let mut k_inv = vec![0.0f32; n * nkv];
-        rmsnorm_rows(&q_raw, &a.q_norm, n * nh, hd, c.rms_norm_eps, &mut q, &mut q_inv);
-        rmsnorm_rows(&k_raw, &a.k_norm, n * nkv, hd, c.rms_norm_eps, &mut k, &mut k_inv);
+        let (mut q, q_inv) = match &a.q_norm {
+            Some(qn) => {
+                let mut q = vec![0.0f32; n * qd];
+                let mut q_inv = vec![0.0f32; n * nh];
+                rmsnorm_rows(&q_raw, qn, n * nh, hd, c.rms_norm_eps, &mut q, &mut q_inv);
+                (q, q_inv)
+            }
+            None => (q_raw.clone(), Vec::new()),
+        };
+        let (mut k, k_inv) = match &a.k_norm {
+            Some(kn) => {
+                let mut k = vec![0.0f32; n * kd];
+                let mut k_inv = vec![0.0f32; n * nkv];
+                rmsnorm_rows(&k_raw, kn, n * nkv, hd, c.rms_norm_eps, &mut k, &mut k_inv);
+                (k, k_inv)
+            }
+            None => (k_raw.clone(), Vec::new()),
+        };
         let inv = rope_inv_freq(c);
         let (mut cs, mut sn) = (vec![0.0f32; hd / 2], vec![0.0f32; hd / 2]);
         for row in 0..n {
@@ -512,11 +524,23 @@ impl<'a> Qwen3MoeModel<'a> {
                 rope_apply_bwd(&mut dk[row * kd + h * hd..row * kd + (h + 1) * hd], &cs, &sn);
             }
         }
-        // head-norm backward
-        let mut dq_raw = vec![0.0f32; n * qd];
-        let mut dk_raw = vec![0.0f32; n * kd];
-        rmsnorm_rows_bwd(&ac.q_raw, &a.q_norm, &ac.q_inv, &dq, n * nh, hd, &mut dq_raw);
-        rmsnorm_rows_bwd(&ac.k_raw, &a.k_norm, &ac.k_inv, &dk, n * nkv, hd, &mut dk_raw);
+        // head-norm backward (when qk_norm is enabled)
+        let dq_raw = match &a.q_norm {
+            Some(qn) => {
+                let mut out = vec![0.0f32; n * qd];
+                rmsnorm_rows_bwd(&ac.q_raw, qn, &ac.q_inv, &dq, n * nh, hd, &mut out);
+                out
+            }
+            None => dq,
+        };
+        let dk_raw = match &a.k_norm {
+            Some(kn) => {
+                let mut out = vec![0.0f32; n * kd];
+                rmsnorm_rows_bwd(&ac.k_raw, kn, &ac.k_inv, &dk, n * nkv, hd, &mut out);
+                out
+            }
+            None => dk,
+        };
         Lin { lin: &a.q_proj, lora: ll.and_then(|l| l.q.as_ref()), scale: s }.bwd(&ac.h1, &dq_raw, n, dh1, g.as_deref_mut().and_then(|g| gm(&mut g.q)));
         Lin { lin: &a.k_proj, lora: ll.and_then(|l| l.k.as_ref()), scale: s }.bwd(&ac.h1, &dk_raw, n, dh1, g.as_deref_mut().and_then(|g| gm(&mut g.k)));
         Lin { lin: &a.v_proj, lora: ll.and_then(|l| l.v.as_ref()), scale: s }.bwd(&ac.h1, &dv, n, dh1, g.as_deref_mut().and_then(|g| gm(&mut g.v)));

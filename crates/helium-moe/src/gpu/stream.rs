@@ -66,14 +66,14 @@ impl WeightFeed for HsfqFeed {
 
     fn layer(&mut self, i: usize) -> BResult<Cow<'_, LayerWeights>> {
         let c = &self.cfg;
-        let (h, p, ab) = (c.hidden_size, format!("model.layers.{i}"), c.attention_bias);
+        let (h, p, qkv_b, o_b) = (c.hidden_size, format!("model.layers.{i}"), c.has_qkv_bias(), c.has_o_bias());
         let attn = AttnWeights {
-            q_proj: self.linear(&format!("{p}.self_attn.q_proj"), c.q_dim(), h, ab)?,
-            k_proj: self.linear(&format!("{p}.self_attn.k_proj"), c.kv_dim(), h, ab)?,
-            v_proj: self.linear(&format!("{p}.self_attn.v_proj"), c.kv_dim(), h, ab)?,
-            o_proj: self.linear(&format!("{p}.self_attn.o_proj"), h, c.q_dim(), ab)?,
-            q_norm: self.f32v(&format!("{p}.self_attn.q_norm.weight"), c.head_dim)?,
-            k_norm: self.f32v(&format!("{p}.self_attn.k_norm.weight"), c.head_dim)?,
+            q_proj: self.linear(&format!("{p}.self_attn.q_proj"), c.q_dim(), h, qkv_b)?,
+            k_proj: self.linear(&format!("{p}.self_attn.k_proj"), c.kv_dim(), h, qkv_b)?,
+            v_proj: self.linear(&format!("{p}.self_attn.v_proj"), c.kv_dim(), h, qkv_b)?,
+            o_proj: self.linear(&format!("{p}.self_attn.o_proj"), h, c.q_dim(), o_b)?,
+            q_norm: if c.has_qk_norm { Some(self.f32v(&format!("{p}.self_attn.q_norm.weight"), c.head_dim)?) } else { None },
+            k_norm: if c.has_qk_norm { Some(self.f32v(&format!("{p}.self_attn.k_norm.weight"), c.head_dim)?) } else { None },
         };
         let ffn = if c.is_sparse_layer(i) {
             let im = c.moe_intermediate_size;

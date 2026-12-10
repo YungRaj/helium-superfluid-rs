@@ -1,7 +1,10 @@
 //! End-to-end tests: Rust-generated HF-format tiny checkpoints → loader → optimized CPU path, cross-checked
 //! against the naive f64 autodiff reference and finite differences.
 
-use helium_moe::fixture::{tiny_config_json, tiny_tensor_values, write_tiny_checkpoint, TinyCheckpointOpts};
+use helium_moe::fixture::{
+    tiny_config_json, tiny_llama3_config_json, tiny_qwen2_config_json, tiny_qwen3_dense_config_json, tiny_tensor_values, write_tiny_checkpoint,
+    TinyCheckpointOpts,
+};
 use helium_moe::reference::RefModel;
 use helium_moe::st::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, Dtype, StCollection};
 use helium_moe::weights::{canonical_tensors, HfSource, WeightSource};
@@ -503,4 +506,115 @@ fn adapter_save_load_and_peft_roundtrip() {
         back.validate(&cfg).unwrap();
     }
     std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn dense_models_forward_finite_diff_and_hsfq_roundtrip() {
+    let cases = [
+        ("qwen3_dense", tiny_qwen3_dense_config_json(), true, false, false),
+        ("llama3_dense", tiny_llama3_config_json(), false, false, false),
+        ("qwen2_dense", tiny_qwen2_config_json(), false, true, false),
+    ];
+    for (tag, cfg_json, expect_qk_norm, expect_qkv_bias, expect_o_bias) in cases {
+        let d = tmpdir(tag);
+        write_tiny_checkpoint(&d, &cfg_json, &TinyCheckpointOpts { seed: 42, shards: 2, ..Default::default() }).unwrap();
+
+        // 1. Config + CPU forward vs f64 autodiff reference
+        let wf = Qwen3MoeWeights::load_hf_dir(&d, LinearFormat::F32).unwrap();
+        let cfg = wf.config.clone();
+        assert!(cfg.is_dense(), "{tag}");
+        assert_eq!(cfg.num_experts, 0, "{tag}");
+        assert_eq!(cfg.has_qk_norm, expect_qk_norm, "{tag}");
+        assert_eq!(cfg.has_qkv_bias(), expect_qkv_bias, "{tag}");
+        assert_eq!(cfg.has_o_bias(), expect_o_bias, "{tag}");
+        assert_eq!(wf.layers[0].attn.q_norm.is_some(), expect_qk_norm, "{tag}");
+        assert_eq!(wf.layers[0].attn.k_norm.is_some(), expect_qk_norm, "{tag}");
+        assert_eq!(wf.layers[0].attn.q_proj.bias.is_some(), expect_qkv_bias, "{tag}");
+        assert_eq!(wf.layers[0].attn.o_proj.bias.is_some(), expect_o_bias, "{tag}");
+
+        let (b, t) = (2, 5);
+        let (toks, tg) = tokens_and_targets(&cfg, b, t, 101);
+        let lora = lora_all(&cfg, 17);
+        let m = Qwen3MoeModel::new(&wf, Some(&lora));
+        let out = m.forward(&toks, b, t, true).unwrap();
+        let r = RefModel::new(&wf).run(&toks, b, t, Some(&lora), Some(&tg), true);
+        let e = max_abs_diff(&out.logits, &r.logits);
+        assert!(e < 2e-4 * max_abs(&r.logits).max(1.0), "{tag} logits err {e}");
+
+        // 2. Analytic grads vs f64 autodiff reference AND central finite differences (LoRA q,k,v,o,mlp + d_embeds)
+        let tr = m.lm_loss_and_grads(&toks, &tg, b, t).unwrap();
+        let grads = tr.grads.unwrap();
+        let r_grads = r.grads.unwrap();
+        assert!(rel_err(&grads.flatten(), &r_grads.flatten()) < 2e-3, "{tag} grads vs ref");
+        let r_de: Vec<f32> = r.d_embeds.iter().map(|&x| x as f32).collect();
+        assert!(rel_err(&tr.d_embeds, &r_de) < 2e-3, "{tag} d_embeds vs ref");
+
+        let eps = 1e-2f32; // f32 loss rounding (~3e-7) dominates below ~1e-2
+        for module in [
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.1.self_attn.k_proj",
+            "model.layers.2.self_attn.v_proj",
+            "model.layers.3.self_attn.o_proj",
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.1.mlp.up_proj",
+            "model.layers.2.mlp.down_proj",
+        ] {
+            let ga = grads.get(module).unwrap();
+            for (is_b, idx) in [(false, 3usize), (true, 5usize)] {
+                let mut lp = lora.clone();
+                let mut lm = lora.clone();
+                if is_b {
+                    lp.get_mut(module).unwrap().b[idx] += eps;
+                    lm.get_mut(module).unwrap().b[idx] -= eps;
+                } else {
+                    lp.get_mut(module).unwrap().a[idx] += eps;
+                    lm.get_mut(module).unwrap().a[idx] -= eps;
+                }
+                let loss_p = Qwen3MoeModel::new(&wf, Some(&lp)).lm_loss(&toks, &tg, b, t).unwrap();
+                let loss_m = Qwen3MoeModel::new(&wf, Some(&lm)).lm_loss(&toks, &tg, b, t).unwrap();
+                let fd = (loss_p - loss_m) / (2.0 * eps);
+                let an = if is_b { ga.b[idx] } else { ga.a[idx] };
+                let diff = (fd - an).abs();
+                let scale = fd.abs().max(an.abs()).max(1e-2);
+                assert!(diff < 2e-2 * scale, "{tag} {module} is_b={is_b} idx={idx}: an={an} fd={fd}");
+            }
+        }
+        // d_embeds finite-difference spot check
+        let x0 = m.embed(&toks).unwrap();
+        for idx in [0usize, 17, 63] {
+            let mut xp = x0.clone();
+            let mut xm = x0.clone();
+            xp[idx] += eps;
+            xm[idx] -= eps;
+            let lp_out = m.forward_embeds(&xp, b, t, false);
+            let lm_out = m.forward_embeds(&xm, b, t, false);
+            let (loss_p, _) = cross_entropy(&lp_out.logits, &tg, cfg.vocab_size, -100);
+            let (loss_m, _) = cross_entropy(&lm_out.logits, &tg, cfg.vocab_size, -100);
+            let fd = (loss_p - loss_m) / (2.0 * eps);
+            let an = tr.d_embeds[idx];
+            let diff = (fd - an).abs();
+            let scale = fd.abs().max(an.abs()).max(1e-2);
+            assert!(diff < 2e-2 * scale, "{tag} d_embeds[{idx}]: an={an} fd={fd}");
+        }
+
+        // 3. .hsfq NF4 convert roundtrip
+        let hsfq_path = d.join("model.hsfq");
+        convert_hf_to_hsfq(&d, &hsfq_path, LinearFormat::Nf4).unwrap();
+        let w_hf = Qwen3MoeWeights::load_hf_dir(&d, LinearFormat::Nf4).unwrap();
+        let w_hsfq = Qwen3MoeWeights::load_hsfq(&hsfq_path).unwrap();
+        assert_eq!(w_hf.config, w_hsfq.config, "{tag} config roundtrip");
+        assert_eq!(w_hf.nbytes(), w_hsfq.nbytes(), "{tag} nbytes roundtrip");
+        let l_hf = Qwen3MoeModel::new(&w_hf, Some(&lora)).forward(&toks, b, t, false).unwrap().logits;
+        let l_hsfq = Qwen3MoeModel::new(&w_hsfq, Some(&lora)).forward(&toks, b, t, false).unwrap().logits;
+        assert_eq!(l_hf, l_hsfq, "{tag} NF4 .hsfq logits mismatch");
+
+        let st = helium_moe::st::StFile::open(&hsfq_path).unwrap();
+        assert_eq!(st.info("model.layers.0.self_attn.q_norm.weight").is_some(), expect_qk_norm, "{tag} q_norm in hsfq");
+        assert_eq!(st.info("model.layers.0.self_attn.q_proj.bias").is_some(), expect_qkv_bias, "{tag} q_proj.bias in hsfq");
+        assert_eq!(st.info("model.layers.0.self_attn.o_proj.bias").is_some(), expect_o_bias, "{tag} o_proj.bias in hsfq");
+        assert!(st.info("model.layers.0.mlp.gate_proj.weight.nf4").is_some(), "{tag} dense mlp in hsfq");
+        assert!(st.info("model.layers.0.mlp.gate.weight").is_none(), "{tag} no router in dense hsfq");
+
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

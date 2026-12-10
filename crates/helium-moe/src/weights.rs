@@ -196,8 +196,9 @@ pub struct AttnWeights {
     pub k_proj: Linear,
     pub v_proj: Linear,
     pub o_proj: Linear,
-    pub q_norm: Vec<f32>,
-    pub k_norm: Vec<f32>,
+    /// Per-head Q/K RMSNorm weights (`Some` when `cfg.has_qk_norm`, `None` for Llama / Qwen2 / Mistral).
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
 }
 
 /// SwiGLU MLP weights (dense MLP or one expert).
@@ -255,7 +256,7 @@ impl Qwen3MoeWeights {
             t += (l.input_layernorm.len() + l.post_attention_layernorm.len()) * 4;
             let a = &l.attn;
             t += a.q_proj.nbytes() + a.k_proj.nbytes() + a.v_proj.nbytes() + a.o_proj.nbytes();
-            t += (a.q_norm.len() + a.k_norm.len()) * 4;
+            t += (a.q_norm.as_ref().map_or(0, Vec::len) + a.k_norm.as_ref().map_or(0, Vec::len)) * 4;
             match &l.ffn {
                 FfnWeights::Dense(m) => t += m.gate_proj.nbytes() + m.up_proj.nbytes() + m.down_proj.nbytes(),
                 FfnWeights::Moe(m) => {
@@ -312,19 +313,21 @@ pub fn canonical_tensors(cfg: &Qwen3MoeConfig) -> Vec<(String, TensorKind)> {
     for i in 0..cfg.num_hidden_layers {
         let p = format!("model.layers.{i}");
         t.push((format!("{p}.input_layernorm.weight"), TensorKind::Norm { dim: h }));
-        for (proj, out, inp) in [
-            ("q_proj", cfg.q_dim(), h),
-            ("k_proj", cfg.kv_dim(), h),
-            ("v_proj", cfg.kv_dim(), h),
-            ("o_proj", h, cfg.q_dim()),
+        for (proj, out, inp, has_bias) in [
+            ("q_proj", cfg.q_dim(), h, cfg.has_qkv_bias()),
+            ("k_proj", cfg.kv_dim(), h, cfg.has_qkv_bias()),
+            ("v_proj", cfg.kv_dim(), h, cfg.has_qkv_bias()),
+            ("o_proj", h, cfg.q_dim(), cfg.has_o_bias()),
         ] {
             t.push((format!("{p}.self_attn.{proj}.weight"), TensorKind::Linear { out, inp }));
-            if cfg.attention_bias {
+            if has_bias {
                 t.push((format!("{p}.self_attn.{proj}.bias"), TensorKind::Bias { dim: out }));
             }
         }
-        t.push((format!("{p}.self_attn.q_norm.weight"), TensorKind::Norm { dim: cfg.head_dim }));
-        t.push((format!("{p}.self_attn.k_norm.weight"), TensorKind::Norm { dim: cfg.head_dim }));
+        if cfg.has_qk_norm {
+            t.push((format!("{p}.self_attn.q_norm.weight"), TensorKind::Norm { dim: cfg.head_dim }));
+            t.push((format!("{p}.self_attn.k_norm.weight"), TensorKind::Norm { dim: cfg.head_dim }));
+        }
         t.push((format!("{p}.post_attention_layernorm.weight"), TensorKind::Norm { dim: h }));
         if cfg.is_sparse_layer(i) {
             let im = cfg.moe_intermediate_size;
@@ -369,11 +372,11 @@ fn build(cfg: &Qwen3MoeConfig, src: &mut dyn WeightSource, fmt: LinearFormat) ->
             }
             Ok(l)
         };
-        let ab = cfg.attention_bias;
-        let q_proj = lin("self_attn.q_proj", cfg.q_dim(), h, ab)?;
-        let k_proj = lin("self_attn.k_proj", cfg.kv_dim(), h, ab)?;
-        let v_proj = lin("self_attn.v_proj", cfg.kv_dim(), h, ab)?;
-        let o_proj = lin("self_attn.o_proj", h, cfg.q_dim(), ab)?;
+        let (qkv_b, o_b) = (cfg.has_qkv_bias(), cfg.has_o_bias());
+        let q_proj = lin("self_attn.q_proj", cfg.q_dim(), h, qkv_b)?;
+        let k_proj = lin("self_attn.k_proj", cfg.kv_dim(), h, qkv_b)?;
+        let v_proj = lin("self_attn.v_proj", cfg.kv_dim(), h, qkv_b)?;
+        let o_proj = lin("self_attn.o_proj", h, cfg.q_dim(), o_b)?;
         let ffn = if cfg.is_sparse_layer(i) {
             let im = cfg.moe_intermediate_size;
             let mut experts = Vec::with_capacity(cfg.num_experts);
@@ -402,8 +405,8 @@ fn build(cfg: &Qwen3MoeConfig, src: &mut dyn WeightSource, fmt: LinearFormat) ->
                 k_proj,
                 v_proj,
                 o_proj,
-                q_norm: src.f32_vec(&format!("{p}.self_attn.q_norm.weight"), cfg.head_dim)?,
-                k_norm: src.f32_vec(&format!("{p}.self_attn.k_norm.weight"), cfg.head_dim)?,
+                q_norm: if cfg.has_qk_norm { Some(src.f32_vec(&format!("{p}.self_attn.q_norm.weight"), cfg.head_dim)?) } else { None },
+                k_norm: if cfg.has_qk_norm { Some(src.f32_vec(&format!("{p}.self_attn.k_norm.weight"), cfg.head_dim)?) } else { None },
             },
             ffn,
         });

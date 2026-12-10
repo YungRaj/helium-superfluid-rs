@@ -543,8 +543,14 @@ impl<B: Backend> GpuQwen3Moe<B> {
             let nm = |s: &str| format!("model.layers.{li}.{s}");
             let in_ln = self.up_bytes(as_bytes(&lw.input_layernorm))?;
             let post_ln = self.up_bytes(as_bytes(&lw.post_attention_layernorm))?;
-            let q_norm = self.up_bytes(as_bytes(&a.q_norm))?;
-            let k_norm = self.up_bytes(as_bytes(&a.k_norm))?;
+            let q_norm = match &a.q_norm {
+                Some(v) => self.up_bytes(as_bytes(v))?,
+                None => 0,
+            };
+            let k_norm = match &a.k_norm {
+                Some(v) => self.up_bytes(as_bytes(v))?,
+                None => 0,
+            };
             let attn = [
                 self.up_lin(&a.q_proj, &nm("self_attn.q_proj"))?,
                 self.up_lin(&a.k_proj, &nm("self_attn.k_proj"))?,

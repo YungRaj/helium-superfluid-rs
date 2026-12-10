@@ -38,6 +38,7 @@ COMMANDS
             [--batch 1] [--seq 2048] [--devices 0,1] [--split a,b] [--gpu-mem-gb 80[,80]]  per-device memory estimate (no GPU needed)
   eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
   generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
+            [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
   chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
   sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
             [--batch 4] [--grad-accum 4] [--seq 2048] [--pack] [--train-on all|last] [--eval-every 50] [--save-every 100]
@@ -50,10 +51,12 @@ COMMANDS
             [--max-turns 1] [--tool-cmd <program args>] [--tool-timeout 30]
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
+            [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
 
 MODEL FLAGS (all commands except fixture/convert/plan)
   --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)
   --backend cpu|cuda (default: cuda if built with --features cuda)   --devices 0[,1]   --split <layers,layers>
+  --draft-model <hf_dir|model.hsfq>   --draft-devices 0[,1]   --draft-split <layers,layers>   --spec-k 4
   --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o[,mlp,experts]   --adapter <adapter.safetensors|peft_dir>
   --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --kv-fp8   --max-seq N --max-batch N (work-buffer geometry)
 CHAT / DATA FLAGS
@@ -97,12 +100,17 @@ pub trait WithEngine {
     fn run<B: Backend>(self, eng: Engine<B>) -> Result<Self::Out, String>;
 }
 
-/// Construct the backend named by `--backend`, load the model and run `c`.
+/// Construct the backend named by `--backend`, load the model (and optional draft model) and run `c`.
 pub fn dispatch<C: WithEngine>(o: &ModelOpts, max_batch: usize, max_seq: usize, c: C) -> Result<C::Out, String> {
     match o.backend.as_str() {
         "cpu" | "host" => {
             let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
-            c.run(Engine::load(HostBackend::new(nd), o, max_batch, max_seq)?)
+            let mut eng = Engine::load(HostBackend::new(nd), o, max_batch, max_seq)?;
+            if o.draft_model.is_some() {
+                let d_nd = o.draft_devices.as_deref().unwrap_or(&[0]).iter().max().copied().unwrap_or(0) + 1;
+                eng.load_draft(HostBackend::new(d_nd), o, max_batch, max_seq)?;
+            }
+            c.run(eng)
         }
         "cuda" => dispatch_cuda(o, max_batch, max_seq, c),
         b => Err(format!("unknown --backend '{b}' (cpu | cuda)")),
@@ -112,7 +120,12 @@ pub fn dispatch<C: WithEngine>(o: &ModelOpts, max_batch: usize, max_seq: usize, 
 #[cfg(feature = "cuda")]
 fn dispatch_cuda<C: WithEngine>(o: &ModelOpts, max_batch: usize, max_seq: usize, c: C) -> Result<C::Out, String> {
     let be = helium_moe::gpu::cuda::CudaBackend::new()?;
-    c.run(Engine::load(be, o, max_batch, max_seq)?)
+    let mut eng = Engine::load(be, o, max_batch, max_seq)?;
+    if o.draft_model.is_some() {
+        let dbe = helium_moe::gpu::cuda::CudaBackend::new()?;
+        eng.load_draft(dbe, o, max_batch, max_seq)?;
+    }
+    c.run(eng)
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -467,8 +480,31 @@ impl WithEngine for GenerateCmd {
         let ids = prompt_ids(a, &eng, &p, None, rag.as_ref())?;
         let sampler = sampler_from(a, 0.7)?;
         let n: usize = a.num("--n", 1)?;
+        let max_new: usize = a.num("--max-new", 256)?;
+        let seed = eng_seed(a);
         let t0 = Instant::now();
-        let outs = if n > 1 { eng.generate_n(&ids, n, a.num("--max-new", 256)?, &sampler, eng_seed(a))? } else { eng.generate(&[ids.clone()], a.num("--max-new", 256)?, &sampler, eng_seed(a))? };
+        let (outs, spec_stats) = if eng.draft.is_some() {
+            let mut outs = Vec::with_capacity(n);
+            let mut agg = helium_moe::gpu::SpeculativeStats::default();
+            for i in 0..n {
+                let (o, st) = eng.generate_speculative(&ids, max_new, &sampler, seed.wrapping_add(i as u64))?;
+                agg.generated_tokens += st.generated_tokens;
+                agg.target_steps += st.target_steps;
+                agg.draft_tokens_proposed += st.draft_tokens_proposed;
+                agg.draft_tokens_accepted += st.draft_tokens_accepted;
+                outs.push(o);
+            }
+            agg.acceptance_rate = if agg.draft_tokens_proposed > 0 {
+                agg.draft_tokens_accepted as f32 / agg.draft_tokens_proposed as f32
+            } else {
+                0.0
+            };
+            (outs, Some(agg))
+        } else if n > 1 {
+            (eng.generate_n(&ids, n, max_new, &sampler, seed)?, None)
+        } else {
+            (eng.generate(&[ids.clone()], max_new, &sampler, seed)?, None)
+        };
         let el = t0.elapsed().as_secs_f64();
         let total: usize = outs.iter().map(|o| o.tokens.len()).sum();
         for (i, o) in outs.iter().enumerate() {
@@ -479,7 +515,20 @@ impl WithEngine for GenerateCmd {
             let content = if a.has("--raw") { text } else { print_split(eng.tmpl.mode, a.has("--show-think"), &text) };
             println!("{content}");
         }
-        eprintln!("[moe] prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s)", ids.len(), total as f64 / el.max(1e-9));
+        if let Some(st) = spec_stats {
+            eprintln!(
+                "[moe] prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | spec-k {} | target_steps {} | accepted {}/{} ({:.1}%)",
+                ids.len(),
+                total as f64 / el.max(1e-9),
+                eng.spec_k,
+                st.target_steps,
+                st.draft_tokens_accepted,
+                st.draft_tokens_proposed,
+                st.acceptance_rate * 100.0
+            );
+        } else {
+            eprintln!("[moe] prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s)", ids.len(), total as f64 / el.max(1e-9));
+        }
         Ok(())
     }
 }

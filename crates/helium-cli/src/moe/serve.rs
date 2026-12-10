@@ -37,11 +37,15 @@ pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_
         loop {
             let left = job.max_new - produced;
             let n = if stream_chunk == 0 { left } else { stream_chunk.min(left) };
-            let res = eng.generate(std::slice::from_ref(&ctx), n, &job.sampler, job.seed.wrapping_add(iter.wrapping_mul(0x9E37_79B9)), );
+            let seed = job.seed.wrapping_add(iter.wrapping_mul(0x9E37_79B9));
+            let res = if eng.draft.is_some() {
+                eng.generate_speculative(&ctx, n, &job.sampler, seed).map(|(g, _)| g)
+            } else {
+                eng.generate(std::slice::from_ref(&ctx), n, &job.sampler, seed).map(|mut v| v.remove(0))
+            };
             iter += 1;
             match res {
-                Ok(mut v) => {
-                    let g = v.remove(0);
+                Ok(g) => {
                     produced += g.tokens.len();
                     ctx.extend_from_slice(&g.tokens);
                     let done = g.finished || produced >= job.max_new || g.tokens.is_empty();

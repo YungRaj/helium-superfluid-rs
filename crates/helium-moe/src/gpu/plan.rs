@@ -4,6 +4,7 @@
 //! context, cuBLAS workspaces and allocator rounding.
 
 use crate::config::Qwen3MoeConfig;
+use crate::deepseek::DeepSeekV3Config;
 use crate::lora::LoraConfig;
 use std::ops::Range;
 
@@ -410,6 +411,34 @@ pub fn mistral_7b_config_json() -> String {
     dense_preset_json("mistral", "MistralForCausalLM", 32768, 4096, 14336, 32, 32, 8, 128, 1e-5, 1000000.0, 32768, false)
 }
 
+/// HF `config.json` planning proxy for DeepSeek-V3 / R1 (671B-A37B, 3 dense + 58 MoE layers).
+pub fn deepseek_v3_plan_config_json() -> String {
+    format!(
+        r#"{{"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "vocab_size": 129280,
+  "hidden_size": 7168, "intermediate_size": 18432, "moe_intermediate_size": 2048,
+  "num_hidden_layers": 61, "num_attention_heads": 128, "num_key_value_heads": 128, "head_dim": 128,
+  "hidden_act": "silu", "num_experts": 257, "num_experts_per_tok": 8, "norm_topk_prob": true,
+  "decoder_sparse_step": 1, "mlp_only_layers": [0, 1, 2], "rms_norm_eps": 1e-06, "rope_theta": 10000.0,
+  "rope_scaling": null, "max_position_embeddings": 163840, "tie_word_embeddings": false, "attention_bias": false,
+  "attention_dropout": 0.0, "use_sliding_window": false, "sliding_window": null, "router_aux_loss_coef": 0.001,
+  "bos_token_id": 0, "eos_token_id": 1, "torch_dtype": "bfloat16"}}"#
+    )
+}
+
+/// HF `config.json` planning proxy for DeepSeek-V2-Lite (16B-A2.4B, 1 dense + 26 MoE layers).
+pub fn deepseek_v2_lite_plan_config_json() -> String {
+    format!(
+        r#"{{"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "vocab_size": 102400,
+  "hidden_size": 2048, "intermediate_size": 10944, "moe_intermediate_size": 1408,
+  "num_hidden_layers": 27, "num_attention_heads": 16, "num_key_value_heads": 16, "head_dim": 128,
+  "hidden_act": "silu", "num_experts": 66, "num_experts_per_tok": 6, "norm_topk_prob": false,
+  "decoder_sparse_step": 1, "mlp_only_layers": [0], "rms_norm_eps": 1e-06, "rope_theta": 10000.0,
+  "rope_scaling": null, "max_position_embeddings": 163840, "tie_word_embeddings": false, "attention_bias": false,
+  "attention_dropout": 0.0, "use_sliding_window": false, "sliding_window": null, "router_aux_loss_coef": 0.001,
+  "bos_token_id": 100000, "eos_token_id": 100001, "torch_dtype": "bfloat16"}}"#
+    )
+}
+
 /// Look up a built-in planning preset by short name (case-insensitive).
 pub fn preset_config_json(name: &str) -> Option<String> {
     match name.to_ascii_lowercase().as_str() {
@@ -421,8 +450,217 @@ pub fn preset_config_json(name: &str) -> Option<String> {
         "qwen3-32b" => Some(qwen3_32b_config_json()),
         "qwen2.5-7b" | "qwen25-7b" => Some(qwen25_7b_config_json()),
         "mistral-7b" => Some(mistral_7b_config_json()),
+        "deepseek-v3" | "deepseek_v3" | "deepseek-r1" | "deepseek_r1" => Some(deepseek_v3_plan_config_json()),
+        "deepseek-v2-lite" | "deepseek_v2_lite" => Some(deepseek_v2_lite_plan_config_json()),
         _ => None,
     }
+}
+
+/// Look up a built-in DeepSeek-V3 / R1 / V2-Lite architecture config by short name (case-insensitive).
+pub fn deepseek_preset_config(name: &str) -> Option<DeepSeekV3Config> {
+    DeepSeekV3Config::from_preset(name)
+}
+
+/// Exact NF4 frozen weight bytes of one DeepSeek-V3 / V2 decoder layer (MLA + routed + shared experts).
+pub fn deepseek_layer_weight_bytes(cfg: &DeepSeekV3Config, li: usize) -> usize {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let qk_d = cfg.qk_head_dim();
+    let nf = |o: usize, i: usize| {
+        let (c, s) = nf4_bytes(o, i);
+        c + s
+    };
+    // input_layernorm + post_attention_layernorm (f32)
+    let mut b = 2 * h * 4;
+    // MLA query projection
+    if let Some(qr) = cfg.q_lora_rank {
+        b += nf(qr, h) + qr * 4 + nf(nh * qk_d, qr);
+    } else {
+        b += nf(nh * qk_d, h);
+    }
+    // MLA KV latent compression + RMSNorm + KV expansion + o_proj
+    b += nf(cfg.kv_lora_rank + cfg.qk_rope_head_dim, h);
+    b += cfg.kv_lora_rank * 4;
+    b += nf(nh * (cfg.qk_nope_head_dim + cfg.v_head_dim), cfg.kv_lora_rank);
+    b += nf(h, nh * cfg.v_head_dim);
+
+    // FFN: dense SwiGLU on first_k_dense_replace layers, else routed + shared experts
+    if cfg.is_moe_layer(li) {
+        let (e, im) = (cfg.n_routed_experts, cfg.moe_intermediate_size);
+        // router gate_weight (bf16) + e_score_correction_bias (f32)
+        b += e * h * 2 + e * 4;
+        // routed experts
+        b += e * (2 * nf(im, h) + nf(h, im));
+        // shared experts
+        if cfg.n_shared_experts > 0 {
+            let shared_im = cfg.n_shared_experts * im;
+            b += 2 * nf(shared_im, h) + nf(h, shared_im);
+        }
+    } else {
+        let im = cfg.intermediate_size;
+        b += 2 * nf(im, h) + nf(h, im);
+    }
+    b
+}
+
+/// Total NF4 + BF16 frozen weight bytes for a DeepSeek-V3 / R1 / V2-Lite model (all layers + embed + lm_head + norm).
+pub fn deepseek_total_weight_bytes(cfg: &DeepSeekV3Config) -> u64 {
+    let layers: u64 = (0..cfg.num_hidden_layers).map(|li| deepseek_layer_weight_bytes(cfg, li) as u64).sum();
+    let embed = (cfg.vocab_size * cfg.hidden_size * 2) as u64;
+    let lm_head = if cfg.tie_word_embeddings { 0 } else { embed };
+    let norm = (cfg.hidden_size * 4) as u64;
+    layers + embed + lm_head + norm
+}
+
+/// Compressed MLA KV cache bytes per token across all layers (BF16 = 2 bytes/element).
+pub fn deepseek_kv_cache_bytes_per_token(cfg: &DeepSeekV3Config) -> usize {
+    cfg.mla_kv_cache_bytes_per_token_bf16()
+}
+
+/// Per-partition memory estimate for a DeepSeek-V3 / R1 / V2-Lite model (inference / QLoRA planning).
+pub fn deepseek_estimate(
+    cfg: &DeepSeekV3Config,
+    max_batch: usize,
+    max_seq: usize,
+    devices: &[usize],
+    split: &[usize],
+) -> Result<Vec<PartEstimate>, String> {
+    if devices.is_empty() || devices.len() != split.len() {
+        return Err("deepseek_estimate: devices and split must have the same non-zero length".into());
+    }
+    if split.iter().sum::<usize>() != cfg.num_hidden_layers {
+        return Err(format!(
+            "deepseek_estimate: split {:?} does not sum to {} layers",
+            split, cfg.num_hidden_layers
+        ));
+    }
+    let ranges = ranges_from_counts(split);
+    let np = devices.len();
+    let n = max_batch * max_seq;
+    let mut out = Vec::with_capacity(np);
+    for (p, r) in ranges.iter().enumerate() {
+        let weights: u64 = r.clone().map(|li| deepseek_layer_weight_bytes(cfg, li) as u64).sum();
+        let kv_cache_bytes = (r.len() * n * cfg.mla_kv_cache_dim() * 2) as u64;
+        let embed = if p == 0 { (cfg.vocab_size * cfg.hidden_size * 2) as u64 } else { 0 };
+        let lm_shared = cfg.tie_word_embeddings && devices[0] == devices[np - 1];
+        let head = if p + 1 == np {
+            let lm = if lm_shared { 0 } else { (cfg.vocab_size * cfg.hidden_size * 2) as u64 };
+            lm + (cfg.hidden_size * 4) as u64
+        } else {
+            0
+        };
+        out.push(PartEstimate {
+            device: devices[p],
+            layers: r.clone(),
+            weights,
+            lora: 0,
+            layer_inputs: 0,
+            work: kv_cache_bytes,
+            embed,
+            head,
+        });
+    }
+    Ok(out)
+}
+
+/// Choose contiguous layer counts for a DeepSeek-V3 / R1 / V2-Lite model minimizing max GPU fill ratio.
+pub fn deepseek_auto_split(
+    cfg: &DeepSeekV3Config,
+    max_batch: usize,
+    max_seq: usize,
+    capacities: &[u64],
+) -> Result<Vec<usize>, String> {
+    let np = capacities.len();
+    let l = cfg.num_hidden_layers;
+    if np == 0 || np > l {
+        return Err(format!("deepseek_auto_split: need 1..={l} partitions, got {np}"));
+    }
+    let n = max_batch * max_seq;
+    let cost = |p: usize, a: usize, b: usize| -> u64 {
+        let weights: u64 = (a..b).map(|li| deepseek_layer_weight_bytes(cfg, li) as u64).sum();
+        let kv = ((b - a) * n * cfg.mla_kv_cache_dim() * 2) as u64;
+        let embed = if p == 0 { (cfg.vocab_size * cfg.hidden_size * 2) as u64 } else { 0 };
+        let head = if p + 1 == np {
+            let lm = if np == 1 && cfg.tie_word_embeddings { 0 } else { (cfg.vocab_size * cfg.hidden_size * 2) as u64 };
+            lm + (cfg.hidden_size * 4) as u64
+        } else {
+            0
+        };
+        weights + kv + embed + head + RUNTIME_OVERHEAD
+    };
+    let inf = f64::INFINITY;
+    let mut best = vec![vec![inf; l + 1]; np + 1];
+    let mut arg = vec![vec![0usize; l + 1]; np + 1];
+    best[0][0] = 0.0;
+    for p in 0..np {
+        for a in 0..l {
+            if best[p][a] == inf {
+                continue;
+            }
+            let remaining = np - p - 1;
+            for b in a + 1..=l - remaining {
+                let ratio = cost(p, a, b) as f64 / capacities[p].max(1) as f64;
+                let v = best[p][a].max(ratio);
+                if v < best[p + 1][b] {
+                    best[p + 1][b] = v;
+                    arg[p + 1][b] = a;
+                }
+            }
+        }
+    }
+    if best[np][l] > 1.0 {
+        return Err(format!(
+            "deepseek_auto_split: model does not fit: best max fill ratio {:.3} over capacities {:?} GiB",
+            best[np][l],
+            capacities.iter().map(|c| c >> 30).collect::<Vec<_>>()
+        ));
+    }
+    let mut counts = vec![0; np];
+    let mut b = l;
+    for p in (1..=np).rev() {
+        let a = arg[p][b];
+        counts[p - 1] = b - a;
+        b = a;
+    }
+    Ok(counts)
+}
+
+/// Human-readable DeepSeek-V3 / R1 / V2-Lite planning report including compressed MLA KV cache savings.
+pub fn deepseek_format_report(cfg: &DeepSeekV3Config, max_batch: usize, max_seq: usize, parts: &[PartEstimate]) -> String {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let kv_b = deepseek_kv_cache_bytes_per_token(cfg);
+    let mut s = format!(
+        "deepseek ({}): hidden {} layers {} ({} dense + {} moe) experts {}x{} (top {}, shared {}) | MLA KV cache {:.1} KiB/tok ({:.1}x smaller than MHA) | batch {} x seq {}\n",
+        cfg.model_type,
+        cfg.hidden_size,
+        cfg.num_hidden_layers,
+        cfg.first_k_dense_replace,
+        cfg.num_hidden_layers.saturating_sub(cfg.first_k_dense_replace),
+        cfg.n_routed_experts,
+        cfg.moe_intermediate_size,
+        cfg.num_experts_per_tok,
+        cfg.n_shared_experts,
+        kv_b as f64 / 1024.0,
+        cfg.kv_compression_ratio(),
+        max_batch,
+        max_seq
+    );
+    for (i, p) in parts.iter().enumerate() {
+        s += &format!(
+            "  part {i} (gpu {}) layers {:?}: weights {:.2} + mla_kv {:.3} + embed {:.2} + head {:.2} = {:.2} GiB\n",
+            p.device,
+            p.layers,
+            gib(p.weights),
+            gib(p.work),
+            gib(p.embed),
+            gib(p.head),
+            gib(p.total())
+        );
+    }
+    for (d, t) in per_device_totals(parts) {
+        s += &format!("  gpu {d}: {:.2} GiB incl. {:.1} GiB runtime overhead\n", gib(t), gib(RUNTIME_OVERHEAD));
+    }
+    s
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,5 +766,44 @@ mod tests {
         let want = a(t * e * 4) + a(t * e * 4) + a(p * 4) + a(p * 4) + a(e * 4) + a((e + 1) * 4) + a((e + 1) * 4) + a(p * 4) + a(p * 4) + a(p * 4)
             + a(p * 2 * i * 4) + a(p * i * 4) + a(p * h * 4) + a(p * 4) + a(t * e * 4) + a(p * h * 4);
         assert_eq!(moe_ws_bytes(h, i, e, k, t), want);
+    }
+
+    #[test]
+    fn deepseek_presets_and_mla_kv_cache_planning_are_sane() {
+        // CLI-compatible preset_config_json entries parse cleanly
+        for name in ["deepseek-v3", "deepseek-r1", "deepseek-v2-lite"] {
+            let json = preset_config_json(name).unwrap_or_else(|| panic!("missing preset_config_json {name}"));
+            let qcfg = Qwen3MoeConfig::from_json_str(&json).unwrap();
+            assert!(!qcfg.is_dense());
+            let dcfg = deepseek_preset_config(name).unwrap_or_else(|| panic!("missing deepseek_preset_config {name}"));
+            assert!(dcfg.n_routed_experts > 0);
+        }
+
+        // DeepSeek-V3 (671B): NF4 weights ~375-390 GB; compressed MLA KV cache = 61 * (512 + 64) * 2 = 70272 B/tok
+        let v3 = deepseek_preset_config("deepseek-v3").unwrap();
+        let w_v3 = deepseek_total_weight_bytes(&v3) as f64 / 1e9;
+        assert!((370.0..395.0).contains(&w_v3), "DeepSeek-V3 NF4 total weights {w_v3:.2} GB");
+        assert_eq!(deepseek_kv_cache_bytes_per_token(&v3), 61 * (512 + 64) * 2);
+        assert!(v3.kv_compression_ratio() > 65.0);
+        // Does not fit on 2x96 GiB (671B NF4 is ~355 GiB), fits cleanly on 5x96 GiB
+        assert!(deepseek_auto_split(&v3, 1, 4096, &[96 << 30, 96 << 30]).is_err());
+        let split_v3 = deepseek_auto_split(&v3, 1, 4096, &[96 << 30; 5]).unwrap();
+        assert_eq!(split_v3.iter().sum::<usize>(), 61);
+        let est_v3 = deepseek_estimate(&v3, 1, 4096, &[0, 1, 2, 3, 4], &split_v3).unwrap();
+        for (_, tot) in per_device_totals(&est_v3) {
+            assert!(tot <= 96 << 30);
+        }
+        let rep = deepseek_format_report(&v3, 1, 4096, &est_v3);
+        assert!(rep.contains("MLA KV cache"));
+
+        // DeepSeek-V2-Lite (16B): NF4 weights ~8.5-11 GB; fits easily on 1x32 GiB GPU
+        let v2 = deepseek_preset_config("deepseek-v2-lite").unwrap();
+        let w_v2 = deepseek_total_weight_bytes(&v2) as f64 / 1e9;
+        assert!((8.5..11.5).contains(&w_v2), "DeepSeek-V2-Lite NF4 total weights {w_v2:.2} GB");
+        assert_eq!(deepseek_kv_cache_bytes_per_token(&v2), 27 * (512 + 64) * 2);
+        let split_v2 = deepseek_auto_split(&v2, 1, 4096, &[32 << 30]).unwrap();
+        assert_eq!(split_v2, vec![27]);
+        let est_v2 = deepseek_estimate(&v2, 1, 4096, &[0], &split_v2).unwrap();
+        assert!(per_device_totals(&est_v2)[0].1 <= 32 << 30);
     }
 }

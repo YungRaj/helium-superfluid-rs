@@ -3,7 +3,7 @@
 use super::chat::{model_aux_dir, stop_ids, ChatTemplate, MoeTokenizer};
 use super::Args;
 use helium_core::SamplerConfig;
-use helium_moe::gpu::{Backend, GenOptions, GenOut, GpuOptions, GpuQwen3Moe, HsfqFeed, Input, WeightFeed};
+use helium_moe::gpu::{speculative_generate, Backend, GenOptions, GenOut, GpuOptions, GpuQwen3Moe, HsfqFeed, Input, SpeculativeConfig, SpeculativeStats, WeightFeed};
 use helium_moe::{LinearFormat, LoraAdamW, LoraConfig, LoraSet, LoraTargets, Qwen3MoeConfig, Qwen3MoeWeights};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -22,6 +22,10 @@ pub struct ModelOpts {
     pub lm_chunk: usize,
     pub micro_batches: usize,
     pub gen_opts: GenOptions,
+    pub draft_model: Option<PathBuf>,
+    pub draft_devices: Option<Vec<usize>>,
+    pub draft_split: Option<Vec<usize>>,
+    pub spec_k: usize,
 }
 
 impl ModelOpts {
@@ -60,6 +64,10 @@ impl ModelOpts {
             lm_chunk: a.num("--lm-chunk", 0)?,
             micro_batches: a.num("--micro-batches", 1)?,
             gen_opts,
+            draft_model: a.get("--draft-model").map(PathBuf::from),
+            draft_devices: a.list("--draft-devices")?,
+            draft_split: a.list("--draft-split")?,
+            spec_k: a.num("--spec-k", 4)?,
         })
     }
 
@@ -93,6 +101,8 @@ pub fn model_config(p: &Path) -> Result<Qwen3MoeConfig, String> {
 /// Loaded model + tokenizer + template.
 pub struct Engine<B: Backend> {
     pub model: GpuQwen3Moe<B>,
+    pub draft: Option<GpuQwen3Moe<B>>,
+    pub spec_k: usize,
     pub tok: MoeTokenizer,
     pub tmpl: ChatTemplate,
     pub stops: Vec<i32>,
@@ -175,7 +185,73 @@ impl<B: Backend> Engine<B> {
         if !mr.is_empty() && o.backend != "cpu" {
             print!("{mr}");
         }
-        Ok(Self { model, tok, tmpl, stops, cfg, max_batch: max_batch.max(1), max_seq: max_seq.max(2), pad_id })
+        Ok(Self { model, draft: None, spec_k: o.spec_k, tok, tmpl, stops, cfg, max_batch: max_batch.max(1), max_seq: max_seq.max(2), pad_id })
+    }
+
+    /// Load an optional draft model (`--draft-model`) for lossless speculative decoding.
+    pub fn load_draft(&mut self, be: B, o: &ModelOpts, max_batch: usize, max_seq: usize) -> Result<(), String> {
+        let Some(draft_path) = &o.draft_model else {
+            return Ok(());
+        };
+        let t0 = Instant::now();
+        let dcfg = model_config(draft_path)?;
+        if dcfg.vocab_size != self.cfg.vocab_size {
+            return Err(format!("draft model vocab ({}) != target model vocab ({})", dcfg.vocab_size, self.cfg.vocab_size));
+        }
+        let empty_targets = LoraTargets { q: false, k: false, v: false, o: false, dense_mlp: false, experts: false };
+        let dlora = LoraSet::new(&dcfg, LoraConfig { r: 1, alpha: 1.0, targets: empty_targets }, o.seed);
+        let d_devs = o.draft_devices.clone().unwrap_or_else(|| vec![0]);
+        let mut opts = GpuOptions::new(d_devs, max_batch.max(1), max_seq.max(2));
+        opts.split = o.draft_split.clone();
+        opts.lm_chunk = o.lm_chunk;
+        opts.micro_batches = 1;
+        let mut dmodel = if draft_path.is_dir() {
+            let w = Qwen3MoeWeights::load_hf_dir(draft_path, LinearFormat::Nf4)?;
+            GpuQwen3Moe::with_backend(be, &w, &dlora, &opts)?
+        } else {
+            let mut feed = HsfqFeed::open(draft_path)?;
+            GpuQwen3Moe::with_feed(be, &mut feed, &dlora, &opts)?
+        };
+        dmodel.set_lora_enabled(false);
+        dmodel.set_gen_options(o.gen_opts)?;
+        let parts: Vec<String> = dmodel.partitions().iter().map(|(d, r)| format!("dev{d}:{}..{}", r.start, r.end)).collect();
+        println!(
+            "[moe] loaded draft {} ({} layers, {} experts top-{}, vocab {}) on {} [{}] in {:.1}s | spec-k {}",
+            draft_path.display(),
+            dcfg.num_hidden_layers,
+            dcfg.num_experts,
+            dcfg.num_experts_per_tok,
+            dcfg.vocab_size,
+            o.backend,
+            parts.join(", "),
+            t0.elapsed().as_secs_f64(),
+            o.spec_k
+        );
+        self.draft = Some(dmodel);
+        self.spec_k = o.spec_k;
+        Ok(())
+    }
+
+    /// Speculative decoding using the loaded draft model (`--draft-model`).
+    pub fn generate_speculative(&mut self, prompt: &[i32], max_new: usize, sampler: &SamplerConfig, seed: u64) -> Result<(GenOut, SpeculativeStats), String> {
+        let draft = self.draft.as_mut().ok_or("no draft model loaded")?;
+        if prompt.len() + max_new > self.cfg.max_position_embeddings {
+            eprintln!("[moe] warning: prompt ({}) + max_new ({max_new}) exceeds max_position_embeddings {}", prompt.len(), self.cfg.max_position_embeddings);
+        }
+        let prompt_u32: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+        let stop_u32: Vec<u32> = self.stops.iter().filter(|&&t| t >= 0).map(|&t| t as u32).collect();
+        let cfg = SpeculativeConfig {
+            draft_k: self.spec_k,
+            max_new,
+            temperature: sampler.temperature,
+            top_p: sampler.top_p,
+            seed,
+            stop_tokens: stop_u32,
+        };
+        let (toks_u32, stats) = speculative_generate(&mut self.model, draft, &prompt_u32, &cfg)?;
+        let tokens: Vec<i32> = toks_u32.into_iter().map(|t| t as i32).collect();
+        let finished = tokens.last().is_some_and(|t| self.stops.contains(t));
+        Ok((GenOut { tokens, logprobs: Vec::new(), finished }, stats))
     }
 
     /// Batched generation (one call; the runtime sizes its KV cache per request).

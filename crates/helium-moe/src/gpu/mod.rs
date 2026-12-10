@@ -18,11 +18,13 @@ pub mod cuda;
 pub mod host;
 pub mod plan;
 pub mod selftest;
+pub mod speculative;
 pub mod stream;
 mod trainer;
 
 pub use backend::{Backend, DPtr};
 pub use host::HostBackend;
+pub use speculative::{speculative_generate, SpeculativeConfig, SpeculativeStats};
 pub use stream::HsfqFeed;
 pub use trainer::{check_supported, PipeLoss, PipeOut, GenOptions, GenOut, WeightFeed, AdamWConfig, Batch, FbOut, GpuOptions, GpuQwen3Moe, Input, StepOut, TokenLoss};
 

@@ -425,3 +425,61 @@ fn dispatch_backends_and_split() {
         assert!(dispatch(&o, 1, 16, Ping).err().unwrap().contains("without CUDA"));
     }
 }
+
+#[test]
+fn speculative_generate_cli_matches_standard() {
+    let dir = fixture_dir().display().to_string();
+    let max_new = 9usize;
+    let prompt_str = "hello speculative";
+
+    // Standard greedy generation
+    let mut base_eng = engine(&["--kv-f32"], 1, 64);
+    let ids = base_eng.tok.encode(prompt_str);
+    let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+    let base_out = base_eng.generate(&[ids.clone()], max_new, &greedy, 1234).unwrap();
+
+    // Speculative greedy generation via dispatch (--draft-model <tiny> --spec-k 3)
+    struct SpecCheck {
+        ids: Vec<i32>,
+        max_new: usize,
+        greedy: SamplerConfig,
+    }
+    impl WithEngine for SpecCheck {
+        type Out = (Vec<i32>, helium_moe::gpu::SpeculativeStats);
+        fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<Self::Out, String> {
+            assert!(eng.draft.is_some());
+            assert_eq!(eng.spec_k, 3);
+            let (out, stats) = eng.generate_speculative(&self.ids, self.max_new, &self.greedy, 1234)?;
+            Ok((out.tokens, stats))
+        }
+    }
+    let spec_opts = ModelOpts::parse(&args(&["--draft-model", &dir, "--draft-devices", "0", "--spec-k", "3", "--kv-f32"])).unwrap();
+    let (spec_toks, stats) = dispatch(&spec_opts, 1, 64, SpecCheck { ids, max_new, greedy }).unwrap();
+
+    assert_eq!(spec_toks, base_out[0].tokens, "speculative CLI generation must match standard greedy generation");
+    assert_eq!(stats.acceptance_rate, 1.0);
+    assert!(stats.target_steps < stats.generated_tokens);
+
+    // End-to-end `helium moe generate --backend cpu --model <tiny> --draft-model <tiny> --spec-k 3 --temperature 0`
+    super::cmd_moe(&[
+        "generate".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        dir.clone(),
+        "--draft-model".into(),
+        dir,
+        "--spec-k".into(),
+        "3".into(),
+        "--temperature".into(),
+        "0".into(),
+        "--max-new".into(),
+        "6".into(),
+        "--max-seq".into(),
+        "64".into(),
+        "--prompt".into(),
+        prompt_str.into(),
+        "--raw".into(),
+    ])
+    .unwrap();
+}

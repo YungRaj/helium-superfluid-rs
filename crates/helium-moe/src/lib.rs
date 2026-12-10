@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod convert;
+pub mod deepseek;
 pub mod fixture;
 pub mod gpu;
 pub mod hub;

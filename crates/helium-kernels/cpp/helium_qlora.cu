@@ -24,6 +24,7 @@
 namespace {
 #include "helium_attn_mma.cuh"   // mma_bf16_16816, bf16 packing helpers, HSF_MMA_DYN_SMEM
 #include "helium_qlora.cuh"
+#include "helium_fp4.cuh"
 
 // Tensor-core paths need sm_80+ (mma.sync bf16). Cached per process (device 0 / current device).
 bool ql_supported() {
@@ -370,6 +371,39 @@ int32_t hsf_qlora_bench_moe(int32_t tokens, int32_t hidden, int32_t inter, int32
     ql_gemm_version_forced() = saved_version;
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     return ql_sync() ? 1 : -1;
+}
+
+// ---- Blackwell Native FP4 (OCP MXFP4 E2M1 + E8M0 block-32) C ABI ----
+
+int32_t hsf_mxfp4_quantize(const float* src, uint8_t* codes, uint8_t* scales, int32_t rows, int32_t cols) {
+    if (!src || !codes || !scales || rows < 0 || cols <= 0 || (cols % HSF_MXFP4_BLOCK_SIZE) != 0) return -1;
+    if (!fp4_supported()) return 0;
+    if (rows == 0) return 1;
+    fp4_quantize_launch(src, codes, scales, rows, cols);
+    return ql_status();
+}
+
+int32_t hsf_mxfp4_dequantize(const uint8_t* codes, const uint8_t* scales, float* dst, int32_t rows, int32_t cols) {
+    if (!codes || !scales || !dst || rows < 0 || cols <= 0 || (cols % HSF_MXFP4_BLOCK_SIZE) != 0) return -1;
+    if (!fp4_supported()) return 0;
+    if (rows == 0) return 1;
+    fp4_dequantize_launch(codes, scales, dst, rows, cols);
+    return ql_status();
+}
+
+int32_t hsf_mxfp4_gemm_fwd(const float* x, const uint8_t* codes, const uint8_t* scales, float* y,
+                           int32_t m, int32_t n, int32_t k, int32_t accumulate) {
+    if (!x || !codes || !scales || !y || m < 0 || n <= 0 || k <= 0 || (k % HSF_MXFP4_BLOCK_SIZE) != 0) return -1;
+    if (!fp4_supported()) return 0;
+    if (m == 0) return 1;
+    fp4_gemm_fwd_launch(x, codes, scales, y, m, n, k, accumulate);
+    return ql_status();
+}
+
+int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out) {
+    if (!errs_out) return -1;
+    if (!fp4_supported()) return 0;
+    return hsf_fp4_selftest_body(seed, errs_out) ? 1 : -1;
 }
 
 }  // extern "C"

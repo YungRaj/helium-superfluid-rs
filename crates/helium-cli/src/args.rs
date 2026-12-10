@@ -1,6 +1,7 @@
 //! CLI usage text, flag parsing, backend selection, and shared model/tokenizer loaders.
 
 use helium_core::checkpoint::load_checkpoint;
+use helium_core::gguf::{load_gguf, load_gguf_tokenizer, GgufTokenizer};
 use helium_core::safetensors::{load_hf_config, load_hf_dir, load_safetensors};
 use helium_core::{ActFn, ModelConfig, Transformer};
 use helium_kernels::{auto_select_backend, set_backend, DeviceBackend};
@@ -20,29 +21,30 @@ USAGE:
   helium sft       --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
   helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf> [--lora-out <adapter.hsflora>]
   helium merge-lora (--ckpt <base.hsf> | --hf-dir <dir>) --lora <adapter.hsflora> --out <merged.hsf>
-  helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir>)
-  helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8|q4]
+  helium inspect   (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>)
+  helium eval      (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) (--data <path> | --bin <t.bin> | --suite <bench.jsonl>) [--tok <tok>] [--batches 16] [--quantize q8|q4]
   helium cuda-selftest   (GPU pods: cross-check CUDA trainer vs CPU reference before training)
   helium cuda-attn-bench [--batch-size 64] [--seq-len 512] [--heads 8] [--kv-heads 2] [--head-dim 64] [--iters 10] [--naive]
                          (GPU pods: time naive / tiled / mma attention fwd+bwd kernels)
   helium fetch-bench [--out artifacts/bench] [--tasks hellaswag,arc_easy,...] [--limit 1000]
-  helium eval-base (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--tasks artifacts/bench] [--limit 500] [--bpb <text_path>]... [--json-out r.json]
+  helium eval-base (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--tasks artifacts/bench] [--limit 500] [--bpb <text_path>]... [--json-out r.json]
   helium preflight [--preset medium] [--tok <tok>] [--bin <shards_or.bin> | --data <path>] [--sft <sft.txt>] [--steps 3000] [--sft-steps 1200] [--batch-size 16] [--seq-len 256] [--gpu-hourly 2.09] [--dry-run]
   helium grpo      (--ckpt <base.hsf> | --hf-dir <dir>) --prompts <p.txt> [--tok <tok>] --verify <cmd> --out <rl.hsf>
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
-  helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir>) --out <hf_dir> [--dtype bf16|fp32]
-  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir>) [--tok <tok.hsftok|dir>] --out <model.gguf> [--quant q4_0|q8_0|f16|bf16|f32]
-  helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080] [--quantize fp32|q8|q4]
-  helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
-  helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
-  helium chat      (--ckpt <ckpt.hsf> | --hf-dir <dir>) [--tok <tok>] [--rag <idx.hsfrag>] [--workspace .] [--quantize fp32|q8|q4]
+  helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir> | --gguf <model.gguf>) --out <hf_dir> [--dtype bf16|fp32]
+  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok.hsftok|dir>] --out <model.gguf> [--quant q4_0|q8_0|f16|bf16|f32]
+  helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080] [--quantize fp32|q8|q4]
+  helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
+  helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
+  helium chat      (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--workspace .] [--quantize fp32|q8|q4]
   helium bench     [--preset nano|small|qwen-0.5b|gemma-small] [--steps 5] [--backend auto|cpu|metal|cuda|tpu]
   helium moe       <fixture|convert|plan|eval|generate|chat|sft|dpo|grpo|serve> ...  (Qwen3-MoE QLoRA; `helium moe help`)
 
 OPTIONS:
   --backend <auto|cpu|metal|cuda|tpu>     Compute backend (default: auto)
   --hf-dir <dir>                          HuggingFace model dir (Qwen2/2.5/3, Gemma/2, Llama)
+  --gguf <model.gguf>                     GGUF v2/v3 model file (F32/F16/BF16/Q8_0/Q4_0; auto-loads embedded tokenizer)
   --preset <nano|small|medium|coder-1b|qwen-0.5b|gemma-small>
   --dim / --layers / --heads / --kv-heads / --hidden-dim / --max-seq-len / --rope-theta
   --act-fn <silu|gelu>  --experts <N>  --top-k <N>  --tie-embeddings  --no-qk-norm  --qkv-bias
@@ -103,6 +105,17 @@ pub fn configure_backend(args: &[String]) {
     }
 }
 
+pub fn gguf_tokenizer_to_tokenizer(gt: &GgufTokenizer) -> Result<Tokenizer, String> {
+    Tokenizer::from_gguf_parts(
+        &gt.model,
+        &gt.tokens,
+        &gt.token_types,
+        &gt.merges,
+        gt.bos_token_id,
+        gt.eos_token_id,
+    )
+}
+
 pub fn load_model_from_args(args: &[String]) -> Result<(Transformer, usize), String> {
     if let Some(ckpt) = get_arg(args, "--ckpt") {
         return load_checkpoint(&PathBuf::from(ckpt), None);
@@ -111,12 +124,16 @@ pub fn load_model_from_args(args: &[String]) -> Result<(Transformer, usize), Str
         let model = load_hf_dir(&PathBuf::from(hf_dir))?;
         return Ok((model, 0));
     }
+    if let Some(gguf_path) = get_arg(args, "--gguf") {
+        let (model, _tok) = load_gguf(&PathBuf::from(gguf_path))?;
+        return Ok((model, 0));
+    }
     if let (Some(st), Some(cfg_path)) = (get_arg(args, "--safetensors"), get_arg(args, "--hf-config")) {
         let cfg = load_hf_config(&PathBuf::from(cfg_path))?;
         let model = load_safetensors(&PathBuf::from(st), cfg)?;
         return Ok((model, 0));
     }
-    Err("Provide --ckpt <file.hsf>, --hf-dir <model_dir>, or --safetensors <m.safetensors> --hf-config <config.json>".into())
+    Err("Provide --ckpt <file.hsf>, --hf-dir <model_dir>, --gguf <model.gguf>, or --safetensors <m.safetensors> --hf-config <config.json>".into())
 }
 
 pub fn load_tokenizer_from_args(args: &[String]) -> Result<Tokenizer, String> {
@@ -126,7 +143,15 @@ pub fn load_tokenizer_from_args(args: &[String]) -> Result<Tokenizer, String> {
     if let Some(hf_dir) = get_arg(args, "--hf-dir") {
         return Tokenizer::load_auto(&PathBuf::from(hf_dir));
     }
-    Err("Missing --tok <tok.hsftok|tokenizer.json> (or pass --hf-dir containing tokenizer.json)".into())
+    if let Some(gguf_path) = get_arg(args, "--gguf") {
+        let gt = load_gguf_tokenizer(&PathBuf::from(&gguf_path))?.ok_or_else(|| {
+            format!(
+                "GGUF file '{gguf_path}' does not contain embedded tokenizer.ggml.tokens metadata; pass --tok <path>"
+            )
+        })?;
+        return gguf_tokenizer_to_tokenizer(&gt);
+    }
+    Err("Missing --tok <tok.hsftok|tokenizer.json> (or pass --hf-dir / --gguf with embedded tokenizer)".into())
 }
 
 pub fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig, String> {

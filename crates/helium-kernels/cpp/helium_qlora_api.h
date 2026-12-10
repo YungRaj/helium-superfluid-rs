@@ -125,6 +125,35 @@ enum { HSF_QL_BM_N = 32 };
 int32_t hsf_qlora_bench_moe(int32_t tokens, int32_t hidden, int32_t inter, int32_t n_experts, int32_t top_k,
                             int32_t iters, int32_t bm, float* out);
 
+/* ---- Blackwell Native FP4 (OCP MXFP4 E2M1 + E8M0 block-32) C ABI (helium_fp4.cuh) ---- */
+enum {
+    HSF_MXFP4_ST_QUANT_BITEXACT = 0, /* GPU vs CPU code/scale mismatch count (== 0)        */
+    HSF_MXFP4_ST_DEQUANT_ERR    = 1, /* max abs err of GPU vs CPU dequantize (< 1e-6)      */
+    HSF_MXFP4_ST_GEMV_REL       = 2, /* small-M GEMV rel err vs fp64 ref     (< 1e-4)      */
+    HSF_MXFP4_ST_GEMM_REL       = 3, /* tiled GEMM + accum rel err vs fp64   (< 2e-2)      */
+    HSF_MXFP4_ST_ALL_PASS       = 4, /* 1.0 if all checks passed, else 0.0                 */
+    HSF_MXFP4_ST_N              = 5
+};
+
+/* Quantize FP32 [rows, cols] (cols % 32 == 0) -> codes [rows*cols/2] + E8M0 scales [rows*cols/32]. */
+int32_t hsf_mxfp4_quantize(const float* src, uint8_t* codes, uint8_t* scales, int32_t rows, int32_t cols);
+/* Dequantize MXFP4 codes [rows*cols/2] + E8M0 scales [rows*cols/32] -> FP32 [rows, cols]. */
+int32_t hsf_mxfp4_dequantize(const uint8_t* codes, const uint8_t* scales, float* dst, int32_t rows, int32_t cols);
+/* Y[m, n] (+)= X[m, k] @ W_mxfp4[n, k]^T (k % 32 == 0). */
+int32_t hsf_mxfp4_gemm_fwd(const float* x, const uint8_t* codes, const uint8_t* scales, float* y,
+                           int32_t m, int32_t n, int32_t k, int32_t accumulate);
+/* GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference. */
+int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out);
+
+#if !defined(HELIUM_USE_CUDA) && !defined(__CUDACC__) && !defined(__CUDA__) && defined(__cplusplus)
+/* Non-CUDA build stubs (compiled once via helium_kernels.cpp; report 0 = unsupported). */
+inline int32_t hsf_mxfp4_stub_unsupported(void) { return 0; }
+int32_t hsf_mxfp4_quantize(const float*, uint8_t*, uint8_t*, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
+int32_t hsf_mxfp4_dequantize(const uint8_t*, const uint8_t*, float*, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
+int32_t hsf_mxfp4_gemm_fwd(const float*, const uint8_t*, const uint8_t*, float*, int32_t, int32_t, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
+int32_t hsf_mxfp4_selftest(uint64_t, float*) { return hsf_mxfp4_stub_unsupported(); }
+#endif
+
 #ifdef __cplusplus
 }
 #endif

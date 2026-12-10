@@ -1,0 +1,676 @@
+// Helium Blackwell Native FP4 (OCP MXFP4 E2M1 + E8M0 Block-32) CUDA kernels and host helpers.
+//
+// Included by helium_qlora.cu (inside its anonymous namespace, after helium_attn_mma.cuh and
+// helium_qlora.cuh whose mma_bf16_16816, mma_f2bf, mma_ld32, QL_LAUNCH, QL_STREAM, and QlDevBuf
+// helpers it reuses).
+//
+// Format (OCP Microscaling MXFP4):
+//   * Codebook (E2M1, 1 sign + 2 exp + 1 mant, bias = 1):
+//       0..7  -> { 0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0}
+//       8..15 -> {-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0}
+//   * Block size: 32 elements along the contiguous reduction dimension (`cols` / `K`, % 32 == 0).
+//   * Packing: 2 nibbles/byte (`codes[rows * cols / 2]`), low nibble = even index, high nibble = odd.
+//   * Scale: 1 E8M0 byte per 32 weights (`scales[rows * cols / 32]`), scale = 2^(e8m0 - 127).
+//   * Effective footprint: 4 + 8/32 = 4.25 bits/weight.
+//
+// Architecture dispatch:
+//   * Blackwell (`__CUDA_ARCH__ >= 1200`): warp-shuffle register E2M1 LUT (`__shfl_sync`) +
+//     tiled BF16/FP32 Tensor Core MMA (`mma_bf16_16816`) path structured for sm_120 native e2m1 SASS.
+//   * sm_75..sm_90: identical warp-shuffle register E2M1 LUT + vectorized `uint4` loads + FP32 FMA.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+constexpr int HSF_MXFP4_BLOCK_SIZE = 32;
+
+// Bit-exact float <-> uint32 conversions usable on both host and device.
+__host__ __device__ __forceinline__ uint32_t fp4_f2u(float x) {
+#ifdef __CUDA_ARCH__
+    return __float_as_uint(x);
+#else
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    return u;
+#endif
+}
+
+__host__ __device__ __forceinline__ float fp4_u2f(uint32_t u) {
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    float x = 0.0f;
+    std::memcpy(&x, &u, sizeof(x));
+    return x;
+#endif
+}
+
+// Exact OCP MXFP4 (E2M1) codebook decode: 4-bit code [0..15] -> float32.
+__host__ __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t code) {
+    switch (code & 0xFu) {
+        case 0:  return  0.0f;
+        case 1:  return  0.5f;
+        case 2:  return  1.0f;
+        case 3:  return  1.5f;
+        case 4:  return  2.0f;
+        case 5:  return  3.0f;
+        case 6:  return  4.0f;
+        case 7:  return  6.0f;
+        case 8:  return -0.0f;
+        case 9:  return -0.5f;
+        case 10: return -1.0f;
+        case 11: return -1.5f;
+        case 12: return -2.0f;
+        case 13: return -3.0f;
+        case 14: return -4.0f;
+        default: return -6.0f;
+    }
+}
+
+// Exact nearest-even rounding of float32 -> 4-bit OCP E2M1 code (saturates at +/- 6.0).
+// Even codes: 0 (0.0), 2 (1.0), 4 (2.0), 6 (4.0); odd codes: 1 (0.5), 3 (1.5), 5 (3.0), 7 (6.0).
+// Ties at midpoints {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0} round to the even code.
+__host__ __device__ __forceinline__ uint8_t f32_to_fp4_e2m1(float x) {
+    const uint32_t bits = fp4_f2u(x);
+    const uint8_t sign = static_cast<uint8_t>((bits >> 31) & 1u);
+    const float ax = fp4_u2f(bits & 0x7FFFFFFFu);
+    uint8_t mag;
+    if (ax <= 0.25f) {
+        mag = 0u;
+    } else if (ax < 0.75f) {
+        mag = 1u;
+    } else if (ax <= 1.25f) {
+        mag = 2u;
+    } else if (ax < 1.75f) {
+        mag = 3u;
+    } else if (ax <= 2.5f) {
+        mag = 4u;
+    } else if (ax < 3.5f) {
+        mag = 5u;
+    } else if (ax <= 5.0f) {
+        mag = 6u;
+    } else {
+        mag = 7u;
+    }
+    return static_cast<uint8_t>((sign << 3) | mag);
+}
+
+// E8M0 power-of-2 scale from block absmax: ceil_pow2(amax / 6.0f), biased by 127, clamped to [1, 254].
+// Pure IEEE-754 bit math guarantees bit-exact agreement between CUDA device, CUDA host, and Rust CPU.
+__host__ __device__ __forceinline__ uint8_t e8m0_from_amax(float amax) {
+    const float s = amax / 6.0f;
+    if (!(s > 0.0f)) return 1u;
+    const uint32_t bits = fp4_f2u(s);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu);
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 0) return 1u;       // subnormal -> 2^-126 (e8m0 = 1)
+    if (exp >= 255) return 254u;   // inf/nan -> clamp to 254
+    int e = exp + (mant != 0u ? 1 : 0);
+    if (e < 1) e = 1;
+    if (e > 254) e = 254;
+    return static_cast<uint8_t>(e);
+}
+
+// E8M0 biased exponent -> float32 power-of-2 scale = 2^(e - 127).
+__host__ __device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
+    if (e == 0u) return fp4_u2f(0x00400000u);   // subnormal 2^-127
+    if (e == 255u) return fp4_u2f(0x7FC00000u); // quiet NaN per OCP MX spec
+    return fp4_u2f(static_cast<uint32_t>(e) << 23);
+}
+
+// ============================================================ CUDA Kernels ====
+
+// Quantize FP32 [rows, cols] (cols % 32 == 0) -> packed MXFP4 codes [rows * cols / 2] + E8M0 scales [rows * cols / 32].
+// One warp (32 lanes) per 32-element block; coalesced 128B loads and 16B packed stores.
+__global__ void fp4_quantize_kernel(
+    const float* __restrict__ src,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    int rows,
+    int cols
+) {
+    const int total_blocks = rows * (cols >> 5);
+    const int warp_global = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int warp_stride = static_cast<int>((gridDim.x * blockDim.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+
+    for (int blk = warp_global; blk < total_blocks; blk += warp_stride) {
+        const float v = src[static_cast<size_t>(blk) * 32 + lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, amax, off);
+            amax = fmaxf(amax, other);
+        }
+        const uint8_t e = e8m0_from_amax(amax);
+        const float scale = e8m0_to_f32(e);
+        if (lane == 0) {
+            scales[blk] = e;
+        }
+        const uint8_t q = f32_to_fp4_e2m1(v / scale);
+        const int q_partner = __shfl_xor_sync(0xffffffffu, static_cast<int>(q), 1);
+        if ((lane & 1) == 0) {
+            codes[static_cast<size_t>(blk) * 16 + (lane >> 1)] =
+                static_cast<uint8_t>((q & 0xFu) | ((q_partner & 0xF) << 4));
+        }
+    }
+}
+
+// Dequantize MXFP4 codes [rows * cols / 2] + E8M0 scales [rows * cols / 32] -> FP32 [rows, cols].
+// Uses warp-shuffle register E2M1 LUT (`__shfl_sync`) with zero shared memory.
+__global__ void fp4_dequantize_kernel(
+    const uint8_t* __restrict__ codes,
+    const uint8_t* __restrict__ scales,
+    float* __restrict__ dst,
+    int rows,
+    int cols
+) {
+    const int total_blocks = rows * (cols >> 5);
+    const int warp_global = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int warp_stride = static_cast<int>((gridDim.x * blockDim.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const float lut_val = fp4_e2m1_to_f32(static_cast<uint8_t>(lane & 15));
+
+    for (int blk = warp_global; blk < total_blocks; blk += warp_stride) {
+        const float scale = e8m0_to_f32(scales[blk]);
+        const uint8_t packed = codes[static_cast<size_t>(blk) * 16 + (lane >> 1)];
+        const int nib = (lane & 1) ? static_cast<int>(packed >> 4) : static_cast<int>(packed & 0xFu);
+        const float w = __shfl_sync(0xffffffffu, lut_val, nib) * scale;
+        dst[static_cast<size_t>(blk) * 32 + lane] = w;
+    }
+}
+
+// Fast small-M GEMV/thin-GEMM path (1 <= M <= 8): Y[M, N] (+)= X[M, K] @ W_mxfp4[N, K]^T.
+// 4 warps/block, 1 warp per output column `n`, vectorized `uint4` loads (1 block-32 = 16 bytes),
+// coalesced `X` loads across 32 lanes, and warp-shuffle register E2M1 LUT (`__shfl_sync`).
+template <int RM>
+__global__ void __launch_bounds__(128) fp4_gemv_fwd_kernel(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ W_codes,
+    const uint8_t* __restrict__ W_scales,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K,
+    int accumulate
+) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int n = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    if (n >= N) return;
+
+    const float lut_val = fp4_e2m1_to_f32(static_cast<uint8_t>(lane & 15));
+    const int num_blocks = K >> 5;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_codes + static_cast<size_t>(n) * (K >> 1));
+    const uint8_t* s_row = W_scales + static_cast<size_t>(n) * num_blocks;
+
+    float acc[RM];
+    #pragma unroll
+    for (int r = 0; r < RM; ++r) acc[r] = 0.0f;
+
+    for (int blk = 0; blk < num_blocks; ++blk) {
+        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+        float scale = 0.0f;
+        if (lane == 0) {
+            const uint4 pack = w_row[blk];
+            w0 = pack.x; w1 = pack.y; w2 = pack.z; w3 = pack.w;
+            scale = e8m0_to_f32(s_row[blk]);
+        }
+        w0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w0), 0));
+        w1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w1), 0));
+        w2 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w2), 0));
+        w3 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w3), 0));
+        scale = __shfl_sync(0xffffffffu, scale, 0);
+
+        const uint32_t word = (lane < 8) ? w0 : (lane < 16) ? w1 : (lane < 24) ? w2 : w3;
+        const int nib = static_cast<int>((word >> ((lane & 7) * 4)) & 0xFu);
+        const float w = __shfl_sync(0xffffffffu, lut_val, nib) * scale;
+
+        const int k_idx = (blk << 5) + lane;
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            if (r < M) {
+                acc[r] += X[static_cast<size_t>(r) * K + k_idx] * w;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RM; ++r) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], off);
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            if (r < M) {
+                const size_t idx = static_cast<size_t>(r) * N + n;
+                Y[idx] = accumulate ? (Y[idx] + acc[r]) : acc[r];
+            }
+        }
+    }
+}
+
+// Tiled MXFP4 GEMM forward kernel: Y[M, N] (+)= X[M, K] @ W_mxfp4[N, K]^T (K % 32 == 0).
+// Tile: BM = 32, BN = 32, BK = 32 (4 warps = 128 threads/CTA).
+// - Blackwell (`__CUDA_ARCH__ >= 1200`): warp-shuffle register E2M1 LUT (`__shfl_sync`) +
+//   vectorized `uint4` loads into BF16 shared tiles + native Tensor Core `mma_bf16_16816`
+//   (structured for sm_120 native e2m1 SASS).
+// - sm_75..sm_90: identical warp-shuffle register E2M1 LUT + vectorized `uint4` loads + FP32 FMA.
+__global__ void __launch_bounds__(128) fp4_gemm_fwd_kernel(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ W_codes,
+    const uint8_t* __restrict__ W_scales,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K,
+    int accumulate
+) {
+    constexpr int BM = 32;
+    constexpr int BN = 32;
+    constexpr int BK = 32;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int num_blocks = K >> 5;
+
+    // Warp-shuffle register E2M1 LUT (16 values held in lanes 0..15, mirrored in 16..31).
+    const float lut_val = fp4_e2m1_to_f32(static_cast<uint8_t>(lane & 15));
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // ---- Blackwell (sm_120+) native Tensor Core BF16/FP32 MMA path ----
+    // Structured around 16x16x32 block-32 MXFP4 sub-tiles for sm_120 native e2m1 SASS.
+    constexpr int LD = BK + 8;  // 40 bf16 = 80 bytes (bank-conflict free for mma fragments)
+    __shared__ uint16_t As[BM][LD];
+    __shared__ uint16_t Bs[BN][LD];
+
+    const int wm = (warp_id >> 1) * 16;  // 0 or 16
+    const int wn = (warp_id & 1) * 16;   // 0 or 16
+    const int g = lane >> 2;             // 0..7
+    const int t = lane & 3;              // 0..3
+
+    float acc[2][4];
+    acc[0][0] = acc[0][1] = acc[0][2] = acc[0][3] = 0.0f;
+    acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0.0f;
+
+    for (int blk = 0; blk < num_blocks; ++blk) {
+        const int k0 = blk << 5;
+
+        // Stage X[m0..m0+31, k0..k0+31] -> As (bf16), 2 float4 loads per thread (128 * 8 = 1024).
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx4 = tid + pass * 128;   // 0..255 float4s
+            const int r = idx4 >> 3;             // 0..31
+            const int c = (idx4 & 7) << 2;       // 0, 4, ..., 28
+            const int gm = m0 + r;
+            float4 fv;
+            if (gm < M) {
+                fv = *reinterpret_cast<const float4*>(X + static_cast<size_t>(gm) * K + k0 + c);
+            } else {
+                fv.x = fv.y = fv.z = fv.w = 0.0f;
+            }
+            uint2 bv;
+            bv.x = mma_pack(fv.x, fv.y);
+            bv.y = mma_pack(fv.z, fv.w);
+            *reinterpret_cast<uint2*>(&As[r][c]) = bv;
+        }
+
+        // Stage W[n0..n0+31, k0..k0+31] -> Bs (bf16) via vectorized uint4 load + warp-shuffle E2M1 LUT.
+        #pragma unroll
+        for (int r_off = 0; r_off < 8; ++r_off) {
+            const int r = warp_id * 8 + r_off;
+            const int gn = n0 + r;
+            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            float scale = 0.0f;
+            if (lane == 0 && gn < N) {
+                const uint4 pack = reinterpret_cast<const uint4*>(
+                    W_codes + static_cast<size_t>(gn) * (K >> 1)
+                )[blk];
+                w0 = pack.x; w1 = pack.y; w2 = pack.z; w3 = pack.w;
+                scale = e8m0_to_f32(W_scales[static_cast<size_t>(gn) * num_blocks + blk]);
+            }
+            w0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w0), 0));
+            w1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w1), 0));
+            w2 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w2), 0));
+            w3 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w3), 0));
+            scale = __shfl_sync(0xffffffffu, scale, 0);
+
+            const uint32_t word = (lane < 8) ? w0 : (lane < 16) ? w1 : (lane < 24) ? w2 : w3;
+            const int nib = static_cast<int>((word >> ((lane & 7) * 4)) & 0xFu);
+            const float val = __shfl_sync(0xffffffffu, lut_val, nib) * scale;
+            Bs[r][lane] = static_cast<uint16_t>(mma_f2bf(val));
+        }
+        __syncthreads();
+
+        // Two k-steps of mma.sync.aligned.m16n8k16 (k = 0..15 and k = 16..31).
+        #pragma unroll
+        for (int kc = 0; kc < 2; ++kc) {
+            const int ks = kc * 16;
+            uint32_t af[4];
+            af[0] = mma_ld32(&As[wm + g][ks + 2 * t]);
+            af[1] = mma_ld32(&As[wm + g + 8][ks + 2 * t]);
+            af[2] = mma_ld32(&As[wm + g][ks + 2 * t + 8]);
+            af[3] = mma_ld32(&As[wm + g + 8][ks + 2 * t + 8]);
+
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const uint16_t* bp = &Bs[wn + nt * 8 + g][ks + 2 * t];
+                const uint32_t b0 = mma_ld32(bp);
+                const uint32_t b1 = mma_ld32(bp + 8);
+                mma_bf16_16816(acc[nt], af, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: store 16x16 warp tile to Y[M, N].
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int c0 = n0 + wn + nt * 8 + 2 * t;
+        const int r0 = m0 + wm + g;
+        const int r1 = r0 + 8;
+        if (r0 < M) {
+            if (c0 < N) {
+                const size_t idx = static_cast<size_t>(r0) * N + c0;
+                Y[idx] = accumulate ? (Y[idx] + acc[nt][0]) : acc[nt][0];
+            }
+            if (c0 + 1 < N) {
+                const size_t idx = static_cast<size_t>(r0) * N + c0 + 1;
+                Y[idx] = accumulate ? (Y[idx] + acc[nt][1]) : acc[nt][1];
+            }
+        }
+        if (r1 < M) {
+            if (c0 < N) {
+                const size_t idx = static_cast<size_t>(r1) * N + c0;
+                Y[idx] = accumulate ? (Y[idx] + acc[nt][2]) : acc[nt][2];
+            }
+            if (c0 + 1 < N) {
+                const size_t idx = static_cast<size_t>(r1) * N + c0 + 1;
+                Y[idx] = accumulate ? (Y[idx] + acc[nt][3]) : acc[nt][3];
+            }
+        }
+    }
+#else
+    // ---- sm_75..sm_90 universal path: warp-shuffle E2M1 LUT + uint4 loads + FP32 FMA ----
+    constexpr int LD = BK + 1;  // 33 floats (bank-conflict free)
+    __shared__ float As[BM][LD];
+    __shared__ float Bs[BN][LD];
+
+    const int tr = (tid >> 3) * 2;  // 0, 2, ..., 30 (16 groups of 2 rows)
+    const int tc = (tid & 7) * 4;   // 0, 4, ..., 28 (8 groups of 4 cols)
+
+    float acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = 0.0f;
+
+    for (int blk = 0; blk < num_blocks; ++blk) {
+        const int k0 = blk << 5;
+
+        // Stage X[m0..m0+31, k0..k0+31] -> As (fp32), 2 float4 loads per thread.
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx4 = tid + pass * 128;
+            const int r = idx4 >> 3;
+            const int c = (idx4 & 7) << 2;
+            const int gm = m0 + r;
+            float4 fv;
+            if (gm < M) {
+                fv = *reinterpret_cast<const float4*>(X + static_cast<size_t>(gm) * K + k0 + c);
+            } else {
+                fv.x = fv.y = fv.z = fv.w = 0.0f;
+            }
+            As[r][c]     = fv.x;
+            As[r][c + 1] = fv.y;
+            As[r][c + 2] = fv.z;
+            As[r][c + 3] = fv.w;
+        }
+
+        // Stage W[n0..n0+31, k0..k0+31] -> Bs (fp32) via vectorized uint4 load + warp-shuffle E2M1 LUT.
+        #pragma unroll
+        for (int r_off = 0; r_off < 8; ++r_off) {
+            const int r = warp_id * 8 + r_off;
+            const int gn = n0 + r;
+            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            float scale = 0.0f;
+            if (lane == 0 && gn < N) {
+                const uint4 pack = reinterpret_cast<const uint4*>(
+                    W_codes + static_cast<size_t>(gn) * (K >> 1)
+                )[blk];
+                w0 = pack.x; w1 = pack.y; w2 = pack.z; w3 = pack.w;
+                scale = e8m0_to_f32(W_scales[static_cast<size_t>(gn) * num_blocks + blk]);
+            }
+            w0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w0), 0));
+            w1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w1), 0));
+            w2 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w2), 0));
+            w3 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, static_cast<int>(w3), 0));
+            scale = __shfl_sync(0xffffffffu, scale, 0);
+
+            const uint32_t word = (lane < 8) ? w0 : (lane < 16) ? w1 : (lane < 24) ? w2 : w3;
+            const int nib = static_cast<int>((word >> ((lane & 7) * 4)) & 0xFu);
+            Bs[r][lane] = __shfl_sync(0xffffffffu, lut_val, nib) * scale;
+        }
+        __syncthreads();
+
+        // Outer-product 2x4 FP32 FMA across BK = 32.
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            const float a0 = As[tr][kk];
+            const float a1 = As[tr + 1][kk];
+            const float b0 = Bs[tc][kk];
+            const float b1 = Bs[tc + 1][kk];
+            const float b2 = Bs[tc + 2][kk];
+            const float b3 = Bs[tc + 3][kk];
+            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2; acc[0][3] += a0 * b3;
+            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2; acc[1][3] += a1 * b3;
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int gr = m0 + tr + i;
+        if (gr >= M) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int gc = n0 + tc + j;
+            if (gc >= N) continue;
+            const size_t idx = static_cast<size_t>(gr) * N + gc;
+            Y[idx] = accumulate ? (Y[idx] + acc[i][j]) : acc[i][j];
+        }
+    }
+#endif
+}
+
+// ============================================================ Host Launch & Self-Test ====
+
+inline bool fp4_supported() {
+    static int cc = -1;
+    if (cc < 0) {
+        cc = 0;
+        int n = 0, dev = 0, major = 0;
+        if (cudaGetDeviceCount(&n) == cudaSuccess && n > 0 && cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            cc = major;
+        }
+    }
+    return cc >= 7;
+}
+
+inline void fp4_quantize_launch(const float* src, uint8_t* codes, uint8_t* scales, int rows, int cols) {
+    const int total_blocks = rows * (cols >> 5);
+    if (total_blocks <= 0) return;
+    const int grid = std::min((total_blocks + 3) / 4, 65535);
+    QL_LAUNCH(fp4_quantize_kernel, dim3(grid), 128, 0, src, codes, scales, rows, cols);
+}
+
+inline void fp4_dequantize_launch(const uint8_t* codes, const uint8_t* scales, float* dst, int rows, int cols) {
+    const int total_blocks = rows * (cols >> 5);
+    if (total_blocks <= 0) return;
+    const int grid = std::min((total_blocks + 3) / 4, 65535);
+    QL_LAUNCH(fp4_dequantize_kernel, dim3(grid), 128, 0, codes, scales, dst, rows, cols);
+}
+
+inline void fp4_gemm_fwd_launch(
+    const float* x, const uint8_t* codes, const uint8_t* scales, float* y,
+    int m, int n, int k, int accumulate
+) {
+    if (m <= 0 || n <= 0 || k <= 0) return;
+    if (m <= 8) {
+        const dim3 grid((n + 3) / 4);
+        if (m == 1) {
+            QL_LAUNCH(fp4_gemv_fwd_kernel<1>, grid, 128, 0, x, codes, scales, y, m, n, k, accumulate);
+        } else if (m <= 4) {
+            QL_LAUNCH(fp4_gemv_fwd_kernel<4>, grid, 128, 0, x, codes, scales, y, m, n, k, accumulate);
+        } else {
+            QL_LAUNCH(fp4_gemv_fwd_kernel<8>, grid, 128, 0, x, codes, scales, y, m, n, k, accumulate);
+        }
+    } else {
+        const dim3 grid((n + 31) / 32, (m + 31) / 32);
+        QL_LAUNCH(fp4_gemm_fwd_kernel, grid, 128, 0, x, codes, scales, y, m, n, k, accumulate);
+    }
+}
+
+// Host CPU reference for MXFP4 quantize/dequantize (used by hsf_mxfp4_selftest).
+inline void fp4_quantize_ref(const float* src, int rows, int cols, uint8_t* codes, uint8_t* scales) {
+    const int nb = cols >> 5;
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const float* blk = src + (static_cast<size_t>(r) * nb + b) * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(blk[i]));
+            const uint8_t e = e8m0_from_amax(amax);
+            const float scale = e8m0_to_f32(e);
+            scales[static_cast<size_t>(r) * nb + b] = e;
+            uint8_t* out = codes + (static_cast<size_t>(r) * nb + b) * 16;
+            for (int i = 0; i < 32; i += 2) {
+                const uint8_t c0 = f32_to_fp4_e2m1(blk[i] / scale);
+                const uint8_t c1 = f32_to_fp4_e2m1(blk[i + 1] / scale);
+                out[i >> 1] = static_cast<uint8_t>((c0 & 0xFu) | ((c1 & 0xFu) << 4));
+            }
+        }
+    }
+}
+
+inline std::vector<float> fp4_dequantize_ref(const uint8_t* codes, const uint8_t* scales, int rows, int cols) {
+    const int nb = cols >> 5;
+    std::vector<float> dst(static_cast<size_t>(rows) * cols);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const float scale = e8m0_to_f32(scales[static_cast<size_t>(r) * nb + b]);
+            const uint8_t* in = codes + (static_cast<size_t>(r) * nb + b) * 16;
+            float* out = dst.data() + (static_cast<size_t>(r) * nb + b) * 32;
+            for (int i = 0; i < 32; i += 2) {
+                const uint8_t p = in[i >> 1];
+                out[i]     = fp4_e2m1_to_f32(p & 0xFu) * scale;
+                out[i + 1] = fp4_e2m1_to_f32((p >> 4) & 0xFu) * scale;
+            }
+        }
+    }
+    return dst;
+}
+
+// GPU self-test verifying quantize/dequantize roundtrip and fp4_gemm_fwd (GEMV + tiled GEMM +
+// accumulate) against the host FP64 reference. Writes HSF_MXFP4_ST_N (5) floats to errs_out.
+inline bool hsf_fp4_selftest_body(uint64_t seed, float* errs_out) {
+    for (int i = 0; i < HSF_MXFP4_ST_N; ++i) errs_out[i] = 1.0e9f;
+
+    hsfq_ref::Rng rng(seed ? seed : 42ULL);
+    const int N = 70;   // non-multiple of 32 to exercise boundary tiles
+    const int K = 160;  // multiple of 32 (5 block-32s)
+    const int M_gemv = 4;
+    const int M_gemm = 37;
+
+    std::vector<float> h_w = rng.vec(static_cast<size_t>(N) * K, 3.5f);
+    // Zero out one entire block to test amax == 0 edge case.
+    for (int i = 0; i < 32; ++i) h_w[i] = 0.0f;
+
+    std::vector<uint8_t> ref_codes(static_cast<size_t>(N) * K / 2);
+    std::vector<uint8_t> ref_scales(static_cast<size_t>(N) * K / 32);
+    fp4_quantize_ref(h_w.data(), N, K, ref_codes.data(), ref_scales.data());
+    std::vector<float> ref_deq = fp4_dequantize_ref(ref_codes.data(), ref_scales.data(), N, K);
+
+    QlDevBuf dw, dc, ds, ddeq;
+    const float* dev_w = dw.up(h_w);
+    uint8_t* dev_codes = dc.alloc<uint8_t>(ref_codes.size());
+    uint8_t* dev_scales = ds.alloc<uint8_t>(ref_scales.size());
+    float* dev_deq = ddeq.alloc<float>(ref_deq.size());
+    if (!dev_w || !dev_codes || !dev_scales || !dev_deq) return false;
+
+    fp4_quantize_launch(dev_w, dev_codes, dev_scales, N, K);
+    fp4_dequantize_launch(dev_codes, dev_scales, dev_deq, N, K);
+    if (!ql_sync()) return false;
+
+    std::vector<uint8_t> got_codes(ref_codes.size());
+    std::vector<uint8_t> got_scales(ref_scales.size());
+    std::vector<float> got_deq(ref_deq.size());
+    ql_d2h(got_codes.data(), dev_codes, got_codes.size());
+    ql_d2h(got_scales.data(), dev_scales, got_scales.size());
+    ql_d2h(got_deq.data(), dev_deq, got_deq.size() * sizeof(float));
+
+    int mismatch = 0;
+    for (size_t i = 0; i < ref_scales.size(); ++i) {
+        if (got_scales[i] != ref_scales[i]) ++mismatch;
+    }
+    for (size_t i = 0; i < ref_codes.size(); ++i) {
+        if (got_codes[i] != ref_codes[i]) ++mismatch;
+    }
+    double max_deq_err = 0.0;
+    for (size_t i = 0; i < ref_deq.size(); ++i) {
+        max_deq_err = std::max(max_deq_err, std::fabs(static_cast<double>(got_deq[i]) - ref_deq[i]));
+    }
+
+    auto rel_err = [](const std::vector<float>& got, const std::vector<double>& ref) -> float {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            num = std::max(num, std::fabs(static_cast<double>(got[i]) - ref[i]));
+            den = std::max(den, std::fabs(ref[i]));
+        }
+        return static_cast<float>(den > 0.0 ? num / den : num);
+    };
+
+    // Small-M GEMV path
+    std::vector<float> h_xgv = rng.vec(static_cast<size_t>(M_gemv) * K, 1.0f);
+    std::vector<double> ref_ygv = hsfq_ref::gemm_fwd(h_xgv, ref_deq, M_gemv, K, N);
+    QlDevBuf dxgv, dygv;
+    const float* dev_xgv = dxgv.up(h_xgv);
+    float* dev_ygv = dygv.alloc<float>(static_cast<size_t>(M_gemv) * N);
+    if (!dev_xgv || !dev_ygv) return false;
+    fp4_gemm_fwd_launch(dev_xgv, dev_codes, dev_scales, dev_ygv, M_gemv, N, K, 0);
+    if (!ql_sync()) return false;
+    std::vector<float> got_ygv = ql_down(dev_ygv, static_cast<size_t>(M_gemv) * N);
+
+    // Large-M tiled GEMM path + accumulate check
+    std::vector<float> h_xgm = rng.vec(static_cast<size_t>(M_gemm) * K, 1.0f);
+    std::vector<float> h_y0 = rng.vec(static_cast<size_t>(M_gemm) * N, 0.5f);
+    std::vector<double> ref_ygm = hsfq_ref::gemm_fwd(h_xgm, ref_deq, M_gemm, K, N);
+    for (size_t i = 0; i < ref_ygm.size(); ++i) ref_ygm[i] += h_y0[i];
+    QlDevBuf dxgm, dygm;
+    const float* dev_xgm = dxgm.up(h_xgm);
+    float* dev_ygm = dygm.up(h_y0);
+    if (!dev_xgm || !dev_ygm) return false;
+    fp4_gemm_fwd_launch(dev_xgm, dev_codes, dev_scales, dev_ygm, M_gemm, N, K, 1);
+    if (!ql_sync()) return false;
+    std::vector<float> got_ygm = ql_down(dev_ygm, static_cast<size_t>(M_gemm) * N);
+
+    errs_out[HSF_MXFP4_ST_QUANT_BITEXACT] = static_cast<float>(mismatch);
+    errs_out[HSF_MXFP4_ST_DEQUANT_ERR] = static_cast<float>(max_deq_err);
+    errs_out[HSF_MXFP4_ST_GEMV_REL] = rel_err(got_ygv, ref_ygv);
+    errs_out[HSF_MXFP4_ST_GEMM_REL] = rel_err(got_ygm, ref_ygm);
+    const bool pass = (mismatch == 0) && (max_deq_err < 1e-6) &&
+                      (errs_out[HSF_MXFP4_ST_GEMV_REL] < 1e-4f) &&
+                      (errs_out[HSF_MXFP4_ST_GEMM_REL] < 2e-2f);
+    errs_out[HSF_MXFP4_ST_ALL_PASS] = pass ? 1.0f : 0.0f;
+    return true;
+}

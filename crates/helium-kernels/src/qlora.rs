@@ -70,6 +70,14 @@ unsafe extern "C" {
     ) -> i32;
     /// See `hsf_qlora_bench_moe` in cpp/helium_qlora_api.h (`out[32]`).
     pub fn hsf_qlora_bench_moe(tokens: i32, hidden: i32, inter: i32, n_experts: i32, top_k: i32, iters: i32, bm: i32, out: *mut f32) -> i32;
+    /// Quantize FP32 `[rows, cols]` (`cols % 32 == 0`) -> MXFP4 packed codes + E8M0 scales on GPU.
+    pub fn hsf_mxfp4_quantize(src: *const f32, codes: *mut u8, scales: *mut u8, rows: i32, cols: i32) -> i32;
+    /// Dequantize MXFP4 packed codes + E8M0 scales -> FP32 `[rows, cols]` on GPU.
+    pub fn hsf_mxfp4_dequantize(codes: *const u8, scales: *const u8, dst: *mut f32, rows: i32, cols: i32) -> i32;
+    /// `Y[m, n] (+)= X[m, k] @ W_mxfp4[n, k]^T` (`k % 32 == 0`) on GPU.
+    pub fn hsf_mxfp4_gemm_fwd(x: *const f32, codes: *const u8, scales: *const u8, y: *mut f32, m: i32, n: i32, k: i32, accumulate: i32) -> i32;
+    /// GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference.
+    pub fn hsf_mxfp4_selftest(seed: u64, errs_out: *mut f32) -> i32;
 }
 
 /// Number of values written by [`qlora_selftest`].
@@ -439,6 +447,241 @@ pub fn qlora_bench_moe(
     }
 }
 
+// ============================================================ Blackwell Native FP4 (OCP MXFP4 E2M1) ====
+
+/// OCP MXFP4 block size along the contiguous reduction dimension (`cols` / `K`).
+pub const MXFP4_BLOCK_SIZE: usize = 32;
+
+/// Exact OCP MXFP4 (`E2M1`) 16-entry codebook (`0..15`).
+pub const MXFP4_E2M1_CODEBOOK: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Number of values written by [`mxfp4_selftest`].
+pub const MXFP4_SELFTEST_N: usize = 5;
+/// Names of the [`mxfp4_selftest`] slots (same order as `HSF_MXFP4_ST_*` in `helium_qlora_api.h`).
+pub const MXFP4_SELFTEST_NAMES: [&str; MXFP4_SELFTEST_N] = [
+    "quant_bitexact_mismatches",
+    "dequant_max_abs_err",
+    "gemv_rel_err",
+    "gemm_rel_err",
+    "all_pass",
+];
+/// Pass thresholds for slots `0..MXFP4_SELFTEST_N-1` (value must be strictly below).
+pub const MXFP4_SELFTEST_TOLS: [f32; MXFP4_SELFTEST_N - 1] = [0.5, 1e-6, 1e-4, 2e-2];
+
+/// Exact OCP MXFP4 (`E2M1`) decode: 4-bit code `[0..15]` -> `f32`.
+/// Bit-exact with `fp4_e2m1_to_f32` in `cpp/helium_fp4.cuh`.
+#[inline]
+pub fn fp4_e2m1_to_f32(code: u8) -> f32 {
+    MXFP4_E2M1_CODEBOOK[(code & 0x0F) as usize]
+}
+
+/// Exact nearest-even rounding of `f32` -> 4-bit OCP `E2M1` code (saturates at `+/- 6.0`).
+/// Bit-exact with `f32_to_fp4_e2m1` in `cpp/helium_fp4.cuh`.
+#[inline]
+pub fn f32_to_fp4_e2m1(x: f32) -> u8 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 31) & 1) as u8;
+    let ax = f32::from_bits(bits & 0x7FFF_FFFF);
+    let mag: u8 = if ax <= 0.25 {
+        0
+    } else if ax < 0.75 {
+        1
+    } else if ax <= 1.25 {
+        2
+    } else if ax < 1.75 {
+        3
+    } else if ax <= 2.5 {
+        4
+    } else if ax < 3.5 {
+        5
+    } else if ax <= 5.0 {
+        6
+    } else {
+        7
+    };
+    (sign << 3) | mag
+}
+
+/// E8M0 power-of-2 block scale from absmax: `ceil_pow2(amax / 6.0)`, biased by 127, clamped to `[1, 254]`.
+/// Bit-exact with `e8m0_from_amax` in `cpp/helium_fp4.cuh`.
+#[inline]
+pub fn e8m0_from_amax(amax: f32) -> u8 {
+    let s = amax / 6.0;
+    if !(s > 0.0) {
+        return 1;
+    }
+    let bits = s.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7F_FFFF;
+    if exp == 0 {
+        return 1;
+    }
+    if exp >= 255 {
+        return 254;
+    }
+    let e = (exp + if mant != 0 { 1 } else { 0 }).clamp(1, 254);
+    e as u8
+}
+
+/// E8M0 biased exponent -> `f32` power-of-2 scale `2^(e - 127)`.
+/// Bit-exact with `e8m0_to_f32` in `cpp/helium_fp4.cuh`.
+#[inline]
+pub fn e8m0_to_f32(e: u8) -> f32 {
+    match e {
+        0 => f32::from_bits(0x0040_0000),   // subnormal 2^-127
+        255 => f32::from_bits(0x7FC0_0000), // quiet NaN per OCP MX spec
+        _ => f32::from_bits((e as u32) << 23),
+    }
+}
+
+/// Pure-Rust CPU reference: quantizes `[rows, cols]` (`cols % 32 == 0`) FP32 weights into
+/// `(codes[rows * cols / 2], scales[rows * cols / 32])` (4.25 bits/weight).
+/// Bit-exact with `fp4_quantize_kernel` in `cpp/helium_fp4.cuh`.
+pub fn mxfp4_quantize_host(src: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if cols == 0 || cols % MXFP4_BLOCK_SIZE != 0 {
+        return Err(format!("mxfp4_quantize_host: cols must be a non-zero multiple of 32 (got {cols})"));
+    }
+    let expected = rows * cols;
+    if src.len() != expected {
+        return Err(format!("mxfp4_quantize_host: expected {expected} floats, got {}", src.len()));
+    }
+    let total_blocks = expected / MXFP4_BLOCK_SIZE;
+    let mut codes = vec![0u8; expected / 2];
+    let mut scales = vec![0u8; total_blocks];
+    for blk in 0..total_blocks {
+        let block = &src[blk * MXFP4_BLOCK_SIZE..(blk + 1) * MXFP4_BLOCK_SIZE];
+        let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let e = e8m0_from_amax(amax);
+        let scale = e8m0_to_f32(e);
+        scales[blk] = e;
+        let out = &mut codes[blk * 16..(blk + 1) * 16];
+        for i in 0..16 {
+            let c0 = f32_to_fp4_e2m1(block[2 * i] / scale);
+            let c1 = f32_to_fp4_e2m1(block[2 * i + 1] / scale);
+            out[i] = (c0 & 0x0F) | ((c1 & 0x0F) << 4);
+        }
+    }
+    Ok((codes, scales))
+}
+
+/// Pure-Rust CPU reference: dequantizes MXFP4 `codes[rows * cols / 2]` + E8M0 `scales[rows * cols / 32]`
+/// back to FP32 `[rows, cols]`. Bit-exact with `fp4_dequantize_kernel` in `cpp/helium_fp4.cuh`.
+pub fn mxfp4_dequantize_host(codes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+    if cols == 0 || cols % MXFP4_BLOCK_SIZE != 0 {
+        return Err(format!("mxfp4_dequantize_host: cols must be a non-zero multiple of 32 (got {cols})"));
+    }
+    let total = rows * cols;
+    let total_blocks = total / MXFP4_BLOCK_SIZE;
+    if codes.len() != total / 2 || scales.len() != total_blocks {
+        return Err(format!(
+            "mxfp4_dequantize_host: expected {} code bytes / {} scales, got {} / {}",
+            total / 2, total_blocks, codes.len(), scales.len()
+        ));
+    }
+    let mut dst = vec![0.0f32; total];
+    for blk in 0..total_blocks {
+        let scale = e8m0_to_f32(scales[blk]);
+        let inp = &codes[blk * 16..(blk + 1) * 16];
+        let out = &mut dst[blk * MXFP4_BLOCK_SIZE..(blk + 1) * MXFP4_BLOCK_SIZE];
+        for i in 0..16 {
+            let p = inp[i];
+            out[2 * i] = fp4_e2m1_to_f32(p & 0x0F) * scale;
+            out[2 * i + 1] = fp4_e2m1_to_f32((p >> 4) & 0x0F) * scale;
+        }
+    }
+    Ok(dst)
+}
+
+/// Device-resident MXFP4 (`E2M1` + `E8M0` block-32) weight `[out_features, in_features]` (4.25 bits/weight).
+pub struct Mxfp4CudaWeight {
+    pub codes: CudaBuf<u8>,
+    pub scales: CudaBuf<u8>,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl Mxfp4CudaWeight {
+    /// Uploads MXFP4 `codes` (`out * in / 2` bytes) and E8M0 `scales` (`out * in / 32` bytes).
+    /// Requires `in_features % 32 == 0` and non-zero dims.
+    pub fn new(codes: &[u8], scales: &[u8], out_features: usize, in_features: usize) -> Result<Self, String> {
+        if out_features == 0 || in_features == 0 || in_features % MXFP4_BLOCK_SIZE != 0 {
+            return Err(format!("MXFP4 CUDA weight dims invalid: {out_features}x{in_features} (in_features must be non-zero multiple of 32)"));
+        }
+        let n = out_features * in_features;
+        if codes.len() != n / 2 || scales.len() != n / MXFP4_BLOCK_SIZE {
+            return Err(format!(
+                "MXFP4 weight: expected {} code bytes / {} scales, got {} / {}",
+                n / 2, n / MXFP4_BLOCK_SIZE, codes.len(), scales.len()
+            ));
+        }
+        Ok(Self {
+            codes: CudaBuf::from_slice(codes)?,
+            scales: CudaBuf::from_slice(scales)?,
+            out_features,
+            in_features,
+        })
+    }
+}
+
+/// Quantizes FP32 device buffer `[rows, cols]` (`cols % 32 == 0`) to MXFP4 `codes` + E8M0 `scales` on GPU.
+pub fn mxfp4_quantize_cuda(
+    src: &CudaBuf<f32>, codes: &mut CudaBuf<u8>, scales: &mut CudaBuf<u8>, rows: usize, cols: usize,
+) -> Result<(), String> {
+    if cols == 0 || cols % MXFP4_BLOCK_SIZE != 0 {
+        return Err(format!("mxfp4_quantize_cuda: cols must be non-zero multiple of 32 (got {cols})"));
+    }
+    let n = rows * cols;
+    ql_check_len(src, n, "mxfp4_quantize src")?;
+    ql_check_len(codes, n / 2, "mxfp4_quantize codes")?;
+    ql_check_len(scales, n / MXFP4_BLOCK_SIZE, "mxfp4_quantize scales")?;
+    let rc = unsafe { hsf_mxfp4_quantize(src.as_ptr(), codes.as_mut_ptr(), scales.as_mut_ptr(), rows as i32, cols as i32) };
+    ql_rc(rc, "mxfp4_quantize")
+}
+
+/// Dequantizes MXFP4 `codes` + E8M0 `scales` to FP32 `[rows, cols]` on GPU.
+pub fn mxfp4_dequantize_cuda(
+    codes: &CudaBuf<u8>, scales: &CudaBuf<u8>, dst: &mut CudaBuf<f32>, rows: usize, cols: usize,
+) -> Result<(), String> {
+    if cols == 0 || cols % MXFP4_BLOCK_SIZE != 0 {
+        return Err(format!("mxfp4_dequantize_cuda: cols must be non-zero multiple of 32 (got {cols})"));
+    }
+    let n = rows * cols;
+    ql_check_len(codes, n / 2, "mxfp4_dequantize codes")?;
+    ql_check_len(scales, n / MXFP4_BLOCK_SIZE, "mxfp4_dequantize scales")?;
+    ql_check_len(dst, n, "mxfp4_dequantize dst")?;
+    let rc = unsafe { hsf_mxfp4_dequantize(codes.as_ptr(), scales.as_ptr(), dst.as_mut_ptr(), rows as i32, cols as i32) };
+    ql_rc(rc, "mxfp4_dequantize")
+}
+
+/// `Y[m, out] (+)= X[m, in] @ W_mxfp4[out, in]^T` on GPU (Blackwell `sm_120` MMA path or universal `uint4` path).
+pub fn mxfp4_gemm_fwd_cuda(
+    x: &CudaBuf<f32>, w: &Mxfp4CudaWeight, y: &mut CudaBuf<f32>, m: usize, accumulate: bool,
+) -> Result<(), String> {
+    ql_check_len(x, m * w.in_features, "mxfp4_gemm_fwd x")?;
+    ql_check_len(y, m * w.out_features, "mxfp4_gemm_fwd y")?;
+    let rc = unsafe {
+        hsf_mxfp4_gemm_fwd(
+            x.as_ptr(), w.codes.as_ptr(), w.scales.as_ptr(), y.as_mut_ptr(),
+            m as i32, w.out_features as i32, w.in_features as i32, accumulate as i32,
+        )
+    };
+    ql_rc(rc, "mxfp4_gemm_fwd")
+}
+
+/// GPU self-test verifying MXFP4 quantize/dequantize roundtrip and `fp4_gemm_fwd` vs FP64 reference.
+/// Returns `Ok(None)` when CUDA is unavailable; otherwise `MXFP4_SELFTEST_N` values (last slot: `1.0` = pass).
+pub fn mxfp4_selftest(seed: u64) -> Result<Option<[f32; MXFP4_SELFTEST_N]>, String> {
+    let mut errs = [0.0f32; MXFP4_SELFTEST_N];
+    match unsafe { hsf_mxfp4_selftest(seed, errs.as_mut_ptr()) } {
+        1 => Ok(Some(errs)),
+        0 => Ok(None),
+        _ => Err("MXFP4 CUDA self-test failed (allocation or kernel error)".into()),
+    }
+}
+
 #[cfg(test)]
 mod qlora_tests {
     use super::*;
@@ -514,6 +757,141 @@ mod qlora_tests {
                 let s: f64 = (0..cols).map(|k| x[m * cols + k] as f64 * deq[n * cols + k] as f64).sum();
                 assert_eq!(s as f32, y[m * rows + n]);
             }
+        }
+    }
+
+    #[test]
+    fn mxfp4_e2m1_codebook_and_nearest_even_rounding() {
+        let expected: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        // Verify all 16 codes decode & roundtrip identically (including -0.0 sign bit).
+        for c in 0u8..16 {
+            let v = fp4_e2m1_to_f32(c);
+            assert_eq!(v.to_bits(), expected[c as usize].to_bits(), "decode mismatch for code {c}");
+            assert_eq!(f32_to_fp4_e2m1(v), c, "roundtrip mismatch for code {c}");
+        }
+        // Verify exact nearest-even tie breaking at all 7 midpoints (positive & negative).
+        let ties: [(f32, u8); 7] = [
+            (0.25, 0), // tie between 0.0 (even) and 0.5 (odd) -> 0
+            (0.75, 2), // tie between 0.5 (odd) and 1.0 (even) -> 2
+            (1.25, 2), // tie between 1.0 (even) and 1.5 (odd) -> 2
+            (1.75, 4), // tie between 1.5 (odd) and 2.0 (even) -> 4
+            (2.50, 4), // tie between 2.0 (even) and 3.0 (odd) -> 4
+            (3.50, 6), // tie between 3.0 (odd) and 4.0 (even) -> 6
+            (5.00, 6), // tie between 4.0 (even) and 6.0 (odd) -> 6
+        ];
+        for (mid, even_code) in ties {
+            assert_eq!(f32_to_fp4_e2m1(mid), even_code, "pos tie at {mid}");
+            assert_eq!(f32_to_fp4_e2m1(-mid), even_code | 8, "neg tie at -{mid}");
+        }
+        // Verify just above midpoints & saturation.
+        assert_eq!(f32_to_fp4_e2m1(0.2501), 1);
+        assert_eq!(f32_to_fp4_e2m1(5.0001), 7);
+        assert_eq!(f32_to_fp4_e2m1(100.0), 7);
+        assert_eq!(f32_to_fp4_e2m1(-100.0), 15);
+    }
+
+    #[test]
+    fn mxfp4_e8m0_scales() {
+        assert_eq!(e8m0_to_f32(127), 1.0);
+        assert_eq!(e8m0_to_f32(128), 2.0);
+        assert_eq!(e8m0_to_f32(126), 0.5);
+        assert_eq!(e8m0_to_f32(1), 2.0f32.powi(-126));
+        assert_eq!(e8m0_to_f32(254), 2.0f32.powi(127));
+        assert_eq!(e8m0_to_f32(0), 2.0f32.powi(-127));
+        assert!(e8m0_to_f32(255).is_nan());
+
+        // Exact power-of-2 ceilings of amax / 6.0
+        assert_eq!(e8m0_from_amax(6.0), 127);
+        assert_eq!(e8m0_from_amax(12.0), 128);
+        assert_eq!(e8m0_from_amax(3.0), 126);
+        assert_eq!(e8m0_from_amax(6.01), 128);
+        assert_eq!(e8m0_from_amax(0.0), 1);
+        assert_eq!(e8m0_from_amax(f32::INFINITY), 254);
+    }
+
+    #[test]
+    fn mxfp4_block32_roundtrip_and_matmul_accuracy() {
+        let rows = 32;
+        let cols = 128; // 4 block-32s per row
+        // Deterministic pseudo-random weights in [-1.5, 1.5]
+        let mut st = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_f = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 1.5
+        };
+
+        let mut w = (0..rows * cols).map(|_| next_f()).collect::<Vec<_>>();
+        // Zero out block 0 to verify amax == 0 edge case.
+        for v in &mut w[..32] {
+            *v = 0.0;
+        }
+        // Fill block 1 with exact E2M1 codebook values (scale = 1.0) to verify zero-error roundtrip.
+        for i in 0..32 {
+            w[32 + i] = fp4_e2m1_to_f32((i % 16) as u8);
+        }
+
+        let (codes, scales) = mxfp4_quantize_host(&w, rows, cols).unwrap();
+        assert_eq!(codes.len(), rows * cols / 2);
+        assert_eq!(scales.len(), rows * cols / 32);
+
+        let deq = mxfp4_dequantize_host(&codes, &scales, rows, cols).unwrap();
+        assert_eq!(deq.len(), rows * cols);
+
+        // Block 0 (all zeros) must roundtrip to exact 0.0
+        for &v in &deq[..32] {
+            assert_eq!(v, 0.0);
+        }
+        // Block 1 (exact E2M1 levels) must roundtrip with 0.0 error
+        assert_eq!(scales[1], 127);
+        for i in 0..32 {
+            assert_eq!(deq[32 + i], w[32 + i], "exact E2M1 block mismatch at {i}");
+        }
+
+        // Check per-block worst-case quantization error: since scale = 2^ceil(log2(amax/6)) <= amax/3,
+        // max step in E2M1 is 2.0 * scale (between 4.0 and 6.0), so max abs err <= 1.0 * scale.
+        for blk in 0..(rows * cols / 32) {
+            let s = e8m0_to_f32(scales[blk]);
+            for i in 0..32 {
+                let err = (deq[blk * 32 + i] - w[blk * 32 + i]).abs();
+                assert!(err <= s + 1e-6, "block {blk} elem {i}: err {err} > scale {s}");
+            }
+        }
+
+        // Matmul accuracy: Y_q = X @ W_deq^T vs Y_f = X @ W^T
+        let m = 8;
+        let x = (0..m * cols).map(|_| next_f()).collect::<Vec<_>>();
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for r in 0..m {
+            for n in 0..rows {
+                let mut y_ref = 0.0f64;
+                let mut y_q = 0.0f64;
+                for k in 0..cols {
+                    let xv = x[r * cols + k] as f64;
+                    y_ref += xv * w[n * cols + k] as f64;
+                    y_q += xv * deq[n * cols + k] as f64;
+                }
+                sq_err += (y_q - y_ref) * (y_q - y_ref);
+                sq_ref += y_ref * y_ref;
+            }
+        }
+        let rel_rmse = (sq_err / sq_ref).sqrt();
+        assert!(rel_rmse < 0.15, "MXFP4 matmul relative RMSE too high: {rel_rmse}");
+
+        // GPU self-test runs or cleanly reports unsupported on CPU-only hosts.
+        match mxfp4_selftest(7) {
+            Ok(None) => {}
+            Ok(Some(e)) => {
+                for i in 0..MXFP4_SELFTEST_N - 1 {
+                    assert!(e[i] < MXFP4_SELFTEST_TOLS[i], "{} = {} (tol {})", MXFP4_SELFTEST_NAMES[i], e[i], MXFP4_SELFTEST_TOLS[i]);
+                }
+                assert_eq!(e[MXFP4_SELFTEST_N - 1], 1.0);
+            }
+            Err(e) => panic!("{e}"),
         }
     }
 }

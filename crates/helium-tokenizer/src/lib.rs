@@ -86,6 +86,141 @@ impl Tokenizer {
         }
     }
 
+    /// Construct a [`Tokenizer`] from GGUF embedded vocabulary metadata (`tokenizer.ggml.*`).
+    ///
+    /// Supports both GPT-2 ByteLevel BPE (`"gpt2"`) and SentencePiece Metaspace (`"llama"`)
+    /// vocabularies, with or without explicit BPE merges.
+    pub fn from_gguf_parts(
+        model: &str,
+        tokens: &[String],
+        token_types: &[i32],
+        merges: &[String],
+        bos_id: u32,
+        eos_id: u32,
+    ) -> Result<Self, String> {
+        if tokens.is_empty() {
+            return Err("GGUF tokenizer has empty vocabulary".into());
+        }
+
+        // Build GPT-2 byte <-> Unicode lookup tables
+        let mut bs: Vec<u8> = (b'!'..=b'~').collect();
+        bs.extend(0xa1u8..=0xacu8);
+        bs.extend(0xaeu8..=0xffu8);
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut n = 0u32;
+        for b in 0u8..=255u8 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let mut byte_to_unicode = ['\0'; 256];
+        let mut unicode_to_byte = HashMap::with_capacity(256);
+        for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+            let ch = char::from_u32(c).unwrap_or(' ');
+            byte_to_unicode[b as usize] = ch;
+            unicode_to_byte.insert(ch, b);
+        }
+
+        let mut token_to_id: HashMap<String, i32> = HashMap::with_capacity(tokens.len());
+        let mut added_tokens: Vec<(String, i32)> = Vec::new();
+        let mut is_control = vec![false; tokens.len()];
+
+        for (id, tok) in tokens.iter().enumerate() {
+            token_to_id.entry(tok.clone()).or_insert(id as i32);
+            let ctrl = match token_types.get(id).copied() {
+                Some(3 | 4) => true, // GGUF CONTROL (3) or USER_DEFINED (4)
+                Some(_) => false,
+                None => {
+                    (tok.starts_with("<|") && tok.ends_with("|>"))
+                        || matches!(
+                            tok.as_str(),
+                            "<s>"
+                                | "</s>"
+                                | "<bos>"
+                                | "<eos>"
+                                | "<pad>"
+                                | "<unk>"
+                                | "<start_of_turn>"
+                                | "<end_of_turn>"
+                        )
+                }
+            };
+            if ctrl && !tok.is_empty() {
+                is_control[id] = true;
+                added_tokens.push((tok.clone(), id as i32));
+            }
+        }
+
+        let has_gpt2_space = token_to_id.contains_key("\u{0120}");
+        let has_metaspace = token_to_id.contains_key("\u{2581}")
+            || token_to_id.contains_key("<0x20>")
+            || tokens.iter().any(|k| k.starts_with('\u{2581}'));
+        let is_metaspace = !has_gpt2_space
+            && (model.eq_ignore_ascii_case("llama")
+                || model.eq_ignore_ascii_case("spm")
+                || has_metaspace);
+
+        let mut vocab = Vec::with_capacity(tokens.len());
+        for (id, tok) in tokens.iter().enumerate() {
+            if is_control[id] {
+                vocab.push(tok.as_bytes().to_vec());
+            } else if is_metaspace {
+                if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                    if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                        vocab.push(vec![b]);
+                        continue;
+                    }
+                }
+                vocab.push(tok.replace('\u{2581}', " ").into_bytes());
+            } else if tok.chars().all(|c| unicode_to_byte.contains_key(&c)) {
+                vocab.push(tok.chars().map(|c| unicode_to_byte[&c]).collect());
+            } else {
+                vocab.push(tok.as_bytes().to_vec());
+            }
+        }
+
+        let mut merge_ranks = HashMap::with_capacity(merges.len());
+        for (rank, m) in merges.iter().enumerate() {
+            if let Some((a, b)) = m.split_once(' ') {
+                if let (Some(&ida), Some(&idb)) = (token_to_id.get(a), token_to_id.get(b)) {
+                    let merged = format!("{a}{b}");
+                    if let Some(&id_out) = token_to_id.get(&merged) {
+                        if ida >= 0 && idb >= 0 && id_out >= 0 {
+                            merge_ranks.insert((ida as u32, idb as u32), (rank, id_out as u32));
+                        }
+                    }
+                }
+            }
+        }
+
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let im_start_id = token_to_id
+            .get("<|im_start|>")
+            .or_else(|| token_to_id.get("<start_of_turn>"))
+            .copied();
+        let im_end_id = token_to_id
+            .get("<|im_end|>")
+            .or_else(|| token_to_id.get("<end_of_turn>"))
+            .copied();
+
+        Ok(Self::Hf(HfTokenizer {
+            vocab,
+            token_to_id,
+            merge_ranks,
+            added_tokens,
+            byte_to_unicode,
+            unicode_to_byte,
+            is_metaspace,
+            eos_id: eos_id as i32,
+            bos_id: bos_id as i32,
+            im_start_id,
+            im_end_id,
+        }))
+    }
+
     /// Return the beginning-of-sequence token ID.
     pub fn bos_id(&self) -> i32 {
         match self {

@@ -172,7 +172,10 @@ pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     let (model, step) = load_model_from_args(args)?;
 
-    let gguf_tok = if get_arg(args, "--tok").is_some() || get_arg(args, "--hf-dir").is_some() {
+    let gguf_tok = if get_arg(args, "--tok").is_some()
+        || get_arg(args, "--hf-dir").is_some()
+        || get_arg(args, "--gguf").is_some()
+    {
         let tok = load_tokenizer_from_args(args)?;
         Some(tokenizer_to_gguf(&tok, model.config.vocab_size))
     } else {
@@ -720,4 +723,73 @@ pub fn cmd_bench(args: &[String]) -> Result<(), String> {
         total_toks as f32 / dt
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helium_core::{ActFn, KvCache};
+    use helium_tokenizer::BpeTokenizer;
+
+    #[test]
+    fn test_cli_gguf_flag_auto_loads_model_and_embedded_tokenizer() {
+        let corpus = "fn main() {\n    println!(\"hello helium gguf\");\n}\n".repeat(10);
+        let bpe = BpeTokenizer::train(&corpus, 320);
+        let tok = Tokenizer::Helium(bpe);
+
+        let cfg = ModelConfig {
+            vocab_size: tok.vocab_size(),
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let model = Transformer::new(cfg.clone(), 99).unwrap();
+        let gguf_tok = tokenizer_to_gguf(&tok, cfg.vocab_size);
+
+        let path = std::env::temp_dir().join("helium_cli_test_auto_gguf.gguf");
+        export_gguf(&path, &model, Some(&gguf_tok), GgufQuant::Q8_0, Some("cli-test")).unwrap();
+
+        let args = vec!["--gguf".to_string(), path.to_string_lossy().into_owned()];
+        let loaded_tok = load_tokenizer_from_args(&args).unwrap();
+        let (loaded_model, step) = load_model_from_args(&args).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(step, 0);
+        assert_eq!(loaded_model.config.vocab_size, cfg.vocab_size);
+        assert_eq!(loaded_tok.vocab_size(), tok.vocab_size());
+        assert_eq!(loaded_tok.bos_id(), tok.bos_id());
+        assert_eq!(loaded_tok.eos_id(), tok.eos_id());
+        assert_eq!(loaded_tok.im_start_id(), tok.im_start_id());
+        assert_eq!(loaded_tok.im_end_id(), tok.im_end_id());
+
+        let sample = "<|im_start|>user\nfn main() { println!(\"hello helium gguf\"); }<|im_end|>";
+        let ids = loaded_tok.encode(sample);
+        assert!(!ids.is_empty());
+        assert_eq!(loaded_tok.decode(&ids), sample);
+
+        // Verify forward inference + Q4_0 quantization work seamlessly on GGUF-loaded model
+        let mut kv = KvCache::new(&loaded_model.config);
+        let logits = loaded_model.forward_infer(&ids, &mut kv).unwrap();
+        assert_eq!(logits.len(), cfg.vocab_size);
+        assert!(logits.iter().all(|x| x.is_finite()));
+
+        let q4 = helium_core::QuantizedTransformer::from_transformer_q4(&loaded_model);
+        let mut kv_q4 = KvCache::new(&q4.config);
+        let logits_q4 = q4.forward_infer(&ids, &mut kv_q4).unwrap();
+        assert_eq!(logits_q4.len(), cfg.vocab_size);
+        assert!(logits_q4.iter().all(|x| x.is_finite()));
+    }
 }

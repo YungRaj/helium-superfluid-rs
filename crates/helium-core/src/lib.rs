@@ -6,7 +6,7 @@
 pub mod checkpoint;
 /// Model architecture presets and HuggingFace family configurations.
 pub mod config;
-/// Pure-Rust GGUF v3 binary exporter (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`).
+/// Pure-Rust GGUF v2/v3 binary reader and exporter (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`).
 pub mod gguf;
 /// Minimal zero-dependency JSON parser for Safetensors headers and HF configs.
 pub mod json;
@@ -30,6 +30,7 @@ pub mod sampler;
 pub mod tensor;
 
 pub use config::{ActFn, ModelConfig};
+pub use gguf::{export_gguf, load_gguf, load_gguf_tokenizer, GgufQuant, GgufTokenizer};
 pub use model::{layer_param_indices, KvCache, LayerParamIndices, Transformer};
 pub use optim::{AdamW, AdamWConfig, LrSchedule};
 pub use quantized::{Q4Linear, QuantLinear, QuantScheme, QuantizedTransformer};

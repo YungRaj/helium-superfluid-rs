@@ -766,4 +766,217 @@ mod tests {
         assert_eq!(ids, vec![3, 12, 16, 5, 4]);
         assert_eq!(hf.decode(&ids), text);
     }
+
+    #[test]
+    fn test_hsftok_save_load_roundtrip_ascii_code_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "helium_tok_test_{}_hsftok_roundtrip",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("model.hsftok");
+
+        let corpus = concat!(
+            "fn compute(x: usize) -> usize { x * 2 + 1 }\n",
+            "The quick brown fox jumps over the lazy dog 1234567890.\n",
+            "UTF-8 test: café — naïve, 日本語テスト, 中文测试, 🚀🧪🔥✨\n",
+        )
+        .repeat(12);
+
+        let trained = BpeTokenizer::train(&corpus, 360);
+        assert!(trained.vocab_size() > BASE_VOCAB);
+        assert!(!trained.merges.is_empty());
+
+        trained.save(&tok_path).unwrap();
+        let loaded = BpeTokenizer::load(&tok_path).unwrap();
+
+        assert_eq!(trained.vocab_size(), loaded.vocab_size());
+        assert_eq!(trained.merges, loaded.merges);
+        assert_eq!(trained.vocab, loaded.vocab);
+
+        let samples = [
+            "",
+            "Hello, Helium Superfluid! 42 + 1337 = 1379.",
+            "pub fn main() {\n    let v: Vec<i32> = (0..10).collect();\n}\n",
+            "Emojis 🚀🧪🔥 and CJK 日本語テスト / 中文测试 / café — naïve",
+            "<|im_start|>user\nExplain 🚀 in 日本語<|im_end|>\n<|im_start|>assistant\n<|thought|>ok<|/thought|>done<|im_end|>",
+        ];
+
+        for s in samples {
+            let ids_orig = trained.encode(s);
+            let ids_load = loaded.encode(s);
+            assert_eq!(ids_orig, ids_load, "token IDs diverged for sample: {s:?}");
+            assert_eq!(loaded.decode(&ids_load), s, "roundtrip decode failed for: {s:?}");
+        }
+
+        // Also verify Tokenizer::load_auto picks up .hsftok
+        let auto = Tokenizer::load_auto(&tok_path).unwrap();
+        assert_eq!(auto.vocab_size(), trained.vocab_size());
+        let probe = "fn main() { /* 🚀 日本語 */ }";
+        assert_eq!(auto.encode(probe), trained.encode(probe));
+        assert_eq!(auto.decode(&auto.encode(probe)), probe);
+
+        // Error path: invalid header and malformed merge line
+        let bad_hdr = dir.join("bad_hdr.hsftok");
+        std::fs::write(&bad_hdr, "NOT_HSFTOK 1\n0 1 2\n").unwrap();
+        assert!(BpeTokenizer::load(&bad_hdr).is_err());
+
+        let bad_merge = dir.join("bad_merge.hsftok");
+        std::fs::write(&bad_merge, "HSFTOK1 1\n14 15\n").unwrap();
+        assert!(BpeTokenizer::load(&bad_merge).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_special_token_atomicity_and_decode_clean() {
+        let corpus = "<|im_start|>user\n<|thought|>plan<|/thought|><|tool_call|>{}<|/tool_call|><|fim_prefix|>fn<|im_end|>\n".repeat(10);
+        let tok = BpeTokenizer::train(&corpus, 320);
+
+        let expected_specials = [
+            ("<|pad|>", PAD_ID),
+            ("<|bos|>", BOS_ID),
+            ("<|eos|>", EOS_ID),
+            ("<|im_start|>", IM_START_ID),
+            ("<|im_end|>", IM_END_ID),
+            ("<|thought|>", THOUGHT_START_ID),
+            ("<|/thought|>", THOUGHT_END_ID),
+            ("<|tool_call|>", TOOL_CALL_START_ID),
+            ("<|/tool_call|>", TOOL_CALL_END_ID),
+            ("<|tool_result|>", TOOL_RESULT_START_ID),
+            ("<|/tool_result|>", TOOL_RESULT_END_ID),
+            ("<|fim_prefix|>", FIM_PREFIX_ID),
+            ("<|fim_middle|>", FIM_MIDDLE_ID),
+            ("<|fim_suffix|>", FIM_SUFFIX_ID),
+        ];
+
+        // Each special token standalone must encode to exactly 1 atomic ID
+        for (sp, expected_id) in expected_specials {
+            let ids = tok.encode(sp);
+            assert_eq!(ids, vec![expected_id], "special token {sp} was split or mis-mapped");
+            assert_eq!(tok.decode(&ids), sp);
+        }
+
+        // Embedded tightly without whitespace must remain atomic
+        let packed = "a<|im_start|>b<|thought|>c<|tool_call|>d<|fim_prefix|>e<|im_end|>f";
+        let ids = tok.encode(packed);
+        assert!(ids.contains(&IM_START_ID));
+        assert!(ids.contains(&THOUGHT_START_ID));
+        assert!(ids.contains(&TOOL_CALL_START_ID));
+        assert!(ids.contains(&FIM_PREFIX_ID));
+        assert!(ids.contains(&IM_END_ID));
+        assert_eq!(tok.decode(&ids), packed);
+        assert_eq!(tok.decode_clean(&ids, false), "abcdef");
+        assert_eq!(tok.decode_clean(&ids, true), packed);
+
+        // Unknown <|...|> sequence must NOT be treated as a special token ID
+        let fake = "<|not_a_special|>";
+        let fake_ids = tok.encode(fake);
+        assert!(fake_ids.len() > 1);
+        assert!(fake_ids.iter().all(|&id| (id as usize) >= BYTE_OFFSET));
+        assert_eq!(tok.decode(&fake_ids), fake);
+    }
+
+    #[test]
+    fn test_from_gguf_parts_gpt2_and_llama() {
+        // Empty vocabulary must error
+        assert!(Tokenizer::from_gguf_parts("gpt2", &[], &[], &[], 0, 1).is_err());
+
+        // 1. GPT-2 ByteLevel ("gpt2")
+        let gpt2_tokens: Vec<String> = vec![
+            "<|endoftext|>", // 0 (eos, control)
+            "<|im_start|>",  // 1 (control)
+            "<|im_end|>",    // 2 (control)
+            "\u{0120}",      // 3 (' ' in GPT-2 byte map)
+            "\u{010A}",      // 4 ('\n' in GPT-2 byte map)
+            "h", "e", "l", "o", "w", "r", "d", "!", // 5..=12
+            "he",            // 13
+            "hel",           // 14
+            "lo",            // 15
+            "hello",         // 16
+            "\u{0120}w",     // 17
+            "\u{0120}world", // 18 (unreachable without intermediate merges unless merged directly)
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let gpt2_types = vec![
+            3, 3, 3, // control tokens
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        ];
+        let gpt2_merges: Vec<String> = vec![
+            "h e",
+            "he l",
+            "l o",
+            "hel lo",
+            "\u{0120} w",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let gpt2 = Tokenizer::from_gguf_parts("gpt2", &gpt2_tokens, &gpt2_types, &gpt2_merges, 0, 0).unwrap();
+        assert_eq!(gpt2.vocab_size(), gpt2_tokens.len());
+        assert_eq!(gpt2.bos_id(), 0);
+        assert_eq!(gpt2.eos_id(), 0);
+        assert_eq!(gpt2.im_start_id(), Some(1));
+        assert_eq!(gpt2.im_end_id(), 2);
+        assert!(gpt2.encode("").is_empty());
+
+        let gpt2_text = "<|im_start|>hello world!\n<|im_end|>";
+        let gpt2_ids = gpt2.encode(gpt2_text);
+        assert_eq!(gpt2_ids[0], 1); // <|im_start|>
+        assert_eq!(gpt2_ids[1], 16); // merged "hello"
+        assert_eq!(gpt2_ids[2], 17); // merged " w"
+        assert_eq!(*gpt2_ids.last().unwrap(), 2); // <|im_end|>
+        assert_eq!(gpt2.decode(&gpt2_ids), gpt2_text);
+
+        // 2. SentencePiece Metaspace ("llama")
+        let llama_tokens: Vec<String> = vec![
+            "<s>",           // 0 (bos, control)
+            "</s>",          // 1 (eos, control)
+            "<|im_start|>",  // 2 (user-defined special)
+            "<|im_end|>",    // 3 (user-defined special)
+            "<0x0A>",        // 4 ('\n' byte fallback)
+            "\u{2581}",      // 5 (' ' metaspace)
+            "f", "n", "m", "a", "i", // 6..=10
+            "fn",            // 11
+            "\u{2581}m",     // 12
+            "a",             // duplicate ignored safely
+            "\u{2581}ma",    // 14
+            "in",            // 15
+            "\u{2581}main",  // 16
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let llama_types = vec![
+            3, 3, 4, 4, // control / user-defined
+            6,          // byte fallback
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        ];
+        let llama_merges: Vec<String> = vec![
+            "f n",
+            "\u{2581} m",
+            "\u{2581}m a",
+            "i n",
+            "\u{2581}ma in",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let llama = Tokenizer::from_gguf_parts("llama", &llama_tokens, &llama_types, &llama_merges, 0, 1).unwrap();
+        assert_eq!(llama.bos_id(), 0);
+        assert_eq!(llama.eos_id(), 1);
+        assert_eq!(llama.im_start_id(), Some(2));
+        assert_eq!(llama.im_end_id(), 3);
+        assert!(llama.encode("").is_empty());
+
+        let llama_text = "<|im_start|>fn main\n<|im_end|>";
+        let llama_ids = llama.encode(llama_text);
+        assert_eq!(llama_ids, vec![2, 11, 16, 4, 3]);
+        assert_eq!(llama.decode(&llama_ids), llama_text);
+    }
 }

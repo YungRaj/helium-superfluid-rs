@@ -492,4 +492,324 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(step_diff < 1e-4, "Q4_0 KV-cache decode mismatch: {step_diff}");
     }
+
+    #[test]
+    fn test_sampler_greedy_topk_topp_minp_and_repetition_penalty() {
+        let logits = vec![-1.5, 0.2, 2.5, 1.0, 2.2, -0.5, 0.0, 0.1];
+
+        // 1. Greedy (temperature <= 0) returns exact argmax (index 2) regardless of history/penalty.
+        let greedy_cfg = SamplerConfig {
+            temperature: 0.0,
+            top_k: 4,
+            top_p: 0.9,
+            min_p: 0.05,
+            repetition_penalty: 2.0,
+        };
+        let mut rng = Rng::new(42);
+        assert_eq!(sample_token(&logits, &[2, 2, 2], &greedy_cfg, &mut rng), 2);
+
+        // 2. top_k == 1 with neutral repetition penalty matches greedy argmax.
+        let top1_cfg = SamplerConfig {
+            temperature: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+        };
+        for _ in 0..20 {
+            assert_eq!(sample_token(&logits, &[], &top1_cfg, &mut rng), 2);
+        }
+
+        // 3. repetition_penalty > 1.0 strictly lowers empirical frequency of recently seen token.
+        let rep_logits = vec![2.0, 1.8, -1.0, -2.0];
+        let base_cfg = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+        };
+        let pen_cfg = SamplerConfig {
+            repetition_penalty: 3.0,
+            ..base_cfg.clone()
+        };
+        let mut rng_a = Rng::new(777);
+        let mut rng_b = Rng::new(777);
+        let mut count_0_no_pen = 0usize;
+        let mut count_0_with_pen = 0usize;
+        for _ in 0..600 {
+            if sample_token(&rep_logits, &[0], &base_cfg, &mut rng_a) == 0 {
+                count_0_no_pen += 1;
+            }
+            if sample_token(&rep_logits, &[0], &pen_cfg, &mut rng_b) == 0 {
+                count_0_with_pen += 1;
+            }
+        }
+        assert!(
+            count_0_with_pen < (count_0_no_pen * 2) / 3,
+            "Expected repetition_penalty to sharply lower token 0 frequency: {count_0_no_pen} -> {count_0_with_pen}"
+        );
+
+        // 4. top_p and min_p keep sampled tokens within valid vocab bounds and prune tail tokens.
+        let peaked = vec![10.0, 9.8, 0.0, -5.0, -5.0, -5.0];
+        let filter_cfg = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.9,
+            min_p: 0.2,
+            repetition_penalty: 1.0,
+        };
+        let mut rng_f = Rng::new(999);
+        for _ in 0..100 {
+            let tok = sample_token(&peaked, &[], &filter_cfg, &mut rng_f);
+            assert!((0..peaked.len() as i32).contains(&tok));
+            assert!(tok == 0 || tok == 1, "Tail token {tok} should have been filtered out");
+        }
+
+        // 5. Identical seeds produce identical sampled sequences.
+        let seq_cfg = SamplerConfig {
+            temperature: 0.8,
+            top_k: 6,
+            top_p: 0.95,
+            min_p: 0.05,
+            repetition_penalty: 1.15,
+        };
+        let mut r1 = Rng::new(12345);
+        let mut r2 = Rng::new(12345);
+        let mut hist1 = vec![1, 3];
+        let mut hist2 = vec![1, 3];
+        for _ in 0..32 {
+            let t1 = sample_token(&logits, &hist1, &seq_cfg, &mut r1);
+            let t2 = sample_token(&logits, &hist2, &seq_cfg, &mut r2);
+            assert_eq!(t1, t2);
+            assert!((0..logits.len() as i32).contains(&t1));
+            hist1.push(t1);
+            hist2.push(t2);
+        }
+    }
+
+    #[test]
+    fn test_adamw_wsd_and_cosine_lr_schedules() {
+        let cfg = ModelConfig {
+            vocab_size: 16,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut model = Transformer::new(cfg, 42).unwrap();
+
+        // 1. Cosine schedule: linear warmup -> peak -> smooth cosine decay to min_lr.
+        let mut cos_opt = AdamW::new(
+            &model,
+            AdamWConfig {
+                lr: 1e-2,
+                min_lr: 1e-3,
+                warmup_steps: 10,
+                total_steps: 100,
+                schedule: LrSchedule::Cosine,
+                ..Default::default()
+            },
+        );
+        cos_opt.step = 0;
+        assert!((cos_opt.current_lr() - 1e-3).abs() < 1e-6); // (0+1)/10 * 1e-2
+        let mut prev = 0.0f32;
+        for s in 0..10 {
+            cos_opt.step = s;
+            let lr = cos_opt.current_lr();
+            assert!(lr > prev, "Warmup should strictly increase at step {s}: {prev} -> {lr}");
+            prev = lr;
+        }
+        cos_opt.step = 10;
+        assert!((cos_opt.current_lr() - 1e-2).abs() < 1e-6, "Peak LR at warmup end");
+        cos_opt.step = 55;
+        let mid_expected = 0.5 * (1e-2 + 1e-3);
+        assert!(
+            (cos_opt.current_lr() - mid_expected).abs() < 1e-5,
+            "Cosine midpoint mismatch: {}",
+            cos_opt.current_lr()
+        );
+        let mut prev_decay = 1e-2f32;
+        for s in 11..=100 {
+            cos_opt.step = s;
+            let lr = cos_opt.current_lr();
+            assert!(lr <= prev_decay + 1e-7, "Cosine decay must be non-increasing at step {s}");
+            prev_decay = lr;
+        }
+        cos_opt.step = 100;
+        assert!((cos_opt.current_lr() - 1e-3).abs() < 1e-6, "Cosine must reach min_lr");
+
+        // 2. WSD schedule: linear warmup -> stable peak plateau -> 1-sqrt decay to min_lr.
+        let mut wsd_opt = AdamW::new(
+            &model,
+            AdamWConfig {
+                lr: 1e-2,
+                min_lr: 1e-3,
+                warmup_steps: 10,
+                total_steps: 100,
+                schedule: LrSchedule::Wsd { decay_fraction: 0.25 },
+                ..Default::default()
+            },
+        );
+        wsd_opt.step = 0;
+        assert!((wsd_opt.current_lr() - 1e-3).abs() < 1e-6);
+        for s in 10..=77 {
+            wsd_opt.step = s;
+            assert!(
+                (wsd_opt.current_lr() - 1e-2).abs() < 1e-6,
+                "WSD should hold peak lr during stable plateau at step {s}, got {}",
+                wsd_opt.current_lr()
+            );
+        }
+        let mut prev_wsd = 1e-2f32;
+        for s in 78..=100 {
+            wsd_opt.step = s;
+            let lr = wsd_opt.current_lr();
+            assert!(lr < prev_wsd, "WSD decay should strictly decrease at step {s}: {prev_wsd} -> {lr}");
+            prev_wsd = lr;
+        }
+        wsd_opt.step = 100;
+        assert!((wsd_opt.current_lr() - 1e-3).abs() < 1e-6, "WSD must reach min_lr");
+
+        // 3. Decoupled weight decay shrinks 2D weights under zero gradient, leaving 1D norms intact.
+        let mut wd_opt = AdamW::new(
+            &model,
+            AdamWConfig {
+                lr: 1e-1,
+                min_lr: 1e-1,
+                weight_decay: 0.2,
+                warmup_steps: 0,
+                total_steps: 10,
+                schedule: LrSchedule::Cosine,
+                ..Default::default()
+            },
+        );
+        let zero_grads = model.alloc_grads();
+        let wq_norm_before: f32 = model.layers[0].wq.data.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norm_1d_before = model.layers[0].attn_norm.data.clone();
+        let (gnorm, _) = wd_opt.step(&mut model, &zero_grads);
+        assert_eq!(gnorm, 0.0);
+        let wq_norm_after: f32 = model.layers[0].wq.data.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            wq_norm_after < wq_norm_before * 0.99,
+            "Expected weight decay to shrink 2D weights: {wq_norm_before} -> {wq_norm_after}"
+        );
+        assert_eq!(
+            model.layers[0].attn_norm.data, norm_1d_before,
+            "1D norm weights must not receive weight decay"
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_save_load_preserves_weights_and_optimizer_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "helium_ckpt_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt_path = dir.join("model_opt.hsf");
+        let bad_path = dir.join("bad.hsf");
+
+        let cfg = ModelConfig {
+            vocab_size: 24,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut model = Transformer::new(cfg, 88).unwrap();
+        let opt_cfg = AdamWConfig {
+            lr: 5e-3,
+            min_lr: 5e-4,
+            warmup_steps: 2,
+            total_steps: 20,
+            ..Default::default()
+        };
+        let mut opt = AdamW::new(&model, opt_cfg.clone());
+        let mut grads = model.alloc_grads();
+        let tokens = [1, 4, 9, 12, 5, 7];
+        let targets = [4, 9, 12, 5, 7, 2];
+
+        for _ in 0..2 {
+            for g in &mut grads {
+                g.zero_grad();
+            }
+            let _ = model.forward_backward(&tokens, &targets, 1, 6, -100, &mut grads);
+            opt.step(&mut model, &grads);
+        }
+        assert_eq!(opt.step, 2);
+        assert!(opt.m.iter().any(|buf| buf.iter().any(|&v| v != 0.0)));
+        assert!(opt.v.iter().any(|buf| buf.iter().any(|&v| v > 0.0)));
+
+        checkpoint::save_checkpoint(&ckpt_path, &model, Some(&opt)).unwrap();
+
+        let mut opt_loaded = AdamW::new(&model, opt_cfg);
+        let (model_loaded, loaded_step) =
+            checkpoint::load_checkpoint(&ckpt_path, Some(&mut opt_loaded)).unwrap();
+
+        assert_eq!(loaded_step, 2);
+        assert_eq!(opt_loaded.step, 2);
+
+        // Bit-exact parameter roundtrip
+        let orig_params = model.params();
+        let load_params = model_loaded.params();
+        assert_eq!(orig_params.len(), load_params.len());
+        for (i, (a, b)) in orig_params.iter().zip(load_params.iter()).enumerate() {
+            assert_eq!(a.shape, b.shape, "Param {i} shape mismatch");
+            for (j, (&va, &vb)) in a.data.iter().zip(b.data.iter()).enumerate() {
+                assert_eq!(
+                    va.to_bits(),
+                    vb.to_bits(),
+                    "Param {i}[{j}] bit mismatch: {va} vs {vb}"
+                );
+            }
+        }
+
+        // Bit-exact optimizer moment (m, v) roundtrip
+        assert_eq!(opt.m.len(), opt_loaded.m.len());
+        assert_eq!(opt.v.len(), opt_loaded.v.len());
+        for (i, (ma, mb)) in opt.m.iter().zip(opt_loaded.m.iter()).enumerate() {
+            assert_eq!(ma.len(), mb.len(), "m[{i}] len mismatch");
+            for (j, (&va, &vb)) in ma.iter().zip(mb.iter()).enumerate() {
+                assert_eq!(va.to_bits(), vb.to_bits(), "m[{i}][{j}] bit mismatch");
+            }
+        }
+        for (i, (va, vb)) in opt.v.iter().zip(opt_loaded.v.iter()).enumerate() {
+            assert_eq!(va.len(), vb.len(), "v[{i}] len mismatch");
+            for (j, (&xa, &xb)) in va.iter().zip(vb.iter()).enumerate() {
+                assert_eq!(xa.to_bits(), xb.to_bits(), "v[{i}][{j}] bit mismatch");
+            }
+        }
+
+        // Invalid magic returns error
+        std::fs::write(&bad_path, b"NOPE12345678").unwrap();
+        assert!(checkpoint::load_checkpoint(&bad_path, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

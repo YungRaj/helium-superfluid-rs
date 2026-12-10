@@ -634,4 +634,211 @@ mod tests {
         .unwrap();
         assert_eq!(n4, "bash");
     }
+
+    fn tiny_transformer_and_tok() -> (Transformer, Tokenizer) {
+        let tok = Tokenizer::Helium(helium_tokenizer::BpeTokenizer::byte_level());
+        let cfg = ModelConfig {
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 64,
+            ..ModelConfig::nano(tok.vocab_size())
+        };
+        let model = Transformer::new(cfg, 42).expect("tiny transformer init");
+        (model, tok)
+    }
+
+    fn send_http_request(state: Arc<ServeState>, raw_req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            handle_client(stream, state);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect to test server");
+        client.write_all(raw_req.as_bytes()).expect("write request");
+        client.flush().unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read response");
+        server_thread.join().expect("server thread panicked");
+        resp
+    }
+
+    fn split_http_response(raw: &str) -> (&str, &str) {
+        let (head, body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+        let status_line = head.lines().next().unwrap_or("");
+        (status_line, body)
+    }
+
+    #[test]
+    fn test_serve_model_fp32_q8_q4_labels_and_forward() {
+        let (tf, tok) = tiny_transformer_and_tok();
+        let q8 = QuantizedTransformer::from_transformer(&tf);
+        let q4 = QuantizedTransformer::from_transformer_q4(&tf);
+
+        let models = [
+            (ServeModel::Fp32(tf), "fp32"),
+            (ServeModel::Q8(q8), "q8_0"),
+            (ServeModel::Q4(q4), "q4_0"),
+        ];
+
+        let prompt_ids = tok.encode("hello");
+        assert!(!prompt_ids.is_empty());
+
+        for (m, expected_label) in models {
+            assert_eq!(m.quant_label(), expected_label);
+            assert_eq!(m.config().vocab_size, tok.vocab_size());
+            let mut kv = KvCache::new(m.config());
+            let logits = m.forward_infer(&prompt_ids, &mut kv).expect("forward_infer");
+            assert_eq!(logits.len(), tok.vocab_size());
+            assert!(
+                logits.iter().all(|v| v.is_finite()),
+                "non-finite logits for {expected_label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_endpoints_health_models_404_400_and_completions() {
+        let (tf, tok) = tiny_transformer_and_tok();
+        let state = Arc::new(ServeState {
+            model: ServeModel::Q8(QuantizedTransformer::from_transformer(&tf)),
+            tok,
+            model_id: "helium-test-tiny".to_string(),
+            rag: None,
+            rag_top_k: 3,
+        });
+
+        // 1. GET /health -> 200 OK
+        let raw = send_http_request(
+            Arc::clone(&state),
+            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid health JSON");
+        assert_eq!(j.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert!(j.get("params").and_then(JsonValue::as_usize).unwrap_or(0) > 0);
+
+        // 2. GET /v1/models -> 200 OK with model_id
+        let raw = send_http_request(
+            Arc::clone(&state),
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid models JSON");
+        assert_eq!(j.get("object").and_then(JsonValue::as_str), Some("list"));
+        let data = j.get("data").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(
+            data[0].get("id").and_then(JsonValue::as_str),
+            Some("helium-test-tiny")
+        );
+
+        // 3. GET /unknown -> 404 Not Found
+        let raw = send_http_request(
+            Arc::clone(&state),
+            "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("404 Not Found"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid 404 JSON");
+        assert_eq!(j.get("error").and_then(JsonValue::as_str), Some("not found"));
+
+        // 4. POST /v1/chat/completions with invalid JSON -> 400 Bad Request
+        let bad_body = "{not valid json";
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("400 Bad Request"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid 400 JSON");
+        assert_eq!(j.get("error").and_then(JsonValue::as_str), Some("invalid JSON"));
+
+        // 5. Valid POST /v1/completions -> 200 OK JSON response
+        let comp_body = r#"{"prompt":"fn main()","max_tokens":4,"temperature":0.0}"#;
+        let req = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{comp_body}",
+            comp_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid completions JSON");
+        assert_eq!(
+            j.get("object").and_then(JsonValue::as_str),
+            Some("text_completion")
+        );
+        assert_eq!(
+            j.get("model").and_then(JsonValue::as_str),
+            Some("helium-test-tiny")
+        );
+        let choices = j.get("choices").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].get("text").and_then(JsonValue::as_str).is_some());
+        assert_eq!(
+            choices[0].get("finish_reason").and_then(JsonValue::as_str),
+            Some("stop")
+        );
+        let usage = j.get("usage").unwrap();
+        assert!(usage.get("prompt_tokens").and_then(JsonValue::as_usize).unwrap_or(0) > 0);
+
+        // 6. POST /v1/completions with empty prompt -> 400 Bad Request
+        let empty_comp = r#"{"prompt":"","max_tokens":4}"#;
+        let req = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{empty_comp}",
+            empty_comp.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("400 Bad Request"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid empty-prompt 400 JSON");
+        assert_eq!(j.get("error").and_then(JsonValue::as_str), Some("empty prompt"));
+
+        // 7. Unsupported HTTP method -> 405 Method Not Allowed & OPTIONS -> 204 No Content
+        let raw = send_http_request(
+            Arc::clone(&state),
+            "DELETE /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (status, _) = split_http_response(&raw);
+        assert!(status.contains("405 Method Not Allowed"), "unexpected status: {status}");
+
+        let raw = send_http_request(
+            Arc::clone(&state),
+            "OPTIONS /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (status, _) = split_http_response(&raw);
+        assert!(status.contains("204 No Content"), "unexpected status: {status}");
+
+        // 8. Valid POST /v1/chat/completions (non-streaming + SSE streaming)
+        let chat_body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0.0}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{chat_body}",
+            chat_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}");
+        let j = parse_json(body).expect("valid chat completion JSON");
+        assert_eq!(
+            j.get("object").and_then(JsonValue::as_str),
+            Some("chat.completion")
+        );
+
+        let stream_body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0.0,"stream":true}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{stream_body}",
+            stream_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        assert!(raw.starts_with("HTTP/1.1 200 OK"));
+        assert!(raw.contains("Content-Type: text/event-stream"));
+        assert!(raw.contains("data: [DONE]"));
+    }
 }

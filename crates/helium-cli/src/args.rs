@@ -314,3 +314,172 @@ pub fn apply_arch_overrides(cfg: &mut ModelConfig, args: &[String]) -> Result<()
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helium_core::{LrSchedule, QuantScheme};
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_train_cfg_flags_and_errors() {
+        // Defaults
+        let def = parse_train_cfg(&args(&[]), "out/default.hsf").unwrap();
+        assert_eq!(def.steps, 200);
+        assert_eq!(def.batch_size, 4);
+        assert_eq!(def.seq_len, 128);
+        assert_eq!(def.grad_accum_steps, 1);
+        assert_eq!(def.schedule, LrSchedule::Cosine);
+        assert!(!def.grad_checkpoint);
+        assert_eq!(def.devices, vec![0]);
+        assert_eq!(def.checkpoint_out, PathBuf::from("out/default.hsf"));
+        assert!(def.resume_from.is_none());
+
+        // Full flag override with WSD schedule, grad checkpointing, and multi-device spec
+        let custom = parse_train_cfg(
+            &args(&[
+                "--steps", "50",
+                "--batch-size", "8",
+                "--seq-len", "256",
+                "--grad-accum", "4",
+                "--lr", "1e-3",
+                "--min-lr", "2e-4",
+                "--warmup", "15",
+                "--weight-decay", "0.05",
+                "--grad-clip", "0.5",
+                "--schedule", "wsd",
+                "--wsd-decay", "0.15",
+                "--grad-checkpoint",
+                "--devices", "0,1",
+                "--out", "custom/run.hsf",
+                "--resume", "prev/ckpt.hsf",
+                "--seed", "99",
+            ]),
+            "out/default.hsf",
+        )
+        .unwrap();
+        assert_eq!(custom.steps, 50);
+        assert_eq!(custom.batch_size, 8);
+        assert_eq!(custom.seq_len, 256);
+        assert_eq!(custom.grad_accum_steps, 4);
+        assert!((custom.lr - 1e-3).abs() < 1e-7);
+        assert!((custom.min_lr - 2e-4).abs() < 1e-7);
+        assert_eq!(custom.warmup_steps, 15);
+        assert!((custom.weight_decay - 0.05).abs() < 1e-7);
+        assert!((custom.grad_clip - 0.5).abs() < 1e-7);
+        assert_eq!(custom.schedule, LrSchedule::Wsd { decay_fraction: 0.15 });
+        assert!(custom.grad_checkpoint);
+        assert_eq!(custom.devices, vec![0, 1]);
+        assert_eq!(custom.checkpoint_out, PathBuf::from("custom/run.hsf"));
+        assert_eq!(custom.resume_from, Some(PathBuf::from("prev/ckpt.hsf")));
+        assert_eq!(custom.seed, 99);
+
+        // --lr without --min-lr sets min_lr = lr * 0.1
+        let lr_only = parse_train_cfg(&args(&["--lr", "2e-3"]), "x.hsf").unwrap();
+        assert!((lr_only.min_lr - 2e-4).abs() < 1e-7);
+
+        // Error cases
+        assert!(parse_train_cfg(&args(&["--schedule", "linear"]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--devices", "0,0"]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--devices", " , "]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--devices", "0,gpu1"]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--steps", "abc"]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--lr", "nan_nope"]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--schedule", "wsd", "--wsd-decay", "bad"]), "x.hsf").is_err());
+    }
+
+    #[test]
+    fn test_parse_quantize_arg() {
+        assert_eq!(parse_quantize_arg(&args(&[])).unwrap(), None);
+        assert_eq!(parse_quantize_arg(&args(&["--quantize", "fp32"])).unwrap(), None);
+        assert_eq!(parse_quantize_arg(&args(&["--quantize", "f32"])).unwrap(), None);
+        assert_eq!(
+            parse_quantize_arg(&args(&["--quantize", "q8"])).unwrap(),
+            Some(QuantScheme::Q8_0)
+        );
+        assert_eq!(
+            parse_quantize_arg(&args(&["--quantize", "q8_0"])).unwrap(),
+            Some(QuantScheme::Q8_0)
+        );
+        assert_eq!(
+            parse_quantize_arg(&args(&["--quantize", "q4"])).unwrap(),
+            Some(QuantScheme::Q4_0)
+        );
+        assert_eq!(
+            parse_quantize_arg(&args(&["--quantize", "q4_0"])).unwrap(),
+            Some(QuantScheme::Q4_0)
+        );
+        assert!(parse_quantize_arg(&args(&["--quantize", "int2"])).is_err());
+    }
+
+    #[test]
+    fn test_parse_mix_weights() {
+        assert!(parse_mix_weights(None).unwrap().is_empty());
+        let parsed = parse_mix_weights(Some("code=2.5, docs=0.5, wiki=0")).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("code".to_string(), 2.5),
+                ("docs".to_string(), 0.5),
+                ("wiki".to_string(), 0.0),
+            ]
+        );
+        assert!(parse_mix_weights(Some("missing_equals")).is_err());
+        assert!(parse_mix_weights(Some("code=not_a_num")).is_err());
+        assert!(parse_mix_weights(Some("code=-0.5")).is_err());
+    }
+
+    #[test]
+    fn test_apply_arch_overrides() {
+        let mut cfg = ModelConfig::nano(1024);
+        apply_arch_overrides(
+            &mut cfg,
+            &args(&[
+                "--dim", "128",
+                "--layers", "4",
+                "--heads", "8",
+                "--kv-heads", "2",
+                "--hidden-dim", "256",
+                "--max-seq-len", "512",
+                "--rope-theta", "50000",
+                "--tie-embeddings",
+                "--no-qk-norm",
+                "--qkv-bias",
+                "--act-fn", "gelu",
+                "--experts", "4",
+                "--top-k", "2",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(cfg.dim, 128);
+        assert_eq!(cfg.n_layers, 4);
+        assert_eq!(cfg.n_heads, 8);
+        assert_eq!(cfg.n_kv_heads, 2);
+        assert_eq!(cfg.head_dim, 16);
+        assert_eq!(cfg.hidden_dim, 256);
+        assert_eq!(cfg.max_seq_len, 512);
+        assert!((cfg.rope_theta - 50_000.0).abs() < 1e-3);
+        assert!(cfg.tie_word_embeddings);
+        assert!(!cfg.qk_norm);
+        assert!(cfg.qkv_bias);
+        assert_eq!(cfg.act_fn, ActFn::GeluTanh);
+        assert_eq!(cfg.n_experts, 4);
+        assert_eq!(cfg.n_experts_per_tok, 2);
+
+        // Validation error cases
+        let mut bad_dim = ModelConfig::nano(1024);
+        assert!(apply_arch_overrides(&mut bad_dim, &args(&["--dim", "100", "--heads", "8"])).is_err());
+
+        let mut bad_kv = ModelConfig::nano(1024);
+        assert!(apply_arch_overrides(&mut bad_kv, &args(&["--heads", "8", "--kv-heads", "3"])).is_err());
+
+        let mut bad_moe = ModelConfig::nano(1024);
+        assert!(apply_arch_overrides(&mut bad_moe, &args(&["--experts", "2", "--top-k", "4"])).is_err());
+
+        let mut bad_num = ModelConfig::nano(1024);
+        assert!(apply_arch_overrides(&mut bad_num, &args(&["--layers", "nope"])).is_err());
+    }
+}

@@ -172,4 +172,342 @@ mod tests {
         let _ = std::fs::remove_file(ckpt_tmp.with_extension("best.hsf"));
         let _ = std::fs::remove_file(ckpt_tmp.with_extension("cpt_metrics.jsonl"));
     }
+
+    fn tiny_e2e_model_cfg(vocab_size: usize) -> ModelConfig {
+        ModelConfig {
+            vocab_size,
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: helium_core::ActFn::Silu,
+            embed_scale: false,
+        }
+    }
+
+    #[test]
+    fn test_pretrain_e2e_loss_drops_and_writes_artifacts() {
+        let dir = std::env::temp_dir().join(format!(
+            "helium_pretrain_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt_path = dir.join("tiny_pretrain.hsf");
+
+        let cfg = tiny_e2e_model_cfg(64);
+        let pattern: [i32; 12] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47];
+        let mut tokens = Vec::with_capacity(pattern.len() * 40);
+        for _ in 0..40 {
+            tokens.extend_from_slice(&pattern);
+        }
+        let ds = TokenDataset { tokens };
+
+        let seq_len = 12usize;
+        let eval_in: Vec<i32> = ds.tokens[..seq_len].to_vec();
+        let eval_tg: Vec<i32> = ds.tokens[1..seq_len + 1].to_vec();
+
+        let seed = 42u64;
+        let init_model = Transformer::new(cfg.clone(), seed).unwrap();
+        let (loss_before, valid_before) =
+            init_model.forward_loss(&eval_in, &eval_tg, 1, seq_len, IGNORE_INDEX);
+        assert_eq!(valid_before, seq_len);
+        assert!(loss_before.is_finite() && loss_before > 1.0);
+
+        let tcfg = TrainConfig {
+            batch_size: 2,
+            seq_len,
+            grad_accum_steps: 1,
+            steps: 14,
+            lr: 1e-2,
+            min_lr: 1e-3,
+            warmup_steps: 2,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            log_every: 14,
+            eval_every: 4,
+            eval_batches: 2,
+            save_every: 0,
+            checkpoint_out: ckpt_path.clone(),
+            resume_from: None,
+            grad_checkpoint: false,
+            seed,
+            schedule: LrSchedule::Cosine,
+            devices: vec![0],
+        };
+
+        let trained = train_pretrain(cfg.clone(), tcfg, &ds).unwrap();
+        let (loss_after, _) =
+            trained.forward_loss(&eval_in, &eval_tg, 1, seq_len, IGNORE_INDEX);
+        assert!(
+            loss_after < loss_before * 0.5,
+            "Expected pretrain loss to drop >50%: {loss_before:.4} -> {loss_after:.4}"
+        );
+
+        // Verify artifacts (.hsf, .best.hsf, .metrics.jsonl)
+        let metrics_path = ckpt_path.with_extension("metrics.jsonl");
+        let best_path = ckpt_path.with_extension("best.hsf");
+        assert!(ckpt_path.is_file(), "Missing final checkpoint: {}", ckpt_path.display());
+        assert!(best_path.is_file(), "Missing best checkpoint: {}", best_path.display());
+        assert!(metrics_path.is_file(), "Missing metrics log: {}", metrics_path.display());
+
+        let metrics_txt = std::fs::read_to_string(&metrics_path).unwrap();
+        let lines: Vec<&str> = metrics_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(
+            lines.len() >= 4,
+            "Expected at least 4 eval metric entries (steps 4,8,12,14), got {}",
+            lines.len()
+        );
+        for line in &lines {
+            let obj = helium_core::json::parse_json(line).unwrap();
+            assert!(obj.get("step").is_some(), "Missing step in {line}");
+            assert!(obj.get("train_loss").is_some(), "Missing train_loss in {line}");
+            assert!(obj.get("val_loss").is_some(), "Missing val_loss in {line}");
+        }
+
+        // Reload checkpoint and verify bit-exact weights
+        let (reloaded, step) = helium_core::checkpoint::load_checkpoint(&ckpt_path, None).unwrap();
+        assert_eq!(step, 14);
+        let p_orig = trained.params();
+        let p_load = reloaded.params();
+        assert_eq!(p_orig.len(), p_load.len());
+        for (idx, (a, b)) in p_orig.iter().zip(p_load.iter()).enumerate() {
+            assert_eq!(a.shape, b.shape, "Param {idx} shape mismatch");
+            assert_eq!(a.data, b.data, "Param {idx} weights changed across save/load");
+        }
+        let (loss_reloaded, _) =
+            reloaded.forward_loss(&eval_in, &eval_tg, 1, seq_len, IGNORE_INDEX);
+        assert!((loss_reloaded - loss_after).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sft_and_lora_e2e_loss_drops() {
+        let dir = std::env::temp_dir().join(format!(
+            "helium_sft_lora_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = tiny_e2e_model_cfg(64);
+
+        // Empty SFT dataset must return an error for both train_sft and train_lora_adapter.
+        let empty_ds = SftDataset { examples: Vec::new() };
+        let err_cfg = TrainConfig {
+            steps: 2,
+            checkpoint_out: dir.join("unused.hsf"),
+            ..Default::default()
+        };
+        assert!(train_sft(cfg.clone(), err_cfg.clone(), &empty_ds).is_err());
+        let base_for_err = Transformer::new(cfg.clone(), 7).unwrap();
+        assert!(
+            train_lora_adapter(
+                base_for_err,
+                helium_core::lora::LoraConfig { rank: 4, alpha: 8.0 },
+                err_cfg,
+                &empty_ds,
+            )
+            .is_err()
+        );
+
+        // Masked SFT examples: prompt tokens masked with IGNORE_INDEX, assistant tokens supervised.
+        let ex_tokens = vec![2, 5, 6, 7, 10, 12, 14, 16, 18, 20, 22, 24];
+        let ex_targets = vec![
+            IGNORE_INDEX,
+            IGNORE_INDEX,
+            IGNORE_INDEX,
+            10,
+            12,
+            14,
+            16,
+            18,
+            20,
+            22,
+            24,
+            EOS_ID,
+        ];
+        let sft_ds = SftDataset {
+            examples: vec![
+                SftExample { tokens: ex_tokens.clone(), targets: ex_targets.clone() },
+                SftExample { tokens: ex_tokens.clone(), targets: ex_targets.clone() },
+            ],
+        };
+        let seq_len = ex_tokens.len();
+
+        // 1. Full SFT
+        let sft_ckpt = dir.join("tiny_sft.hsf");
+        let sft_seed = 101u64;
+        let init_sft = Transformer::new(cfg.clone(), sft_seed).unwrap();
+        let (sft_loss_before, valid_sft) =
+            init_sft.forward_loss(&ex_tokens, &ex_targets, 1, seq_len, IGNORE_INDEX);
+        assert_eq!(valid_sft, 9);
+
+        let sft_cfg = TrainConfig {
+            batch_size: 2,
+            seq_len,
+            grad_accum_steps: 1,
+            steps: 14,
+            lr: 1e-2,
+            min_lr: 1e-3,
+            warmup_steps: 2,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            log_every: 14,
+            eval_every: 0,
+            save_every: 0,
+            checkpoint_out: sft_ckpt.clone(),
+            seed: sft_seed,
+            ..Default::default()
+        };
+        let sft_model = train_sft(cfg.clone(), sft_cfg, &sft_ds).unwrap();
+        let (sft_loss_after, _) =
+            sft_model.forward_loss(&ex_tokens, &ex_targets, 1, seq_len, IGNORE_INDEX);
+        assert!(
+            sft_loss_after < sft_loss_before * 0.5,
+            "Expected SFT loss to drop >50%: {sft_loss_before:.4} -> {sft_loss_after:.4}"
+        );
+        assert!(sft_ckpt.is_file());
+        let (_, loaded_step) = helium_core::checkpoint::load_checkpoint(&sft_ckpt, None).unwrap();
+        assert_eq!(loaded_step, 14);
+
+        // 2. LoRA adapter fine-tuning + save/load/merge roundtrip
+        let lora_ckpt = dir.join("tiny_lora.hsf");
+        let lora_adapter_path = dir.join("tiny_adapter.hsflora");
+        let lora_seed = 202u64;
+        let base_model = Transformer::new(cfg.clone(), lora_seed).unwrap();
+        let base_clone = base_model.clone();
+        let (lora_loss_before, _) =
+            base_model.forward_loss(&ex_tokens, &ex_targets, 1, seq_len, IGNORE_INDEX);
+
+        let lora_cfg = helium_core::lora::LoraConfig {
+            rank: 8,
+            alpha: 16.0,
+        };
+        let lora_tcfg = TrainConfig {
+            batch_size: 2,
+            seq_len,
+            grad_accum_steps: 1,
+            steps: 25,
+            lr: 3e-2,
+            min_lr: 3e-3,
+            warmup_steps: 2,
+            log_every: 25,
+            eval_every: 0,
+            save_every: 0,
+            checkpoint_out: lora_ckpt.clone(),
+            seed: lora_seed,
+            ..Default::default()
+        };
+        let (merged_model, adapter) =
+            train_lora_adapter(base_model, lora_cfg, lora_tcfg, &sft_ds).unwrap();
+        let (lora_loss_after, _) =
+            merged_model.forward_loss(&ex_tokens, &ex_targets, 1, seq_len, IGNORE_INDEX);
+        assert!(
+            lora_loss_after < lora_loss_before - 0.3,
+            "Expected LoRA loss to drop significantly: {lora_loss_before:.4} -> {lora_loss_after:.4}"
+        );
+
+        // Save/load adapter and verify identical merge into a fresh base model
+        adapter.save(&lora_adapter_path).unwrap();
+        let reloaded_adapter = helium_core::lora::LoraAdapter::load(&lora_adapter_path).unwrap();
+        assert_eq!(reloaded_adapter.config.rank, 8);
+        assert!((reloaded_adapter.config.alpha - 16.0).abs() < 1e-6);
+        assert_eq!(reloaded_adapter.layers.len(), cfg.n_layers);
+        for (a, b) in adapter.layers.iter().zip(reloaded_adapter.layers.iter()) {
+            assert_eq!(a.wq.a.data, b.wq.a.data);
+            assert_eq!(a.wq.b.data, b.wq.b.data);
+            assert_eq!(a.wv.a.data, b.wv.a.data);
+            assert_eq!(a.wv.b.data, b.wv.b.data);
+            assert_eq!(a.wo.a.data, b.wo.a.data);
+            assert_eq!(a.wo.b.data, b.wo.b.data);
+        }
+        let mut remerged = base_clone;
+        reloaded_adapter.merge_into(&mut remerged);
+        let (remerged_loss, _) =
+            remerged.forward_loss(&ex_tokens, &ex_targets, 1, seq_len, IGNORE_INDEX);
+        assert!(
+            (remerged_loss - lora_loss_after).abs() < 1e-4,
+            "Remerged LoRA loss mismatch: {remerged_loss} vs {lora_loss_after}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dpo_e2e_margin_increases() {
+        let dir = std::env::temp_dir().join(format!(
+            "helium_dpo_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dpo_ckpt = dir.join("tiny_dpo.hsf");
+
+        let tok = helium_tokenizer::Tokenizer::Helium(helium_tokenizer::BpeTokenizer::byte_level());
+        let cfg = tiny_e2e_model_cfg(tok.vocab_size());
+
+        // Empty pairs must return an error.
+        let err_model = Transformer::new(cfg.clone(), 11).unwrap();
+        assert!(train_dpo(err_model, &tok, &[], 2.0, 2, 1e-3, &dpo_ckpt).is_err());
+
+        let pairs = vec![
+            ("Q: 2+2=".to_string(), " 4!".to_string(), " 9?".to_string()),
+            ("Q: ok?".to_string(), " yes".to_string(), " no!".to_string()),
+        ];
+
+        let eval_margin = |m: &Transformer| -> f32 {
+            let mut total_margin = 0.0f32;
+            for (prompt, chosen, rejected) in &pairs {
+                let p_ids = tok.encode(prompt);
+                let mut c_ids = p_ids.clone();
+                c_ids.extend(tok.encode(chosen));
+                let mut r_ids = p_ids.clone();
+                r_ids.extend(tok.encode(rejected));
+
+                let c_len = (c_ids.len() - 1).min(m.config.max_seq_len);
+                let r_len = (r_ids.len() - 1).min(m.config.max_seq_len);
+                let mut c_tgt = vec![IGNORE_INDEX; c_len];
+                for t in p_ids.len().saturating_sub(1)..c_len {
+                    c_tgt[t] = c_ids[t + 1];
+                }
+                let mut r_tgt = vec![IGNORE_INDEX; r_len];
+                for t in p_ids.len().saturating_sub(1)..r_len {
+                    r_tgt[t] = r_ids[t + 1];
+                }
+                let (loss_c, _) = m.forward_loss(&c_ids[..c_len], &c_tgt, 1, c_len, IGNORE_INDEX);
+                let (loss_r, _) = m.forward_loss(&r_ids[..r_len], &r_tgt, 1, r_len, IGNORE_INDEX);
+                // Positive margin means lower NLL (higher probability) for chosen than rejected.
+                total_margin += loss_r - loss_c;
+            }
+            total_margin / pairs.len() as f32
+        };
+
+        let base_model = Transformer::new(cfg, 303).unwrap();
+        let margin_before = eval_margin(&base_model);
+
+        let aligned = train_dpo(base_model, &tok, &pairs, 2.0, 20, 1e-2, &dpo_ckpt).unwrap();
+        let margin_after = eval_margin(&aligned);
+
+        assert!(
+            margin_after > margin_before + 0.5 && margin_after > 0.0,
+            "Expected DPO preference margin (loss_r - loss_c) to increase: {margin_before:.4} -> {margin_after:.4}"
+        );
+        assert!(dpo_ckpt.is_file(), "DPO checkpoint not written");
+        let (_, step) = helium_core::checkpoint::load_checkpoint(&dpo_ckpt, None).unwrap();
+        assert_eq!(step, 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

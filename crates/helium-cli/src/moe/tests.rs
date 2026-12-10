@@ -615,3 +615,56 @@ fn speculative_generate_cli_matches_standard() {
     ])
     .unwrap();
 }
+
+#[test]
+fn tools_system_block_and_serve_http_with_tools() {
+    assert_eq!(super::chat::render_tools_system_block(&[]), "");
+    let tool = r#"{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}"#.to_string();
+    let block = super::chat::render_tools_system_block(std::slice::from_ref(&tool));
+    assert!(block.starts_with("# Tools\n\nYou may call one or more functions"));
+    assert!(block.contains("<tools>\n"));
+    assert!(block.contains(&tool));
+    assert!(block.contains("\n</tools>"));
+    assert!(block.contains("<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"));
+
+    // HTTP request with `"tools": [...]` against `helium moe serve` injects the tools block into the prompt
+    let a = args(&["--max-ctx", "512", "--stream-chunk", "4", "--max-seq", "512", "--model-id", "tiny-moe"]);
+    let (engine, _worker) = start_serve_engine(&a).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let th = std::thread::spawn(move || helium_serve::serve_engine_listener(l, engine, Some(2)).unwrap());
+    let post = |body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+
+    let r_plain = post(
+        r#"{"model":"tiny-moe","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_plain.starts_with("HTTP/1.1 200 OK"), "{r_plain}");
+    let j_plain = parse_json(&r_plain[r_plain.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let pt_plain = j_plain.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(JsonValue::as_usize).unwrap();
+
+    let r_tools = post(
+        r#"{"model":"tiny-moe","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"read","description":"read","parameters":{"type":"object","properties":{"p":{"type":"string"}}}}}],"max_tokens":4,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_tools.starts_with("HTTP/1.1 200 OK"), "{r_tools}");
+    let j_tools = parse_json(&r_tools[r_tools.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(j_tools.get("object").and_then(JsonValue::as_str), Some("chat.completion"));
+    let pt_tools = j_tools.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(JsonValue::as_usize).unwrap();
+    assert!(
+        pt_tools > pt_plain + 100,
+        "expected Qwen3 # Tools system block to increase prompt_tokens significantly: plain={pt_plain}, with_tools={pt_tools}"
+    );
+    th.join().unwrap();
+}

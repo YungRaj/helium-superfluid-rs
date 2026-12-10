@@ -7,10 +7,12 @@
 
 use crate::lora::LoraAdapter;
 use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd};
+use crate::st::{f32_to_bf16, f32_to_f16, json_str, Dtype, StCollection, StWriter};
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::Rng;
 use helium_kernels::sgemm;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 // ----------------------------------------------------------------------------------------------- Config
@@ -397,6 +399,76 @@ impl DeepSeekV3Config {
   "tie_word_embeddings": false
 }"#
         .to_string()
+    }
+
+    /// Serialize this configuration to a HuggingFace-compatible `config.json` string.
+    pub fn to_json(&self) -> String {
+        let arch = if self.model_type == "deepseek_v2" {
+            "DeepseekV2ForCausalLM"
+        } else {
+            "DeepseekV3ForCausalLM"
+        };
+        let q_lora_rank = match self.q_lora_rank {
+            Some(r) if r > 0 => r.to_string(),
+            _ => "null".to_string(),
+        };
+        format!(
+            r#"{{
+  "architectures": ["{arch}"],
+  "model_type": {},
+  "vocab_size": {},
+  "hidden_size": {},
+  "num_hidden_layers": {},
+  "intermediate_size": {},
+  "moe_intermediate_size": {},
+  "num_attention_heads": {},
+  "num_key_value_heads": {},
+  "q_lora_rank": {q_lora_rank},
+  "kv_lora_rank": {},
+  "qk_nope_head_dim": {},
+  "qk_rope_head_dim": {},
+  "v_head_dim": {},
+  "n_routed_experts": {},
+  "n_shared_experts": {},
+  "num_experts_per_tok": {},
+  "first_k_dense_replace": {},
+  "routed_scaling_factor": {},
+  "n_group": {},
+  "topk_group": {},
+  "scoring_func": "{}",
+  "norm_topk_prob": {},
+  "rms_norm_eps": {:e},
+  "rope_theta": {},
+  "max_position_embeddings": {},
+  "tie_word_embeddings": {}
+}}
+"#,
+            json_str(&self.model_type),
+            self.vocab_size,
+            self.hidden_size,
+            self.num_hidden_layers,
+            self.intermediate_size,
+            self.moe_intermediate_size,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.kv_lora_rank,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.v_head_dim,
+            self.n_routed_experts,
+            self.n_shared_experts,
+            self.num_experts_per_tok,
+            self.first_k_dense_replace,
+            self.routed_scaling_factor,
+            self.n_group,
+            self.topk_group,
+            self.scoring_func.as_str(),
+            self.norm_topk_prob,
+            self.rms_norm_eps,
+            self.rope_theta,
+            self.max_position_embeddings,
+            self.tie_word_embeddings,
+        )
     }
 }
 
@@ -1563,6 +1635,20 @@ struct LayerSaved {
     route: Option<RouteResult>,
 }
 
+fn load_st_tensor(st: &StCollection, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>, String> {
+    let file = st.file_of(name)?;
+    let info = file
+        .info(name)
+        .ok_or_else(|| format!("tensor '{name}' not found in checkpoint {}", st.dir.display()))?;
+    if info.shape.as_slice() != expected_shape {
+        return Err(format!(
+            "tensor '{name}': shape mismatch: expected {:?}, got {:?}",
+            expected_shape, info.shape
+        ));
+    }
+    file.read_f32(name)
+}
+
 impl DeepSeekV3Model {
     /// Construct a tiny randomly initialized DeepSeek-V3/V2 model for testing and verification.
     pub fn random_tiny(cfg: DeepSeekV3Config, seed: u64) -> Self {
@@ -1591,6 +1677,292 @@ impl DeepSeekV3Model {
             rand_weight(&mut rng, cfg.vocab_size * h, 0.08)
         };
         Self { cfg, embed_tokens, layers, norm, lm_head }
+    }
+
+    /// Load a DeepSeek-V2 / V3 / R1 model from a HuggingFace checkpoint directory
+    /// (`config.json` + single-file or sharded `*.safetensors` in F32, BF16, or F16).
+    pub fn load_hf_dir(dir: &Path) -> Result<Self, String> {
+        let cfg_path = dir.join("config.json");
+        let cfg_text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+        let cfg = DeepSeekV3Config::from_json(&cfg_text)?;
+        let st = StCollection::open_dir(dir)?;
+
+        let h = cfg.hidden_size;
+        let nh = cfg.num_attention_heads;
+        let qk_d = cfg.qk_head_dim();
+        let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+        let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+        let o_in = nh * cfg.v_head_dim;
+
+        let embed_tokens = load_st_tensor(&st, "model.embed_tokens.weight", &[cfg.vocab_size, h])?;
+        let norm = load_st_tensor(&st, "model.norm.weight", &[h])?;
+        let lm_head = if st.has("lm_head.weight") {
+            load_st_tensor(&st, "lm_head.weight", &[cfg.vocab_size, h])?
+        } else {
+            embed_tokens.clone()
+        };
+
+        let inv_freq = rope_inv_freq(cfg.qk_rope_head_dim, cfg.rope_theta);
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+
+        for l in 0..cfg.num_hidden_layers {
+            let pfx = format!("model.layers.{l}");
+            let input_layernorm = load_st_tensor(&st, &format!("{pfx}.input_layernorm.weight"), &[h])?;
+            let post_attention_layernorm =
+                load_st_tensor(&st, &format!("{pfx}.post_attention_layernorm.weight"), &[h])?;
+
+            let q_path = if cfg.has_q_lora() {
+                let qr = cfg.q_lora_rank.unwrap();
+                let q_a_proj = load_st_tensor(&st, &format!("{pfx}.self_attn.q_a_proj.weight"), &[qr, h])?;
+                let q_a_layernorm = load_st_tensor(&st, &format!("{pfx}.self_attn.q_a_layernorm.weight"), &[qr])?;
+                let q_b_proj =
+                    load_st_tensor(&st, &format!("{pfx}.self_attn.q_b_proj.weight"), &[nh * qk_d, qr])?;
+                MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj, q_lora_rank: qr }
+            } else {
+                let q_proj = load_st_tensor(&st, &format!("{pfx}.self_attn.q_proj.weight"), &[nh * qk_d, h])?;
+                MlaQProj::Direct { q_proj }
+            };
+
+            let kv_a_proj_with_mqa =
+                load_st_tensor(&st, &format!("{pfx}.self_attn.kv_a_proj_with_mqa.weight"), &[kv_a_out, h])?;
+            let kv_a_layernorm =
+                load_st_tensor(&st, &format!("{pfx}.self_attn.kv_a_layernorm.weight"), &[cfg.kv_lora_rank])?;
+            let kv_b_proj =
+                load_st_tensor(&st, &format!("{pfx}.self_attn.kv_b_proj.weight"), &[kv_b_out, cfg.kv_lora_rank])?;
+            let o_proj = load_st_tensor(&st, &format!("{pfx}.self_attn.o_proj.weight"), &[h, o_in])?;
+
+            let self_attn = MlaLayer {
+                hidden_size: h,
+                num_heads: nh,
+                kv_lora_rank: cfg.kv_lora_rank,
+                qk_nope_head_dim: cfg.qk_nope_head_dim,
+                qk_rope_head_dim: cfg.qk_rope_head_dim,
+                v_head_dim: cfg.v_head_dim,
+                rms_norm_eps: cfg.rms_norm_eps,
+                rope_inv_freq: inv_freq.clone(),
+                q_path,
+                kv_a_proj_with_mqa,
+                kv_a_layernorm,
+                kv_b_proj,
+                o_proj,
+            };
+
+            let ffn = if !cfg.is_moe_layer(l) {
+                let im = cfg.intermediate_size;
+                let gate_proj = load_st_tensor(&st, &format!("{pfx}.mlp.gate_proj.weight"), &[im, h])?;
+                let up_proj = load_st_tensor(&st, &format!("{pfx}.mlp.up_proj.weight"), &[im, h])?;
+                let down_proj = load_st_tensor(&st, &format!("{pfx}.mlp.down_proj.weight"), &[h, im])?;
+                DeepSeekFfn::Dense(SwiGluMlp {
+                    hidden_size: h,
+                    intermediate_size: im,
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                })
+            } else {
+                let n_exp = cfg.n_routed_experts;
+                let moe_im = cfg.moe_intermediate_size;
+                let gate_weight = load_st_tensor(&st, &format!("{pfx}.mlp.gate.weight"), &[n_exp, h])?;
+                let bias_name = format!("{pfx}.mlp.gate.e_score_correction_bias");
+                let e_score_correction_bias = if st.has(&bias_name) {
+                    Some(load_st_tensor(&st, &bias_name, &[n_exp])?)
+                } else {
+                    Some(vec![0.0f32; n_exp])
+                };
+                let mut experts = Vec::with_capacity(n_exp);
+                for e in 0..n_exp {
+                    let epfx = format!("{pfx}.mlp.experts.{e}");
+                    let gate_proj = load_st_tensor(&st, &format!("{epfx}.gate_proj.weight"), &[moe_im, h])?;
+                    let up_proj = load_st_tensor(&st, &format!("{epfx}.up_proj.weight"), &[moe_im, h])?;
+                    let down_proj = load_st_tensor(&st, &format!("{epfx}.down_proj.weight"), &[h, moe_im])?;
+                    experts.push(SwiGluMlp {
+                        hidden_size: h,
+                        intermediate_size: moe_im,
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    });
+                }
+                let shared_experts = if cfg.n_shared_experts > 0 {
+                    let shared_im = cfg.n_shared_experts * moe_im;
+                    let gate_proj =
+                        load_st_tensor(&st, &format!("{pfx}.mlp.shared_experts.gate_proj.weight"), &[shared_im, h])?;
+                    let up_proj =
+                        load_st_tensor(&st, &format!("{pfx}.mlp.shared_experts.up_proj.weight"), &[shared_im, h])?;
+                    let down_proj =
+                        load_st_tensor(&st, &format!("{pfx}.mlp.shared_experts.down_proj.weight"), &[h, shared_im])?;
+                    Some(SwiGluMlp {
+                        hidden_size: h,
+                        intermediate_size: shared_im,
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    })
+                } else {
+                    None
+                };
+                DeepSeekFfn::Moe(DeepSeekMoeLayer {
+                    hidden_size: h,
+                    n_routed_experts: n_exp,
+                    n_shared_experts: cfg.n_shared_experts,
+                    num_experts_per_tok: cfg.num_experts_per_tok,
+                    n_group: cfg.n_group,
+                    topk_group: cfg.topk_group,
+                    scoring_func: cfg.scoring_func,
+                    norm_topk_prob: cfg.norm_topk_prob,
+                    routed_scaling_factor: cfg.routed_scaling_factor,
+                    gate_weight,
+                    e_score_correction_bias,
+                    experts,
+                    shared_experts,
+                })
+            };
+
+            layers.push(DeepSeekDecoderLayer {
+                input_layernorm,
+                self_attn,
+                post_attention_layernorm,
+                ffn,
+            });
+        }
+
+        Ok(Self { cfg, embed_tokens, layers, norm, lm_head })
+    }
+
+    /// Save this model in HuggingFace checkpoint format (`config.json` + `model.safetensors`)
+    /// using the requested floating-point `dtype` (`Dtype::F32`, `Dtype::BF16`, or `Dtype::F16`).
+    pub fn save_hf_dir(&self, dir: &Path, dtype: Dtype) -> Result<(), String> {
+        if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
+            return Err(format!(
+                "save_hf_dir: unsupported dtype {dtype:?} (expected Dtype::F32, Dtype::BF16, or Dtype::F16)"
+            ));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, self.cfg.to_json())
+            .map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
+
+        let cfg = &self.cfg;
+        let h = cfg.hidden_size;
+        let nh = cfg.num_attention_heads;
+        let qk_d = cfg.qk_head_dim();
+        let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+        let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+        let o_in = nh * cfg.v_head_dim;
+
+        let mut tensors: Vec<(String, Vec<usize>, &[f32])> = Vec::new();
+        tensors.push(("model.embed_tokens.weight".into(), vec![cfg.vocab_size, h], &self.embed_tokens));
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            let pfx = format!("model.layers.{l}");
+            tensors.push((format!("{pfx}.input_layernorm.weight"), vec![h], &layer.input_layernorm));
+            tensors.push((
+                format!("{pfx}.post_attention_layernorm.weight"),
+                vec![h],
+                &layer.post_attention_layernorm,
+            ));
+
+            match &layer.self_attn.q_path {
+                MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj, q_lora_rank } => {
+                    let qr = *q_lora_rank;
+                    tensors.push((format!("{pfx}.self_attn.q_a_proj.weight"), vec![qr, h], q_a_proj));
+                    tensors.push((format!("{pfx}.self_attn.q_a_layernorm.weight"), vec![qr], q_a_layernorm));
+                    tensors.push((format!("{pfx}.self_attn.q_b_proj.weight"), vec![nh * qk_d, qr], q_b_proj));
+                }
+                MlaQProj::Direct { q_proj } => {
+                    tensors.push((format!("{pfx}.self_attn.q_proj.weight"), vec![nh * qk_d, h], q_proj));
+                }
+            }
+            tensors.push((
+                format!("{pfx}.self_attn.kv_a_proj_with_mqa.weight"),
+                vec![kv_a_out, h],
+                &layer.self_attn.kv_a_proj_with_mqa,
+            ));
+            tensors.push((
+                format!("{pfx}.self_attn.kv_a_layernorm.weight"),
+                vec![cfg.kv_lora_rank],
+                &layer.self_attn.kv_a_layernorm,
+            ));
+            tensors.push((
+                format!("{pfx}.self_attn.kv_b_proj.weight"),
+                vec![kv_b_out, cfg.kv_lora_rank],
+                &layer.self_attn.kv_b_proj,
+            ));
+            tensors.push((format!("{pfx}.self_attn.o_proj.weight"), vec![h, o_in], &layer.self_attn.o_proj));
+
+            match &layer.ffn {
+                DeepSeekFfn::Dense(mlp) => {
+                    let im = mlp.intermediate_size;
+                    tensors.push((format!("{pfx}.mlp.gate_proj.weight"), vec![im, h], &mlp.gate_proj));
+                    tensors.push((format!("{pfx}.mlp.up_proj.weight"), vec![im, h], &mlp.up_proj));
+                    tensors.push((format!("{pfx}.mlp.down_proj.weight"), vec![h, im], &mlp.down_proj));
+                }
+                DeepSeekFfn::Moe(moe) => {
+                    let n_exp = moe.n_routed_experts;
+                    tensors.push((format!("{pfx}.mlp.gate.weight"), vec![n_exp, h], &moe.gate_weight));
+                    if let Some(bias) = &moe.e_score_correction_bias {
+                        tensors.push((
+                            format!("{pfx}.mlp.gate.e_score_correction_bias"),
+                            vec![n_exp],
+                            bias,
+                        ));
+                    }
+                    for (e, exp) in moe.experts.iter().enumerate() {
+                        let epfx = format!("{pfx}.mlp.experts.{e}");
+                        let im = exp.intermediate_size;
+                        tensors.push((format!("{epfx}.gate_proj.weight"), vec![im, h], &exp.gate_proj));
+                        tensors.push((format!("{epfx}.up_proj.weight"), vec![im, h], &exp.up_proj));
+                        tensors.push((format!("{epfx}.down_proj.weight"), vec![h, im], &exp.down_proj));
+                    }
+                    if let Some(shared) = &moe.shared_experts {
+                        let im = shared.intermediate_size;
+                        tensors.push((
+                            format!("{pfx}.mlp.shared_experts.gate_proj.weight"),
+                            vec![im, h],
+                            &shared.gate_proj,
+                        ));
+                        tensors.push((
+                            format!("{pfx}.mlp.shared_experts.up_proj.weight"),
+                            vec![im, h],
+                            &shared.up_proj,
+                        ));
+                        tensors.push((
+                            format!("{pfx}.mlp.shared_experts.down_proj.weight"),
+                            vec![h, im],
+                            &shared.down_proj,
+                        ));
+                    }
+                }
+            }
+        }
+
+        tensors.push(("model.norm.weight".into(), vec![h], &self.norm));
+        if !cfg.tie_word_embeddings {
+            tensors.push(("lm_head.weight".into(), vec![cfg.vocab_size, h], &self.lm_head));
+        }
+
+        let plan: Vec<(String, Dtype, Vec<usize>)> =
+            tensors.iter().map(|(n, s, _)| (n.clone(), dtype, s.clone())).collect();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_string(), "pt".to_string());
+        let mut writer = StWriter::create(&dir.join("model.safetensors"), plan, &meta)?;
+
+        for (name, _, data) in tensors {
+            match dtype {
+                Dtype::F32 => writer.write_f32(&name, data)?,
+                Dtype::BF16 => {
+                    let buf: Vec<u16> = data.iter().map(|&x| f32_to_bf16(x)).collect();
+                    writer.write_u16(&name, &buf)?;
+                }
+                Dtype::F16 => {
+                    let buf: Vec<u16> = data.iter().map(|&x| f32_to_f16(x)).collect();
+                    writer.write_u16(&name, &buf)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        writer.finish()
     }
 
     fn embed(&self, tokens: &[u32]) -> Vec<f32> {
@@ -2125,5 +2497,120 @@ mod tests {
             "LoRA finite-diff max relative error {max_rel} too large (worst: layer={} slot={} is_b={} analytic={} numeric={})",
             worst.0, worst.1, worst.2, worst.3, worst.4
         );
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn hf_safetensors_roundtrip_deepseek_v3_f32_and_bf16() {
+        let cfg = tiny_v3_config();
+        assert!(cfg.has_q_lora());
+        assert!(!cfg.is_moe_layer(0));
+        assert!(cfg.is_moe_layer(1));
+        assert!(cfg.n_shared_experts > 0);
+
+        let model = DeepSeekV3Model::random_tiny(cfg, 31415);
+        let tokens = [3u32, 11, 7, 25, 1, 19];
+        let orig_logits = model.forward(&tokens, None);
+
+        let base = std::env::temp_dir().join(format!("hmoe_ds_v3_rt_{}", std::process::id()));
+
+        // 1. F32 roundtrip: exact (< 1e-6) logit parity
+        let dir_f32 = base.join("v3_f32");
+        let _ = std::fs::remove_dir_all(&dir_f32);
+        model.save_hf_dir(&dir_f32, Dtype::F32).unwrap();
+        let loaded_f32 = DeepSeekV3Model::load_hf_dir(&dir_f32).unwrap();
+        assert_eq!(loaded_f32.cfg, model.cfg);
+        let f32_logits = loaded_f32.forward(&tokens, None);
+        let f32_diff = max_abs_diff(&orig_logits, &f32_logits);
+        assert!(f32_diff < 1e-6, "DeepSeek-V3 F32 roundtrip max logit diff {f32_diff} >= 1e-6");
+
+        // 2. BF16 roundtrip: < 2e-2 logit parity
+        let dir_bf16 = base.join("v3_bf16");
+        let _ = std::fs::remove_dir_all(&dir_bf16);
+        model.save_hf_dir(&dir_bf16, Dtype::BF16).unwrap();
+        let loaded_bf16 = DeepSeekV3Model::load_hf_dir(&dir_bf16).unwrap();
+        assert_eq!(loaded_bf16.cfg, model.cfg);
+        let bf16_logits = loaded_bf16.forward(&tokens, None);
+        let bf16_diff = max_abs_diff(&orig_logits, &bf16_logits);
+        assert!(bf16_diff < 2e-2, "DeepSeek-V3 BF16 roundtrip max logit diff {bf16_diff} >= 2e-2");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hf_safetensors_roundtrip_deepseek_v2_lite_f32() {
+        let cfg = tiny_v2_lite_config();
+        assert!(!cfg.has_q_lora());
+        assert_eq!(cfg.scoring_func, ScoringFunc::Softmax);
+
+        let model = DeepSeekV3Model::random_tiny(cfg, 27182);
+        let tokens = [4u32, 16, 2, 33, 9];
+        let orig_logits = model.forward(&tokens, None);
+
+        let dir = std::env::temp_dir().join(format!("hmoe_ds_v2_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        model.save_hf_dir(&dir, Dtype::F32).unwrap();
+        let loaded = DeepSeekV3Model::load_hf_dir(&dir).unwrap();
+        assert_eq!(loaded.cfg, model.cfg);
+        let loaded_logits = loaded.forward(&tokens, None);
+        let diff = max_abs_diff(&orig_logits, &loaded_logits);
+        assert!(diff < 1e-6, "DeepSeek-V2-Lite F32 roundtrip max logit diff {diff} >= 1e-6");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hf_safetensors_missing_tensor_and_bad_shape_return_clear_errors() {
+        let cfg = tiny_v3_config();
+        let base = std::env::temp_dir().join(format!("hmoe_ds_err_{}", std::process::id()));
+
+        // 1. Missing required tensor (only write embed_tokens, omit model.norm.weight and layers)
+        let dir_missing = base.join("missing");
+        let _ = std::fs::remove_dir_all(&dir_missing);
+        std::fs::create_dir_all(&dir_missing).unwrap();
+        std::fs::write(dir_missing.join("config.json"), cfg.to_json()).unwrap();
+        let meta = BTreeMap::new();
+        let embed = vec![0.0f32; cfg.vocab_size * cfg.hidden_size];
+        let plan = vec![(
+            "model.embed_tokens.weight".to_string(),
+            Dtype::F32,
+            vec![cfg.vocab_size, cfg.hidden_size],
+        )];
+        let mut w = StWriter::create(&dir_missing.join("model.safetensors"), plan, &meta).unwrap();
+        w.write_f32("model.embed_tokens.weight", &embed).unwrap();
+        w.finish().unwrap();
+
+        let err = DeepSeekV3Model::load_hf_dir(&dir_missing).unwrap_err();
+        assert!(
+            err.contains("model.norm.weight") && err.contains("not found"),
+            "expected clear missing-tensor error mentioning model.norm.weight, got: {err}"
+        );
+
+        // 2. Wrong tensor shape
+        let dir_shape = base.join("bad_shape");
+        let _ = std::fs::remove_dir_all(&dir_shape);
+        std::fs::create_dir_all(&dir_shape).unwrap();
+        std::fs::write(dir_shape.join("config.json"), cfg.to_json()).unwrap();
+        let wrong_embed = vec![0.0f32; (cfg.vocab_size - 1) * cfg.hidden_size];
+        let plan = vec![(
+            "model.embed_tokens.weight".to_string(),
+            Dtype::F32,
+            vec![cfg.vocab_size - 1, cfg.hidden_size],
+        )];
+        let mut w = StWriter::create(&dir_shape.join("model.safetensors"), plan, &meta).unwrap();
+        w.write_f32("model.embed_tokens.weight", &wrong_embed).unwrap();
+        w.finish().unwrap();
+
+        let err = DeepSeekV3Model::load_hf_dir(&dir_shape).unwrap_err();
+        assert!(
+            err.contains("model.embed_tokens.weight") && err.contains("shape mismatch"),
+            "expected clear shape-mismatch error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -6,7 +6,7 @@
 //! (up to `eng.max_batch`, non-speculative), the worker dynamically batches them into a single `generate_batch`
 //! pass and dispatches tokens/finish reasons back to each request's channel cleanly.
 
-use super::chat::{ChatTemplate, Msg, MoeTokenizer, ThinkMode, ThinkSplitter};
+use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, ThinkMode, ThinkSplitter};
 use super::data::augment_with_rag;
 use super::engine::Engine;
 use helium_core::{RagIndex, SamplerConfig};
@@ -363,10 +363,50 @@ impl ChatEngine for MoeChat {
         format!("\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{}", self.backend, self.max_ctx)
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        let mut msgs: Vec<Msg> = req.messages.iter().map(|m| Msg { role: m.role.clone(), content: m.content.clone(), reasoning: m.reasoning.clone() }).collect();
+        let mut msgs: Vec<Msg> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let mut content = m.content.clone();
+                if m.role == "assistant" && !m.tool_calls.is_empty() {
+                    for tc in &m.tool_calls {
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        let args_val = if helium_core::json::parse_json(&tc.arguments).is_ok() {
+                            tc.arguments.clone()
+                        } else {
+                            format!(
+                                "\"{}\"",
+                                tc.arguments.replace('\\', "\\\\").replace('"', "\\\"")
+                            )
+                        };
+                        content.push_str(&format!(
+                            "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
+                            tc.name.replace('\\', "\\\\").replace('"', "\\\""),
+                            args_val
+                        ));
+                    }
+                }
+                Msg { role: m.role.clone(), content, reasoning: m.reasoning.clone() }
+            })
+            .collect();
         if let Some(s) = &self.system {
             if msgs.first().is_none_or(|m| m.role != "system") {
                 msgs.insert(0, Msg::new("system", s));
+            }
+        }
+        if !req.tools.is_empty() {
+            let tools_block = render_tools_system_block(&req.tools);
+            if !tools_block.is_empty() {
+                if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
+                    if !sys.content.is_empty() {
+                        sys.content.push_str("\n\n");
+                    }
+                    sys.content.push_str(&tools_block);
+                } else {
+                    msgs.insert(0, Msg::new("system", &tools_block));
+                }
             }
         }
         augment_with_rag(&mut msgs, self.rag.as_ref(), self.rag_top_k, 1500);

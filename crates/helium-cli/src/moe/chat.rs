@@ -247,6 +247,27 @@ pub fn split_think(content: &str) -> (Option<String>, String) {
     }
 }
 
+/// Render Qwen3's native `# Tools` system prompt block for the given tool JSON definitions.
+pub fn render_tools_system_block(tools_json: &[String]) -> String {
+    if tools_json.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools_json {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.push_str(
+        "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    out
+}
+
 /// Chat template (Qwen ChatML family).
 #[derive(Clone, Debug)]
 pub struct ChatTemplate {

@@ -33,7 +33,7 @@ USAGE:
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
   helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir> | --gguf <model.gguf>) --out <hf_dir> [--dtype bf16|fp32]
-  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok.hsftok|dir>] --out <model.gguf> [--quant q4_0|q8_0|f16|bf16|f32]
+  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok.hsftok|dir>] --out <model.gguf> [--quant q4_k|q4_0|q8_0|f16|bf16|f32]
   helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--port 8080] [--quantize fp32|q8|q4]
   helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
   helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
@@ -44,7 +44,7 @@ USAGE:
 OPTIONS:
   --backend <auto|cpu|metal|cuda|tpu>     Compute backend (default: auto)
   --hf-dir <dir>                          HuggingFace model dir (Qwen2/2.5/3, Gemma/2, Llama)
-  --gguf <model.gguf>                     GGUF v2/v3 model file (F32/F16/BF16/Q8_0/Q4_0; auto-loads embedded tokenizer)
+  --gguf <model.gguf>                     GGUF v2/v3 model file (F32/F16/BF16/Q8_0/Q4_0/Q4_K; auto-loads embedded tokenizer)
   --preset <nano|small|medium|coder-1b|qwen-0.5b|gemma-small>
   --dim / --layers / --heads / --kv-heads / --hidden-dim / --max-seq-len / --rope-theta
   --act-fn <silu|gelu>  --experts <N>  --top-k <N>  --tie-embeddings  --no-qk-norm  --qkv-bias

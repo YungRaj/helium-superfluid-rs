@@ -1,6 +1,6 @@
 //! Pure-Rust, zero-dependency GGUF v3 binary reader and exporter for `llama.cpp` / Ollama / LM Studio.
 //!
-//! Supports `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` quantization with 32-byte alignment
+//! Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and `Q4_K` quantization with 32-byte alignment
 //! and standard Llama / Qwen2 / Qwen3 / Mistral metadata + optional GPT-2 / SentencePiece tokenizer tables.
 
 use crate::config::{ActFn, ModelConfig};
@@ -19,6 +19,10 @@ pub const GGUF_VERSION: u32 = 3;
 pub const GGUF_ALIGNMENT: usize = 32;
 /// Block size for `Q8_0` and `Q4_0` quantization.
 pub const QK_BLOCK_SIZE: usize = 32;
+/// Super-block size for K-quant (`Q4_K`) quantization (`QK_K = 256`).
+pub const QK_K_BLOCK_SIZE: usize = 256;
+/// Byte size of one `ggml` `block_q4_K` super-block (2 + 2 + 12 + 128 = 144 bytes = 4.50 bpw).
+pub const Q4_K_BLOCK_BYTES: usize = 144;
 
 /// GGUF metadata value type tags (`gguf_metadata_value_type`).
 #[repr(u32)]
@@ -74,10 +78,12 @@ pub enum GgufQuant {
     Q8_0,
     /// Symmetric 4-bit block quantization, 32 elements / 18 bytes (`ggml_type = 2`).
     Q4_0,
+    /// Asymmetric 4-bit K-quant super-block, 256 elements / 144 bytes (`ggml_type = 12`).
+    Q4K,
 }
 
 impl GgufQuant {
-    /// Parse a CLI/config quantization string (`f32`, `f16`, `bf16`, `q8_0`, `q4_0`).
+    /// Parse a CLI/config quantization string (`f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_k`, `q4_k_m`).
     pub fn from_str_name(s: &str) -> Result<Self, String> {
         match s.trim().to_lowercase().as_str() {
             "f32" | "fp32" => Ok(Self::F32),
@@ -85,8 +91,9 @@ impl GgufQuant {
             "bf16" => Ok(Self::BF16),
             "q8_0" | "q8" => Ok(Self::Q8_0),
             "q4_0" | "q4" => Ok(Self::Q4_0),
+            "q4_k" | "q4_k_m" | "q4k" => Ok(Self::Q4K),
             other => Err(format!(
-                "Unsupported GGUF quant '{other}'. Expected one of: f32, f16, bf16, q8_0, q4_0"
+                "Unsupported GGUF quant '{other}'. Expected one of: f32, f16, bf16, q8_0, q4_0, q4_k, q4_k_m"
             )),
         }
     }
@@ -99,6 +106,7 @@ impl GgufQuant {
             Self::BF16 => "bf16",
             Self::Q8_0 => "q8_0",
             Self::Q4_0 => "q4_0",
+            Self::Q4K => "q4_k",
         }
     }
 
@@ -109,6 +117,7 @@ impl GgufQuant {
             Self::F16 => 1,
             Self::Q4_0 => 2,
             Self::Q8_0 => 8,
+            Self::Q4K => 12,
             Self::BF16 => 30,
         }
     }
@@ -120,9 +129,10 @@ impl GgufQuant {
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
+            12 => Ok(Self::Q4K),
             30 => Ok(Self::BF16),
             other => Err(format!(
-                "Unsupported GGUF ggml_type {other} (supported: F32=0, F16=1, Q4_0=2, Q8_0=8, BF16=30)"
+                "Unsupported GGUF ggml_type {other} (supported: F32=0, F16=1, Q4_0=2, Q8_0=8, Q4_K=12, BF16=30)"
             )),
         }
     }
@@ -130,17 +140,35 @@ impl GgufQuant {
     /// Corresponding GGUF `general.file_type` (`llama_ftype`) value.
     pub fn file_type_id(&self) -> u32 {
         match self {
-            Self::F32 => 0,  // ALL_F32
-            Self::F16 => 1,  // MOSTLY_F16
-            Self::Q4_0 => 2, // MOSTLY_Q4_0
-            Self::Q8_0 => 7, // MOSTLY_Q8_0
+            Self::F32 => 0,   // ALL_F32
+            Self::F16 => 1,   // MOSTLY_F16
+            Self::Q4_0 => 2,  // MOSTLY_Q4_0
+            Self::Q8_0 => 7,  // MOSTLY_Q8_0
+            Self::Q4K => 15,  // MOSTLY_Q4_K_M
             Self::BF16 => 32, // MOSTLY_BF16
         }
     }
 
-    /// Whether this format requires innermost dimension divisible by 32.
+    /// Required element block size for this format (1 for unquantized, 32 for Q4_0/Q8_0, 256 for Q4_K).
+    pub fn block_size(&self) -> usize {
+        match self {
+            Self::F32 | Self::F16 | Self::BF16 => 1,
+            Self::Q8_0 | Self::Q4_0 => QK_BLOCK_SIZE,
+            Self::Q4K => QK_K_BLOCK_SIZE,
+        }
+    }
+
+    /// Whether this format is block-quantized (requires innermost dimension divisible by `block_size()`).
     pub fn is_block_quantized(&self) -> bool {
-        matches!(self, Self::Q8_0 | Self::Q4_0)
+        matches!(self, Self::Q8_0 | Self::Q4_0 | Self::Q4K)
+    }
+}
+
+impl std::str::FromStr for GgufQuant {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_name(s)
     }
 }
 
@@ -472,6 +500,234 @@ pub fn dequantize_q4_0_bytes(src: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Unpack the 6-bit sub-block scale and min `(sc, m)` for sub-block `j` (`0..8`)
+/// from a `ggml` `block_q4_K::scales` 12-byte array (exact `ggml` `get_scale_min_k4`).
+#[inline]
+pub fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
+    debug_assert!(j < 8);
+    if j < 4 {
+        let sc = scales[j] & 63;
+        let m = scales[j + 4] & 63;
+        (sc, m)
+    } else {
+        let sc = (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (sc, m)
+    }
+}
+
+/// Pack eight 6-bit sub-block scales `sc[0..8]` and mins `m[0..8]` into `ggml` `block_q4_K::scales` (12 bytes).
+#[inline]
+pub fn pack_scales_k4(sc: &[u8; 8], m: &[u8; 8]) -> [u8; 12] {
+    let mut scales = [0u8; 12];
+    for j in 0..4 {
+        scales[j] = (sc[j] & 0x3f) | ((sc[j + 4] & 0x30) << 2);
+        scales[j + 4] = (m[j] & 0x3f) | ((m[j + 4] & 0x30) << 2);
+        scales[j + 8] = (sc[j + 4] & 0x0f) | ((m[j + 4] & 0x0f) << 4);
+    }
+    scales
+}
+
+/// Compute optimal affine `(scale, min)` for a 32-element Q4_K sub-block (`x[l] ≈ scale * q[l] - min`, `q in 0..=15`, `scale >= 0`, `min >= 0`).
+#[inline]
+fn fit_q4_k_subblock(x: &[f32]) -> (f32, f32) {
+    let mut vmin = x[0];
+    let mut vmax = x[0];
+    for &v in &x[1..] {
+        if v < vmin {
+            vmin = v;
+        }
+        if v > vmax {
+            vmax = v;
+        }
+    }
+    if vmin > 0.0 {
+        vmin = 0.0;
+    }
+    let range = vmax - vmin;
+    if range <= 0.0 {
+        return (0.0, -vmin);
+    }
+    let mut scale = range / 15.0;
+    let mut min_val = -vmin;
+
+    // 2 iterations of alternating least-squares refinement to minimize MSE.
+    let mut best_mse = f32::INFINITY;
+    let mut best = (scale, min_val);
+    let mut qs = [0u8; QK_BLOCK_SIZE];
+    let n = x.len() as f32;
+
+    for _ in 0..3 {
+        let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let mut mse = 0.0f32;
+        let mut sum_q = 0.0f32;
+        let mut sum_x = 0.0f32;
+        for (i, &v) in x.iter().enumerate() {
+            let q = ((v + min_val) * inv_s).round().clamp(0.0, 15.0);
+            qs[i] = q as u8;
+            let err = (scale * q - min_val) - v;
+            mse += err * err;
+            sum_q += q;
+            sum_x += v;
+        }
+        if mse < best_mse {
+            best_mse = mse;
+            best = (scale, min_val);
+        }
+        let mean_q = sum_q / n;
+        let mean_x = sum_x / n;
+        let mut num = 0.0f32;
+        let mut den = 0.0f32;
+        for (i, &v) in x.iter().enumerate() {
+            let dq = qs[i] as f32 - mean_q;
+            num += dq * (v - mean_x);
+            den += dq * dq;
+        }
+        if den <= 1e-12 || num <= 0.0 {
+            break;
+        }
+        let mut new_scale = num / den;
+        let mut new_min = new_scale * mean_q - mean_x;
+        if new_min < 0.0 {
+            new_min = 0.0;
+            let mut qx = 0.0f32;
+            let mut qq = 0.0f32;
+            for (i, &v) in x.iter().enumerate() {
+                let q = qs[i] as f32;
+                qx += q * v;
+                qq += q * q;
+            }
+            if qq <= 1e-12 || qx <= 0.0 {
+                break;
+            }
+            new_scale = qx / qq;
+        }
+        scale = new_scale;
+        min_val = new_min;
+    }
+
+    best
+}
+
+/// Quantize an `f32` slice (length must be a multiple of 256) into `ggml` `block_q4_K` bytes.
+///
+/// Layout per 256-element super-block (144 bytes = 4.50 bits/weight):
+/// - `d: f16` (2 bytes LE) — super-block scale for quantized 6-bit scales
+/// - `dmin: f16` (2 bytes LE) — super-block scale for quantized 6-bit mins
+/// - `scales: [u8; 12]` — packed 6-bit `sc[0..8]` and `m[0..8]` via [`pack_scales_k4`]
+/// - `qs: [u8; 128]` — 4 groups of 32 bytes: low nibbles = sub-block `2*g`, high nibbles = sub-block `2*g+1`
+pub fn quantize_q4_k_bytes(src: &[f32]) -> Vec<u8> {
+    assert_eq!(
+        src.len() % QK_K_BLOCK_SIZE,
+        0,
+        "Q4_K input length must be a multiple of 256"
+    );
+    let n_blocks = src.len() / QK_K_BLOCK_SIZE;
+    let mut out = Vec::with_capacity(n_blocks * Q4_K_BLOCK_BYTES);
+
+    for super_block in src.chunks_exact(QK_K_BLOCK_SIZE) {
+        let mut sub_scales = [0.0f32; 8];
+        let mut sub_mins = [0.0f32; 8];
+        let mut max_scale = 0.0f32;
+        let mut max_min = 0.0f32;
+
+        for j in 0..8 {
+            let sub = &super_block[j * QK_BLOCK_SIZE..(j + 1) * QK_BLOCK_SIZE];
+            let (s, m) = fit_q4_k_subblock(sub);
+            sub_scales[j] = s;
+            sub_mins[j] = m;
+            if s > max_scale {
+                max_scale = s;
+            }
+            if m > max_min {
+                max_min = m;
+            }
+        }
+
+        let d_f16 = f32_to_f16(max_scale / 63.0);
+        let dmin_f16 = f32_to_f16(max_min / 63.0);
+        let d = f16_to_f32(d_f16);
+        let dmin = f16_to_f32(dmin_f16);
+
+        let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
+        let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+
+        let mut sc = [0u8; 8];
+        let mut m = [0u8; 8];
+        for j in 0..8 {
+            sc[j] = (sub_scales[j] * inv_scale).round().clamp(0.0, 63.0) as u8;
+            m[j] = (sub_mins[j] * inv_min).round().clamp(0.0, 63.0) as u8;
+        }
+        let packed_scales = pack_scales_k4(&sc, &m);
+
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        out.extend_from_slice(&dmin_f16.to_le_bytes());
+        out.extend_from_slice(&packed_scales);
+
+        // 4 groups of 64 elements: each 32-byte chunk packs sub-block 2*g in low nibbles
+        // and sub-block 2*g+1 in high nibbles.
+        for g in 0..4 {
+            let j0 = 2 * g;
+            let j1 = j0 + 1;
+            let (sc0, m0) = get_scale_min_k4(j0, &packed_scales);
+            let (sc1, m1) = get_scale_min_k4(j1, &packed_scales);
+            let d0 = d * (sc0 as f32);
+            let min0 = dmin * (m0 as f32);
+            let d1 = d * (sc1 as f32);
+            let min1 = dmin * (m1 as f32);
+            let id0 = if d0 > 0.0 { 1.0 / d0 } else { 0.0 };
+            let id1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+
+            let sub0 = &super_block[j0 * QK_BLOCK_SIZE..(j0 + 1) * QK_BLOCK_SIZE];
+            let sub1 = &super_block[j1 * QK_BLOCK_SIZE..(j1 + 1) * QK_BLOCK_SIZE];
+            for l in 0..QK_BLOCK_SIZE {
+                let q0 = ((sub0[l] + min0) * id0).round().clamp(0.0, 15.0) as u8;
+                let q1 = ((sub1[l] + min1) * id1).round().clamp(0.0, 15.0) as u8;
+                out.push((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+            }
+        }
+    }
+
+    out
+}
+
+/// Dequantize `ggml` `block_q4_K` bytes back to `f32`.
+pub fn dequantize_q4_k_bytes(src: &[u8]) -> Vec<f32> {
+    assert_eq!(
+        src.len() % Q4_K_BLOCK_BYTES,
+        0,
+        "Q4_K byte length must be a multiple of 144"
+    );
+    let n_blocks = src.len() / Q4_K_BLOCK_BYTES;
+    let mut out = Vec::with_capacity(n_blocks * QK_K_BLOCK_SIZE);
+
+    for block in src.chunks_exact(Q4_K_BLOCK_BYTES) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+        let qs = &block[16..144];
+
+        for g in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+
+            let q_chunk = &qs[g * QK_BLOCK_SIZE..(g + 1) * QK_BLOCK_SIZE];
+            for &byte in q_chunk {
+                out.push(d1 * ((byte & 0x0f) as f32) - min1);
+            }
+            for &byte in q_chunk {
+                out.push(d2 * ((byte >> 4) as f32) - min2);
+            }
+        }
+    }
+
+    out
+}
+
 fn encode_tensor_bytes(data: &[f32], quant: GgufQuant) -> Vec<u8> {
     match quant {
         GgufQuant::F32 => {
@@ -497,6 +753,7 @@ fn encode_tensor_bytes(data: &[f32], quant: GgufQuant) -> Vec<u8> {
         }
         GgufQuant::Q8_0 => quantize_q8_0_bytes(data),
         GgufQuant::Q4_0 => quantize_q4_0_bytes(data),
+        GgufQuant::Q4K => quantize_q4_k_bytes(data),
     }
 }
 
@@ -652,13 +909,26 @@ fn effective_quant_for_tensor(tensor: &Tensor, requested: GgufQuant, is_2d_linea
     if !is_2d_linear {
         return GgufQuant::F32;
     }
-    if requested.is_block_quantized() {
-        let in_dim = tensor.shape.last().copied().unwrap_or(0);
-        if in_dim % QK_BLOCK_SIZE != 0 || tensor.data.len() % QK_BLOCK_SIZE != 0 {
-            return GgufQuant::F16;
+    let in_dim = tensor.shape.last().copied().unwrap_or(0);
+    match requested {
+        GgufQuant::Q4K => {
+            if in_dim % QK_K_BLOCK_SIZE == 0 && tensor.data.len() % QK_K_BLOCK_SIZE == 0 {
+                GgufQuant::Q4K
+            } else if in_dim % QK_BLOCK_SIZE == 0 && tensor.data.len() % QK_BLOCK_SIZE == 0 {
+                GgufQuant::Q4_0
+            } else {
+                GgufQuant::F16
+            }
         }
+        GgufQuant::Q8_0 | GgufQuant::Q4_0 => {
+            if in_dim % QK_BLOCK_SIZE != 0 || tensor.data.len() % QK_BLOCK_SIZE != 0 {
+                GgufQuant::F16
+            } else {
+                requested
+            }
+        }
+        _ => requested,
     }
-    requested
 }
 
 fn encoded_byte_len(numel: usize, quant: GgufQuant) -> usize {
@@ -667,6 +937,7 @@ fn encoded_byte_len(numel: usize, quant: GgufQuant) -> usize {
         GgufQuant::F16 | GgufQuant::BF16 => numel * 2,
         GgufQuant::Q8_0 => (numel / QK_BLOCK_SIZE) * 34,
         GgufQuant::Q4_0 => (numel / QK_BLOCK_SIZE) * 18,
+        GgufQuant::Q4K => (numel / QK_K_BLOCK_SIZE) * Q4_K_BLOCK_BYTES,
     }
 }
 
@@ -1218,6 +1489,21 @@ fn decode_tensor_bytes(bytes: &[u8], quant: GgufQuant, numel: usize) -> Result<V
             }
             Ok(dequantize_q4_0_bytes(bytes))
         }
+        GgufQuant::Q4K => {
+            if numel % QK_K_BLOCK_SIZE != 0 {
+                return Err(format!(
+                    "Q4_K tensor numel {numel} is not a multiple of {QK_K_BLOCK_SIZE}"
+                ));
+            }
+            let expected = (numel / QK_K_BLOCK_SIZE) * Q4_K_BLOCK_BYTES;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "Q4_K tensor byte length mismatch: expected {expected}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(dequantize_q4_k_bytes(bytes))
+        }
     }
 }
 
@@ -1239,9 +1525,10 @@ fn read_gguf_tensor<R: Read + Seek>(
         ));
     }
     let numel: usize = shape.iter().product();
-    if info.quant.is_block_quantized() && numel % QK_BLOCK_SIZE != 0 {
+    let blk = info.quant.block_size();
+    if blk > 1 && numel % blk != 0 {
         return Err(format!(
-            "GGUF tensor '{name}' ({}) numel {numel} is not divisible by {QK_BLOCK_SIZE}",
+            "GGUF tensor '{name}' ({}) numel {numel} is not divisible by {blk}",
             info.quant.as_str()
         ));
     }
@@ -1271,7 +1558,7 @@ pub fn load_gguf_tokenizer(path: &Path) -> Result<Option<GgufTokenizer>, String>
 
 /// Load a `Transformer` (and optional embedded `GgufTokenizer`) from a GGUF v2/v3 file.
 ///
-/// Supports `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` tensors and Llama / Qwen2 / Qwen3 / Mistral
+/// Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and `Q4_K` tensors and Llama / Qwen2 / Qwen3 / Mistral
 /// (plus Gemma) dense architectures.
 pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), String> {
     let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -2004,7 +2291,7 @@ mod tests {
                         quant.as_str()
                     );
                 }
-                GgufQuant::Q8_0 | GgufQuant::Q4_0 => {
+                GgufQuant::Q8_0 | GgufQuant::Q4_0 | GgufQuant::Q4K => {
                     assert!(
                         cos > 0.98,
                         "{} GGUF roundtrip cosine similarity too low: cos={cos:.6} (max_diff={max_diff})",
@@ -2075,5 +2362,227 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-6, "Qwen2 F32 GGUF roundtrip max_diff={max_diff}");
+    }
+
+    #[test]
+    fn test_q4_k_scale_min_pack_unpack_roundtrip() {
+        // Test exhaustive combinations of 6-bit scales and mins across all 8 sub-blocks.
+        let patterns: [([u8; 8], [u8; 8]); 4] = [
+            ([0, 1, 2, 3, 4, 5, 6, 7], [63, 62, 61, 60, 59, 58, 57, 56]),
+            ([63, 0, 31, 32, 15, 16, 48, 47], [1, 63, 0, 42, 33, 19, 60, 11]),
+            ([0; 8], [0; 8]),
+            ([63; 8], [63; 8]),
+        ];
+        for (sc, m) in patterns {
+            let packed = pack_scales_k4(&sc, &m);
+            for j in 0..8 {
+                let (u_sc, u_m) = get_scale_min_k4(j, &packed);
+                assert_eq!(u_sc, sc[j], "scale mismatch at sub-block {j}");
+                assert_eq!(u_m, m[j], "min mismatch at sub-block {j}");
+            }
+        }
+        // Exhaustively sweep every 6-bit value (0..64) in every slot.
+        for val in 0u8..64 {
+            let sc = [
+                val,
+                (val + 7) & 63,
+                (val + 13) & 63,
+                (val + 29) & 63,
+                (val + 31) & 63,
+                (val + 41) & 63,
+                (val + 53) & 63,
+                (63 - val) & 63,
+            ];
+            let m = [
+                (63 - val) & 63,
+                (val + 3) & 63,
+                (val + 17) & 63,
+                (val + 23) & 63,
+                (val + 37) & 63,
+                (val + 43) & 63,
+                (val + 59) & 63,
+                val,
+            ];
+            let packed = pack_scales_k4(&sc, &m);
+            for j in 0..8 {
+                let (u_sc, u_m) = get_scale_min_k4(j, &packed);
+                assert_eq!((u_sc, u_m), (sc[j], m[j]), "sweep val={val} slot={j}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_k_quantize_dequantize_beats_q4_0_mse() {
+        assert_eq!(GgufQuant::from_str_name("q4_k").unwrap(), GgufQuant::Q4K);
+        assert_eq!(GgufQuant::from_str_name("q4_k_m").unwrap(), GgufQuant::Q4K);
+        assert_eq!("q4_k_m".parse::<GgufQuant>().unwrap(), GgufQuant::Q4K);
+        assert_eq!(GgufQuant::Q4K.ggml_type_id(), 12);
+        assert_eq!(GgufQuant::from_ggml_type_id(12).unwrap(), GgufQuant::Q4K);
+        assert_eq!(GgufQuant::Q4K.file_type_id(), 15);
+
+        // Edge cases: zeros, strictly positive, strictly negative.
+        let zeros = vec![0.0f32; 256];
+        let qz = quantize_q4_k_bytes(&zeros);
+        assert_eq!(qz.len(), Q4_K_BLOCK_BYTES);
+        let dqz = dequantize_q4_k_bytes(&qz);
+        assert!(dqz.iter().all(|&v| v == 0.0));
+
+        let pos: Vec<f32> = (0..256).map(|i| 0.5 + (i as f32) * 0.01).collect();
+        let dqp = dequantize_q4_k_bytes(&quantize_q4_k_bytes(&pos));
+        let max_err_pos = pos
+            .iter()
+            .zip(dqp.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_pos < 0.25, "Q4_K positive max_err={max_err_pos}");
+
+        let neg: Vec<f32> = (0..256).map(|i| -3.0 + (i as f32) * 0.01).collect();
+        let dqn = dequantize_q4_k_bytes(&quantize_q4_k_bytes(&neg));
+        let max_err_neg = neg
+            .iter()
+            .zip(dqn.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_neg < 0.15, "Q4_K negative max_err={max_err_neg}");
+
+        // Random Gaussian weights (1024 elements = 4 super-blocks): Q4_K must have strictly lower MSE than Q4_0.
+        let mut rng = Rng::new(202604);
+        let rand_w: Vec<f32> = (0..1024).map(|_| rng.next_normal() * 0.5).collect();
+
+        let q4k_bytes = quantize_q4_k_bytes(&rand_w);
+        assert_eq!(q4k_bytes.len(), 4 * Q4_K_BLOCK_BYTES);
+        let dq4k = dequantize_q4_k_bytes(&q4k_bytes);
+        assert_eq!(dq4k.len(), rand_w.len());
+
+        let q40_bytes = quantize_q4_0_bytes(&rand_w);
+        let dq40 = dequantize_q4_0_bytes(&q40_bytes);
+
+        let mse_q4k: f32 = rand_w
+            .iter()
+            .zip(dq4k.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / rand_w.len() as f32;
+        let mse_q40: f32 = rand_w
+            .iter()
+            .zip(dq40.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / rand_w.len() as f32;
+
+        assert!(
+            mse_q4k < mse_q40,
+            "Expected Q4_K MSE ({mse_q4k:.6}) < Q4_0 MSE ({mse_q40:.6})"
+        );
+    }
+
+    #[test]
+    fn test_gguf_export_load_roundtrip_q4_k() {
+        use crate::model::KvCache;
+
+        // dim=256 and hidden_dim=512 are divisible by 256 so every 2D linear tensor uses Q4_K (type 12).
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 256,
+            hidden_dim: 512,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let model = Transformer::new(cfg.clone(), 777).unwrap();
+        let prompt = [2i32, 9, 17, 33, 5];
+        let mut kv_ref = KvCache::new(&cfg);
+        let logits_ref = model.forward_infer(&prompt, &mut kv_ref).unwrap();
+
+        let path = std::env::temp_dir().join("helium_test_roundtrip_q4_k.gguf");
+        let report = export_gguf(&path, &model, None, GgufQuant::Q4K, Some("q4k-test")).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        // Verify binary header has file_type=15 and all 2D tensors encoded as ggml_type=12 (Q4_K).
+        assert_eq!(bytes.len() as u64, report.total_bytes);
+        let mut pos = 4usize;
+        assert_eq!(read_u32(&bytes, &mut pos), 3);
+        let n_tensors = read_u64(&bytes, &mut pos);
+        let n_kv = read_u64(&bytes, &mut pos);
+        let mut saw_file_type = false;
+        for _ in 0..n_kv {
+            let k = read_gguf_str(&bytes, &mut pos);
+            let vt = read_u32(&bytes, &mut pos);
+            if k == "general.file_type" {
+                assert_eq!(read_u32(&bytes, &mut pos), 15);
+                saw_file_type = true;
+            } else {
+                skip_gguf_val(&bytes, &mut pos, vt);
+            }
+        }
+        assert!(saw_file_type);
+        let mut q4k_tensor_count = 0usize;
+        for _ in 0..n_tensors {
+            let _name = read_gguf_str(&bytes, &mut pos);
+            let ndim = read_u32(&bytes, &mut pos) as usize;
+            for _ in 0..ndim {
+                let _ = read_u64(&bytes, &mut pos);
+            }
+            let ttype = read_u32(&bytes, &mut pos);
+            let _offset = read_u64(&bytes, &mut pos);
+            if ndim == 2 {
+                assert_eq!(ttype, GgufQuant::Q4K.ggml_type_id());
+                q4k_tensor_count += 1;
+            } else {
+                assert_eq!(ttype, GgufQuant::F32.ggml_type_id());
+            }
+        }
+        assert!(q4k_tensor_count >= 16);
+
+        let (loaded, _tok) = load_gguf(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        let mut kv_loaded = KvCache::new(&loaded.config);
+        let logits = loaded.forward_infer(&prompt, &mut kv_loaded).unwrap();
+        let cos = cosine_sim(&logits_ref, &logits);
+        assert!(
+            cos > 0.98,
+            "Q4_K GGUF roundtrip cosine similarity too low: cos={cos:.6}"
+        );
+
+        // Also verify Q4_K fallback to Q4_0 when in_dim % 256 != 0 (in_dim = 64 % 32 == 0).
+        let small_cfg = ModelConfig {
+            vocab_size: 32,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let small_model = Transformer::new(small_cfg.clone(), 123).unwrap();
+        let fb_path = std::env::temp_dir().join("helium_test_q4k_fallback_q40.gguf");
+        export_gguf(&fb_path, &small_model, None, GgufQuant::Q4K, None).unwrap();
+        let (fb_loaded, _) = load_gguf(&fb_path).unwrap();
+        let _ = fs::remove_file(&fb_path);
+        let mut kv_fb = KvCache::new(&fb_loaded.config);
+        let fb_logits = fb_loaded.forward_infer(&[1, 2, 3], &mut kv_fb).unwrap();
+        assert!(fb_logits.iter().all(|x| x.is_finite()));
     }
 }

@@ -271,6 +271,138 @@ fn serve_returns_well_formed_responses() {
     th.join().unwrap();
 }
 
+#[test]
+fn serve_concurrent_batching_http() {
+    let a = args(&["--max-ctx", "200", "--max-batch", "4", "--stream-chunk", "4", "--max-seq", "64", "--model-id", "tiny-moe"]);
+    let (engine, _worker) = start_serve_engine(&a).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let th = std::thread::spawn(move || helium_serve::serve_engine_listener(l, engine, Some(3)).unwrap());
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let reqs = [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"tiny-moe","messages":[{"role":"user","content":"hello one"}],"max_tokens":6,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"stream":true,"model":"tiny-moe","messages":[{"role":"user","content":"hello two"}],"max_tokens":7,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+        ),
+        (
+            "/v1/completions",
+            r#"{"model":"tiny-moe","prompt":"abc def","max_tokens":5,"temperature":0}"#,
+        ),
+    ];
+
+    let handles: Vec<_> = reqs
+        .into_iter()
+        .map(|(path, body)| {
+            let addr = addr.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                let mut s = std::net::TcpStream::connect(&addr).unwrap();
+                s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+                let mut o = String::new();
+                s.read_to_string(&mut o).unwrap();
+                o
+            })
+        })
+        .collect();
+
+    let responses: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    // 1. Non-streaming chat completion
+    assert!(responses[0].starts_with("HTTP/1.1 200 OK"), "{}", responses[0]);
+    let j0 = parse_json(&responses[0][responses[0].find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(j0.get("object").and_then(JsonValue::as_str), Some("chat.completion"));
+    let ct0 = j0.get("usage").and_then(|u| u.get("completion_tokens")).and_then(JsonValue::as_usize).unwrap();
+    assert!((1..=6).contains(&ct0), "completion tokens {ct0}");
+
+    // 2. Streaming chat completion
+    assert!(responses[1].starts_with("HTTP/1.1 200 OK"), "{}", responses[1]);
+    let datas: Vec<&str> = responses[1].lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+    assert_eq!(*datas.last().unwrap(), "[DONE]");
+    assert!(datas.len() >= 2, "expected at least one SSE chunk before [DONE]");
+    for d in &datas[..datas.len() - 1] {
+        let jc = parse_json(d).unwrap();
+        assert_eq!(jc.get("object").and_then(JsonValue::as_str), Some("chat.completion.chunk"));
+    }
+
+    // 3. Text completion
+    assert!(responses[2].starts_with("HTTP/1.1 200 OK"), "{}", responses[2]);
+    let j2 = parse_json(&responses[2][responses[2].find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(j2.get("object").and_then(JsonValue::as_str), Some("text_completion"));
+    let ct2 = j2.get("usage").and_then(|u| u.get("completion_tokens")).and_then(JsonValue::as_usize).unwrap();
+    assert!((1..=5).contains(&ct2), "completion tokens {ct2}");
+
+    th.join().unwrap();
+}
+
+#[test]
+fn serve_worker_batching_and_oversized_prompt_isolation() {
+    let mut eng = engine(&["--kv-f32"], 4, 64);
+    let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+
+    let prompts = [
+        (eng.tok.encode("alpha"), 5usize),
+        (eng.tok.encode("beta gamma delta"), 7usize),
+        (eng.tok.encode("one two"), 4usize),
+    ];
+
+    // Baseline single-request greedy outputs
+    let expected: Vec<Vec<i32>> = prompts
+        .iter()
+        .map(|(p, n)| eng.generate(std::slice::from_ref(p), *n, &greedy, 42).unwrap().remove(0).tokens)
+        .collect();
+
+    // Enqueue 3 valid jobs + 1 oversized prompt exceeding max_position_embeddings before running worker_loop
+    let (jtx, jrx) = std::sync::mpsc::channel();
+    let mut receivers = Vec::new();
+    for (p, n) in &prompts {
+        let (etx, erx) = std::sync::mpsc::channel();
+        jtx.send(super::serve::Job { prompt: p.clone(), max_new: *n, sampler: greedy.clone(), seed: 42, events: etx }).unwrap();
+        receivers.push(erx);
+    }
+    let (bad_tx, bad_rx) = std::sync::mpsc::channel();
+    jtx.send(super::serve::Job {
+        prompt: vec![1; eng.cfg.max_position_embeddings + 4],
+        max_new: 4,
+        sampler: greedy.clone(),
+        seed: 42,
+        events: bad_tx,
+    })
+    .unwrap();
+    drop(jtx);
+
+    super::serve::worker_loop(&mut eng, jrx, 3);
+
+    // Oversized prompt must error cleanly without failing the rest of the batch
+    match bad_rx.recv().unwrap() {
+        super::serve::Ev::Err(msg) => assert!(msg.contains("context limit"), "unexpected error: {msg}"),
+        _ => panic!("expected Ev::Err for oversized prompt"),
+    }
+
+    // All 3 valid requests must complete with exact greedy tokens matching single-request generation
+    for (i, erx) in receivers.into_iter().enumerate() {
+        let mut toks = Vec::new();
+        let mut saw_done = false;
+        while let Ok(ev) = erx.recv() {
+            match ev {
+                super::serve::Ev::Toks(t) => toks.extend(t),
+                super::serve::Ev::Done { .. } => {
+                    saw_done = true;
+                    break;
+                }
+                super::serve::Ev::Err(e) => panic!("job {i} failed unexpectedly: {e}"),
+            }
+        }
+        assert!(saw_done, "job {i} did not receive Done");
+        assert_eq!(toks, expected[i], "batched greedy output for job {i} diverged from single-request output");
+    }
+}
+
 struct Ping;
 impl WithEngine for Ping {
     type Out = usize;

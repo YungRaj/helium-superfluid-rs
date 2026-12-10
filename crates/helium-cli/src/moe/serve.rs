@@ -2,8 +2,9 @@
 //!
 //! The device model lives on ONE worker thread (GPU state is not shared across threads); HTTP threads
 //! (helium-serve's `serve_engine`) format the prompt with the model's chat template, send a job to the worker
-//! and receive generated tokens in chunks of `stream_chunk` tokens (each chunk is one `generate_batch` call that
-//! re-prefills the context, which keeps the runtime API simple while giving real incremental streaming).
+//! and receive generated tokens in chunks of `stream_chunk` tokens. When multiple requests are queued at once
+//! (up to `eng.max_batch`, non-speculative), the worker dynamically batches them into a single `generate_batch`
+//! pass and dispatches tokens/finish reasons back to each request's channel cleanly.
 
 use super::chat::{ChatTemplate, Msg, MoeTokenizer, ThinkMode, ThinkSplitter};
 use super::data::augment_with_rag;
@@ -11,7 +12,7 @@ use super::engine::Engine;
 use helium_core::{RagIndex, SamplerConfig};
 use helium_moe::gpu::Backend;
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Mutex;
 
 pub enum Ev {
@@ -28,41 +29,220 @@ pub struct Job {
     pub events: Sender<Ev>,
 }
 
-/// Worker loop: runs jobs until every sender is dropped.
+struct ActiveJob {
+    ctx: Vec<i32>,
+    max_new: usize,
+    produced: usize,
+    sampler: SamplerConfig,
+    seed: u64,
+    iter: u64,
+    events: Sender<Ev>,
+}
+
+impl ActiveJob {
+    fn left(&self) -> usize {
+        self.max_new.saturating_sub(self.produced)
+    }
+}
+
+fn sampler_eq(a: &SamplerConfig, b: &SamplerConfig) -> bool {
+    a.temperature.to_bits() == b.temperature.to_bits()
+        && a.top_k == b.top_k
+        && a.top_p.to_bits() == b.top_p.to_bits()
+        && a.min_p.to_bits() == b.min_p.to_bits()
+        && a.repetition_penalty.to_bits() == b.repetition_penalty.to_bits()
+}
+
+/// Validate a queued job before admitting it to the active batch so a bad or oversized prompt
+/// returns an error cleanly without failing the rest of the batch.
+fn admit_job<B: Backend>(eng: &Engine<B>, job: Job) -> Option<ActiveJob> {
+    if job.prompt.is_empty() {
+        let _ = job.events.send(Ev::Err("empty prompt".into()));
+        return None;
+    }
+    let max_ctx = eng.cfg.max_position_embeddings;
+    if job.prompt.len() >= max_ctx {
+        let _ = job.events.send(Ev::Err(format!(
+            "prompt has {} tokens; context limit is {}",
+            job.prompt.len(),
+            max_ctx
+        )));
+        return None;
+    }
+    let vocab = eng.cfg.vocab_size as i32;
+    if let Some(&bad) = job.prompt.iter().find(|&&t| t < 0 || t >= vocab) {
+        let _ = job.events.send(Ev::Err(format!("prompt token {bad} out of range (vocab {vocab})")));
+        return None;
+    }
+    let max_new = job.max_new.min(max_ctx - job.prompt.len());
+    if max_new == 0 {
+        let _ = job.events.send(Ev::Done { finished: false });
+        return None;
+    }
+    Some(ActiveJob {
+        ctx: job.prompt,
+        max_new,
+        produced: 0,
+        sampler: job.sampler,
+        seed: job.seed,
+        iter: 0,
+        events: job.events,
+    })
+}
+
+/// Worker loop: runs jobs with continuous / dynamic request batching until every sender is dropped.
 pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_chunk: usize) {
-    while let Ok(job) = jobs.recv() {
-        let mut ctx = job.prompt.clone();
-        let mut produced = 0usize;
-        let mut iter = 0u64;
-        loop {
-            let left = job.max_new - produced;
-            let n = if stream_chunk == 0 { left } else { stream_chunk.min(left) };
-            let seed = job.seed.wrapping_add(iter.wrapping_mul(0x9E37_79B9));
-            let res = if eng.draft.is_some() {
-                eng.generate_speculative(&ctx, n, &job.sampler, seed).map(|(g, _)| g)
-            } else {
-                eng.generate(std::slice::from_ref(&ctx), n, &job.sampler, seed).map(|mut v| v.remove(0))
-            };
-            iter += 1;
-            match res {
-                Ok(g) => {
-                    produced += g.tokens.len();
-                    ctx.extend_from_slice(&g.tokens);
-                    let done = g.finished || produced >= job.max_new || g.tokens.is_empty();
-                    if job.events.send(Ev::Toks(g.tokens)).is_err() {
-                        break; // client went away
+    let max_batch = eng.max_batch.max(1);
+    let mut active: Vec<ActiveJob> = Vec::with_capacity(max_batch);
+    let mut disconnected = false;
+
+    loop {
+        // Block for the first request when idle.
+        while active.is_empty() {
+            match jobs.recv() {
+                Ok(job) => {
+                    if let Some(aj) = admit_job(eng, job) {
+                        active.push(aj);
                     }
-                    if done {
-                        let _ = job.events.send(Ev::Done { finished: g.finished });
+                }
+                Err(_) => return,
+            }
+        }
+
+        // Immediately drain up to `max_batch - active.len()` additional ready requests (non-speculative only).
+        if eng.draft.is_none() && !disconnected {
+            while active.len() < max_batch {
+                match jobs.try_recv() {
+                    Ok(job) => {
+                        if let Some(aj) = admit_job(eng, job) {
+                            active.push(aj);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
                         break;
                     }
                 }
+            }
+        }
+
+        // Single-request path (zero extra latency; also used when speculative decoding is active).
+        if active.len() == 1 || eng.draft.is_some() {
+            let mut keep = true;
+            {
+                let job = &mut active[0];
+                let left = job.left();
+                let n = if stream_chunk == 0 { left } else { stream_chunk.min(left) };
+                let seed = job.seed.wrapping_add(job.iter.wrapping_mul(0x9E37_79B9));
+                let res = if eng.draft.is_some() {
+                    eng.generate_speculative(&job.ctx, n, &job.sampler, seed).map(|(g, _)| g)
+                } else {
+                    eng.generate(std::slice::from_ref(&job.ctx), n, &job.sampler, seed).map(|mut v| v.remove(0))
+                };
+                job.iter += 1;
+                match res {
+                    Ok(g) => {
+                        job.produced += g.tokens.len();
+                        job.ctx.extend_from_slice(&g.tokens);
+                        let done = g.finished || job.produced >= job.max_new || g.tokens.is_empty();
+                        if job.events.send(Ev::Toks(g.tokens)).is_err() {
+                            keep = false; // client went away
+                        } else if done {
+                            let _ = job.events.send(Ev::Done { finished: g.finished });
+                            keep = false;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = job.events.send(Ev::Err(e));
+                        keep = false;
+                    }
+                }
+            }
+            if !keep {
+                active.remove(0);
+            }
+            continue;
+        }
+
+        // Batched path (`active.len() >= 2`, non-speculative):
+        // Group active requests by compatible `SamplerConfig` so every request honors its own sampling params.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (idx, job) in active.iter().enumerate() {
+            if let Some(g) = groups.iter_mut().find(|g| sampler_eq(&active[g[0]].sampler, &job.sampler)) {
+                g.push(idx);
+            } else {
+                groups.push(vec![idx]);
+            }
+        }
+
+        let mut keep = vec![true; active.len()];
+        for group in groups {
+            let sampler = active[group[0]].sampler.clone();
+            let longest = group.iter().map(|&i| active[i].ctx.len()).max().unwrap_or(0);
+            let ctx_headroom = eng.cfg.max_position_embeddings.saturating_sub(longest).max(1);
+            let batch_n = group
+                .iter()
+                .map(|&i| {
+                    let left = active[i].left();
+                    if stream_chunk == 0 { left } else { stream_chunk.min(left) }
+                })
+                .max()
+                .unwrap_or(0)
+                .min(ctx_headroom);
+            if batch_n == 0 {
+                for &i in &group {
+                    let _ = active[i].events.send(Ev::Done { finished: false });
+                    keep[i] = false;
+                }
+                continue;
+            }
+            let seed = active[group[0]].seed.wrapping_add(active[group[0]].iter.wrapping_mul(0x9E37_79B9));
+            let prompts: Vec<Vec<i32>> = group.iter().map(|&i| active[i].ctx.clone()).collect();
+            let res = eng.generate(&prompts, batch_n, &sampler, seed);
+            for &i in &group {
+                active[i].iter += 1;
+            }
+            match res {
+                Ok(outs) => {
+                    for (&i, mut g) in group.iter().zip(outs) {
+                        let job = &mut active[i];
+                        let left = job.left();
+                        let truncated = g.tokens.len() > left;
+                        if truncated {
+                            g.tokens.truncate(left);
+                        }
+                        let finished = if truncated {
+                            g.tokens.last().is_some_and(|t| eng.stops.contains(t))
+                        } else {
+                            g.finished
+                        };
+                        job.produced += g.tokens.len();
+                        job.ctx.extend_from_slice(&g.tokens);
+                        let done = finished || job.produced >= job.max_new || g.tokens.is_empty();
+                        if job.events.send(Ev::Toks(g.tokens)).is_err() {
+                            keep[i] = false; // client went away
+                        } else if done {
+                            let _ = job.events.send(Ev::Done { finished });
+                            keep[i] = false;
+                        }
+                    }
+                }
                 Err(e) => {
-                    let _ = job.events.send(Ev::Err(e));
-                    break;
+                    for &i in &group {
+                        let _ = active[i].events.send(Ev::Err(e.clone()));
+                        keep[i] = false;
+                    }
                 }
             }
         }
+
+        let mut idx = 0;
+        active.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
     }
 }
 

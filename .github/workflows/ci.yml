@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-build-test:
+    name: Build, Test & CUDA Stubs (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enforce Zero-Python Policy
+        run: |
+          py_files=$(find . -path ./target -prune -o -name '*.py' -print)
+          if [ -n "$py_files" ]; then
+            echo "ERROR: Python files found outside target/:"
+            echo "$py_files"
+            exit 1
+          fi
+          echo "OK: Zero Python files in repository."
+
+      - name: Install Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Build Artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', 'crates/helium-kernels/cpp/**') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build Workspace (Release)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --workspace --release
+
+      - name: Run Workspace Test Suite (Release)
+        run: cargo test --workspace --release
+
+      - name: Check CUDA Feature Graph (Stubs)
+        env:
+          HSF_CUDA_STUBS: "1"
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --no-default-features --features cuda -p helium-cli -p helium-moe -p helium-kernels --all-targets

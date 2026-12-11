@@ -1,6 +1,6 @@
 # Home Rig Runbook (`2× RTX PRO 6000 Blackwell 96 GB` + `2× RTX 5090 32 GB`)
 
-Practical runbook for building, converting, training, evaluating, and serving Qwen3-MoE (`235B-A22B` and `30B-A3B`) natively on a 4-GPU Blackwell Linux workstation (**CUDA 12.8+**, `sm_120`, zero Python).
+Practical runbook for building, converting, training, evaluating, and serving **Qwen3-MoE** (`235B-A22B`, `30B-A3B`), **DeepSeek-V3 / R1 / V4** (NF4 & Blackwell MXFP4), and **1B+ foundational dense models** natively on a 4-GPU Blackwell Linux workstation (**CUDA 12.8+**, `sm_120`, zero Python).
 
 ---
 
@@ -46,28 +46,34 @@ cargo build --release --no-default-features --features cuda -p helium-moe --exam
 
 ## 3. One-Time Streaming 4-Bit (`.hsfq`) Model Conversion
 
-`helium moe convert --hf-repo` streams safetensors shards from Hugging Face with `curl`, quantizes them to NF4 `.hsfq` in parallel as shards arrive, and deletes each shard once consumed (peak disk ≈ final `.hsfq` + `--keep` shards). Export `HF_TOKEN` if needed.
+`helium moe convert --hf-repo` streams safetensors shards from Hugging Face with `curl`, quantizes them to **NF4** (4.50 bpw) or **Blackwell OCP MXFP4** (`--quant mxfp4`, `E2M1`+`E8M0`, 4.25 bpw) `.hsfq` in parallel as shards arrive, and deletes each shard once consumed (peak disk ≈ final `.hsfq` + `--keep` shards). Export `HF_TOKEN` if needed.
 
 ```bash
 mkdir -p models /tmp/dl
 
-# 1) Qwen3-235B-A22B (94 layers, ~135 GB .hsfq)
+# 1) Qwen3-235B-A22B (94 layers, ~135 GB NF4 or ~126 GB Blackwell MXFP4 .hsfq)
 ./target/release/helium moe convert \
   --hf-repo Qwen/Qwen3-235B-A22B \
+  --quant mxfp4 \
   --out models/qwen3-235b-a22b.hsfq \
   --download-dir /tmp/dl --keep 3 --dl-jobs 4
 
-# 2) Qwen3-30B-A3B (48 layers, ~18 GB .hsfq)
+# 2) Qwen3-30B-A3B (48 layers, ~18 GB NF4 or ~17 GB MXFP4 .hsfq)
 ./target/release/helium moe convert \
   --hf-repo Qwen/Qwen3-30B-A3B \
+  --quant mxfp4 \
   --out models/qwen3-30b-a3b.hsfq \
   --download-dir /tmp/dl --keep 3 --dl-jobs 4
+
+# Inspect any .hsfq file's quant format, bpw, and architecture
+./target/release/helium moe inspect --model models/qwen3-235b-a22b.hsfq
 ```
 
 Sanity-check memory layout before training (no GPU allocation required):
 
 ```bash
-./target/release/helium moe plan --model 235b --seq 2048 --devices 0,1 --split 47,47 --gpu-mem-gb 96,96
+./target/release/helium moe plan --model 235b --quant mxfp4 --seq 2048 --devices 0,1 --split 47,47 --gpu-mem-gb 96,96
+./target/release/helium moe plan --model deepseek-v4-flash --quant mxfp4 --gpu-mem-gb 96,96
 ```
 
 ---
@@ -180,10 +186,18 @@ CUDA_VISIBLE_DEVICES=3 ./target/release/helium moe serve \
   --backend cuda \
   --model models/qwen3-30b-a3b.hsfq \
   --adapter runs/q30b_grpo_mt/adapter.safetensors \
+  --kv-fp8 --prefix-cache-mb 512 --max-batch 8 \
   --port 8080
 ```
 
-CUDA Graphs are enabled by default for decode (`HSF_GRAPHS=1`; set `HSF_GRAPHS=0` to debug eager mode).
+CUDA Graphs (`HSF_GRAPHS=1`), Prefix KV-Cache reuse (`--prefix-cache-mb`, stats on `GET /health`), OpenAI `tools`/`tool_calls`, and `response_format` (`json_object` / `json_schema`) constrained decoding are all active out of the box.
+
+Drive your local 30B or 235B server directly with Helium's built-in ReAct coding agent:
+
+```bash
+./target/release/helium agent --server http://127.0.0.1:8080 --model models \
+  --workspace . --prompt "Audit crates/helium-serve/src/schema.rs for edge cases."
+```
 
 ---
 
@@ -282,4 +296,47 @@ head -c 4000000 /data/corpus/fineweb_edu/* > /tmp/val.txt
 ```
 
 To **continue** a HuggingFace BF16 checkpoint downloaded from RunPod (e.g., `artifacts/helium_1b_base/hf_bf16`), pass `--hf-dir artifacts/helium_1b_base/hf_bf16` to `helium cpt` with `--schedule wsd`.
+
+---
+
+## 9. DeepSeek-V3 / R1 / V2-Lite & DeepSeek-V4 (MXFP4 + Multi-GPU GPipe)
+
+Helium auto-detects `deepseek_v2`, `deepseek_v3`, and `deepseek_v4` (`DeepseekV4ForCausalLM`, including mHC Sinkhorn–Knopp hyper-connections, Compressed Sparse Attention + Lightning Indexer, Hash-Routing early MoE, and zero-VRAM `mmap` **Engram** tables) across `convert`, `inspect`, `plan`, `generate`, `serve`, `sft`, `dpo`, and `grpo`:
+
+```bash
+# 1. Plan VRAM across 2× RTX PRO 6000 Blackwell (192 GB total) with MXFP4 (4.25 bpw)
+./target/release/helium moe plan --model deepseek-v4-flash --quant mxfp4 --gpu-mem-gb 96,96
+
+# 2. Convert a local HuggingFace DeepSeek-V3 / V4 directory to MXFP4 .hsfq
+./target/release/helium moe convert \
+  --model /data/hf/DeepSeek-V4-Flash \
+  --quant mxfp4 \
+  --out models/deepseek-v4-flash-mxfp4.hsfq
+
+# 3. Multi-GPU GPipe QLoRA SFT / DPO / GRPO across GPUs 0,1
+./target/release/helium moe sft \
+  --backend cuda \
+  --model models/deepseek-v4-flash-mxfp4.hsfq \
+  --devices 0,1 \
+  --data artifacts/asan/rft_sft.jsonl \
+  --lr 1e-4 --steps 200 --lora-r 16 --lora-alpha 32 \
+  --out runs/dsv4_sft
+
+./target/release/helium moe grpo \
+  --backend cuda \
+  --model models/deepseek-v4-flash-mxfp4.hsfq \
+  --adapter runs/dsv4_sft/adapter_model.safetensors \
+  --devices 0,1 \
+  --prompts artifacts/asan/grpo_train.jsonl \
+  --reward-cmd "./target/asan_bench reward" \
+  --tool-cmd "./target/asan_bench tool" \
+  --max-turns 3 --group 4 --max-new 512 --lr 2e-5 --steps 100 \
+  --out runs/dsv4_grpo
+
+# 4. Serve DeepSeek-V3 / V4 over OpenAI HTTP/SSE (with tool_calls & JSON-schema response_format)
+./target/release/helium moe serve \
+  --backend cuda \
+  --model models/deepseek-v4-flash-mxfp4.hsfq \
+  --port 8091
+```
 

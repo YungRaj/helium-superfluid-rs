@@ -162,6 +162,23 @@ unsafe extern "C" {
         n: i32,
         k: i32,
     );
+    /// Computes native GGUF `Q4_K` (256-element super-block, 144 bytes/block) GEMV `y = W * x`.
+    pub fn helium_q4k_matvec_f32(
+        blocks: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        out_dim: i32,
+        in_dim: i32,
+    );
+    /// Computes batched native GGUF `Q4_K` GEMM `y[m, out_dim] = x[m, in_dim] * W[out_dim, in_dim]^T`.
+    pub fn helium_q4k_matmul_f32(
+        blocks: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        m: i32,
+        out_dim: i32,
+        in_dim: i32,
+    );
 
     /// Row-major single-precision matrix multiplication (`C = alpha * op(A) * op(B) + beta * C`).
     pub fn hsf_sgemm(
@@ -661,6 +678,12 @@ pub fn sgemm_q8_0(
 /// Number of weights per symmetric `Q4_0` quantization block.
 pub const Q4_0_BLOCK_SIZE: usize = 32;
 
+/// Number of weights per GGUF `Q4_K` super-block (`QK_K = 256`).
+pub const Q4_K_BLOCK_SIZE: usize = 256;
+
+/// Byte size of one GGUF `block_q4_K` super-block (`2 + 2 + 12 + 128 = 144` bytes = 4.50 bpw).
+pub const Q4_K_BLOCK_BYTES: usize = 144;
+
 /// Quantizes a row-major `[rows, cols]` F32 matrix into symmetric block-32 `Q4_0` format.
 ///
 /// Each block of 32 weights stores one `f32` scale (`amax / 7.0`) and 16 packed bytes where:
@@ -709,6 +732,56 @@ pub fn sgemm_q4_0(
             m as i32,
             n as i32,
             k as i32,
+        );
+    }
+}
+
+/// Computes native GGUF `Q4_K` GEMV `y[out_dim] = W[out_dim, in_dim] * x[in_dim]`.
+///
+/// Dispatches to Apple Metal GPU when the active backend is `DeviceBackend::Metal`,
+/// otherwise uses multi-threaded ARM NEON / x86 AVX2 / scalar CPU SIMD.
+pub fn q4k_matvec_f32(blocks: &[u8], x: &[f32], y: &mut [f32], out_dim: usize, in_dim: usize) {
+    assert_eq!(in_dim % Q4_K_BLOCK_SIZE, 0, "Q4_K in_dim must be a multiple of 256");
+    let blocks_per_row = in_dim / Q4_K_BLOCK_SIZE;
+    assert_eq!(blocks.len(), out_dim * blocks_per_row * Q4_K_BLOCK_BYTES);
+    assert_eq!(x.len(), in_dim);
+    assert_eq!(y.len(), out_dim);
+    unsafe {
+        helium_q4k_matvec_f32(
+            blocks.as_ptr(),
+            x.as_ptr(),
+            y.as_mut_ptr(),
+            out_dim as i32,
+            in_dim as i32,
+        );
+    }
+}
+
+/// Computes batched native GGUF `Q4_K` GEMM `y[m, out_dim] = x[m, in_dim] * W[out_dim, in_dim]^T`.
+///
+/// Dispatches to Apple Metal GPU when the active backend is `DeviceBackend::Metal`,
+/// otherwise uses multi-threaded ARM NEON / x86 AVX2 / scalar CPU SIMD.
+pub fn q4k_matmul_f32(
+    blocks: &[u8],
+    x: &[f32],
+    y: &mut [f32],
+    m: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    assert_eq!(in_dim % Q4_K_BLOCK_SIZE, 0, "Q4_K in_dim must be a multiple of 256");
+    let blocks_per_row = in_dim / Q4_K_BLOCK_SIZE;
+    assert_eq!(blocks.len(), out_dim * blocks_per_row * Q4_K_BLOCK_BYTES);
+    assert_eq!(x.len(), m * in_dim);
+    assert_eq!(y.len(), m * out_dim);
+    unsafe {
+        helium_q4k_matmul_f32(
+            blocks.as_ptr(),
+            x.as_ptr(),
+            y.as_mut_ptr(),
+            m as i32,
+            out_dim as i32,
+            in_dim as i32,
         );
     }
 }
@@ -1251,6 +1324,171 @@ mod q4_tests {
                 );
             }
         }
+        set_backend(prev_backend);
+    }
+
+    fn ref_f16_to_f32(h: u16) -> f32 {
+        let sign = ((h as u32) & 0x8000) << 16;
+        let exp = ((h >> 10) & 0x1f) as u32;
+        let mant = (h & 0x03ff) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+        }
+        f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (mant << 13))
+    }
+
+    fn ref_get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+        if j < 4 {
+            (scales[j] & 63, scales[j + 4] & 63)
+        } else {
+            (
+                (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4),
+                (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+            )
+        }
+    }
+
+    fn ref_q4k_matvec(blocks: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+        let blocks_per_row = in_dim / Q4_K_BLOCK_SIZE;
+        let row_bytes = blocks_per_row * Q4_K_BLOCK_BYTES;
+        let mut y = vec![0.0f32; out_dim];
+        for o in 0..out_dim {
+            let mut acc = 0.0f64;
+            for sb in 0..blocks_per_row {
+                let blk = &blocks[o * row_bytes + sb * Q4_K_BLOCK_BYTES..][..Q4_K_BLOCK_BYTES];
+                let d = ref_f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+                let dmin = ref_f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) as f64;
+                let scales = &blk[4..16];
+                let qs = &blk[16..144];
+                for g in 0..4 {
+                    let (sc0, m0) = ref_get_scale_min_k4(2 * g, scales);
+                    let (sc1, m1) = ref_get_scale_min_k4(2 * g + 1, scales);
+                    let d1 = d * (sc0 as f64);
+                    let min1 = dmin * (m0 as f64);
+                    let d2 = d * (sc1 as f64);
+                    let min2 = dmin * (m1 as f64);
+                    let base = sb * 256 + g * 64;
+                    for l in 0..32 {
+                        let byte = qs[g * 32 + l];
+                        let w0 = d1 * ((byte & 0x0f) as f64) - min1;
+                        let w1 = d2 * ((byte >> 4) as f64) - min2;
+                        acc += w0 * (x[base + l] as f64) + w1 * (x[base + 32 + l] as f64);
+                    }
+                }
+            }
+            y[o] = acc as f32;
+        }
+        y
+    }
+
+    fn make_random_q4k_blocks(out_dim: usize, in_dim: usize, mut state: u64) -> Vec<u8> {
+        let n_blocks = out_dim * (in_dim / Q4_K_BLOCK_SIZE);
+        let mut out = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
+        let mut next_u32 = || -> u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        // Small positive f16 values in [0x2400..0x3400] (approx 0.004..0.25) so sums are well-scaled
+        let f16_pool: [u16; 8] = [0x2400, 0x2800, 0x2a00, 0x2c00, 0x2e00, 0x3000, 0x3200, 0x3400];
+        for b in 0..n_blocks {
+            let blk = &mut out[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES];
+            let d = f16_pool[(next_u32() as usize) % f16_pool.len()];
+            let dmin = f16_pool[(next_u32() as usize) % f16_pool.len()];
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+            for byte in &mut blk[4..144] {
+                *byte = (next_u32() & 0xff) as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_q4k_matvec_cpu_and_metal_accuracy() {
+        let prev_backend = get_backend();
+        let in_dims = [256usize, 512, 1024];
+        let out_dims = [1usize, 17, 256];
+
+        for &in_dim in &in_dims {
+            for &out_dim in &out_dims {
+                let blocks = make_random_q4k_blocks(out_dim, in_dim, 0x51a7_0001 ^ ((in_dim as u64) << 16) ^ (out_dim as u64));
+                let x = lcg_vec(in_dim, 0xdead_beef ^ (in_dim as u64));
+                let y_ref = ref_q4k_matvec(&blocks, &x, out_dim, in_dim);
+
+                // CPU SIMD (ARM NEON / x86 AVX2 / scalar)
+                let mut y_cpu = vec![0.0f32; out_dim];
+                set_backend(DeviceBackend::Cpu);
+                q4k_matvec_f32(&blocks, &x, &mut y_cpu, out_dim, in_dim);
+
+                for i in 0..out_dim {
+                    let denom = y_ref[i].abs().max(1e-3);
+                    let rel = (y_cpu[i] - y_ref[i]).abs() / denom;
+                    assert!(
+                        rel < 1e-4,
+                        "Q4_K CPU mismatch for ({out_dim}x{in_dim}) at [{i}]: cpu={} ref={} rel={rel}",
+                        y_cpu[i],
+                        y_ref[i]
+                    );
+                }
+
+                // Metal GPU on macOS
+                if metal_available() {
+                    let mut y_metal = vec![0.0f32; out_dim];
+                    set_backend(DeviceBackend::Metal);
+                    q4k_matvec_f32(&blocks, &x, &mut y_metal, out_dim, in_dim);
+
+                    for i in 0..out_dim {
+                        let denom = y_ref[i].abs().max(1e-3);
+                        let rel = (y_metal[i] - y_ref[i]).abs() / denom;
+                        assert!(
+                            rel < 1e-4,
+                            "Q4_K Metal mismatch for ({out_dim}x{in_dim}) at [{i}]: metal={} ref={} rel={rel}",
+                            y_metal[i],
+                            y_ref[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also test batched q4k_matmul_f32 (M=3, out_dim=33, in_dim=512)
+        let (m, out_dim, in_dim) = (3usize, 33usize, 512usize);
+        let blocks = make_random_q4k_blocks(out_dim, in_dim, 0xbeef_1234);
+        let x = lcg_vec(m * in_dim, 0x1122_3344);
+        let mut y_cpu = vec![0.0f32; m * out_dim];
+        set_backend(DeviceBackend::Cpu);
+        q4k_matmul_f32(&blocks, &x, &mut y_cpu, m, out_dim, in_dim);
+        for row in 0..m {
+            let y_ref = ref_q4k_matvec(&blocks, &x[row * in_dim..(row + 1) * in_dim], out_dim, in_dim);
+            for o in 0..out_dim {
+                let got = y_cpu[row * out_dim + o];
+                let rel = (got - y_ref[o]).abs() / y_ref[o].abs().max(1e-3);
+                assert!(rel < 1e-4, "Q4_K CPU batched mismatch at ({row},{o}): got={got} ref={}", y_ref[o]);
+            }
+        }
+        if metal_available() {
+            let mut y_metal = vec![0.0f32; m * out_dim];
+            set_backend(DeviceBackend::Metal);
+            q4k_matmul_f32(&blocks, &x, &mut y_metal, m, out_dim, in_dim);
+            for i in 0..m * out_dim {
+                let rel = (y_metal[i] - y_cpu[i]).abs() / y_cpu[i].abs().max(1e-3);
+                assert!(rel < 1e-4, "Q4_K Metal batched mismatch at [{i}]: metal={} cpu={}", y_metal[i], y_cpu[i]);
+            }
+        }
+
         set_backend(prev_backend);
     }
 }

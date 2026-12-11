@@ -11,12 +11,14 @@
 //!   recomputation schedule and all orchestration are exercised (and compared with the CPU reference
 //!   model) by `cargo test` on machines without a GPU.
 
+use crate::weights::WeightQuantFormat;
+
 /// A device address (0 = null). Byte offsets are added directly (`p + off`).
 pub type DPtr = u64;
 
-/// Device view of one sparse MoE block (mirrors `HsfMoeWeights`): bf16 router `[E, H]`, NF4 experts stored
-/// contiguously (`gate/up` codes `[E][I][H/2]`, scales `[E][I*H/64]`; `down` codes `[E][H][I/2]`, scales
-/// `[E][H*I/64]`).
+/// Device view of one sparse MoE block (mirrors `HsfMoeWeights`): bf16 router `[E, H]`, quantized experts
+/// stored contiguously (NF4: codes `[E][out*in/2]` u8 + scales `[E][out*in/64]` f32; MXFP4: codes
+/// `[E][out*in/2]` u8 + E8M0 scales `[E][out*in/32]` u8).
 #[derive(Clone, Copy, Debug)]
 pub struct MoeDev {
     pub hidden: usize,
@@ -24,6 +26,7 @@ pub struct MoeDev {
     pub n_experts: usize,
     pub top_k: usize,
     pub norm_topk: bool,
+    pub quant: WeightQuantFormat,
     pub router: DPtr,
     pub gate_codes: DPtr,
     pub gate_scales: DPtr,
@@ -92,6 +95,10 @@ pub trait Backend {
     // ---- QLoRA / MoE kernels (helium_qlora_api.h)
     fn nf4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult;
     fn nf4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult;
+    /// OCP MXFP4 (`E2M1` + `E8M0` block-32) forward: `Y[m, out] (+)= X[m, inp] @ W^T`.
+    fn mxfp4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult;
+    /// OCP MXFP4 (`E2M1` + `E8M0` block-32) backward: `dX[m, inp] (+)= dY[m, out] @ W`.
+    fn mxfp4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult;
     fn lora_fwd(&self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, y: DPtr, m: usize, inp: usize, out: usize, r: usize, scale: f32) -> BResult;
     fn lora_bwd(
         &self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, dy: DPtr, dtmp: DPtr, dx: DPtr, da: DPtr, db: DPtr, m: usize, inp: usize, out: usize, r: usize,

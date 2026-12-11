@@ -2,7 +2,8 @@
 //! Requires the `cuda` feature (otherwise the C++ stubs report "unsupported" and [`CudaBackend::new`]
 //! fails because no device is visible).
 
-use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, SampleArgs};
+use super::backend::{as_bytes, as_bytes_mut, AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, SampleArgs};
+use crate::weights::WeightQuantFormat;
 use helium_kernels as hk;
 use helium_kernels::decode_gpu as dg;
 use std::cell::RefCell;
@@ -46,6 +47,9 @@ impl CudaBackend {
     }
 
     fn moe_w(w: &MoeDev) -> BResult<hk::HsfMoeWeights> {
+        if w.quant != WeightQuantFormat::Nf4 {
+            return Err("CUDA fused MoE kernel currently supports NF4 experts only (use dense MXFP4 on CUDA or CPU/host backend for MXFP4 MoE)".into());
+        }
         Ok(hk::HsfMoeWeights {
             hidden: i(w.hidden, "moe hidden")?,
             inter: i(w.inter, "moe inter")?,
@@ -218,6 +222,38 @@ impl Backend for CudaBackend {
             unsafe { hk::hsf_nf4_linear_bwd(p(dy), p(codes), p(scales), p(dx), i(m, "m")?, i(inp, "in")?, i(out, "out")?, acc as i32) },
             "hsf_nf4_linear_bwd",
         ))
+    }
+    fn mxfp4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        self.t(if m <= 8 { "mxfp4_fwd_gemv" } else { "mxfp4_fwd_gemm" }, || rc(
+            unsafe { hk::hsf_mxfp4_gemm_fwd(p(x), p(codes), p(scales), p(y), i(m, "m")?, i(out, "out")?, i(inp, "in")?, acc as i32) },
+            "hsf_mxfp4_gemm_fwd",
+        ))
+    }
+    fn mxfp4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        self.t("hsf_mxfp4_linear_bwd", || {
+            let w_dev = self.alloc(out * inp * 4)?;
+            let res = (|| {
+                rc(unsafe { hk::hsf_mxfp4_dequantize(p(codes), p(scales), p(w_dev), i(out, "out")?, i(inp, "in")?) }, "hsf_mxfp4_dequantize")?;
+                let mut w_host = vec![0.0f32; out * inp];
+                let mut dy_host = vec![0.0f32; m * out];
+                let mut dx_host = vec![0.0f32; m * inp];
+                self.d2h(as_bytes_mut(&mut w_host), w_dev)?;
+                self.d2h(as_bytes_mut(&mut dy_host), dy)?;
+                if acc {
+                    self.d2h(as_bytes_mut(&mut dx_host), dx)?;
+                }
+                hk::sgemm(false, false, m, inp, out, 1.0, &dy_host, &w_host, if acc { 1.0 } else { 0.0 }, &mut dx_host);
+                self.h2d(dx, as_bytes(&dx_host))
+            })();
+            self.free(w_dev);
+            res
+        })
     }
     fn lora_fwd(&self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, y: DPtr, m: usize, inp: usize, out: usize, r: usize, scale: f32) -> BResult {
         if m == 0 {

@@ -5,7 +5,7 @@ use super::plan::{self, Geometry, LORA_SLOTS};
 use crate::config::Qwen3MoeConfig;
 use crate::lora::{LoraAdamW, LoraAdapter, LoraLayer, LoraSet};
 use crate::model::rope_inv_freq;
-use crate::weights::{FfnWeights, LayerWeights, Linear, Qwen3MoeWeights, WeightStore};
+use crate::weights::{FfnWeights, LayerWeights, Linear, Qwen3MoeWeights, WeightQuantFormat, WeightStore};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
@@ -13,6 +13,10 @@ use std::path::Path;
 /// Source of the frozen weights during upload, one decoder layer at a time.
 pub trait WeightFeed {
     fn config(&self) -> &Qwen3MoeConfig;
+    /// Quantization format of the frozen linear weights (default: `Nf4`).
+    fn quant(&self) -> WeightQuantFormat {
+        WeightQuantFormat::Nf4
+    }
     fn layer(&mut self, li: usize) -> BResult<Cow<'_, LayerWeights>>;
     /// bf16 `[vocab, hidden]`
     fn embed(&mut self) -> BResult<Cow<'_, [u16]>>;
@@ -24,6 +28,9 @@ pub trait WeightFeed {
 impl WeightFeed for &Qwen3MoeWeights {
     fn config(&self) -> &Qwen3MoeConfig {
         &self.config
+    }
+    fn quant(&self) -> WeightQuantFormat {
+        WeightQuantFormat::from_linear_format(self.linear_format).unwrap_or(WeightQuantFormat::Nf4)
     }
     fn layer(&mut self, li: usize) -> BResult<Cow<'_, LayerWeights>> {
         Ok(Cow::Borrowed(&self.layers[li]))
@@ -176,6 +183,7 @@ struct DLin {
     out: usize,
     inp: usize,
     bias: DPtr,
+    quant: WeightQuantFormat,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -432,7 +440,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
                         v
                     }
                 };
-                plan::auto_split(&cfg, &lora.config, &geo, &caps)?
+                plan::auto_split_quant(&cfg, &lora.config, &geo, &caps, feed.quant())?
             }
         };
         let ranges = plan::ranges_from_counts(&split);
@@ -516,19 +524,31 @@ impl<B: Backend> GpuQwen3Moe<B> {
     }
 
     fn up_lin(&mut self, l: &Linear, what: &str) -> BResult<DLin> {
-        let WeightStore::Nf4(q) = &l.w else {
-            return Err(format!("{what}: GPU trainer needs NF4 linear weights (load with LinearFormat::Nf4; got {})", l.format_name()));
+        let (codes, scales, quant) = match &l.w {
+            WeightStore::Nf4(q) => {
+                if l.in_dim % 64 != 0 || l.out_dim % 64 != 0 {
+                    return Err(format!("{what}: NF4 dims [{}, {}] must be multiples of 64", l.out_dim, l.in_dim));
+                }
+                (self.up_bytes(&q.codes)?, self.up_bytes(as_bytes(&q.absmax))?, WeightQuantFormat::Nf4)
+            }
+            WeightStore::MxFp4(q) => {
+                if l.in_dim == 0 || l.in_dim % 32 != 0 || l.out_dim == 0 {
+                    return Err(format!("{what}: MXFP4 dims [{}, {}] invalid (in_dim must be non-zero multiple of 32)", l.out_dim, l.in_dim));
+                }
+                (self.up_bytes(&q.codes)?, self.up_bytes(&q.scales)?, WeightQuantFormat::MxFp4)
+            }
+            _ => {
+                return Err(format!(
+                    "{what}: GPU trainer needs NF4 or MXFP4 linear weights (load with LinearFormat::Nf4 or LinearFormat::MxFp4; got {})",
+                    l.format_name()
+                ));
+            }
         };
-        if l.in_dim % 64 != 0 || l.out_dim % 64 != 0 {
-            return Err(format!("{what}: dims [{}, {}] must be multiples of 64", l.out_dim, l.in_dim));
-        }
-        let codes = self.up_bytes(&q.codes)?;
-        let scales = self.up_bytes(as_bytes(&q.absmax))?;
         let bias = match &l.bias {
             Some(b) => self.up_bytes(as_bytes(b))?,
             None => 0,
         };
-        Ok(DLin { codes, scales, out: l.out_dim, inp: l.in_dim, bias })
+        Ok(DLin { codes, scales, out: l.out_dim, inp: l.in_dim, bias, quant })
     }
 
     fn build_part<Fd: WeightFeed>(&mut self, dev: usize, layers: Range<usize>, feed: &mut Fd) -> BResult<Part> {
@@ -567,22 +587,40 @@ impl<B: Backend> GpuQwen3Moe<B> {
                     let (e, im) = (c.num_experts, c.moe_intermediate_size);
                     let WeightStore::Bf16(rw) = &m.router.w else { return Err(format!("{}: router must be bf16", nm("mlp.gate"))) };
                     let router = self.up_bytes(as_bytes(rw))?;
-                    // experts contiguous per projection: codes [E][out*in/2], scales [E][out*in/64]
+                    let quant = match m.experts.first().map(|ex| &ex.gate_proj.w) {
+                        Some(WeightStore::Nf4(_)) => WeightQuantFormat::Nf4,
+                        Some(WeightStore::MxFp4(_)) => WeightQuantFormat::MxFp4,
+                        _ => return Err(format!("{}: experts must be NF4 or MXFP4", nm("mlp.experts"))),
+                    };
+                    // experts contiguous per projection: codes [E][out*in/2], scales [E][scale_bytes]
                     let mut ptrs = [(0u64, 0u64); 3];
                     for (j, (o, i)) in [(im, h), (im, h), (h, im)].into_iter().enumerate() {
-                        let (cb, sb) = plan::nf4_bytes(o, i);
+                        let (cb, sb) = plan::quant_bytes(o, i, quant);
                         let cp = self.alloc(e * cb)?;
                         let sp = self.alloc(e * sb)?;
                         for (ei, ex) in m.experts.iter().enumerate() {
                             let l = [&ex.gate_proj, &ex.up_proj, &ex.down_proj][j];
-                            let WeightStore::Nf4(q) = &l.w else {
-                                return Err(format!("{}: expert {ei} not NF4 (load with LinearFormat::Nf4)", nm("mlp.experts")));
-                            };
                             if l.out_dim != o || l.in_dim != i || l.bias.is_some() {
                                 return Err(format!("{}: expert {ei} has unexpected shape", nm("mlp.experts")));
                             }
-                            self.be.h2d(cp + (ei * cb) as u64, &q.codes)?;
-                            self.be.h2d(sp + (ei * sb) as u64, as_bytes(&q.absmax))?;
+                            match (quant, &l.w) {
+                                (WeightQuantFormat::Nf4, WeightStore::Nf4(q)) => {
+                                    self.be.h2d(cp + (ei * cb) as u64, &q.codes)?;
+                                    self.be.h2d(sp + (ei * sb) as u64, as_bytes(&q.absmax))?;
+                                }
+                                (WeightQuantFormat::MxFp4, WeightStore::MxFp4(q)) => {
+                                    self.be.h2d(cp + (ei * cb) as u64, &q.codes)?;
+                                    self.be.h2d(sp + (ei * sb) as u64, &q.scales)?;
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "{}: expert {ei} quant mismatch (expected {}, got {})",
+                                        nm("mlp.experts"),
+                                        quant.name(),
+                                        l.format_name()
+                                    ));
+                                }
+                            }
                         }
                         ptrs[j] = (cp, sp);
                     }
@@ -592,6 +630,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
                         n_experts: e,
                         top_k: c.num_experts_per_tok,
                         norm_topk: c.norm_topk_prob,
+                        quant,
                         router,
                         gate_codes: ptrs[0].0,
                         gate_scales: ptrs[0].1,
@@ -992,7 +1031,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
     #[allow(clippy::too_many_arguments)]
     fn lin_fwd(&self, w: &Work, l: &DLayer, s: usize, x: DPtr, y: DPtr, n: usize, acc: bool) -> BResult {
         let li = Self::lin_of(l, s);
-        self.be.nf4_fwd(x, li.codes, li.scales, y, n, li.inp, li.out, acc)?;
+        match li.quant {
+            WeightQuantFormat::Nf4 => self.be.nf4_fwd(x, li.codes, li.scales, y, n, li.inp, li.out, acc)?,
+            WeightQuantFormat::MxFp4 => self.be.mxfp4_fwd(x, li.codes, li.scales, y, n, li.inp, li.out, acc)?,
+        }
         if li.bias != 0 {
             self.be.add_bias(y, li.bias, n, li.out)?;
         }
@@ -1005,7 +1047,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
     #[allow(clippy::too_many_arguments)]
     fn lin_bwd(&self, w: &Work, l: &DLayer, s: usize, x: DPtr, dy: DPtr, dx: DPtr, n: usize, acc: bool) -> BResult {
         let li = Self::lin_of(l, s);
-        self.be.nf4_bwd(dy, li.codes, li.scales, dx, n, li.inp, li.out, acc)?;
+        match li.quant {
+            WeightQuantFormat::Nf4 => self.be.nf4_bwd(dy, li.codes, li.scales, dx, n, li.inp, li.out, acc)?,
+            WeightQuantFormat::MxFp4 => self.be.mxfp4_bwd(dy, li.codes, li.scales, dx, n, li.inp, li.out, acc)?,
+        }
         if let (true, Some(a)) = (self.lora_enabled, l.lora[s]) {
             self.be.lora_bwd(x, a.a, a.b, w.tmp[s], dy, w.dtmp, dx, a.ga, a.gb, n, a.inp, a.out, self.template.config.r, self.scale)?;
         }

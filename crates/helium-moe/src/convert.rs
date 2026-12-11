@@ -21,7 +21,7 @@
 
 use crate::config::Qwen3MoeConfig;
 use crate::st::{bytes_to_bf16, bytes_to_f32, Dtype, StFile, StWriter};
-use crate::weights::{canonical_tensors, check_finite, hsfq_plan, Linear, LinearFormat, TensorKind, WeightStore};
+use crate::weights::{canonical_tensors, check_finite, hsfq_plan, Linear, LinearFormat, TensorKind, WeightQuantFormat, WeightStore};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,6 +54,14 @@ pub struct StreamOpts {
 impl Default for StreamOpts {
     fn default() -> Self {
         Self { fmt: LinearFormat::Nf4, jobs: 0, prefetch: 2, dl_jobs: 2, group_bytes: 4 << 30, delete_shards: true, verbose: false }
+    }
+}
+
+impl StreamOpts {
+    /// Set the 4-bit weight quantization format (`Nf4` or `MxFp4`).
+    pub fn with_quant(mut self, quant: WeightQuantFormat) -> Self {
+        self.fmt = quant.to_linear_format();
+        self
     }
 }
 
@@ -217,6 +225,7 @@ impl Store<'_> {
 
 enum Produced {
     Nf4(Vec<u8>, Vec<f32>),
+    MxFp4(Vec<u8>, Vec<u8>),
     F32(Vec<f32>),
     U16(Vec<u16>),
 }
@@ -254,6 +263,7 @@ fn produce(files: &HashMap<String, Arc<StFile>>, s: &SourceRef, name: &str, kind
             let l: Linear = Linear::from_f32(&d, *out, *inp, fmt)?;
             match l.w {
                 WeightStore::Nf4(q) => Produced::Nf4(q.codes, q.absmax),
+                WeightStore::MxFp4(q) => Produced::MxFp4(q.codes, q.scales),
                 WeightStore::Bf16(b) => Produced::U16(b),
                 WeightStore::F32(f) => Produced::F32(f),
             }
@@ -431,6 +441,10 @@ fn convert_core(cfg: &Qwen3MoeConfig, wm: &BTreeMap<String, String>, store: &Sto
                     Produced::Nf4(codes, absmax) => {
                         w.write(&format!("{name}.nf4"), &codes)?;
                         w.write_f32(&format!("{name}.absmax"), &absmax)?;
+                    }
+                    Produced::MxFp4(codes, scales) => {
+                        w.write(&format!("{name}.mxfp4"), &codes)?;
+                        w.write(&format!("{name}.e8m0"), &scales)?;
                     }
                     Produced::F32(v) => w.write_f32(name, &v)?,
                     Produced::U16(v) => w.write_u16(name, &v)?,

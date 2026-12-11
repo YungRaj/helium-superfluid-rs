@@ -510,6 +510,14 @@ impl StWriter {
         self.write(name, &b)
     }
 
+    pub fn write_i64(&mut self, name: &str, v: &[i64]) -> Result<(), String> {
+        let mut b = Vec::with_capacity(v.len() * 8);
+        for x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        self.write(name, &b)
+    }
+
     pub fn finish(mut self) -> Result<(), String> {
         if self.next != self.plan.len() {
             return Err(format!(

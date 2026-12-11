@@ -2,7 +2,7 @@
 
 use crate::args::{get_arg, load_model_from_args, load_tokenizer_from_args, parse_quantize_arg};
 use crate::bench;
-use helium_agent::{generate_text, run_agent, run_repl, AgentConfig};
+use helium_agent::{generate_text, run_agent, run_agent_remote, run_repl, AgentConfig, RemoteAgentConfig};
 use helium_core::gguf::{export_gguf, GgufQuant, GgufTokenizer};
 use helium_core::safetensors::save_hf_dir;
 use helium_core::{ModelConfig, RagIndex, SamplerConfig, Transformer};
@@ -310,16 +310,21 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.3".into())
         .parse()
         .map_err(|e| format!("{e}"))?;
-    let quant_scheme = parse_quantize_arg(args)?;
-
-    let tok = load_tokenizer_from_args(args)?;
-    let (model, step) = load_model_from_args(args)?;
     let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
     let rag_index = get_arg(args, "--rag").map(PathBuf::from);
     let rag_top_k = get_arg(args, "--rag-top-k")
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
+    let max_new_tokens: usize = get_arg(args, "--max-tokens")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let max_turns: usize = get_arg(args, "--max-turns")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+
     let mut cfg = AgentConfig {
+        max_new_tokens,
+        max_turns,
         workspace: workspace.clone(),
         skills_dir,
         rag_index,
@@ -327,6 +332,30 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
+
+    if let Some(server_url) = get_arg(args, "--server") {
+        let model = get_arg(args, "--model").unwrap_or_else(|| "helium-superfluid".into());
+        let api_key = get_arg(args, "--api-key");
+        println!(
+            "[Helium Agent] server={} | model={} | temp={} | workspace={}",
+            server_url,
+            model,
+            temp,
+            workspace.display()
+        );
+        let remote_cfg = RemoteAgentConfig {
+            server_url,
+            model,
+            api_key,
+            agent: cfg,
+        };
+        run_agent_remote(&prompt, &remote_cfg)?;
+        return Ok(());
+    }
+
+    let quant_scheme = parse_quantize_arg(args)?;
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
     if let Some(scheme) = quant_scheme {
         let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
         let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);

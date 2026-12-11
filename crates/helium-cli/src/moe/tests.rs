@@ -362,7 +362,15 @@ fn serve_worker_batching_and_oversized_prompt_isolation() {
     let mut receivers = Vec::new();
     for (p, n) in &prompts {
         let (etx, erx) = std::sync::mpsc::channel();
-        jtx.send(super::serve::Job { prompt: p.clone(), max_new: *n, sampler: greedy.clone(), seed: 42, events: etx }).unwrap();
+        jtx.send(super::serve::Job {
+            prompt: p.clone(),
+            max_new: *n,
+            sampler: greedy.clone(),
+            seed: 42,
+            response_format: helium_serve::ResponseFormat::Text,
+            events: etx,
+        })
+        .unwrap();
         receivers.push(erx);
     }
     let (bad_tx, bad_rx) = std::sync::mpsc::channel();
@@ -371,6 +379,7 @@ fn serve_worker_batching_and_oversized_prompt_isolation() {
         max_new: 4,
         sampler: greedy.clone(),
         seed: 42,
+        response_format: helium_serve::ResponseFormat::Text,
         events: bad_tx,
     })
     .unwrap();
@@ -813,4 +822,223 @@ fn deepseek_fixture_generate_and_serve_e2e() {
     th.join().unwrap();
     let _ = std::fs::remove_dir_all(&ds_dir);
     let _ = std::fs::remove_dir_all(&v2_dir);
+}
+
+#[test]
+fn mxfp4_cli_convert_inspect_plan_and_generate() {
+    let d = tmp("mxfp4_cli");
+    let hsfq = d.join("m_mxfp4.hsfq");
+    super::cmd_moe(&[
+        "convert".into(),
+        "--model".into(),
+        fixture_dir().display().to_string(),
+        "--out".into(),
+        hsfq.display().to_string(),
+        "--quant".into(),
+        "mxfp4".into(),
+    ])
+    .unwrap();
+    assert!(hsfq.is_file());
+    assert!(d.join("tokenizer.json").is_file());
+
+    // inspect reports mxfp4
+    let info = helium_moe::inspect_hsfq(&hsfq).unwrap();
+    assert_eq!(info.linear_format, helium_moe::LinearFormat::MxFp4);
+    super::cmd_moe(&["inspect".into(), "--model".into(), hsfq.display().to_string()]).unwrap();
+
+    // plan with --quant mxfp4 (both preset and .hsfq auto-detection)
+    super::cmd_moe(&[
+        "plan".into(),
+        "--model".into(),
+        "30b".into(),
+        "--quant".into(),
+        "mxfp4".into(),
+        "--seq".into(),
+        "2048".into(),
+        "--devices".into(),
+        "0,1".into(),
+    ])
+    .unwrap();
+    super::cmd_moe(&["plan".into(), "--model".into(), hsfq.display().to_string(), "--seq".into(), "64".into()]).unwrap();
+
+    // load MXFP4 .hsfq and generate deterministically; compare with --quant mxfp4 direct HF load
+    let o_hsfq = ModelOpts::parse(&Args(vec![
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--lora-r".into(),
+        "8".into(),
+        "--seed".into(),
+        "5".into(),
+    ]))
+    .unwrap();
+    let mut e_hsfq = Engine::load(HostBackend::new(1), &o_hsfq, 2, 64).unwrap();
+
+    let o_hf = ModelOpts::parse(&Args(vec![
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        fixture_dir().display().to_string(),
+        "--quant".into(),
+        "mxfp4".into(),
+        "--lora-r".into(),
+        "8".into(),
+        "--seed".into(),
+        "5".into(),
+    ]))
+    .unwrap();
+    let mut e_hf = Engine::load(HostBackend::new(1), &o_hf, 2, 64).unwrap();
+
+    let p = e_hsfq.tok.encode("hello world");
+    let g = SamplerConfig { temperature: 0.0, ..Default::default() };
+    let out_hsfq = e_hsfq.generate(&[p.clone()], 6, &g, 1).unwrap();
+    let out_hf = e_hf.generate(&[p], 6, &g, 1).unwrap();
+    assert_eq!(out_hsfq[0].tokens.len(), 6);
+    assert_eq!(out_hsfq[0].tokens, out_hf[0].tokens);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn deepseek_v4_cli_fixture_convert_mxfp4_inspect_generate_and_plan() {
+    let d = tmp("dsv4_cli");
+    let hf_dir = d.join("v4_hf");
+    let hsfq = d.join("v4_mxfp4.hsfq");
+
+    // 1. fixture --deepseek-v4
+    super::cmd_moe(&[
+        "fixture".into(),
+        "--deepseek-v4".into(),
+        "--out".into(),
+        hf_dir.display().to_string(),
+        "--seed".into(),
+        "19".into(),
+    ])
+    .unwrap();
+    assert!(super::is_deepseek_dir(&hf_dir));
+    assert_eq!(super::detect_deepseek_kind(&hf_dir).as_deref(), Some("deepseek_v4"));
+
+    // 2. convert --quant mxfp4
+    super::cmd_moe(&[
+        "convert".into(),
+        "--model".into(),
+        hf_dir.display().to_string(),
+        "--out".into(),
+        hsfq.display().to_string(),
+        "--quant".into(),
+        "mxfp4".into(),
+    ])
+    .unwrap();
+    assert!(hsfq.is_file());
+    assert!(super::is_deepseek_dir(&hsfq));
+    assert_eq!(super::detect_deepseek_kind(&hsfq).as_deref(), Some("deepseek_v4"));
+
+    // 3. inspect
+    super::cmd_moe(&["inspect".into(), "--model".into(), hsfq.display().to_string()]).unwrap();
+
+    // 4. generate from quantized .hsfq
+    super::cmd_moe(&[
+        "generate".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--prompt".into(),
+        "hello".into(),
+        "--max-new".into(),
+        "4".into(),
+        "--temperature".into(),
+        "0".into(),
+    ])
+    .unwrap();
+
+    // 5. plan --preset deepseek-v4-pro --quant mxfp4
+    super::cmd_moe(&[
+        "plan".into(),
+        "--preset".into(),
+        "deepseek-v4-pro".into(),
+        "--quant".into(),
+        "mxfp4".into(),
+        "--devices".into(),
+        "0,1,2,3,4,5,6,7".into(),
+        "--gpu-mem-gb".into(),
+        "192".into(),
+        "--seq".into(),
+        "4096".into(),
+    ])
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn moe_serve_response_format_json_constraint() {
+    use helium_serve::{ChatEngine, ChatMessage, ChatRequest, GenParams, JsonSchema, ResponseFormat};
+
+    // Test MoeChat (Qwen3-MoE engine) with JsonObject & JsonSchema
+    let a = Args(vec![
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        fixture_dir().display().to_string(),
+        "--max-batch".into(),
+        "1".into(),
+        "--max-seq".into(),
+        "256".into(),
+        "--stream-chunk".into(),
+        "2".into(),
+    ]);
+    let (engine, _handle) = super::start_serve_engine(&a).unwrap();
+
+    // JsonObject constraint (non-streaming + delta capture)
+    let req_obj = ChatRequest {
+        messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
+        params: GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 7, stop: Vec::new() },
+        enable_thinking: Some(false),
+        tools: Vec::new(),
+        response_format: ResponseFormat::JsonObject,
+    };
+    let mut streamed = String::new();
+    let res_obj = engine
+        .chat(&req_obj, &mut |d| {
+            if let helium_serve::Delta::Content(s) = d {
+                streamed.push_str(s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(res_obj.content, streamed);
+    assert!(
+        res_obj.content.trim_start().starts_with('{'),
+        "JsonObject constrained output must start with '{{', got {:?}",
+        res_obj.content
+    );
+
+    // JsonSchema constraint on DeepSeek-V4 .hsfq via DeepSeekChat
+    let d = tmp("dsv4_serve_json");
+    let hf_dir = d.join("v4_hf");
+    let hsfq = d.join("v4.hsfq");
+    super::write_deepseek_v4_fixture(&hf_dir, 41).unwrap();
+    helium_moe::deepseek_gpu::convert_deepseek_v4_to_hsfq(&hf_dir, &hsfq, helium_moe::LinearFormat::MxFp4).unwrap();
+    std::fs::copy(hf_dir.join("tokenizer.json"), d.join("tokenizer.json")).unwrap();
+    let ds_args = Args(vec!["--model".into(), hsfq.display().to_string()]);
+    let ds_engine = super::start_deepseek_serve_engine(&ds_args).unwrap();
+    let schema_json = helium_core::json::parse_json(
+        r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#,
+    )
+    .unwrap();
+    let schema = JsonSchema::from_json(&schema_json).unwrap();
+    let req_schema = ChatRequest {
+        messages: vec![ChatMessage { role: "user".into(), content: "status".into(), ..Default::default() }],
+        params: GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 9, stop: Vec::new() },
+        enable_thinking: Some(false),
+        tools: Vec::new(),
+        response_format: ResponseFormat::JsonSchema { name: "status".into(), schema, strict: true },
+    };
+    let res_ds = ds_engine.chat(&req_schema, &mut |_| true).unwrap();
+    assert!(
+        res_ds.content.trim_start().starts_with('{'),
+        "DeepSeek-V4 JsonSchema output must start with '{{', got {:?}",
+        res_ds.content
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
 }

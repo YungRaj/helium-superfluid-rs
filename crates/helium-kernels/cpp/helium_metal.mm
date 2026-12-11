@@ -111,6 +111,67 @@ kernel void sgemm_q4_0(
         C[m * p.N + n] = acc;
     }
 }
+
+// Native GGUF Q4_K (ggml_type 12, 256-element super-blocks, 144 bytes/block) GEMV/GEMM.
+// One 32-thread simdgroup computes each output element y[m, n] with coalesced 32-byte qs reads.
+kernel void q4k_matvec(
+    device const uchar* blocks [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Q4GemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    uint n = tgid.x * 4u + tid.y;
+    uint m = tgid.y;
+    uint lane = tid.x; // 0..31
+    if (m >= p.M || n >= p.N) return;
+
+    uint x_row = m * p.K;
+    uint b_row_sb = n * p.blocksPerRow;
+    float acc = 0.0f;
+
+    for (uint sb = 0; sb < p.blocksPerRow; ++sb) {
+        device const uchar* blk = blocks + (b_row_sb + sb) * 144u;
+        float d = float(as_type<half>(ushort(blk[0]) | (ushort(blk[1]) << 8)));
+        float dmin = float(as_type<half>(ushort(blk[2]) | (ushort(blk[3]) << 8)));
+        device const uchar* sc = blk + 4u;
+        device const uchar* qs = blk + 16u;
+        uint x_sb = x_row + sb * 256u;
+
+        for (uint g = 0; g < 4u; ++g) {
+            uint j0 = 2u * g;
+            uint j1 = j0 + 1u;
+            uchar sc0, m0, sc1, m1;
+            if (j0 < 4u) {
+                sc0 = sc[j0] & 63u;
+                m0  = sc[j0 + 4u] & 63u;
+                sc1 = sc[j1] & 63u;
+                m1  = sc[j1 + 4u] & 63u;
+            } else {
+                sc0 = (sc[j0 + 4u] & 0x0Fu) | ((sc[j0 - 4u] >> 6) << 4);
+                m0  = (sc[j0 + 4u] >> 4)    | ((sc[j0] >> 6) << 4);
+                sc1 = (sc[j1 + 4u] & 0x0Fu) | ((sc[j1 - 4u] >> 6) << 4);
+                m1  = (sc[j1 + 4u] >> 4)    | ((sc[j1] >> 6) << 4);
+            }
+
+            float d1 = d * float(sc0);
+            float min1 = dmin * float(m0);
+            float d2 = d * float(sc1);
+            float min2 = dmin * float(m1);
+
+            uchar qbyte = qs[g * 32u + lane];
+            uint x_off = x_sb + g * 64u + lane;
+            acc = fma(x[x_off],       fma(d1, float(qbyte & 0x0Fu), -min1), acc);
+            acc = fma(x[x_off + 32u], fma(d2, float(qbyte >> 4),    -min2), acc);
+        }
+    }
+
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[m * p.N + n] = acc;
+    }
+}
 )";
 
 struct MetalContext {
@@ -118,6 +179,7 @@ struct MetalContext {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> gemm_pso = nil;
     id<MTLComputePipelineState> q4_pso = nil;
+    id<MTLComputePipelineState> q4k_pso = nil;
     std::mutex mu;
     bool ok = false;
 
@@ -140,6 +202,10 @@ struct MetalContext {
             id<MTLFunction> q4_fn = [lib newFunctionWithName:@"sgemm_q4_0"];
             if (q4_fn) {
                 q4_pso = [device newComputePipelineStateWithFunction:q4_fn error:&err];
+            }
+            id<MTLFunction> q4k_fn = [lib newFunctionWithName:@"q4k_matvec"];
+            if (q4k_fn) {
+                q4k_pso = [device newComputePipelineStateWithFunction:q4k_fn error:&err];
             }
             if (gemm_pso) ok = true;
         }
@@ -286,6 +352,74 @@ int32_t hsf_metal_sgemm_q4_0(
         [bufC release];
     }
     return 1;
+}
+
+int32_t helium_metal_q4k_matmul(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t M,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    auto& ctx = metal_ctx();
+    if (!ctx.ok || !ctx.q4k_pso || M <= 0 || out_dim <= 0 || in_dim <= 0 || (in_dim % 256) != 0) {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    @autoreleasepool {
+        uint32_t blocks_per_row = static_cast<uint32_t>(in_dim / 256);
+        size_t sizeB = static_cast<size_t>(out_dim) * blocks_per_row * 144;
+        size_t sizeX = static_cast<size_t>(M) * static_cast<size_t>(in_dim) * sizeof(float);
+        size_t sizeY = static_cast<size_t>(M) * static_cast<size_t>(out_dim) * sizeof(float);
+
+        id<MTLBuffer> bufB = [ctx.device newBufferWithBytes:blocks length:sizeB options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufX = [ctx.device newBufferWithBytes:x length:sizeX options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufY = [ctx.device newBufferWithLength:sizeY options:MTLResourceStorageModeShared];
+
+        struct {
+            uint32_t M, N, K, blocksPerRow;
+        } params = {
+            static_cast<uint32_t>(M),
+            static_cast<uint32_t>(out_dim),
+            static_cast<uint32_t>(in_dim),
+            blocks_per_row
+        };
+
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ctx.q4k_pso];
+        [enc setBuffer:bufB offset:0 atIndex:0];
+        [enc setBuffer:bufX offset:0 atIndex:1];
+        [enc setBuffer:bufY offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+        MTLSize tg = MTLSizeMake(32, 4, 1);
+        MTLSize groups = MTLSizeMake((static_cast<NSUInteger>(out_dim) + 3) / 4, static_cast<NSUInteger>(M), 1);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+        [enc endEncoding];
+
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        std::memcpy(y, [bufY contents], sizeY);
+
+        [bufB release];
+        [bufX release];
+        [bufY release];
+    }
+    return 1;
+}
+
+int32_t helium_metal_q4k_matvec(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    return helium_metal_q4k_matmul(blocks, x, y, 1, out_dim, in_dim);
 }
 
 } // extern "C"

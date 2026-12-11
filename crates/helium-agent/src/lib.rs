@@ -9,6 +9,9 @@ use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+pub mod client;
+pub use client::{http_post_json, openai_tool_definitions, run_agent_remote, RemoteAgentConfig};
+
 /// Runtime configuration for autonomous agent loops and interactive REPL sessions.
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -118,14 +121,14 @@ pub fn generate_text<M: InferModel>(
 }
 
 #[derive(Debug)]
-struct ToolCall {
-    name: String,
-    path: Option<String>,
-    content: Option<String>,
-    target: Option<String>,
-    replacement: Option<String>,
-    pattern: Option<String>,
-    command: Option<String>,
+pub(crate) struct ToolCall {
+    pub(crate) name: String,
+    pub(crate) path: Option<String>,
+    pub(crate) content: Option<String>,
+    pub(crate) target: Option<String>,
+    pub(crate) replacement: Option<String>,
+    pub(crate) pattern: Option<String>,
+    pub(crate) command: Option<String>,
 }
 
 fn extract_json_str(s: &str, key: &str) -> Option<String> {
@@ -263,7 +266,7 @@ fn find_recursive(dir: &Path, root: &Path, pat: &str, out: &mut Vec<String>) {
     }
 }
 
-fn execute_tool(workspace: &Path, call: &ToolCall, rag: Option<&RagIndex>, rag_top_k: usize) -> String {
+pub(crate) fn execute_tool(workspace: &Path, call: &ToolCall, rag: Option<&RagIndex>, rag_top_k: usize) -> String {
     match call.name.as_str() {
         "rag_search" => {
             let Some(idx) = rag else {
@@ -378,7 +381,7 @@ fn execute_tool(workspace: &Path, call: &ToolCall, rag: Option<&RagIndex>, rag_t
                 Err(e) => format!("error: {e}"),
             }
         }
-        "find_files" => {
+        "find_files" | "list_files" => {
             let pat = call.pattern.as_deref().unwrap_or("");
             let ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
             let mut files = Vec::new();

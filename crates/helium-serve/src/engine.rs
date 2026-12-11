@@ -6,6 +6,7 @@
 //! Qwen3-MoE QLoRA runtime in `helium moe serve`) plug in without touching the dense server. The engine owns
 //! prompt formatting (chat template), tokenization and generation; this module owns HTTP, JSON and SSE.
 
+use crate::schema::ResponseFormat;
 use crate::{json_escape, read_http_request, write_http_json};
 use helium_core::json::{parse_json, JsonValue};
 use std::io::Write;
@@ -62,6 +63,8 @@ pub struct ChatRequest {
     pub enable_thinking: Option<bool>,
     /// Compact JSON strings of tool definitions from the OpenAI `"tools"` array.
     pub tools: Vec<String>,
+    /// Requested structured output format (`text`, `json_object`, or `json_schema`).
+    pub response_format: ResponseFormat,
 }
 
 /// Streaming delta produced by an engine.
@@ -256,7 +259,17 @@ pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
         Some(arr) => arr.iter().map(json_to_string).collect(),
         None => Vec::new(),
     };
-    Ok(ChatRequest { messages, params: parse_gen_params(&json, 512), enable_thinking, tools })
+    let response_format = match json.get("response_format") {
+        Some(rf) => ResponseFormat::parse(rf)?,
+        None => ResponseFormat::Text,
+    };
+    Ok(ChatRequest {
+        messages,
+        params: parse_gen_params(&json, 512),
+        enable_thinking,
+        tools,
+        response_format,
+    })
 }
 
 fn sse(stream: &mut TcpStream, payload: &str) -> bool {
@@ -796,5 +809,37 @@ mod tests {
         assert_eq!(finish_reason, "tool_calls");
 
         th.join().unwrap();
+    }
+
+    #[test]
+    fn parses_response_format_in_chat_request() {
+        let r_obj = parse_chat_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#,
+        )
+        .unwrap();
+        assert_eq!(r_obj.response_format, ResponseFormat::JsonObject);
+
+        let r_schema = parse_chat_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}"#,
+        )
+        .unwrap();
+        match r_schema.response_format {
+            ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+            } => {
+                assert_eq!(name, "answer");
+                assert!(strict);
+                assert_eq!(schema.required, vec!["ok"]);
+                assert!(!schema.additional_properties);
+            }
+            other => panic!("expected JsonSchema, got {other:?}"),
+        }
+
+        let r_bad = parse_chat_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"invalid"}}"#,
+        );
+        assert!(r_bad.is_err());
     }
 }

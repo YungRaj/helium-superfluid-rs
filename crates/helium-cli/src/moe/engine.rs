@@ -18,6 +18,7 @@ pub struct ModelOpts {
     pub tokenizer: PathBuf,
     pub lora: LoraConfig,
     pub adapter: Option<PathBuf>,
+    pub quant: LinearFormat,
     pub seed: u64,
     pub lm_chunk: usize,
     pub micro_batches: usize,
@@ -52,6 +53,10 @@ impl ModelOpts {
             return Err("cannot pass both --kv-f32 and --kv-fp8".into());
         }
         let gen_opts = GenOptions { page_size: a.num("--kv-page", 16)?, kv_f32, kv_fp8, ..GenOptions::default() };
+        let quant = match a.get("--quant") {
+            Some(q) => helium_moe::WeightQuantFormat::parse(&q)?.to_linear_format(),
+            None => LinearFormat::Nf4,
+        };
         Ok(Self {
             backend: a.get("--backend").unwrap_or_else(|| default_backend.into()),
             devices: a.list("--devices")?.unwrap_or_else(|| vec![0]),
@@ -60,6 +65,7 @@ impl ModelOpts {
             tokenizer,
             lora: LoraConfig { r, alpha, targets },
             adapter: a.get("--adapter").map(PathBuf::from),
+            quant,
             seed: a.num("--seed", 1234)?,
             lm_chunk: a.num("--lm-chunk", 0)?,
             micro_batches: a.num("--micro-batches", 1)?,
@@ -154,7 +160,7 @@ impl<B: Backend> Engine<B> {
         opts.lm_chunk = o.lm_chunk;
         opts.micro_batches = o.micro_batches.max(1);
         let mut model = if o.model.is_dir() {
-            let w = Qwen3MoeWeights::load_hf_dir(&o.model, LinearFormat::Nf4)?;
+            let w = Qwen3MoeWeights::load_hf_dir(&o.model, o.quant)?;
             GpuQwen3Moe::with_backend(be, &w, &lora, &opts)?
         } else {
             let mut feed = HsfqFeed::open(&o.model)?;
@@ -206,7 +212,7 @@ impl<B: Backend> Engine<B> {
         opts.lm_chunk = o.lm_chunk;
         opts.micro_batches = 1;
         let mut dmodel = if draft_path.is_dir() {
-            let w = Qwen3MoeWeights::load_hf_dir(draft_path, LinearFormat::Nf4)?;
+            let w = Qwen3MoeWeights::load_hf_dir(draft_path, o.quant)?;
             GpuQwen3Moe::with_backend(be, &w, &dlora, &opts)?
         } else {
             let mut feed = HsfqFeed::open(draft_path)?;

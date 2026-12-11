@@ -5,6 +5,10 @@
 
 use crate::config::{ActFn, ModelConfig};
 use crate::model::{BlockWeights, Transformer};
+use crate::quantized::{
+    F32Linear, Q4KLinear, Q4Linear, Q8Linear, QuantBlock, QuantFormat, QuantLinear, QuantScheme,
+    QuantizedTransformer,
+};
 use crate::tensor::Tensor;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -1840,6 +1844,348 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
     ))
 }
 
+fn read_gguf_raw_tensor<R: Read + Seek>(
+    reader: &mut R,
+    data_start: u64,
+    tensor_map: &HashMap<&str, &GgufTensorInfo>,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<(Vec<u8>, GgufQuant), String> {
+    let info = tensor_map
+        .get(name)
+        .ok_or_else(|| format!("Missing required GGUF tensor '{name}'"))?;
+    let shape: Vec<usize> = info.gguf_dims.iter().rev().map(|&d| d as usize).collect();
+    if shape != expected_shape {
+        return Err(format!(
+            "GGUF tensor '{name}' shape mismatch: expected {:?}, got {:?}",
+            expected_shape, shape
+        ));
+    }
+    let numel: usize = shape.iter().product();
+    let blk = info.quant.block_size();
+    if blk > 1 && numel % blk != 0 {
+        return Err(format!(
+            "GGUF tensor '{name}' ({}) numel {numel} is not divisible by {blk}",
+            info.quant.as_str()
+        ));
+    }
+    let byte_len = encoded_byte_len(numel, info.quant);
+    let abs_offset = data_start
+        .checked_add(info.offset)
+        .ok_or_else(|| format!("GGUF tensor '{name}' offset overflow"))?;
+    reader
+        .seek(SeekFrom::Start(abs_offset))
+        .map_err(|e| format!("Failed to seek to GGUF tensor '{name}' at {abs_offset}: {e}"))?;
+    let mut raw = vec![0u8; byte_len];
+    reader
+        .read_exact(&mut raw)
+        .map_err(|e| format!("Failed to read GGUF tensor '{name}' ({byte_len} bytes): {e}"))?;
+    Ok((raw, info.quant))
+}
+
+fn read_gguf_quant_linear<R: Read + Seek>(
+    reader: &mut R,
+    data_start: u64,
+    tensor_map: &HashMap<&str, &GgufTensorInfo>,
+    name: &str,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<QuantLinear, String> {
+    let (raw, quant) = read_gguf_raw_tensor(reader, data_start, tensor_map, name, &[out_dim, in_dim])?;
+    match quant {
+        GgufQuant::Q4K if in_dim % QK_K_BLOCK_SIZE == 0 => {
+            Ok(QuantLinear::Q4K(Q4KLinear::from_raw_blocks(raw, out_dim, in_dim)?))
+        }
+        GgufQuant::Q4_0 if in_dim % QK_BLOCK_SIZE == 0 => {
+            let n_blocks = (out_dim * in_dim) / QK_BLOCK_SIZE;
+            let mut packed = Vec::with_capacity(n_blocks * 16);
+            let mut scales = Vec::with_capacity(n_blocks);
+            for block in raw.chunks_exact(18) {
+                scales.push(f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+                packed.extend_from_slice(&block[2..18]);
+            }
+            Ok(QuantLinear::Q4(Q4Linear {
+                packed,
+                scales,
+                out_dim,
+                in_dim,
+            }))
+        }
+        GgufQuant::Q8_0 if in_dim % QK_BLOCK_SIZE == 0 => {
+            let n_blocks = (out_dim * in_dim) / QK_BLOCK_SIZE;
+            let mut q = Vec::with_capacity(out_dim * in_dim);
+            let mut scales = Vec::with_capacity(n_blocks);
+            for block in raw.chunks_exact(34) {
+                scales.push(f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+                for &b in &block[2..34] {
+                    q.push(b as i8);
+                }
+            }
+            Ok(QuantLinear::Q8(Q8Linear {
+                q,
+                scales,
+                out_dim,
+                in_dim,
+            }))
+        }
+        other => {
+            let data = decode_tensor_bytes(&raw, other, out_dim * in_dim)
+                .map_err(|e| format!("Failed to decode GGUF tensor '{name}': {e}"))?;
+            Ok(QuantLinear::F32(F32Linear {
+                data,
+                out_dim,
+                in_dim,
+            }))
+        }
+    }
+}
+
+/// Load a GGUF v2/v3 file directly into a [`QuantizedTransformer`] without expanding quantized
+/// 2D projections to FP32.
+///
+/// Preserves raw `Q4_K` (type 12, 144 bytes / 256 weights) super-blocks directly in [`Q4KLinear`],
+/// as well as `Q4_0` and `Q8_0` blocks, falling back to FP32 only for unquantized tensors.
+pub fn load_gguf_quantized(
+    path: &Path,
+) -> Result<(QuantizedTransformer, Option<GgufTokenizer>), String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut reader = CountingReader::new(BufReader::new(file));
+    let (tensor_count, meta) = parse_gguf_preamble(&mut reader)?;
+    let tensor_infos = parse_gguf_tensor_infos(&mut reader, tensor_count)?;
+    let header_end = reader.bytes_read;
+
+    let alignment = meta
+        .get("general.alignment")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(GGUF_ALIGNMENT)
+        .max(1);
+    let data_start = align_up(header_end, alignment) as u64;
+
+    let tensor_map: HashMap<&str, &GgufTensorInfo> = tensor_infos
+        .iter()
+        .map(|info| (info.name.as_str(), info))
+        .collect();
+
+    let arch = meta
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("llama");
+
+    let req_usize = |suffix: &str| -> Result<usize, String> {
+        let key = format!("{arch}.{suffix}");
+        meta.get(&key)
+            .and_then(|v| v.as_usize())
+            .ok_or_else(|| format!("Missing required GGUF metadata key '{key}'"))
+    };
+
+    let dim = req_usize("embedding_length")?;
+    let n_layers = req_usize("block_count")?;
+    let hidden_dim = req_usize("feed_forward_length")?;
+    let n_heads = req_usize("attention.head_count")?;
+    if n_heads == 0 {
+        return Err(format!("Invalid GGUF {arch}.attention.head_count = 0"));
+    }
+    let n_kv_heads = meta
+        .get(&format!("{arch}.attention.head_count_kv"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(n_heads);
+    let head_dim = meta
+        .get(&format!("{arch}.attention.key_length"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(dim / n_heads);
+    if head_dim == 0 {
+        return Err(format!(
+            "Invalid GGUF head_dim=0 (dim={dim}, n_heads={n_heads})"
+        ));
+    }
+    let max_seq_len = meta
+        .get(&format!("{arch}.context_length"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(2048);
+    let rms_norm_eps = meta
+        .get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1e-5);
+    let rope_theta = meta
+        .get(&format!("{arch}.rope.freq_base"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(10_000.0);
+
+    let tokenizer = extract_gguf_tokenizer(&meta);
+
+    let vocab_size = meta
+        .get(&format!("{arch}.vocab_size"))
+        .and_then(|v| v.as_usize())
+        .or_else(|| tokenizer.as_ref().map(|t| t.tokens.len()))
+        .or_else(|| {
+            tensor_map
+                .get("token_embd.weight")
+                .and_then(|info| info.gguf_dims.last().map(|&d| d as usize))
+        })
+        .ok_or_else(|| {
+            "Could not determine vocab_size from GGUF metadata or token_embd.weight".to_string()
+        })?;
+
+    let qk_norm = tensor_map.contains_key("blk.0.attn_q_norm.weight");
+    let qkv_bias = tensor_map.contains_key("blk.0.attn_q.bias");
+    let tie_word_embeddings = !tensor_map.contains_key("output.weight");
+    let is_gemma = arch.starts_with("gemma");
+
+    let config = ModelConfig {
+        vocab_size,
+        dim,
+        hidden_dim,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        qk_norm,
+        tie_word_embeddings,
+        n_experts: 1,
+        n_experts_per_tok: 1,
+        qkv_bias,
+        act_fn: if is_gemma { ActFn::GeluTanh } else { ActFn::Silu },
+        embed_scale: is_gemma,
+    };
+
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+
+    let mut r = reader.inner;
+    let tok_embeddings = read_gguf_tensor(
+        &mut r,
+        data_start,
+        &tensor_map,
+        "token_embd.weight",
+        &[vocab_size, dim],
+    )?
+    .data;
+
+    let mut saw_q4k = false;
+    let mut saw_q4 = false;
+    let mut track = |w: &QuantLinear| match w {
+        QuantLinear::Q4K(_) => saw_q4k = true,
+        QuantLinear::Q4(_) => saw_q4 = true,
+        _ => {}
+    };
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for l in 0..n_layers {
+        let attn_norm = read_gguf_tensor(
+            &mut r,
+            data_start,
+            &tensor_map,
+            &format!("blk.{l}.attn_norm.weight"),
+            &[dim],
+        )?
+        .data;
+        let wq = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_q.weight"), q_dim, dim)?;
+        let wk = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_k.weight"), kv_dim, dim)?;
+        let wv = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_v.weight"), kv_dim, dim)?;
+        let wo = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_output.weight"), dim, q_dim)?;
+
+        let (bq, bk, bv) = if qkv_bias {
+            (
+                Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_q.bias"), &[q_dim])?.data),
+                Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_k.bias"), &[kv_dim])?.data),
+                Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_v.bias"), &[kv_dim])?.data),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let (q_norm, k_norm) = if qk_norm {
+            (
+                Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_q_norm.weight"), &[head_dim])?.data),
+                Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.attn_k_norm.weight"), &[head_dim])?.data),
+            )
+        } else {
+            (None, None)
+        };
+
+        let ffn_norm = read_gguf_tensor(
+            &mut r,
+            data_start,
+            &tensor_map,
+            &format!("blk.{l}.ffn_norm.weight"),
+            &[dim],
+        )?
+        .data;
+        let w_gate = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.ffn_gate.weight"), hidden_dim, dim)?;
+        let w_up = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.ffn_up.weight"), hidden_dim, dim)?;
+        let w_down = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.ffn_down.weight"), dim, hidden_dim)?;
+
+        track(&wq);
+        track(&wk);
+        track(&wv);
+        track(&wo);
+        track(&w_gate);
+        track(&w_up);
+        track(&w_down);
+
+        layers.push(QuantBlock {
+            attn_norm,
+            wq,
+            wk,
+            wv,
+            wo,
+            bq,
+            bk,
+            bv,
+            q_norm,
+            k_norm,
+            ffn_norm,
+            w_gate,
+            w_up,
+            w_down,
+        });
+    }
+
+    let norm = read_gguf_tensor(
+        &mut r,
+        data_start,
+        &tensor_map,
+        "output_norm.weight",
+        &[dim],
+    )?
+    .data;
+    let lm_head_name = if tie_word_embeddings {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+    let lm_head = read_gguf_quant_linear(&mut r, data_start, &tensor_map, lm_head_name, vocab_size, dim)?;
+    track(&lm_head);
+
+    let format = if saw_q4k {
+        QuantFormat::Q4K
+    } else if saw_q4 {
+        QuantFormat::Q4_0
+    } else {
+        QuantFormat::Q8_0
+    };
+    let scheme = match format {
+        QuantFormat::Q8_0 => QuantScheme::Q8_0,
+        QuantFormat::Q4_0 | QuantFormat::Q4K => QuantScheme::Q4_0,
+    };
+
+    Ok((
+        QuantizedTransformer {
+            scheme,
+            format,
+            config,
+            tok_embeddings,
+            layers,
+            norm,
+            lm_head,
+        },
+        tokenizer,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2584,5 +2930,122 @@ mod tests {
         let mut kv_fb = KvCache::new(&fb_loaded.config);
         let fb_logits = fb_loaded.forward_infer(&[1, 2, 3], &mut kv_fb).unwrap();
         assert!(fb_logits.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_gguf_native_q4_k_quantized_model_roundtrip() {
+        use crate::model::KvCache;
+
+        // dim=256 and hidden_dim=512 are multiples of 256 so all 2D projections stay native Q4_K.
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 256,
+            hidden_dim: 512,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let model = Transformer::new(cfg.clone(), 9001).unwrap();
+        let path = std::env::temp_dir().join("helium_test_native_q4k_quantized.gguf");
+        export_gguf(&path, &model, None, GgufQuant::Q4K, Some("native-q4k-test")).unwrap();
+
+        // Load both as dequantized FP32 Transformer and directly as native Q4_K QuantizedTransformer.
+        let (fp32_dequant, _) = load_gguf(&path).unwrap();
+        let (q_model, _) = load_gguf_quantized(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(q_model.format, QuantFormat::Q4K);
+        assert_eq!(q_model.quant_label(), "q4_k");
+        assert!(q_model.lm_head.is_q4k(), "lm_head should remain native Q4_K");
+        for (i, l) in q_model.layers.iter().enumerate() {
+            assert!(l.wq.is_q4k(), "layer {i} wq should be native Q4_K");
+            assert!(l.wk.is_q4k(), "layer {i} wk should be native Q4_K");
+            assert!(l.wv.is_q4k(), "layer {i} wv should be native Q4_K");
+            assert!(l.wo.is_q4k(), "layer {i} wo should be native Q4_K");
+            assert!(l.w_gate.is_q4k(), "layer {i} w_gate should be native Q4_K");
+            assert!(l.w_up.is_q4k(), "layer {i} w_up should be native Q4_K");
+            assert!(l.w_down.is_q4k(), "layer {i} w_down should be native Q4_K");
+        }
+
+        // Verify substantial RAM savings vs FP32 dequantized model.
+        let fp32_proj_bytes: usize = fp32_dequant
+            .layers
+            .iter()
+            .map(|l| {
+                (l.wq.data.len()
+                    + l.wk.data.len()
+                    + l.wv.data.len()
+                    + l.wo.data.len()
+                    + l.w_gate.data.len()
+                    + l.w_up.data.len()
+                    + l.w_down.data.len())
+                    * 4
+            })
+            .sum();
+        let q4k_proj_bytes: usize = q_model
+            .layers
+            .iter()
+            .map(|l| {
+                l.wq.byte_size()
+                    + l.wk.byte_size()
+                    + l.wv.byte_size()
+                    + l.wo.byte_size()
+                    + l.w_gate.byte_size()
+                    + l.w_up.byte_size()
+                    + l.w_down.byte_size()
+            })
+            .sum();
+        // 32 bpw / 4.5 bpw = 7.11x reduction
+        assert!(
+            fp32_proj_bytes >= q4k_proj_bytes * 7,
+            "Expected >=7x projection RAM reduction: fp32={fp32_proj_bytes}, q4k={q4k_proj_bytes}"
+        );
+
+        let prompt = [2i32, 9, 17, 33, 5];
+        let next_tok = [11i32];
+
+        let mut kv_fp32 = KvCache::new(&fp32_dequant.config);
+        let logits_fp32_prefill = fp32_dequant.forward_infer(&prompt, &mut kv_fp32).unwrap();
+        let logits_fp32_decode = fp32_dequant.forward_infer(&next_tok, &mut kv_fp32).unwrap();
+
+        let prev_backend = helium_kernels::get_backend();
+        for backend in [helium_kernels::DeviceBackend::Cpu, helium_kernels::DeviceBackend::Metal] {
+            if backend == helium_kernels::DeviceBackend::Metal && !helium_kernels::metal_available() {
+                continue;
+            }
+            helium_kernels::set_backend(backend);
+
+            let mut kv_q = KvCache::new(&q_model.config);
+            let logits_q_prefill = q_model.forward_infer(&prompt, &mut kv_q).unwrap();
+            let logits_q_decode = q_model.forward_infer(&next_tok, &mut kv_q).unwrap();
+
+            for (phase, a, b) in [
+                ("prefill", &logits_fp32_prefill, &logits_q_prefill),
+                ("decode", &logits_fp32_decode, &logits_q_decode),
+            ] {
+                let max_diff = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                let cos = cosine_sim(a, b);
+                assert!(
+                    max_diff < 1e-3 && cos > 0.9999,
+                    "Native Q4_K ({backend:?}) {phase} mismatch vs dequant FP32: max_diff={max_diff}, cos={cos:.6}"
+                );
+            }
+        }
+        helium_kernels::set_backend(prev_backend);
     }
 }

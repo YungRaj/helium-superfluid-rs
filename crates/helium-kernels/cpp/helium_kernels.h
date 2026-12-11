@@ -58,6 +58,29 @@ void hsf_sgemm_q4_0(
     int32_t k
 );
 
+// Native GGUF Q4_K (ggml_type 12, 256-element super-blocks, 144 bytes/block) GEMV:
+// y[o] = sum_{i=0..in_dim} dequant_q4_k(blocks[o, i]) * x[i]
+// in_dim must be a multiple of 256.
+void helium_q4k_matvec_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t out_dim,
+    int32_t in_dim
+);
+
+// Batched native GGUF Q4_K GEMM:
+// y[m, o] = sum_{i=0..in_dim} x[m, i] * dequant_q4_k(blocks[o, i])
+// in_dim must be a multiple of 256.
+void helium_q4k_matmul_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim
+);
+
 // C = alpha * op(A) * op(B) + beta * C (row-major)
 // trans_a, trans_b: 0 = NoTrans, 1 = Trans
 void hsf_sgemm(

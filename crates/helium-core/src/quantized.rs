@@ -1,4 +1,4 @@
-//! `Q8_0` and `Q4_0` Quantized Transformer for ~3.5x–6.4x smaller memory footprint and fast local inference.
+//! `Q8_0`, `Q4_0`, and native `Q4_K` Quantized Transformer for ~3.5x–7.1x smaller memory footprint and fast local inference.
 
 use crate::config::ModelConfig;
 use crate::model::{gated_act_fwd, KvCache, Transformer};
@@ -10,7 +10,13 @@ pub const Q8_BLOCK_SIZE: usize = 32;
 /// Number of weights per symmetric `Q4_0` quantization block.
 pub const Q4_BLOCK_SIZE: usize = 32;
 
-/// Supported weight quantization schemes for [`QuantizedTransformer`].
+/// Number of weights per GGUF `Q4_K` super-block (`QK_K = 256`).
+pub const Q4K_BLOCK_SIZE: usize = 256;
+
+/// Byte size of one GGUF `block_q4_K` super-block (144 bytes = 4.50 bpw).
+pub const Q4K_BLOCK_BYTES: usize = 144;
+
+/// Supported weight quantization schemes for [`QuantizedTransformer::from_transformer_with_scheme`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantScheme {
     /// Symmetric 8-bit block-32 quantization (~3.5x smaller than FP32).
@@ -25,6 +31,37 @@ impl QuantScheme {
         match self {
             Self::Q8_0 => "q8_0",
             Self::Q4_0 => "q4_0",
+        }
+    }
+}
+
+/// Active storage / compute quantization format of a [`QuantizedTransformer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantFormat {
+    /// Symmetric 8-bit block-32 quantization (~3.5x smaller than FP32).
+    Q8_0,
+    /// Symmetric 4-bit block-32 quantization (~6.4x smaller than FP32).
+    Q4_0,
+    /// Native GGUF `Q4_K` (ggml type 12, 256-element super-blocks, 144 bytes/block = 4.50 bpw, ~7.1x smaller than FP32).
+    Q4K,
+}
+
+impl QuantFormat {
+    /// Return the canonical lowercase label (`"q8_0"`, `"q4_0"`, or `"q4_k"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+            Self::Q4K => "q4_k",
+        }
+    }
+}
+
+impl From<QuantScheme> for QuantFormat {
+    fn from(s: QuantScheme) -> Self {
+        match s {
+            QuantScheme::Q8_0 => Self::Q8_0,
+            QuantScheme::Q4_0 => Self::Q4_0,
         }
     }
 }
@@ -132,13 +169,129 @@ impl Q4Linear {
     }
 }
 
-/// Quantized linear projection supporting both `Q8_0` and `Q4_0`.
+/// Row-wise native GGUF `Q4_K` (ggml type 12, 256-element super-block, 144 bytes/block) linear weight matrix.
+///
+/// Stores raw GGUF `block_q4_K` super-blocks directly without FP32 expansion (~7.1x smaller than FP32).
+#[derive(Clone, Debug)]
+pub struct Q4KLinear {
+    /// Raw GGUF `block_q4_K` super-blocks `[out_dim * (in_dim / 256) * 144]`.
+    pub blocks: Vec<u8>,
+    /// Output feature dimension.
+    pub out_dim: usize,
+    /// Input feature dimension (must be a multiple of 256).
+    pub in_dim: usize,
+}
+
+impl Q4KLinear {
+    /// Construct a `Q4KLinear` directly from raw GGUF `block_q4_K` bytes without dequantizing.
+    pub fn from_raw_blocks(blocks: Vec<u8>, out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        if in_dim % Q4K_BLOCK_SIZE != 0 {
+            return Err(format!(
+                "Q4KLinear in_dim={in_dim} must be a multiple of {Q4K_BLOCK_SIZE}"
+            ));
+        }
+        let expected = out_dim * (in_dim / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
+        if blocks.len() != expected {
+            return Err(format!(
+                "Q4KLinear byte length mismatch: expected {expected} for [{out_dim}, {in_dim}], got {}",
+                blocks.len()
+            ));
+        }
+        Ok(Self {
+            blocks,
+            out_dim,
+            in_dim,
+        })
+    }
+
+    /// Quantize a 2D FP32 `Tensor` (with `in_dim % 256 == 0`) into native `Q4_K` super-blocks.
+    pub fn from_tensor(t: &Tensor) -> Self {
+        assert_eq!(t.shape.len(), 2);
+        let out_dim = t.shape[0];
+        let in_dim = t.shape[1];
+        assert_eq!(
+            in_dim % Q4K_BLOCK_SIZE,
+            0,
+            "Q4KLinear::from_tensor requires in_dim ({in_dim}) to be a multiple of {Q4K_BLOCK_SIZE}"
+        );
+        let blocks = crate::gguf::quantize_q4_k_bytes(&t.data);
+        Self {
+            blocks,
+            out_dim,
+            in_dim,
+        }
+    }
+
+    /// Compute `out = x @ W^T` using native `Q4_K` SIMD (ARM NEON / x86 AVX2) or Metal GPU kernel.
+    pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+        if rows == 1 {
+            helium_kernels::q4k_matvec_f32(&self.blocks, x, out, self.out_dim, self.in_dim);
+        } else {
+            helium_kernels::q4k_matmul_f32(&self.blocks, x, out, rows, self.out_dim, self.in_dim);
+        }
+    }
+
+    /// Total memory footprint in bytes of raw `Q4_K` super-blocks.
+    pub fn byte_size(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
+/// Unquantized FP32 linear weight matrix `[out_dim, in_dim]` (used as fallback for mixed-quant GGUFs).
+#[derive(Clone, Debug)]
+pub struct F32Linear {
+    /// Row-major FP32 weights `[out_dim, in_dim]`.
+    pub data: Vec<f32>,
+    /// Output feature dimension.
+    pub out_dim: usize,
+    /// Input feature dimension.
+    pub in_dim: usize,
+}
+
+impl F32Linear {
+    /// Wrap a 2D FP32 `Tensor`.
+    pub fn from_tensor(t: &Tensor) -> Self {
+        assert_eq!(t.shape.len(), 2);
+        Self {
+            data: t.data.clone(),
+            out_dim: t.shape[0],
+            in_dim: t.shape[1],
+        }
+    }
+
+    /// Compute `out = x @ W^T` via SGEMM.
+    pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+        helium_kernels::sgemm(
+            false,
+            true,
+            rows,
+            self.out_dim,
+            self.in_dim,
+            1.0,
+            x,
+            &self.data,
+            0.0,
+            out,
+        );
+    }
+
+    /// Total memory footprint in bytes.
+    pub fn byte_size(&self) -> usize {
+        self.data.len() * 4
+    }
+}
+
+/// Quantized linear projection supporting `Q8_0`, `Q4_0`, native `Q4_K`, and FP32 fallback.
 #[derive(Clone, Debug)]
 pub enum QuantLinear {
     /// Symmetric block-32 `Q8_0` linear weight matrix.
     Q8(Q8Linear),
     /// Symmetric block-32 `Q4_0` linear weight matrix.
     Q4(Q4Linear),
+    /// Native GGUF `Q4_K` (256-element super-block, 144 bytes/block) linear weight matrix.
+    Q4K(Q4KLinear),
+    /// Unquantized FP32 linear weight matrix (fallback for mixed-quant GGUFs).
+    F32(F32Linear),
 }
 
 impl QuantLinear {
@@ -150,11 +303,32 @@ impl QuantLinear {
         }
     }
 
+    /// Quantize a 2D FP32 `Tensor` into native `Q4_K` when `in_dim % 256 == 0`,
+    /// falling back to `Q4_0` (`in_dim % 32 == 0`) or `F32` otherwise.
+    pub fn from_tensor_q4k(t: &Tensor) -> Self {
+        assert_eq!(t.shape.len(), 2);
+        let in_dim = t.shape[1];
+        if in_dim % Q4K_BLOCK_SIZE == 0 {
+            Self::Q4K(Q4KLinear::from_tensor(t))
+        } else if in_dim % Q4_BLOCK_SIZE == 0 {
+            Self::Q4(Q4Linear::from_tensor(t))
+        } else {
+            Self::F32(F32Linear::from_tensor(t))
+        }
+    }
+
+    /// Returns `true` if this projection is backed by native `Q4_K` super-blocks.
+    pub fn is_q4k(&self) -> bool {
+        matches!(self, Self::Q4K(_))
+    }
+
     /// Compute `out = x @ W^T`.
     pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
         match self {
             Self::Q8(w) => w.matmul(x, rows, out),
             Self::Q4(w) => w.matmul(x, rows, out),
+            Self::Q4K(w) => w.matmul(x, rows, out),
+            Self::F32(w) => w.matmul(x, rows, out),
         }
     }
 
@@ -163,6 +337,8 @@ impl QuantLinear {
         match self {
             Self::Q8(w) => w.byte_size(),
             Self::Q4(w) => w.byte_size(),
+            Self::Q4K(w) => w.byte_size(),
+            Self::F32(w) => w.byte_size(),
         }
     }
 }
@@ -202,10 +378,12 @@ pub struct QuantBlock {
 /// Backwards-compatible alias for [`QuantBlock`].
 pub type Q8Block = QuantBlock;
 
-/// `Q8_0` / `Q4_0` block-quantized Transformer for fast, low-RAM local inference.
+/// `Q8_0` / `Q4_0` / native `Q4_K` block-quantized Transformer for fast, low-RAM local inference.
 pub struct QuantizedTransformer {
     /// Active weight quantization scheme (`Q8_0` or `Q4_0`).
     pub scheme: QuantScheme,
+    /// Active storage / compute quantization format (`Q8_0`, `Q4_0`, or `Q4K`).
+    pub format: QuantFormat,
     /// Model architecture configuration.
     pub config: ModelConfig,
     /// FP32 token embedding table `[vocab_size, dim]`.
@@ -245,6 +423,7 @@ impl QuantizedTransformer {
         let head_t = m.lm_head.as_ref().unwrap_or(&m.tok_embeddings);
         Self {
             scheme,
+            format: QuantFormat::from(scheme),
             config: m.config.clone(),
             tok_embeddings: m.tok_embeddings.data.clone(),
             layers,
@@ -263,9 +442,52 @@ impl QuantizedTransformer {
         Self::from_transformer_with_scheme(m, QuantScheme::Q4_0)
     }
 
-    /// Return the canonical precision label (`"q8_0"` or `"q4_0"`).
+    /// Quantize an FP32 `Transformer` into `QuantizedTransformer` using native `Q4_K` super-blocks (~7.1x smaller projections).
+    pub fn from_transformer_q4k(m: &Transformer) -> Self {
+        let layers = m
+            .layers
+            .iter()
+            .map(|l| QuantBlock {
+                attn_norm: l.attn_norm.data.clone(),
+                wq: QuantLinear::from_tensor_q4k(&l.wq),
+                wk: QuantLinear::from_tensor_q4k(&l.wk),
+                wv: QuantLinear::from_tensor_q4k(&l.wv),
+                wo: QuantLinear::from_tensor_q4k(&l.wo),
+                bq: l.bq.as_ref().map(|b| b.data.clone()),
+                bk: l.bk.as_ref().map(|b| b.data.clone()),
+                bv: l.bv.as_ref().map(|b| b.data.clone()),
+                q_norm: l.q_norm.as_ref().map(|n| n.data.clone()),
+                k_norm: l.k_norm.as_ref().map(|n| n.data.clone()),
+                ffn_norm: l.ffn_norm.data.clone(),
+                w_gate: QuantLinear::from_tensor_q4k(&l.w_gate),
+                w_up: QuantLinear::from_tensor_q4k(&l.w_up),
+                w_down: QuantLinear::from_tensor_q4k(&l.w_down),
+            })
+            .collect();
+
+        let head_t = m.lm_head.as_ref().unwrap_or(&m.tok_embeddings);
+        Self {
+            scheme: QuantScheme::Q4_0,
+            format: QuantFormat::Q4K,
+            config: m.config.clone(),
+            tok_embeddings: m.tok_embeddings.data.clone(),
+            layers,
+            norm: m.norm.data.clone(),
+            lm_head: QuantLinear::from_tensor_q4k(head_t),
+        }
+    }
+
+    /// Load a GGUF v2/v3 file directly into a `QuantizedTransformer`, preserving native `Q4_K`
+    /// (and `Q4_0` / `Q8_0`) weight blocks without expanding projections to FP32.
+    pub fn from_gguf(
+        path: &std::path::Path,
+    ) -> Result<(Self, Option<crate::gguf::GgufTokenizer>), String> {
+        crate::gguf::load_gguf_quantized(path)
+    }
+
+    /// Return the canonical precision label (`"q8_0"`, `"q4_0"`, or `"q4_k"`).
     pub fn quant_label(&self) -> &'static str {
-        self.scheme.as_str()
+        self.format.as_str()
     }
 
     /// Return total memory footprint in bytes across embeddings, quantized layers, and LM head.

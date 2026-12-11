@@ -2074,6 +2074,21 @@ impl DeepSeekV3Model {
         sampler: &helium_core::SamplerConfig,
         seed: u64,
         stop_tokens: &[u32],
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, String> {
+        self.generate_with_sampler_constrained(prompt, max_new, sampler, seed, stop_tokens, None, on_token)
+    }
+
+    /// Like [`Self::generate_with_sampler`], with an optional per-step logits processor (e.g. JSON schema constraint).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler_constrained(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &helium_core::SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>, String> {
         if prompt.is_empty() {
@@ -2093,7 +2108,11 @@ impl DeepSeekV3Model {
         let mut generated = Vec::with_capacity(max_new);
 
         for step in 0..max_new {
-            let last = &logits[logits.len() - v..];
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
             let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
             generated.push(next);
             history.push(next as i32);

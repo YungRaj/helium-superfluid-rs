@@ -13,15 +13,73 @@
 //! stream layer by layer with positioned reads. The data section is 64-byte aligned.
 
 use crate::config::Qwen3MoeConfig;
+use crate::mxfp4::{MxFp4Tensor, MXFP4_BLOCK};
 use crate::nf4::{Nf4Tensor, NF4_BLOCK};
 use crate::st::{bytes_to_bf16, bytes_to_f32, bf16_to_f32, Dtype, StCollection, StFile, StWriter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// 4-bit weight quantization scheme for GPU QLoRA / inference (`Nf4` = 4.5 bpw default, `MxFp4` = 4.25 bpw).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeightQuantFormat {
+    #[default]
+    Nf4,
+    MxFp4,
+}
+
+impl WeightQuantFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nf4 => "nf4",
+            Self::MxFp4 => "mxfp4",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "nf4" => Ok(Self::Nf4),
+            "mxfp4" | "fp4" => Ok(Self::MxFp4),
+            o => Err(format!("unknown quantization format '{o}' (expected nf4 or mxfp4)")),
+        }
+    }
+
+    /// Effective bits per weight (codes + per-block scales).
+    pub fn bits_per_weight(self) -> f64 {
+        match self {
+            Self::Nf4 => 4.5,
+            Self::MxFp4 => 4.25,
+        }
+    }
+
+    /// Quantization block size along the input dimension.
+    pub fn block_size(self) -> usize {
+        match self {
+            Self::Nf4 => NF4_BLOCK,
+            Self::MxFp4 => MXFP4_BLOCK,
+        }
+    }
+
+    pub fn to_linear_format(self) -> LinearFormat {
+        match self {
+            Self::Nf4 => LinearFormat::Nf4,
+            Self::MxFp4 => LinearFormat::MxFp4,
+        }
+    }
+
+    pub fn from_linear_format(fmt: LinearFormat) -> Option<Self> {
+        match fmt {
+            LinearFormat::Nf4 => Some(Self::Nf4),
+            LinearFormat::MxFp4 => Some(Self::MxFp4),
+            LinearFormat::Bf16 | LinearFormat::F32 => None,
+        }
+    }
+}
+
 /// How frozen linear (projection / expert / dense-MLP) weights are stored in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinearFormat {
     Nf4,
+    MxFp4,
     Bf16,
     F32,
 }
@@ -30,16 +88,18 @@ impl LinearFormat {
     pub fn name(self) -> &'static str {
         match self {
             LinearFormat::Nf4 => "nf4",
+            LinearFormat::MxFp4 => "mxfp4",
             LinearFormat::Bf16 => "bf16",
             LinearFormat::F32 => "f32",
         }
     }
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "nf4" => Ok(Self::Nf4),
+            "mxfp4" | "fp4" => Ok(Self::MxFp4),
             "bf16" => Ok(Self::Bf16),
             "f32" => Ok(Self::F32),
-            o => Err(format!("unknown linear format '{o}'")),
+            o => Err(format!("unknown linear format '{o}' (expected nf4, mxfp4, bf16, or f32)")),
         }
     }
 }
@@ -48,6 +108,7 @@ impl LinearFormat {
 #[derive(Clone, Debug)]
 pub enum WeightStore {
     Nf4(Nf4Tensor),
+    MxFp4(MxFp4Tensor),
     Bf16(Vec<u16>),
     F32(Vec<f32>),
 }
@@ -65,11 +126,13 @@ pub struct Linear {
 const CHUNK_ELEMS: usize = 4 << 20;
 
 impl Linear {
-    /// Build from f32 data in the requested format (NF4 falls back to BF16 when `in % 64 != 0`).
+    /// Build from f32 data in the requested format (NF4 falls back to BF16 when `in % 64 != 0`;
+    /// MXFP4 falls back to BF16 when `in % 32 != 0`).
     pub fn from_f32(w: &[f32], out_dim: usize, in_dim: usize, fmt: LinearFormat) -> Result<Self, String> {
         let store = match fmt {
             LinearFormat::Nf4 if in_dim % NF4_BLOCK == 0 => WeightStore::Nf4(Nf4Tensor::quantize(w, out_dim, in_dim)?),
-            LinearFormat::Nf4 | LinearFormat::Bf16 => {
+            LinearFormat::MxFp4 if in_dim > 0 && in_dim % MXFP4_BLOCK == 0 => WeightStore::MxFp4(MxFp4Tensor::quantize(w, out_dim, in_dim)?),
+            LinearFormat::Nf4 | LinearFormat::MxFp4 | LinearFormat::Bf16 => {
                 WeightStore::Bf16(w.iter().map(|&x| crate::st::f32_to_bf16(x)).collect())
             }
             LinearFormat::F32 => WeightStore::F32(w.to_vec()),
@@ -80,6 +143,7 @@ impl Linear {
     pub fn format_name(&self) -> &'static str {
         match self.w {
             WeightStore::Nf4(_) => "nf4",
+            WeightStore::MxFp4(_) => "mxfp4",
             WeightStore::Bf16(_) => "bf16",
             WeightStore::F32(_) => "f32",
         }
@@ -90,6 +154,7 @@ impl Linear {
         let k = self.in_dim;
         match &self.w {
             WeightStore::Nf4(q) => q.dequant_rows(r0, r1, out),
+            WeightStore::MxFp4(q) => q.dequant_rows(r0, r1, out),
             WeightStore::Bf16(b) => {
                 for (o, &x) in out[..(r1 - r0) * k].iter_mut().zip(&b[r0 * k..r1 * k]) {
                     *o = bf16_to_f32(x);
@@ -183,6 +248,7 @@ impl Linear {
     pub fn nbytes(&self) -> usize {
         match &self.w {
             WeightStore::Nf4(q) => q.nbytes(),
+            WeightStore::MxFp4(q) => q.nbytes(),
             WeightStore::Bf16(b) => b.len() * 2,
             WeightStore::F32(f) => f.len() * 4,
         }
@@ -524,6 +590,31 @@ impl WeightSource for HfSource {
 
 pub const HSFQ_FORMAT: &str = "helium-qwen3moe-hsfq";
 
+/// Summary metadata of an `.hsfq` checkpoint (without reading tensor payloads).
+#[derive(Clone, Debug)]
+pub struct HsfqInfo {
+    pub format: String,
+    pub version: String,
+    pub linear_format: LinearFormat,
+    pub config: Qwen3MoeConfig,
+    pub num_tensors: usize,
+    pub file_bytes: u64,
+}
+
+/// Inspect an `.hsfq` file header without loading tensor payloads.
+pub fn inspect_hsfq(path: &Path) -> Result<HsfqInfo, String> {
+    let f = StFile::open(path)?;
+    let format = f.metadata.get("format").cloned().unwrap_or_default();
+    if format != HSFQ_FORMAT {
+        return Err(format!("{}: not a helium hsfq file (format='{format}')", path.display()));
+    }
+    let version = f.metadata.get("version").cloned().unwrap_or_else(|| "1".into());
+    let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("?"))?;
+    let config = Qwen3MoeConfig::from_json_str(f.metadata.get("config_json").ok_or("hsfq: missing config_json")?)?;
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(HsfqInfo { format, version, linear_format, config, num_tensors: f.tensors.len(), file_bytes })
+}
+
 struct HsfqSource {
     f: StFile,
 }
@@ -541,6 +632,20 @@ impl WeightSource for HsfqSource {
                 return Err(format!("hsfq {name}.absmax: bad length"));
             }
             return Ok(Linear { out_dim: out, in_dim: inp, w: WeightStore::Nf4(Nf4Tensor { out_dim: out, in_dim: inp, codes, absmax }), bias: None });
+        }
+        let mx = format!("{name}.mxfp4");
+        if let Some(info) = self.f.info(&mx) {
+            if info.shape != [out, inp / 2] {
+                return Err(format!("hsfq {mx}: bad shape {:?}", info.shape));
+            }
+            let codes = self.f.read_bytes(&mx)?;
+            let sc_name = format!("{name}.e8m0");
+            let sc_info = self.f.info(&sc_name).ok_or_else(|| format!("hsfq: {sc_name} missing"))?;
+            if sc_info.shape != [out, inp / MXFP4_BLOCK] || sc_info.dtype != Dtype::U8 {
+                return Err(format!("hsfq {sc_name}: bad shape/dtype {:?} {:?}", sc_info.shape, sc_info.dtype));
+            }
+            let scales = self.f.read_bytes(&sc_name)?;
+            return Ok(Linear { out_dim: out, in_dim: inp, w: WeightStore::MxFp4(MxFp4Tensor { out_dim: out, in_dim: inp, codes, scales }), bias: None });
         }
         let info = self.f.info(name).ok_or_else(|| format!("hsfq: tensor {name} missing"))?.clone();
         if info.shape != [out, inp] {
@@ -592,6 +697,10 @@ pub(crate) fn hsfq_plan(cfg: &Qwen3MoeConfig, fmt: LinearFormat) -> (Vec<(String
                     plan.push((format!("{name}.nf4"), Dtype::U8, vec![*out, inp / 2]));
                     plan.push((format!("{name}.absmax"), Dtype::F32, vec![*out, inp / NF4_BLOCK]));
                 }
+                LinearFormat::MxFp4 if *inp > 0 && inp % MXFP4_BLOCK == 0 => {
+                    plan.push((format!("{name}.mxfp4"), Dtype::U8, vec![*out, inp / 2]));
+                    plan.push((format!("{name}.e8m0"), Dtype::U8, vec![*out, inp / MXFP4_BLOCK]));
+                }
                 LinearFormat::F32 => plan.push((name.clone(), Dtype::F32, vec![*out, *inp])),
                 _ => plan.push((name.clone(), Dtype::BF16, vec![*out, *inp])),
             },
@@ -623,6 +732,10 @@ pub fn convert_hf_to_hsfq_serial(src_dir: &Path, out: &Path, fmt: LinearFormat) 
                     WeightStore::Nf4(q) => {
                         w.write(&format!("{name}.nf4"), &q.codes)?;
                         w.write_f32(&format!("{name}.absmax"), &q.absmax)?;
+                    }
+                    WeightStore::MxFp4(q) => {
+                        w.write(&format!("{name}.mxfp4"), &q.codes)?;
+                        w.write(&format!("{name}.e8m0"), &q.scales)?;
                     }
                     WeightStore::Bf16(b) => w.write_u16(name, b)?,
                     WeightStore::F32(f) => w.write_f32(name, f)?,

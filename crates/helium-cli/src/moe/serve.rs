@@ -9,10 +9,12 @@
 use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, ThinkMode, ThinkSplitter};
 use super::data::augment_with_rag;
 use super::engine::Engine;
-use helium_core::{RagIndex, SamplerConfig};
+use helium_core::{RagIndex, Rng, SamplerConfig};
 use helium_moe::deepseek::DeepSeekV3Model;
-use helium_moe::gpu::Backend;
-use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams};
+use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner};
+use helium_moe::deepseek_v4::DeepSeekV4Model;
+use helium_moe::gpu::{Backend, HostBackend, Input};
+use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams, JsonConstraint, ResponseFormat};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Mutex;
 
@@ -27,6 +29,7 @@ pub struct Job {
     pub max_new: usize,
     pub sampler: SamplerConfig,
     pub seed: u64,
+    pub response_format: ResponseFormat,
     pub events: Sender<Ev>,
 }
 
@@ -37,6 +40,7 @@ struct ActiveJob {
     sampler: SamplerConfig,
     seed: u64,
     iter: u64,
+    response_format: ResponseFormat,
     events: Sender<Ev>,
 }
 
@@ -87,8 +91,64 @@ fn admit_job<B: Backend>(eng: &Engine<B>, job: Job) -> Option<ActiveJob> {
         sampler: job.sampler,
         seed: job.seed,
         iter: 0,
+        response_format: job.response_format,
         events: job.events,
     })
+}
+
+fn build_vocab_table(tok: &MoeTokenizer, vocab_size: usize) -> Vec<String> {
+    let n = tok.vocab_size().min(vocab_size);
+    let mut v: Vec<String> = (0..n).map(|id| tok.decode(&[id as i32])).collect();
+    if v.len() < vocab_size {
+        v.resize(vocab_size, String::new());
+    }
+    v
+}
+
+/// Run constrained JSON decoding step-by-step on `Engine<B>` using `forward_logits` + `JsonConstraint`.
+fn run_constrained_job<B: Backend>(eng: &mut Engine<B>, job: &mut ActiveJob) {
+    let Some(mut constraint) = JsonConstraint::from_response_format(&job.response_format) else {
+        return;
+    };
+    let vocab = build_vocab_table(&eng.tok, eng.cfg.vocab_size);
+    let mut rng = Rng::new(job.seed);
+    let mut finished = false;
+
+    for _ in 0..job.max_new {
+        let seq = job.ctx.len();
+        if seq > eng.max_seq || seq >= eng.cfg.max_position_embeddings {
+            break;
+        }
+        let toks_u32: Vec<u32> = job.ctx.iter().map(|&t| t as u32).collect();
+        let logits = match eng.model.forward_logits(Input::Tokens(&toks_u32), 1, seq) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = job.events.send(Ev::Err(e));
+                return;
+            }
+        };
+        let v = eng.cfg.vocab_size;
+        let mut last = logits[logits.len() - v..].to_vec();
+        constraint.mask_logits(&vocab, &mut last);
+        let next = helium_core::sample_token(&last, &job.ctx, &job.sampler, &mut rng);
+        job.ctx.push(next);
+        job.produced += 1;
+        if job.events.send(Ev::Toks(vec![next])).is_err() {
+            return;
+        }
+        if eng.stops.contains(&next) {
+            finished = true;
+            break;
+        }
+        if let Some(tok_str) = vocab.get(next as usize) {
+            constraint.advance(tok_str);
+        }
+        if constraint.is_finished_delimited() {
+            finished = true;
+            break;
+        }
+    }
+    let _ = job.events.send(Ev::Done { finished });
 }
 
 /// Worker loop: runs jobs with continuous / dynamic request batching until every sender is dropped.
@@ -126,6 +186,13 @@ pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_
                     }
                 }
             }
+        }
+
+        // Constrained JSON jobs run individually through logits masking + JsonConstraint
+        if let Some(cidx) = active.iter().position(|j| !matches!(j.response_format, ResponseFormat::Text)) {
+            let mut job = active.remove(cidx);
+            run_constrained_job(eng, &mut job);
+            continue;
         }
 
         // Single-request path (zero extra latency; also used when speculative decoding is active).
@@ -263,7 +330,14 @@ pub struct MoeChat {
 }
 
 impl MoeChat {
-    fn run(&self, prompt_ids: Vec<i32>, p: &GenParams, think: Option<(bool, bool)>, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+    fn run(
+        &self,
+        prompt_ids: Vec<i32>,
+        p: &GenParams,
+        think: Option<(bool, bool)>,
+        response_format: ResponseFormat,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
         if prompt_ids.is_empty() {
             return Err("empty prompt".into());
         }
@@ -276,7 +350,7 @@ impl MoeChat {
         self.tx
             .lock()
             .map_err(|_| "worker lock poisoned")?
-            .send(Job { prompt: prompt_ids.clone(), max_new, sampler, seed: p.seed, events: etx })
+            .send(Job { prompt: prompt_ids.clone(), max_new, sampler, seed: p.seed, response_format, events: etx })
             .map_err(|_| "model worker is not running")?;
         let (starts_in, enabled) = think.unwrap_or((false, false));
         let mut split = ThinkSplitter::new(starts_in, enabled);
@@ -410,8 +484,22 @@ fn build_chat_prompt(
             }
         }
     }
+    if let Some(guidance) = req.response_format.prompt_guidance() {
+        if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
+            if !sys.content.is_empty() {
+                sys.content.push_str("\n\n");
+            }
+            sys.content.push_str(&guidance);
+        } else {
+            msgs.insert(0, Msg::new("system", &guidance));
+        }
+    }
     augment_with_rag(&mut msgs, rag, rag_top_k, 1500);
-    let think = req.enable_thinking.unwrap_or(default_think);
+    let think = if matches!(req.response_format, ResponseFormat::Text) {
+        req.enable_thinking.unwrap_or(default_think)
+    } else {
+        false
+    };
     tmpl.prompt(&msgs, think)
 }
 
@@ -425,17 +513,274 @@ impl ChatEngine for MoeChat {
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
         let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
         let ids = self.tok.encode(&prompt);
-        let enabled = self.tmpl.mode != ThinkMode::Off;
-        self.run(ids, &req.params, Some((self.tmpl.starts_in_think(), enabled)), on_delta)
+        let constrained = !matches!(req.response_format, ResponseFormat::Text);
+        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
+        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        self.run(ids, &req.params, think, req.response_format.clone(), on_delta)
     }
     fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        self.run(self.tok.encode(prompt), params, None, on_delta)
+        self.run(self.tok.encode(prompt), params, None, ResponseFormat::Text, on_delta)
     }
 }
 
-/// HTTP-side handle implementing [`ChatEngine`] for DeepSeek-V2 / V3 / R1 models (compressed MLA KV cache).
+struct DsQuantReq {
+    prompt: Vec<u32>,
+    max_new: usize,
+    sampler: SamplerConfig,
+    seed: u64,
+    stops: Vec<u32>,
+    response_format: ResponseFormat,
+    vocab: Vec<String>,
+    tx: Sender<Result<Option<u32>, String>>,
+}
+
+/// Thread-safe handle to a worker thread owning a quantized DeepSeek-V3 or DeepSeek-V4 `Backend` runner.
+pub struct DsQuantHandle {
+    tx: Mutex<Sender<DsQuantReq>>,
+    vocab_size: usize,
+    model_type: String,
+    kv_compression: f64,
+    max_pos: usize,
+}
+
+impl DsQuantHandle {
+    pub fn spawn_v3(path: std::path::PathBuf) -> Result<Self, String> {
+        let (rtx, rrx) = channel();
+        let (jtx, jrx) = channel::<DsQuantReq>();
+        std::thread::spawn(move || {
+            let mut runner = match DeepSeekV3BackendRunner::load_hsfq(HostBackend::new(1), &path) {
+                Ok(r) => {
+                    let _ = rtx.send(Ok((
+                        r.cfg.vocab_size,
+                        r.cfg.model_type.clone(),
+                        r.cfg.kv_compression_ratio(),
+                        r.cfg.max_position_embeddings,
+                    )));
+                    r
+                }
+                Err(e) => {
+                    let _ = rtx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok(req) = jrx.recv() {
+                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
+                let vocab = &req.vocab;
+                let mut mask_fn = |logits: &mut [f32]| {
+                    if let Some(ref c) = *constraint_cell.borrow() {
+                        c.mask_logits(vocab, logits);
+                    }
+                };
+                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
+                let mut done_delim = false;
+                let res = runner.generate_with_sampler(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
+                    if done_delim {
+                        return;
+                    }
+                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
+                        if let Some(ts) = vocab.get(tok as usize) {
+                            c.advance(ts);
+                        }
+                        if c.is_finished_delimited() {
+                            done_delim = true;
+                        }
+                    }
+                    let _ = req.tx.send(Ok(Some(tok)));
+                });
+                match res {
+                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
+                    Err(e) => { let _ = req.tx.send(Err(e)); }
+                }
+            }
+        });
+        let (vocab_size, model_type, kv_compression, max_pos) = rrx.recv().map_err(|_| "deepseek-v3 worker exited")??;
+        Ok(Self { tx: Mutex::new(jtx), vocab_size, model_type, kv_compression, max_pos })
+    }
+
+    pub fn spawn_v4(path: std::path::PathBuf) -> Result<Self, String> {
+        let (rtx, rrx) = channel();
+        let (jtx, jrx) = channel::<DsQuantReq>();
+        std::thread::spawn(move || {
+            let mut runner = match DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &path) {
+                Ok(r) => {
+                    let _ = rtx.send(Ok((
+                        r.cfg.vocab_size,
+                        r.cfg.model_type.clone(),
+                        r.cfg.kv_compression_ratio(),
+                        r.cfg.max_position_embeddings,
+                    )));
+                    r
+                }
+                Err(e) => {
+                    let _ = rtx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok(req) = jrx.recv() {
+                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
+                let vocab = &req.vocab;
+                let mut mask_fn = |logits: &mut [f32]| {
+                    if let Some(ref c) = *constraint_cell.borrow() {
+                        c.mask_logits(vocab, logits);
+                    }
+                };
+                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
+                let mut done_delim = false;
+                let res = runner.generate_with_sampler(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
+                    if done_delim {
+                        return;
+                    }
+                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
+                        if let Some(ts) = vocab.get(tok as usize) {
+                            c.advance(ts);
+                        }
+                        if c.is_finished_delimited() {
+                            done_delim = true;
+                        }
+                    }
+                    let _ = req.tx.send(Ok(Some(tok)));
+                });
+                match res {
+                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
+                    Err(e) => { let _ = req.tx.send(Err(e)); }
+                }
+            }
+        });
+        let (vocab_size, model_type, kv_compression, max_pos) = rrx.recv().map_err(|_| "deepseek-v4 worker exited")??;
+        Ok(Self { tx: Mutex::new(jtx), vocab_size, model_type, kv_compression, max_pos })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stops: &[u32],
+        response_format: &ResponseFormat,
+        vocab: &[String],
+        mut on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, String> {
+        let (tx, rx) = channel();
+        self.tx
+            .lock()
+            .map_err(|_| "deepseek worker lock poisoned")?
+            .send(DsQuantReq {
+                prompt: prompt.to_vec(),
+                max_new,
+                sampler: sampler.clone(),
+                seed,
+                stops: stops.to_vec(),
+                response_format: response_format.clone(),
+                vocab: vocab.to_vec(),
+                tx,
+            })
+            .map_err(|_| "deepseek worker stopped")?;
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.recv() {
+            match msg? {
+                Some(tok) => {
+                    out.push(tok);
+                    on_token(tok);
+                }
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// DeepSeek model backend for HTTP serving (V2/V3/V4, FP32 HF dir or quantized `.hsfq`).
+pub enum DeepSeekServeModel {
+    V3Fp32(DeepSeekV3Model),
+    V4Fp32(DeepSeekV4Model),
+    Quant(DsQuantHandle),
+}
+
+impl DeepSeekServeModel {
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::V3Fp32(m) => m.cfg.vocab_size,
+            Self::V4Fp32(m) => m.cfg.vocab_size,
+            Self::Quant(q) => q.vocab_size,
+        }
+    }
+
+    pub fn model_type(&self) -> String {
+        match self {
+            Self::V3Fp32(m) => m.cfg.model_type.clone(),
+            Self::V4Fp32(m) => m.cfg.model_type.clone(),
+            Self::Quant(q) => q.model_type.clone(),
+        }
+    }
+
+    pub fn kv_compression_ratio(&self) -> f64 {
+        match self {
+            Self::V3Fp32(m) => m.cfg.kv_compression_ratio(),
+            Self::V4Fp32(m) => m.cfg.kv_compression_ratio(),
+            Self::Quant(q) => q.kv_compression,
+        }
+    }
+
+    pub fn max_position_embeddings(&self) -> usize {
+        match self {
+            Self::V3Fp32(m) => m.cfg.max_position_embeddings,
+            Self::V4Fp32(m) => m.cfg.max_position_embeddings,
+            Self::Quant(q) => q.max_pos,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_format(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stops: &[u32],
+        response_format: &ResponseFormat,
+        vocab: &[String],
+        mut on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Quant(q) => q.generate(prompt, max_new, sampler, seed, stops, response_format, vocab, on_token),
+            Self::V3Fp32(_) | Self::V4Fp32(_) => {
+                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(response_format));
+                let mut mask_fn = |logits: &mut [f32]| {
+                    if let Some(ref c) = *constraint_cell.borrow() {
+                        c.mask_logits(vocab, logits);
+                    }
+                };
+                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
+                let mut done_delim = false;
+                let mut cb = |tok: u32| {
+                    if done_delim {
+                        return;
+                    }
+                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
+                        if let Some(ts) = vocab.get(tok as usize) {
+                            c.advance(ts);
+                        }
+                        if c.is_finished_delimited() {
+                            done_delim = true;
+                        }
+                    }
+                    on_token(tok);
+                };
+                match self {
+                    Self::V3Fp32(m) => m.generate_with_sampler_constrained(prompt, max_new, sampler, seed, stops, on_logits, &mut cb),
+                    Self::V4Fp32(m) => m.generate_with_sampler(prompt, max_new, sampler, seed, stops, on_logits, &mut cb),
+                    Self::Quant(_) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+/// HTTP-side handle implementing [`ChatEngine`] for DeepSeek-V2 / V3 / V4 models (HF dir or `.hsfq`).
 pub struct DeepSeekChat {
-    pub model: DeepSeekV3Model,
+    pub model: DeepSeekServeModel,
     pub tok: MoeTokenizer,
     pub tmpl: ChatTemplate,
     pub stops: Vec<i32>,
@@ -453,6 +798,7 @@ impl DeepSeekChat {
         prompt_ids: Vec<i32>,
         p: &GenParams,
         think: Option<(bool, bool)>,
+        response_format: &ResponseFormat,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
         if prompt_ids.is_empty() {
@@ -465,7 +811,8 @@ impl DeepSeekChat {
                 self.max_ctx
             ));
         }
-        let vocab = self.model.cfg.vocab_size as i32;
+        let vocab_sz = self.model.vocab_size();
+        let vocab = vocab_sz as i32;
         if let Some(&bad) = prompt_ids.iter().find(|&&t| t < 0 || t >= vocab) {
             return Err(format!("prompt token {bad} out of range (vocab {vocab})"));
         }
@@ -526,7 +873,13 @@ impl DeepSeekChat {
             }
         };
 
-        self.model.generate_with_sampler(&prompt_u32, max_new, &sampler, p.seed, &stops_u32, |tok| {
+        let vocab_table = if !matches!(response_format, ResponseFormat::Text) {
+            build_vocab_table(&self.tok, vocab_sz)
+        } else {
+            Vec::new()
+        };
+
+        self.model.generate_with_format(&prompt_u32, max_new, &sampler, p.seed, &stops_u32, response_format, &vocab_table, |tok| {
             if stop_hit || !alive {
                 return;
             }
@@ -579,18 +932,20 @@ impl ChatEngine for DeepSeekChat {
     fn health_fields(&self) -> String {
         format!(
             "\"backend\":\"cpu\",\"family\":\"{}\",\"max_context\":{},\"mla_kv_compression\":{:.2}",
-            self.model.cfg.model_type,
+            self.model.model_type(),
             self.max_ctx,
-            self.model.cfg.kv_compression_ratio()
+            self.model.kv_compression_ratio()
         )
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
         let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
         let ids = self.tok.encode(&prompt);
-        let enabled = self.tmpl.mode != ThinkMode::Off;
-        self.run(ids, &req.params, Some((self.tmpl.starts_in_think(), enabled)), on_delta)
+        let constrained = !matches!(req.response_format, ResponseFormat::Text);
+        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
+        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        self.run(ids, &req.params, think, &req.response_format, on_delta)
     }
     fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        self.run(self.tok.encode(prompt), params, None, on_delta)
+        self.run(self.tok.encode(prompt), params, None, &ResponseFormat::Text, on_delta)
     }
 }

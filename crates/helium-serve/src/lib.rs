@@ -16,7 +16,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
 pub mod engine;
+pub mod schema;
 pub use engine::{serve_engine, serve_engine_listener, ChatEngine, ChatMessage, ChatRequest, ChatResult, Delta, GenParams};
+pub use schema::{validate_json_against_schema, JsonConstraint, JsonSchema, ResponseFormat, SchemaConst, SchemaType};
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -322,15 +324,42 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
     }
 }
 
+fn build_vocab_table(tok: &Tokenizer) -> Vec<String> {
+    let n = tok.vocab_size();
+    let mut vocab = Vec::with_capacity(n);
+    for id in 0..n {
+        vocab.push(tok.decode(&[id as i32]));
+    }
+    vocab
+}
+
 fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
     let Ok(json) = parse_json(body) else {
         write_http_json(stream, "400 Bad Request", "{\"error\":\"invalid JSON\"}");
         return;
     };
 
+    let response_format = match json.get("response_format") {
+        Some(rf) => match ResponseFormat::parse(rf) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                );
+                return;
+            }
+        },
+        None => ResponseFormat::Text,
+    };
+
     let messages = json.get("messages").and_then(JsonValue::as_arr).unwrap_or(&[]);
     let tools = json.get("tools").and_then(JsonValue::as_arr);
     let mut prompt = format_chatml_with_tools(messages, tools);
+    if let Some(guidance) = response_format.prompt_guidance() {
+        prompt = format!("<|im_start|>system\n{guidance}<|im_end|>\n{prompt}");
+    }
     if let Some(ref idx) = state.rag {
         let last_user = messages
             .iter()
@@ -379,6 +408,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
 
     let eos = state.tok.eos_id();
     let im_end = state.tok.im_end_id();
+    let mut constraint = JsonConstraint::from_response_format(&response_format);
+    let vocab = if constraint.is_some() {
+        Some(build_vocab_table(&state.tok))
+    } else {
+        None
+    };
 
     if is_stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
@@ -405,12 +440,18 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             if kv.len >= state.model.config().max_seq_len {
                 break;
             }
+            if let (Some(c), Some(v)) = (&constraint, &vocab) {
+                c.mask_logits(v, &mut logits);
+            }
             let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
             if next_tok == eos || next_tok == im_end {
                 break;
             }
             history.push(next_tok);
             let piece = state.tok.decode(&[next_tok]);
+            if let Some(ref mut c) = constraint {
+                c.advance(&piece);
+            }
             pending.push_str(&piece);
 
             if !buffering_tool {
@@ -422,6 +463,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
                     }
                     pending.clear();
                 }
+            }
+            if constraint
+                .as_ref()
+                .is_some_and(JsonConstraint::is_finished_delimited)
+            {
+                break;
             }
             let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                 break;
@@ -459,12 +506,22 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             if kv.len >= state.model.config().max_seq_len {
                 break;
             }
+            if let (Some(c), Some(v)) = (&constraint, &vocab) {
+                c.mask_logits(v, &mut logits);
+            }
             let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
             if next_tok == eos || next_tok == im_end {
                 break;
             }
             history.push(next_tok);
             gen_toks.push(next_tok);
+            if let Some(ref mut c) = constraint {
+                let piece = state.tok.decode(&[next_tok]);
+                c.advance(&piece);
+                if c.is_finished_delimited() {
+                    break;
+                }
+            }
             let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                 break;
             };
@@ -840,5 +897,83 @@ mod tests {
         assert!(raw.starts_with("HTTP/1.1 200 OK"));
         assert!(raw.contains("Content-Type: text/event-stream"));
         assert!(raw.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn test_http_chat_completions_response_format_constrained() {
+        let tok = Tokenizer::Helium(helium_tokenizer::BpeTokenizer::byte_level());
+        let cfg = ModelConfig {
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 256,
+            ..ModelConfig::nano(tok.vocab_size())
+        };
+        let tf = Transformer::new(cfg, 42).expect("tiny transformer init");
+        let state = Arc::new(ServeState {
+            model: ServeModel::Fp32(tf),
+            tok,
+            model_id: "helium-test-json".to_string(),
+            rag: None,
+            rag_top_k: 3,
+        });
+
+        // 1. json_object forces first non-whitespace char to be '{'
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":12,"temperature":0.0,"response_format":{"type":"json_object"}}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, resp_body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}");
+        let j = parse_json(resp_body).expect("valid response JSON");
+        let content = j.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(
+            content.trim_start().starts_with('{'),
+            "expected constrained json_object to start with '{{', got: {content:?}"
+        );
+
+        // 2. json_schema with strict properties forces valid prefix
+        let body = r#"{"messages":[{"role":"user","content":"ok"}],"max_tokens":12,"temperature":0.0,"response_format":{"type":"json_schema","json_schema":{"name":"flag","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, resp_body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}");
+        let j = parse_json(resp_body).expect("valid response JSON");
+        let content = j.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let schema_val = parse_json(
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let mut check = JsonConstraint::new(JsonSchema::from_json(&schema_val).unwrap());
+        assert!(
+            check.advance_checked(content),
+            "constrained output violated schema prefix: {content:?}"
+        );
+
+        // 3. Invalid response_format -> 400 Bad Request
+        let bad_body = r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"bogus"}}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, _) = split_http_response(&raw);
+        assert!(status.contains("400 Bad Request"), "unexpected status: {status}");
     }
 }

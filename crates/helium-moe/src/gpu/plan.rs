@@ -5,7 +5,9 @@
 
 use crate::config::Qwen3MoeConfig;
 use crate::deepseek::DeepSeekV3Config;
+use crate::deepseek_v4::{DeepSeekV4Config, HyperConnection};
 use crate::lora::LoraConfig;
+use crate::weights::WeightQuantFormat;
 use std::ops::Range;
 
 /// Per-device bytes reserved for the CUDA context, cuBLAS handle/workspace and allocator slack.
@@ -47,9 +49,22 @@ pub fn auto_lm_chunk(cfg: &Qwen3MoeConfig, n: usize) -> usize {
     c.clamp(1.min(n), n.max(1)).max(1)
 }
 
-/// NF4 storage of a `[out, in]` matrix: (code bytes, scale bytes).
+/// NF4 storage of a `[out, in]` matrix (4.5 bpw): (code bytes, scale bytes).
 pub fn nf4_bytes(out: usize, inp: usize) -> (usize, usize) {
     (out * inp / 2, out * inp / 64 * 4)
+}
+
+/// OCP MXFP4 storage of a `[out, in]` matrix (4.25 bpw): (code bytes, E8M0 scale bytes).
+pub fn mxfp4_bytes(out: usize, inp: usize) -> (usize, usize) {
+    (out * inp / 2, out * inp / 32)
+}
+
+/// Quantized storage of a `[out, in]` matrix: (code bytes, scale bytes).
+pub fn quant_bytes(out: usize, inp: usize, quant: WeightQuantFormat) -> (usize, usize) {
+    match quant {
+        WeightQuantFormat::Nf4 => nf4_bytes(out, inp),
+        WeightQuantFormat::MxFp4 => mxfp4_bytes(out, inp),
+    }
 }
 
 /// Bytes of one MoE layer workspace (mirror of `ql_moe_ws_layout` in helium_qlora.cuh: 256-byte aligned pieces).
@@ -95,18 +110,24 @@ pub fn lora_arena_floats(cfg: &Qwen3MoeConfig, lc: &LoraConfig, layers: Range<us
     n
 }
 
-/// Frozen weight bytes of one decoder layer as stored on the device.
+/// Frozen weight bytes of one decoder layer as stored on the device (NF4, 4.5 bpw).
 pub fn layer_weight_bytes(cfg: &Qwen3MoeConfig, li: usize) -> usize {
+    layer_weight_bytes_quant(cfg, li, WeightQuantFormat::Nf4)
+}
+
+/// Frozen weight bytes of one decoder layer as stored on the device for the given quantization format
+/// (`Nf4` = 4.5 bpw, `MxFp4` = 4.25 bpw).
+pub fn layer_weight_bytes_quant(cfg: &Qwen3MoeConfig, li: usize, quant: WeightQuantFormat) -> usize {
     let (h, hd) = (cfg.hidden_size, cfg.head_dim);
-    let nf = |o: usize, i: usize| {
-        let (c, s) = nf4_bytes(o, i);
+    let qb = |o: usize, i: usize| {
+        let (c, s) = quant_bytes(o, i, quant);
         c + s
     };
     let mut b = 2 * h * 4;
     if cfg.has_qk_norm {
         b += 2 * hd * 4;
     }
-    b += nf(cfg.q_dim(), h) + 2 * nf(cfg.kv_dim(), h) + nf(h, cfg.q_dim());
+    b += qb(cfg.q_dim(), h) + 2 * qb(cfg.kv_dim(), h) + qb(h, cfg.q_dim());
     if cfg.has_qkv_bias() {
         b += (cfg.q_dim() + 2 * cfg.kv_dim()) * 4;
     }
@@ -115,10 +136,10 @@ pub fn layer_weight_bytes(cfg: &Qwen3MoeConfig, li: usize) -> usize {
     }
     if cfg.is_sparse_layer(li) {
         let (e, im) = (cfg.num_experts, cfg.moe_intermediate_size);
-        b += e * h * 2 + e * (2 * nf(im, h) + nf(h, im));
+        b += e * h * 2 + e * (2 * qb(im, h) + qb(h, im));
     } else {
         let im = cfg.intermediate_size;
-        b += 2 * nf(im, h) + nf(h, im);
+        b += 2 * qb(im, h) + qb(h, im);
     }
     b
 }
@@ -226,8 +247,15 @@ pub fn ranges_from_counts(counts: &[usize]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Memory per partition for physical `devices[p]` and layer counts `split[p]`.
+/// Memory per partition for physical `devices[p]` and layer counts `split[p]` (NF4 default).
 pub fn estimate(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, devices: &[usize], split: &[usize]) -> Result<Vec<PartEstimate>, String> {
+    estimate_quant(cfg, lc, g, devices, split, WeightQuantFormat::Nf4)
+}
+
+/// Memory per partition for physical `devices[p]` and layer counts `split[p]` with the given quantization format.
+pub fn estimate_quant(
+    cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, devices: &[usize], split: &[usize], quant: WeightQuantFormat,
+) -> Result<Vec<PartEstimate>, String> {
     if devices.is_empty() || devices.len() != split.len() {
         return Err("estimate: devices and split must have the same non-zero length".into());
     }
@@ -239,7 +267,7 @@ pub fn estimate(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, devices: &[
     let n = g.max_tokens();
     let mut out = Vec::new();
     for (p, r) in ranges.iter().enumerate() {
-        let weights: usize = r.clone().map(|li| layer_weight_bytes(cfg, li)).sum();
+        let weights: usize = r.clone().map(|li| layer_weight_bytes_quant(cfg, li, quant)).sum();
         let lora = 4 * 4 * lora_arena_floats(cfg, lc, r.clone());
         let first = p == 0;
         let last = p + 1 == np;
@@ -271,8 +299,15 @@ pub fn per_device_totals(parts: &[PartEstimate]) -> Vec<(usize, u64)> {
 }
 
 /// Choose contiguous layer counts (one partition per entry of `capacities`, bytes available per
-/// partition) minimizing the maximum fill ratio. Returns Err if no split fits.
+/// partition) minimizing the maximum fill ratio (NF4 default). Returns Err if no split fits.
 pub fn auto_split(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, capacities: &[u64]) -> Result<Vec<usize>, String> {
+    auto_split_quant(cfg, lc, g, capacities, WeightQuantFormat::Nf4)
+}
+
+/// Choose contiguous layer counts minimizing the maximum fill ratio for the given quantization format.
+pub fn auto_split_quant(
+    cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, capacities: &[u64], quant: WeightQuantFormat,
+) -> Result<Vec<usize>, String> {
     let np = capacities.len();
     let l = cfg.num_hidden_layers;
     if np == 0 || np > l {
@@ -283,7 +318,7 @@ pub fn auto_split(cfg: &Qwen3MoeConfig, lc: &LoraConfig, g: &Geometry, capacitie
     let cost = |p: usize, a: usize, b: usize| -> u64 {
         let r = a..b;
         let n = g.max_tokens();
-        let weights: usize = r.clone().map(|li| layer_weight_bytes(cfg, li)).sum();
+        let weights: usize = r.clone().map(|li| layer_weight_bytes_quant(cfg, li, quant)).sum();
         let mut t = weights + 16 * lora_arena_floats(cfg, lc, r.clone()) + g.micro_batches * (r.len() + 1) * n * cfg.hidden_size * 4 + work_bytes(cfg, lc, g, r);
         if p == 0 {
             t += embed_bytes(cfg, g);
@@ -459,6 +494,225 @@ pub fn preset_config_json(name: &str) -> Option<String> {
 /// Look up a built-in DeepSeek-V3 / R1 / V2-Lite architecture config by short name (case-insensitive).
 pub fn deepseek_preset_config(name: &str) -> Option<DeepSeekV3Config> {
     DeepSeekV3Config::from_preset(name)
+}
+
+/// Look up a built-in DeepSeek-V4 architecture config by short name (`deepseek-v4-pro`, `deepseek-v4-flash`).
+pub fn deepseek_v4_preset_config(name: &str) -> Option<DeepSeekV4Config> {
+    DeepSeekV4Config::from_preset(name)
+}
+
+/// Exact quantized frozen weight bytes of one DeepSeek-V4 decoder layer (mHC + CSA + Indexer + Hash/Dynamic MoE).
+pub fn deepseek_v4_layer_weight_bytes(cfg: &DeepSeekV4Config, li: usize, quant: WeightQuantFormat) -> usize {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let qk_d = cfg.qk_head_dim();
+    let hpg = nh / cfg.o_groups;
+    let qb = |o: usize, i: usize| {
+        let (c, s) = quant_bytes(o, i, quant);
+        c + s
+    };
+    // 2x mHC blocks (base, fn, scale) + 2x RMSNorm (f32)
+    let pdim = HyperConnection::param_dim(cfg.hc_mult);
+    let mut b = 2 * (pdim + pdim * h + 3) * 4 + 2 * h * 4;
+    // CSA + Lightning Indexer
+    b += qb(cfg.q_lora_rank, h) + cfg.q_lora_rank * 4 + qb(nh * qk_d, cfg.q_lora_rank);
+    b += qb(cfg.head_dim + cfg.qk_rope_head_dim, h) + cfg.head_dim * 4;
+    b += qb(cfg.o_lora_rank, hpg * cfg.head_dim) + qb(h, cfg.o_lora_rank);
+    b += qb(cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank);
+    b += qb(cfg.index_head_dim, h) + qb(cfg.index_n_heads, h);
+    // MoE: router gate (bf16) + bias (f32) + optional tid2eid (i64) + routed & shared experts
+    let (e, im) = (cfg.n_routed_experts, cfg.moe_intermediate_size);
+    b += e * h * 2 + e * 4;
+    if cfg.is_hash_layer(li) {
+        b += cfg.vocab_size * cfg.num_experts_per_tok * 8;
+    }
+    b += e * (2 * qb(im, h) + qb(h, im));
+    if cfg.n_shared_experts > 0 {
+        let sim = cfg.n_shared_experts * im;
+        b += 2 * qb(sim, h) + qb(h, sim);
+    }
+    b
+}
+
+/// Total quantized + BF16 frozen weight bytes for a DeepSeek-V4 model.
+pub fn deepseek_v4_total_weight_bytes(cfg: &DeepSeekV4Config, quant: WeightQuantFormat) -> u64 {
+    let layers: u64 = (0..cfg.num_hidden_layers)
+        .map(|li| deepseek_v4_layer_weight_bytes(cfg, li, quant) as u64)
+        .sum();
+    let embed = (cfg.vocab_size * cfg.hidden_size * 2) as u64;
+    let lm_head = if cfg.tie_word_embeddings { 0 } else { embed };
+    let norm = (cfg.hidden_size * 4) as u64;
+    layers + embed + lm_head + norm
+}
+
+/// Compressed CSA single-KV + Lightning Indexer cache bytes per token across all layers (BF16).
+pub fn deepseek_v4_kv_cache_bytes_per_token(cfg: &DeepSeekV4Config) -> usize {
+    cfg.csa_kv_cache_bytes_per_token_bf16()
+}
+
+/// mHC parallel residual stream activation bytes (`batch * seq * hc_mult * hidden * 4`).
+pub fn deepseek_v4_mhc_stream_bytes(cfg: &DeepSeekV4Config, max_batch: usize, max_seq: usize) -> usize {
+    max_batch * max_seq * cfg.hc_mult * cfg.hidden_size * 4
+}
+
+/// Per-partition memory estimate for a DeepSeek-V4 model (respecting NF4/MXFP4 bpw, mHC streams, and CSA KV cache).
+pub fn deepseek_v4_estimate(
+    cfg: &DeepSeekV4Config,
+    max_batch: usize,
+    max_seq: usize,
+    devices: &[usize],
+    split: &[usize],
+    quant: WeightQuantFormat,
+) -> Result<Vec<PartEstimate>, String> {
+    if devices.is_empty() || devices.len() != split.len() {
+        return Err("deepseek_v4_estimate: devices and split must have the same non-zero length".into());
+    }
+    if split.iter().sum::<usize>() != cfg.num_hidden_layers {
+        return Err(format!(
+            "deepseek_v4_estimate: split {:?} does not sum to {} layers",
+            split, cfg.num_hidden_layers
+        ));
+    }
+    let ranges = ranges_from_counts(split);
+    let np = devices.len();
+    let n = max_batch * max_seq;
+    let mhc_bytes = deepseek_v4_mhc_stream_bytes(cfg, max_batch, max_seq) as u64;
+    let mut out = Vec::with_capacity(np);
+    for (p, r) in ranges.iter().enumerate() {
+        let weights: u64 = r.clone().map(|li| deepseek_v4_layer_weight_bytes(cfg, li, quant) as u64).sum();
+        let kv_cache_bytes = (r.len() * n * cfg.csa_kv_cache_dim() * 2) as u64;
+        let embed = if p == 0 { (cfg.vocab_size * cfg.hidden_size * 2) as u64 } else { 0 };
+        let lm_shared = cfg.tie_word_embeddings && devices[0] == devices[np - 1];
+        let head = if p + 1 == np {
+            let lm = if lm_shared { 0 } else { (cfg.vocab_size * cfg.hidden_size * 2) as u64 };
+            lm + (cfg.hidden_size * 4) as u64
+        } else {
+            0
+        };
+        out.push(PartEstimate {
+            device: devices[p],
+            layers: r.clone(),
+            weights,
+            lora: 0,
+            layer_inputs: mhc_bytes,
+            work: kv_cache_bytes,
+            embed,
+            head,
+        });
+    }
+    Ok(out)
+}
+
+/// Choose contiguous layer counts for a DeepSeek-V4 model minimizing max GPU fill ratio.
+pub fn deepseek_v4_auto_split(
+    cfg: &DeepSeekV4Config,
+    max_batch: usize,
+    max_seq: usize,
+    capacities: &[u64],
+    quant: WeightQuantFormat,
+) -> Result<Vec<usize>, String> {
+    let np = capacities.len();
+    let l = cfg.num_hidden_layers;
+    if np == 0 || np > l {
+        return Err(format!("deepseek_v4_auto_split: need 1..={l} partitions, got {np}"));
+    }
+    let n = max_batch * max_seq;
+    let mhc_bytes = deepseek_v4_mhc_stream_bytes(cfg, max_batch, max_seq) as u64;
+    let cost = |p: usize, a: usize, b: usize| -> u64 {
+        let weights: u64 = (a..b).map(|li| deepseek_v4_layer_weight_bytes(cfg, li, quant) as u64).sum();
+        let kv = ((b - a) * n * cfg.csa_kv_cache_dim() * 2) as u64;
+        let embed = if p == 0 { (cfg.vocab_size * cfg.hidden_size * 2) as u64 } else { 0 };
+        let head = if p + 1 == np {
+            let lm = if np == 1 && cfg.tie_word_embeddings { 0 } else { (cfg.vocab_size * cfg.hidden_size * 2) as u64 };
+            lm + (cfg.hidden_size * 4) as u64
+        } else {
+            0
+        };
+        weights + kv + mhc_bytes + embed + head + RUNTIME_OVERHEAD
+    };
+    let inf = f64::INFINITY;
+    let mut best = vec![vec![inf; l + 1]; np + 1];
+    let mut arg = vec![vec![0usize; l + 1]; np + 1];
+    best[0][0] = 0.0;
+    for p in 0..np {
+        for a in 0..l {
+            if best[p][a] == inf {
+                continue;
+            }
+            let remaining = np - p - 1;
+            for b in a + 1..=l - remaining {
+                let ratio = cost(p, a, b) as f64 / capacities[p].max(1) as f64;
+                let v = best[p][a].max(ratio);
+                if v < best[p + 1][b] {
+                    best[p + 1][b] = v;
+                    arg[p + 1][b] = a;
+                }
+            }
+        }
+    }
+    if best[np][l] > 1.0 {
+        return Err(format!(
+            "deepseek_v4_auto_split: model does not fit: best max fill ratio {:.3} over capacities {:?} GiB",
+            best[np][l],
+            capacities.iter().map(|c| c >> 30).collect::<Vec<_>>()
+        ));
+    }
+    let mut counts = vec![0; np];
+    let mut b = l;
+    for p in (1..=np).rev() {
+        let a = arg[p][b];
+        counts[p - 1] = b - a;
+        b = a;
+    }
+    Ok(counts)
+}
+
+/// Human-readable DeepSeek-V4 planning report (mHC streams, CSA single-KV cache, NF4/MXFP4 bpw).
+pub fn deepseek_v4_format_report(
+    cfg: &DeepSeekV4Config,
+    max_batch: usize,
+    max_seq: usize,
+    quant: WeightQuantFormat,
+    parts: &[PartEstimate],
+) -> String {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let kv_b = deepseek_v4_kv_cache_bytes_per_token(cfg);
+    let mut s = format!(
+        "deepseek_v4 ({}, {} {:.2} bpw): hidden {} layers {} ({} hash + {} dyn moe) experts {}x{} (top {}, shared {}) mHC x{} | CSA single-KV cache {:.1} KiB/tok ({:.1}x smaller than MHA) | batch {} x seq {}\n",
+        cfg.model_type,
+        quant.name(),
+        quant.bits_per_weight(),
+        cfg.hidden_size,
+        cfg.num_hidden_layers,
+        cfg.num_hash_layers,
+        cfg.num_hidden_layers.saturating_sub(cfg.num_hash_layers),
+        cfg.n_routed_experts,
+        cfg.moe_intermediate_size,
+        cfg.num_experts_per_tok,
+        cfg.n_shared_experts,
+        cfg.hc_mult,
+        kv_b as f64 / 1024.0,
+        cfg.kv_compression_ratio(),
+        max_batch,
+        max_seq
+    );
+    for (i, p) in parts.iter().enumerate() {
+        s += &format!(
+            "  part {i} (gpu {}) layers {:?}: weights {:.2} + mhc_streams {:.3} + csa_kv {:.3} + embed {:.2} + head {:.2} = {:.2} GiB\n",
+            p.device,
+            p.layers,
+            gib(p.weights),
+            gib(p.layer_inputs),
+            gib(p.work),
+            gib(p.embed),
+            gib(p.head),
+            gib(p.total())
+        );
+    }
+    for (d, t) in per_device_totals(parts) {
+        s += &format!("  gpu {d}: {:.2} GiB incl. {:.1} GiB runtime overhead\n", gib(t), gib(RUNTIME_OVERHEAD));
+    }
+    s
 }
 
 /// Exact NF4 frozen weight bytes of one DeepSeek-V3 / V2 decoder layer (MLA + routed + shared experts).
@@ -805,5 +1059,30 @@ mod tests {
         assert_eq!(split_v2, vec![27]);
         let est_v2 = deepseek_estimate(&v2, 1, 4096, &[0], &split_v2).unwrap();
         assert!(per_device_totals(&est_v2)[0].1 <= 32 << 30);
+    }
+
+    #[test]
+    fn deepseek_v4_presets_and_vram_planning_are_sane() {
+        let pro = deepseek_v4_preset_config("deepseek-v4-pro").unwrap();
+        let flash = deepseek_v4_preset_config("deepseek-v4-flash").unwrap();
+
+        let pro_nf4 = deepseek_v4_total_weight_bytes(&pro, WeightQuantFormat::Nf4);
+        let pro_mx = deepseek_v4_total_weight_bytes(&pro, WeightQuantFormat::MxFp4);
+        assert!(pro_mx < pro_nf4, "MXFP4 (4.25 bpw) must be smaller than NF4 (4.5 bpw)");
+        assert!(pro.kv_compression_ratio() > 150.0);
+
+        // DeepSeek-V4 Pro (~1.5T params) fits on 8x 192 GiB B200s in MXFP4
+        let split_pro = deepseek_v4_auto_split(&pro, 1, 4096, &[192 << 30; 8], WeightQuantFormat::MxFp4).unwrap();
+        assert_eq!(split_pro.iter().sum::<usize>(), pro.num_hidden_layers);
+        let est_pro = deepseek_v4_estimate(&pro, 1, 4096, &(0..8).collect::<Vec<_>>(), &split_pro, WeightQuantFormat::MxFp4).unwrap();
+        for (_, tot) in per_device_totals(&est_pro) {
+            assert!(tot <= 192 << 30);
+        }
+        let rep = deepseek_v4_format_report(&pro, 1, 4096, WeightQuantFormat::MxFp4, &est_pro);
+        assert!(rep.contains("CSA single-KV cache") && rep.contains("mHC x4"));
+
+        // DeepSeek-V4 Flash fits on 2x 192 GiB in MXFP4
+        let split_fl = deepseek_v4_auto_split(&flash, 1, 4096, &[192 << 30; 2], WeightQuantFormat::MxFp4).unwrap();
+        assert_eq!(split_fl.iter().sum::<usize>(), flash.num_hidden_layers);
     }
 }

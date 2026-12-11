@@ -12,8 +12,12 @@
 #include <thread>
 #include <vector>
 
-#if defined(__aarch64__)
+#if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+
+#if defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 #if defined(HELIUM_USE_ACCELERATE)
@@ -25,6 +29,8 @@ extern "C" {
 int32_t hsf_metal_available(void);
 int32_t hsf_metal_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, const float*, const float*, float, float*);
 int32_t hsf_metal_sgemm_q4_0(const float*, const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
+int32_t helium_metal_q4k_matmul(const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
+int32_t helium_metal_q4k_matvec(const uint8_t*, const float*, float*, int32_t, int32_t);
 }
 #endif
 
@@ -608,6 +614,239 @@ void hsf_sgemm_q4_0(
             c[static_cast<size_t>(mi) * n + ni] = acc;
         }
     });
+}
+
+namespace {
+
+inline float q4k_f16_to_f32(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t f32_bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            f32_bits = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3ffu;
+            f32_bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f32_bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        f32_bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &f32_bits, sizeof(float));
+    return f;
+}
+
+inline void q4k_get_scale_min(int j, const uint8_t* scales, uint8_t& sc, uint8_t& m) {
+    if (j < 4) {
+        sc = scales[j] & 63u;
+        m = scales[j + 4] & 63u;
+    } else {
+        sc = static_cast<uint8_t>((scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+    }
+}
+
+#if defined(__ARM_NEON)
+inline float q4k_hsum_f32x4(float32x4_t v) {
+#if defined(__aarch64__)
+    return vaddvq_f32(v);
+#else
+    float32x2_t pair = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    pair = vpadd_f32(pair, pair);
+    return vget_lane_f32(pair, 0);
+#endif
+}
+#elif defined(__AVX2__)
+inline float q4k_hsum_m256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(sum);
+    sum = _mm_add_ps(sum, shuf);
+    shuf = _mm_movehl_ps(shuf, sum);
+    sum = _mm_add_ss(sum, shuf);
+    return _mm_cvtss_f32(sum);
+}
+#endif
+
+inline float q4k_dot_superblock_f32(const uint8_t* blk, const float* x) {
+    uint16_t d_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+    uint16_t dmin_bits = static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8);
+    float d = q4k_f16_to_f32(d_bits);
+    float dmin = q4k_f16_to_f32(dmin_bits);
+    const uint8_t* scales = blk + 4;
+    const uint8_t* qs = blk + 16;
+
+    float acc = 0.0f;
+#if defined(__ARM_NEON)
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+#elif defined(__AVX2__)
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+#endif
+
+    for (int g = 0; g < 4; ++g) {
+        uint8_t sc0, m0, sc1, m1;
+        q4k_get_scale_min(2 * g, scales, sc0, m0);
+        q4k_get_scale_min(2 * g + 1, scales, sc1, m1);
+        float d1 = d * static_cast<float>(sc0);
+        float min1 = dmin * static_cast<float>(m0);
+        float d2 = d * static_cast<float>(sc1);
+        float min2 = dmin * static_cast<float>(m1);
+
+        const uint8_t* pb = qs + g * 32;
+        const float* x0 = x + g * 64;
+        const float* x1 = x0 + 32;
+
+#if defined(__ARM_NEON)
+        float32x4_t acc_qx0 = vdupq_n_f32(0.0f);
+        float32x4_t acc_x0 = vdupq_n_f32(0.0f);
+        float32x4_t acc_qx1 = vdupq_n_f32(0.0f);
+        float32x4_t acc_x1 = vdupq_n_f32(0.0f);
+
+        for (int h = 0; h < 2; ++h) {
+            uint8x16_t raw = vld1q_u8(pb + h * 16);
+            uint8x16_t lo_u8 = vandq_u8(raw, mask_lo);
+            uint8x16_t hi_u8 = vshrq_n_u8(raw, 4);
+
+            uint16x8_t lo0 = vmovl_u8(vget_low_u8(lo_u8));
+            uint16x8_t lo1 = vmovl_u8(vget_high_u8(lo_u8));
+            uint16x8_t hi0 = vmovl_u8(vget_low_u8(hi_u8));
+            uint16x8_t hi1 = vmovl_u8(vget_high_u8(hi_u8));
+
+            const float* xp0 = x0 + h * 16;
+            const float* xp1 = x1 + h * 16;
+
+            float32x4_t vx0_0 = vld1q_f32(xp0 + 0);
+            float32x4_t vx0_1 = vld1q_f32(xp0 + 4);
+            float32x4_t vx0_2 = vld1q_f32(xp0 + 8);
+            float32x4_t vx0_3 = vld1q_f32(xp0 + 12);
+
+            acc_qx0 = vfmaq_f32(acc_qx0, vx0_0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo0))));
+            acc_qx0 = vfmaq_f32(acc_qx0, vx0_1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo0))));
+            acc_qx0 = vfmaq_f32(acc_qx0, vx0_2, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo1))));
+            acc_qx0 = vfmaq_f32(acc_qx0, vx0_3, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo1))));
+            acc_x0 = vaddq_f32(acc_x0, vaddq_f32(vaddq_f32(vx0_0, vx0_1), vaddq_f32(vx0_2, vx0_3)));
+
+            float32x4_t vx1_0 = vld1q_f32(xp1 + 0);
+            float32x4_t vx1_1 = vld1q_f32(xp1 + 4);
+            float32x4_t vx1_2 = vld1q_f32(xp1 + 8);
+            float32x4_t vx1_3 = vld1q_f32(xp1 + 12);
+
+            acc_qx1 = vfmaq_f32(acc_qx1, vx1_0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi0))));
+            acc_qx1 = vfmaq_f32(acc_qx1, vx1_1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi0))));
+            acc_qx1 = vfmaq_f32(acc_qx1, vx1_2, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi1))));
+            acc_qx1 = vfmaq_f32(acc_qx1, vx1_3, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi1))));
+            acc_x1 = vaddq_f32(acc_x1, vaddq_f32(vaddq_f32(vx1_0, vx1_1), vaddq_f32(vx1_2, vx1_3)));
+        }
+
+        float sum_qx0 = q4k_hsum_f32x4(acc_qx0);
+        float sum_x0 = q4k_hsum_f32x4(acc_x0);
+        float sum_qx1 = q4k_hsum_f32x4(acc_qx1);
+        float sum_x1 = q4k_hsum_f32x4(acc_x1);
+#elif defined(__AVX2__)
+        __m256 acc_qx0 = _mm256_setzero_ps();
+        __m256 acc_x0 = _mm256_setzero_ps();
+        __m256 acc_qx1 = _mm256_setzero_ps();
+        __m256 acc_x1 = _mm256_setzero_ps();
+
+        for (int h = 0; h < 4; ++h) {
+            __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pb + h * 8));
+            __m128i lo_u8 = _mm_and_si128(raw, mask0f);
+            __m128i hi_u8 = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+            __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo_u8));
+            __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi_u8));
+            __m256 vx0 = _mm256_loadu_ps(x0 + h * 8);
+            __m256 vx1 = _mm256_loadu_ps(x1 + h * 8);
+#if defined(__FMA__)
+            acc_qx0 = _mm256_fmadd_ps(q0, vx0, acc_qx0);
+            acc_qx1 = _mm256_fmadd_ps(q1, vx1, acc_qx1);
+#else
+            acc_qx0 = _mm256_add_ps(acc_qx0, _mm256_mul_ps(q0, vx0));
+            acc_qx1 = _mm256_add_ps(acc_qx1, _mm256_mul_ps(q1, vx1));
+#endif
+            acc_x0 = _mm256_add_ps(acc_x0, vx0);
+            acc_x1 = _mm256_add_ps(acc_x1, vx1);
+        }
+
+        float sum_qx0 = q4k_hsum_m256(acc_qx0);
+        float sum_x0 = q4k_hsum_m256(acc_x0);
+        float sum_qx1 = q4k_hsum_m256(acc_qx1);
+        float sum_x1 = q4k_hsum_m256(acc_x1);
+#else
+        float sum_qx0 = 0.0f;
+        float sum_x0 = 0.0f;
+        float sum_qx1 = 0.0f;
+        float sum_x1 = 0.0f;
+        for (int l = 0; l < 32; ++l) {
+            uint8_t byte = pb[l];
+            sum_qx0 += static_cast<float>(byte & 0x0Fu) * x0[l];
+            sum_x0 += x0[l];
+            sum_qx1 += static_cast<float>(byte >> 4) * x1[l];
+            sum_x1 += x1[l];
+        }
+#endif
+        acc += (d1 * sum_qx0 - min1 * sum_x0) + (d2 * sum_qx1 - min2 * sum_x1);
+    }
+
+    return acc;
+}
+
+} // namespace
+
+void helium_q4k_matmul_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    if (m <= 0 || out_dim <= 0) return;
+    if (in_dim <= 0 || (in_dim % 256) != 0) {
+        std::memset(y, 0, sizeof(float) * static_cast<size_t>(m) * static_cast<size_t>(out_dim));
+        return;
+    }
+
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
+        if (helium_metal_q4k_matmul(blocks, x, y, m, out_dim, in_dim)) return;
+    }
+#endif
+
+    int32_t blocks_per_row = in_dim / 256;
+    size_t row_bytes = static_cast<size_t>(blocks_per_row) * 144;
+    global_pool().parallel_for(m * out_dim, [&](int32_t idx0, int32_t idx1) {
+        for (int32_t idx = idx0; idx < idx1; ++idx) {
+            int32_t mi = idx / out_dim;
+            int32_t oi = idx % out_dim;
+            const float* x_row = x + static_cast<size_t>(mi) * in_dim;
+            const uint8_t* b_row = blocks + static_cast<size_t>(oi) * row_bytes;
+            float acc = 0.0f;
+            for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+                acc += q4k_dot_superblock_f32(b_row + static_cast<size_t>(sb) * 144, x_row + sb * 256);
+            }
+            y[static_cast<size_t>(mi) * out_dim + oi] = acc;
+        }
+    });
+}
+
+void helium_q4k_matvec_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    helium_q4k_matmul_f32(blocks, x, y, 1, out_dim, in_dim);
 }
 
 void hsf_rmsnorm_fwd(

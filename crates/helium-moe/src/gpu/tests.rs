@@ -567,3 +567,138 @@ fn dense_estimator_and_hsfq_feed() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn mxfp4_hsfq_host_forward_backward_parity_and_vram_estimate() {
+    use crate::fixture::{write_tiny_checkpoint, TinyCheckpointOpts};
+    use crate::model::Qwen3MoeModel;
+    use crate::weights::{convert_hf_to_hsfq, convert_hf_to_hsfq_serial, inspect_hsfq, LinearFormat, Qwen3MoeWeights, WeightQuantFormat};
+    use super::{Input, TokenLoss};
+
+    for variant in [0u32, 2] {
+        let tmp = std::env::temp_dir().join(format!("helium_gpu_mxfp4_{}_{variant}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hf = tmp.join("hf");
+        write_tiny_checkpoint(&hf, &super::selftest::gpu_tiny_config_json(variant), &TinyCheckpointOpts { seed: 31, shards: 3, ..Default::default() }).unwrap();
+
+        let hsfq_par = tmp.join("m_mxfp4.hsfq");
+        let hsfq_ser = tmp.join("m_mxfp4_ser.hsfq");
+        let hsfq_nf4 = tmp.join("m_nf4.hsfq");
+        let bytes_mx = convert_hf_to_hsfq(&hf, &hsfq_par, LinearFormat::MxFp4).unwrap();
+        convert_hf_to_hsfq_serial(&hf, &hsfq_ser, LinearFormat::MxFp4).unwrap();
+        let bytes_nf4 = convert_hf_to_hsfq(&hf, &hsfq_nf4, LinearFormat::Nf4).unwrap();
+        assert_eq!(std::fs::read(&hsfq_par).unwrap(), std::fs::read(&hsfq_ser).unwrap(), "MXFP4 parallel != serial");
+        assert!(bytes_mx < bytes_nf4, "MXFP4 ({bytes_mx} B) should be smaller than NF4 ({bytes_nf4} B)");
+
+        let info = inspect_hsfq(&hsfq_par).unwrap();
+        assert_eq!(info.linear_format, LinearFormat::MxFp4);
+
+        // Load into CPU reference and HostBackend via HsfqFeed
+        let w_hsfq = Qwen3MoeWeights::load_hsfq(&hsfq_par).unwrap();
+        assert_eq!(w_hsfq.linear_format, LinearFormat::MxFp4);
+        let lora = test_lora(&w_hsfq.config, 37);
+        let devices = vec![0, 1];
+        let split = vec![w_hsfq.config.num_hidden_layers / 2, w_hsfq.config.num_hidden_layers - w_hsfq.config.num_hidden_layers / 2];
+        let opts = GpuOptions { devices: devices.clone(), split: Some(split.clone()), max_batch: 1, max_seq: 16, lm_chunk: 0, capacities: None, micro_batches: 1 };
+
+        let mut feed = super::HsfqFeed::open(&hsfq_par).unwrap();
+        assert_eq!(feed.quant_format(), WeightQuantFormat::MxFp4);
+        let mut gpu = GpuQwen3Moe::with_feed(HostBackend::new(2), &mut feed, &lora, &opts).unwrap();
+
+        // VRAM estimator for MXFP4 matches actual HostBackend allocations byte-for-byte
+        let geo = Geometry::new(&w_hsfq.config, 1, 16, 0);
+        let est_mx = plan::estimate_quant(&w_hsfq.config, &lora.config, &geo, &devices, &split, WeightQuantFormat::MxFp4).unwrap();
+        let est_nf4 = plan::estimate_quant(&w_hsfq.config, &lora.config, &geo, &devices, &split, WeightQuantFormat::Nf4).unwrap();
+        for d in 0..2 {
+            let want: u64 = est_mx.iter().filter(|p| p.device == d).map(|p| p.total()).sum();
+            let nf4_w: u64 = est_nf4.iter().filter(|p| p.device == d).map(|p| p.weights).sum();
+            let mx_w: u64 = est_mx.iter().filter(|p| p.device == d).map(|p| p.weights).sum();
+            assert!(mx_w < nf4_w, "MXFP4 weight estimate ({mx_w}) should be < NF4 ({nf4_w})");
+            assert_eq!(gpu.backend().used_bytes(d), want, "MXFP4 variant {variant} dev {d} estimate mismatch");
+        }
+
+        // Forward + backward parity vs CPU reference
+        let toks: Vec<u32> = (0..16).map(|i| (i * 17 + 3) % w_hsfq.config.vocab_size as u32).collect();
+        let tgts: Vec<i32> = toks.iter().skip(1).map(|&t| t as i32).chain(std::iter::once(-100)).collect();
+        let vocab = w_hsfq.config.vocab_size;
+        let cpu = Qwen3MoeModel::new(&w_hsfq, Some(&lora));
+        let cpu_fwd = cpu.forward(&toks, 1, 16, false).unwrap();
+        let mut x0 = Vec::with_capacity(16 * w_hsfq.config.hidden_size);
+        let emb = w_hsfq.embed.to_f32();
+        let h = w_hsfq.config.hidden_size;
+        for &t in &toks {
+            x0.extend_from_slice(&emb[t as usize * h..(t as usize + 1) * h]);
+        }
+        let cpu_out = cpu.forward_backward_embeds(&x0, 1, 16, &mut |logits| crate::model::cross_entropy(logits, &tgts, vocab, -100));
+
+        let gpu_logits = gpu.forward_logits(Input::Tokens(&toks), 1, 16).unwrap();
+        let mut max_logit_diff = 0.0f32;
+        for (&a, &b) in gpu_logits.iter().zip(&cpu_fwd.logits) {
+            max_logit_diff = max_logit_diff.max((a - b).abs());
+        }
+        assert!(max_logit_diff < 1e-4, "MXFP4 variant {variant} forward logit max diff {max_logit_diff}");
+
+        gpu.zero_grad().unwrap();
+        let fb = gpu.forward_backward(Input::Tokens(&toks), Some(&tgts), 1, 16, TokenLoss::CrossEntropy, false).unwrap();
+        assert!((fb.loss - cpu_out.loss).abs() < 1e-4, "MXFP4 variant {variant} loss {} vs {}", fb.loss, cpu_out.loss);
+        let gpu_grads = gpu.lora_grads().unwrap();
+        let mut max_grad_diff = 0.0f32;
+        for (gl, cl) in gpu_grads.layers.iter().zip(&cpu_out.grads.as_ref().unwrap().layers) {
+            for (ga, ca) in [&gl.q, &gl.k, &gl.v, &gl.o].into_iter().zip([&cl.q, &cl.k, &cl.v, &cl.o]) {
+                if let (Some(g), Some(c)) = (ga, ca) {
+                    for (&x, &y) in g.a.iter().chain(&g.b).zip(c.a.iter().chain(&c.b)) {
+                        max_grad_diff = max_grad_diff.max((x - y).abs());
+                    }
+                }
+            }
+        }
+        assert!(max_grad_diff < 1e-3, "MXFP4 variant {variant} LoRA grad max diff {max_grad_diff}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn mxfp4_convert_load_and_generate() {
+    use crate::fixture::{write_tiny_checkpoint, TinyCheckpointOpts};
+    use crate::model::{KvCache, Qwen3MoeModel};
+    use crate::weights::{convert_hf_to_hsfq, LinearFormat, Qwen3MoeWeights};
+    use helium_core::SamplerConfig;
+
+    let tmp = std::env::temp_dir().join(format!("helium_gpu_mxfp4_gen_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let hf = tmp.join("hf");
+    write_tiny_checkpoint(&hf, &super::selftest::gpu_tiny_config_json(0), &TinyCheckpointOpts { seed: 53, ..Default::default() }).unwrap();
+    let hsfq = tmp.join("model_mxfp4.hsfq");
+    convert_hf_to_hsfq(&hf, &hsfq, LinearFormat::MxFp4).unwrap();
+
+    let w = Qwen3MoeWeights::load_hsfq(&hsfq).unwrap();
+    let lora = test_lora(&w.config, 7);
+    let opts = GpuOptions::new(vec![0], 1, 32);
+    let mut feed = super::HsfqFeed::open(&hsfq).unwrap();
+    let mut gpu = GpuQwen3Moe::with_feed(HostBackend::new(1), &mut feed, &lora, &opts).unwrap();
+    gpu.set_lora_enabled(false);
+
+    let prompt_i32: Vec<i32> = vec![1, 5, 11, 23, 37];
+    let prompt_u32: Vec<u32> = prompt_i32.iter().map(|&t| t as u32).collect();
+    let greedy = SamplerConfig { temperature: 0.0, ..Default::default() };
+    let out1 = gpu.generate_n(&prompt_i32, 1, 8, &greedy, 1, &[]).unwrap();
+    let out2 = gpu.generate_n(&prompt_i32, 1, 8, &greedy, 1, &[]).unwrap();
+    assert_eq!(out1[0].tokens.len(), 8);
+    assert_eq!(out1[0].tokens, out2[0].tokens, "MXFP4 greedy generation must be deterministic");
+
+    // Cross-check generated tokens against CPU Qwen3MoeModel with the exact same MXFP4 weights
+    let cpu = Qwen3MoeModel::new(&w, None);
+    let mut kv = KvCache::new(&w.config);
+    let mut logits = cpu.forward_step(&prompt_u32, &mut kv).unwrap();
+    let mut cpu_toks = Vec::new();
+    let vocab = w.config.vocab_size;
+    for _ in 0..8 {
+        let last = &logits[logits.len() - vocab..];
+        let next = last.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as i32;
+        cpu_toks.push(next);
+        logits = cpu.forward_step(&[next as u32], &mut kv).unwrap();
+    }
+    assert_eq!(out1[0].tokens, cpu_toks, "MXFP4 GPU HostBackend generation != CPU reference");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

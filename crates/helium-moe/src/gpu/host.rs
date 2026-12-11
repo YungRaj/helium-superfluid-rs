@@ -8,8 +8,10 @@
 
 use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, Pod, SampleArgs};
 use crate::model::{rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd, route};
+use crate::mxfp4::{dequant_range as mxfp4_dequant_range, MXFP4_BLOCK};
 use crate::nf4::dequant_range;
 use crate::st::bf16_to_f32;
+use crate::weights::WeightQuantFormat;
 use helium_kernels::sgemm;
 use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
@@ -273,19 +275,42 @@ impl HostBackend {
         Ok(w)
     }
 
+    fn deq_mxfp4(&self, codes: DPtr, scales: DPtr, out: usize, inp: usize) -> BResult<Vec<f32>> {
+        if inp == 0 || inp % MXFP4_BLOCK != 0 || out == 0 {
+            return Err(format!("mxfp4: invalid dims [{out}, {inp}] (in must be non-zero multiple of 32)"));
+        }
+        let c = self.rd::<u8>(codes, out * inp / 2)?;
+        let s = self.rd::<u8>(scales, out * inp / MXFP4_BLOCK)?;
+        let mut w = vec![0.0f32; out * inp];
+        mxfp4_dequant_range(&c, &s, 0, out * inp, &mut w);
+        Ok(w)
+    }
+
     fn bf16_mat(&self, p: DPtr, n: usize) -> BResult<Vec<f32>> {
         Ok(self.rd::<u16>(p, n)?.into_iter().map(bf16_to_f32).collect())
     }
 
     fn expert_w(&self, w: &MoeDev, e: usize) -> BResult<[Vec<f32>; 3]> {
         let (h, i) = (w.hidden as u64, w.inter as u64);
-        let (cb, sb) = (i * h / 2, i * h / 64 * 4);
         let e = e as u64;
-        Ok([
-            self.deq(w.gate_codes + e * cb, w.gate_scales + e * sb, w.inter, w.hidden)?,
-            self.deq(w.up_codes + e * cb, w.up_scales + e * sb, w.inter, w.hidden)?,
-            self.deq(w.down_codes + e * cb, w.down_scales + e * sb, w.hidden, w.inter)?,
-        ])
+        match w.quant {
+            WeightQuantFormat::Nf4 => {
+                let (cb, sb) = (i * h / 2, i * h / 64 * 4);
+                Ok([
+                    self.deq(w.gate_codes + e * cb, w.gate_scales + e * sb, w.inter, w.hidden)?,
+                    self.deq(w.up_codes + e * cb, w.up_scales + e * sb, w.inter, w.hidden)?,
+                    self.deq(w.down_codes + e * cb, w.down_scales + e * sb, w.hidden, w.inter)?,
+                ])
+            }
+            WeightQuantFormat::MxFp4 => {
+                let (cb, sb) = (i * h / 2, i * h / MXFP4_BLOCK as u64);
+                Ok([
+                    self.deq_mxfp4(w.gate_codes + e * cb, w.gate_scales + e * sb, w.inter, w.hidden)?,
+                    self.deq_mxfp4(w.up_codes + e * cb, w.up_scales + e * sb, w.inter, w.hidden)?,
+                    self.deq_mxfp4(w.down_codes + e * cb, w.down_scales + e * sb, w.hidden, w.inter)?,
+                ])
+            }
+        }
     }
 
     fn rope_tables(&self, cos: DPtr, sin: DPtr, seq: usize, half: usize) -> BResult<Option<(Vec<f32>, Vec<f32>)>> {
@@ -423,6 +448,22 @@ impl Backend for HostBackend {
     fn nf4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
         if self.deferring() { return self.enqueue(Box::new(move |hb| hb.nf4_bwd(dy, codes, scales, dx, m, inp, out, acc))); }
         let w = self.deq(codes, scales, out, inp)?;
+        let dyv = self.rd::<f32>(dy, m * out)?;
+        let mut dxv = vec![0.0f32; m * inp];
+        mm(false, false, m, inp, out, 1.0, &dyv, &w, 0.0, &mut dxv);
+        self.put(dx, &dxv, acc)
+    }
+    fn mxfp4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.mxfp4_fwd(x, codes, scales, y, m, inp, out, acc))); }
+        let w = self.deq_mxfp4(codes, scales, out, inp)?;
+        let xv = self.rd::<f32>(x, m * inp)?;
+        let mut yv = vec![0.0f32; m * out];
+        mm(false, true, m, out, inp, 1.0, &xv, &w, 0.0, &mut yv);
+        self.put(y, &yv, acc)
+    }
+    fn mxfp4_bwd(&self, dy: DPtr, codes: DPtr, scales: DPtr, dx: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.mxfp4_bwd(dy, codes, scales, dx, m, inp, out, acc))); }
+        let w = self.deq_mxfp4(codes, scales, out, inp)?;
         let dyv = self.rd::<f32>(dy, m * out)?;
         let mut dxv = vec![0.0f32; m * inp];
         mm(false, false, m, inp, out, 1.0, &dyv, &w, 0.0, &mut dxv);

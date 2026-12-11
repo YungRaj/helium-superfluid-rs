@@ -55,6 +55,7 @@ COMMANDS
             [--max-turns 1] [--tool-cmd <program args>] [--tool-timeout 30]
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
+            [--prefix-cache-mb 256] [--no-prefix-cache]
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
             (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
 
@@ -1074,7 +1075,11 @@ impl WithEngine for SftCmd {
 
 fn cmd_sft(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
-    let r = dispatch(&o, a.num("--max-batch", a.num("--batch", 4)?)?, a.num("--max-seq", a.num("--seq", 2048)?)?, SftCmd { a: a.clone() })?;
+    let r = if is_deepseek_dir(&o.model) {
+        dispatch_deepseek_trainer(&o, DeepSeekSftCmd { a: a.clone(), o: o.clone() })?
+    } else {
+        dispatch(&o, a.num("--max-batch", a.num("--batch", 4)?)?, a.num("--max-seq", a.num("--seq", 2048)?)?, SftCmd { a: a.clone() })?
+    };
     if let (Some(f), Some(l)) = (r.losses.first(), r.losses.last()) {
         println!("[sft] done: loss {f:.4} -> {l:.4}");
     }
@@ -1112,8 +1117,12 @@ impl WithEngine for DpoCmd {
 
 fn cmd_dpo(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
-    let pairs: usize = a.num("--pairs", 2)?;
-    let r = dispatch(&o, a.num("--max-batch", 2 * pairs)?, a.num("--max-seq", a.num("--seq", 2048)?)?, DpoCmd { a: a.clone() })?;
+    let r = if is_deepseek_dir(&o.model) {
+        dispatch_deepseek_trainer(&o, DeepSeekDpoCmd { a: a.clone(), o: o.clone() })?
+    } else {
+        let pairs: usize = a.num("--pairs", 2)?;
+        dispatch(&o, a.num("--max-batch", 2 * pairs)?, a.num("--max-seq", a.num("--seq", 2048)?)?, DpoCmd { a: a.clone() })?
+    };
     if let (Some(f), Some(l)) = (r.margins.first(), r.margins.last()) {
         println!("[dpo] done: reward margin {f:.4} -> {l:.4}");
     }
@@ -1203,17 +1212,335 @@ fn cmd_grpo(a: &Args) -> Result<(), String> {
     let max_turns: usize = a.num("--max-turns", 1)?.max(1);
     let micro: usize = a.num("--micro", 8)?;
     let max_seq = a.num("--max-seq", a.num("--max-prompt", 1024)? + max_new * max_turns)?;
-    let r = dispatch(&o, a.num("--max-batch", micro)?, max_seq, GrpoCmd { a: a.clone() })?;
+    let r = if is_deepseek_dir(&o.model) {
+        dispatch_deepseek_trainer(&o, DeepSeekGrpoCmd { a: a.clone(), o: o.clone(), max_seq })?
+    } else {
+        dispatch(&o, a.num("--max-batch", micro)?, max_seq, GrpoCmd { a: a.clone() })?
+    };
     if let (Some(f), Some(l)) = (r.mean_rewards.first(), r.mean_rewards.last()) {
         println!("[grpo] done: mean reward {f:.4} -> {l:.4}");
     }
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------ DeepSeek training dispatch
+
+fn load_deepseek_tok_tmpl_stops(
+    o: &ModelOpts,
+) -> Result<(chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String> {
+    let tok = chat::MoeTokenizer::load(&o.tokenizer)?;
+    let aux = model_aux_dir(&o.model);
+    let tdir = if o.tokenizer.is_dir() {
+        o.tokenizer.clone()
+    } else {
+        o.tokenizer.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| aux.clone())
+    };
+    let tmpl = chat::ChatTemplate::from_dir(&tdir)
+        .or_else(|_| chat::ChatTemplate::from_dir(&aux))
+        .unwrap_or_default();
+    let mut stops = chat::stop_ids(&tok, Some(&aux), &[]);
+    for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
+        if let Some(id) = tok.token_id(s) {
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+    }
+    stops.sort_unstable();
+    stops.dedup();
+    Ok((tok, tmpl, stops))
+}
+
+fn load_deepseek_trainer<B: Backend>(
+    o: &ModelOpts,
+    mut make_backend: impl FnMut() -> Result<B, String>,
+) -> Result<(train::DeepSeekTrainer<B>, chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String> {
+    use helium_moe::deepseek_gpu::{
+        DeepSeekV3BackendRunner, DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner,
+    };
+    let (tok, tmpl, stops) = load_deepseek_tok_tmpl_stops(o)?;
+    let kind = detect_deepseek_kind(&o.model)
+        .ok_or_else(|| format!("{} is not a DeepSeek checkpoint", o.model.display()))?;
+    let is_v4 = matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
+    let multi = o.devices.len() > 1;
+    let r = o.lora.r.max(1);
+    let alpha = o.lora.alpha;
+
+    let mut trainer = if multi {
+        let mut backends = Vec::with_capacity(o.devices.len());
+        for _ in 0..o.devices.len() {
+            backends.push(make_backend()?);
+        }
+        if is_v4 {
+            let pipe = if o.model.is_dir() {
+                DeepSeekV4PipeRunner::from_hf_dir_sharded_with_devices(
+                    &o.model,
+                    o.quant,
+                    backends,
+                    &o.devices,
+                    o.split.as_deref(),
+                    r,
+                    alpha,
+                    o.seed,
+                )?
+            } else {
+                DeepSeekV4PipeRunner::from_hsfq_sharded_with_devices(
+                    &o.model,
+                    backends,
+                    &o.devices,
+                    o.split.as_deref(),
+                    r,
+                    alpha,
+                    o.seed,
+                )?
+            };
+            train::DeepSeekTrainer::V4Pipe(pipe)
+        } else {
+            let pipe = if o.model.is_dir() {
+                DeepSeekV3PipeRunner::from_hf_dir_sharded_with_devices(
+                    &o.model,
+                    o.quant,
+                    backends,
+                    &o.devices,
+                    o.split.as_deref(),
+                    r,
+                    alpha,
+                    o.seed,
+                )?
+            } else {
+                DeepSeekV3PipeRunner::from_hsfq_sharded_with_devices(
+                    &o.model,
+                    backends,
+                    &o.devices,
+                    o.split.as_deref(),
+                    r,
+                    alpha,
+                    o.seed,
+                )?
+            };
+            train::DeepSeekTrainer::V3Pipe(pipe)
+        }
+    } else {
+        let be = make_backend()?;
+        if is_v4 {
+            let mut runner = if o.model.is_dir() {
+                DeepSeekV4BackendRunner::load_hf_dir(be, &o.model, o.quant)?
+            } else {
+                DeepSeekV4BackendRunner::load_hsfq(be, &o.model)?
+            };
+            runner.init_lora(r, alpha, o.seed);
+            train::DeepSeekTrainer::V4Single(runner)
+        } else {
+            let mut runner = if o.model.is_dir() {
+                DeepSeekV3BackendRunner::load_hf_dir(be, &o.model, o.quant)?
+            } else {
+                DeepSeekV3BackendRunner::load_hsfq(be, &o.model)?
+            };
+            runner.init_lora(r, alpha, o.seed);
+            train::DeepSeekTrainer::V3Single(runner)
+        }
+    };
+
+    if let Some(ref p) = o.adapter {
+        let file = if p.is_dir() {
+            if p.join("adapter_model.safetensors").is_file() {
+                p.join("adapter_model.safetensors")
+            } else if p.join("lora.safetensors").is_file() {
+                p.join("lora.safetensors")
+            } else {
+                p.join("adapter.safetensors")
+            }
+        } else {
+            p.clone()
+        };
+        trainer.load_lora(&file)?;
+        println!("[moe deepseek] loaded adapter {}", file.display());
+    }
+    if tok.vocab_size() > trainer.vocab_size() {
+        return Err(format!(
+            "tokenizer has {} tokens but the DeepSeek model vocab is {}",
+            tok.vocab_size(),
+            trainer.vocab_size()
+        ));
+    }
+    Ok((trainer, tok, tmpl, stops))
+}
+
+trait WithDeepSeekTrainer {
+    type Out;
+    fn run<B: Backend>(
+        self,
+        trainer: train::DeepSeekTrainer<B>,
+        tok: chat::MoeTokenizer,
+        tmpl: chat::ChatTemplate,
+        stops: Vec<i32>,
+    ) -> Result<Self::Out, String>;
+}
+
+fn dispatch_deepseek_trainer<C: WithDeepSeekTrainer>(o: &ModelOpts, c: C) -> Result<C::Out, String> {
+    match o.backend.as_str() {
+        "cpu" | "host" => {
+            let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
+            let (trainer, tok, tmpl, stops) = load_deepseek_trainer(o, || Ok(HostBackend::new(nd)))?;
+            c.run(trainer, tok, tmpl, stops)
+        }
+        "cuda" => dispatch_deepseek_trainer_cuda(o, c),
+        b => Err(format!("unknown --backend '{b}' (cpu | cuda)")),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn dispatch_deepseek_trainer_cuda<C: WithDeepSeekTrainer>(o: &ModelOpts, c: C) -> Result<C::Out, String> {
+    let (trainer, tok, tmpl, stops) = load_deepseek_trainer(o, helium_moe::gpu::cuda::CudaBackend::new)?;
+    c.run(trainer, tok, tmpl, stops)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn dispatch_deepseek_trainer_cuda<C: WithDeepSeekTrainer>(_: &ModelOpts, _: C) -> Result<C::Out, String> {
+    Err("this helium binary was built without CUDA; rebuild with `cargo build --release --features cuda` or use --backend cpu".into())
+}
+
+fn format_opts_raw<'a>(
+    a: &'a Args,
+    tok: &'a chat::MoeTokenizer,
+    tmpl: &'a chat::ChatTemplate,
+    rag: Option<&'a RagIndex>,
+    system: Option<&'a str>,
+) -> FormatOpts<'a> {
+    FormatOpts {
+        tok,
+        tmpl,
+        train_all_assistant: a.get("--train-on").as_deref() != Some("last"),
+        raw: a.has("--raw"),
+        rag,
+        rag_top_k: a.num("--rag-top-k", 3).unwrap_or(3),
+        rag_max_chars: a.num("--rag-max-chars", 1500).unwrap_or(1500),
+        system,
+    }
+}
+
+struct DeepSeekSftCmd {
+    a: Args,
+    o: ModelOpts,
+}
+
+impl WithDeepSeekTrainer for DeepSeekSftCmd {
+    type Out = train::SftReport;
+    fn run<B: Backend>(
+        self,
+        mut trainer: train::DeepSeekTrainer<B>,
+        tok: chat::MoeTokenizer,
+        tmpl: chat::ChatTemplate,
+        _stops: Vec<i32>,
+    ) -> Result<train::SftReport, String> {
+        let a = &self.a;
+        let seq: usize = a.num("--max-seq", a.num("--seq", 2048)?)?;
+        let rag = load_rag(a)?;
+        let sys = a.get("--system");
+        let fo = format_opts_raw(a, &tok, &tmpl, rag.as_ref(), sys.as_deref());
+        let (mut exs, skipped) = data::load_sft(&a.path("--data")?, &fo, seq + 1)?;
+        println!("[sft deepseek] loaded {} examples ({skipped} skipped)", exs.len());
+        let eval = match a.get("--eval-data") {
+            Some(p) => data::load_sft(Path::new(&p), &fo, seq + 1)?.0,
+            None => {
+                let frac: f64 = a.num("--eval-frac", 0.0)?;
+                let n_eval = ((exs.len() as f64) * frac).round() as usize;
+                let mut r = algo::SplitMix(eng_seed(a) ^ 0xE7A1);
+                r.shuffle(&mut exs);
+                exs.split_off(exs.len() - n_eval.min(exs.len().saturating_sub(1)))
+            }
+        };
+        if exs.is_empty() {
+            return Err("no training examples".into());
+        }
+        let batch: usize = a.num("--batch", 4)?;
+        let accum: usize = a.num("--grad-accum", 1)?;
+        let mut opt = opt_cfg(a, 1e-4, 0, &self.o)?;
+        if opt.steps == 0 {
+            let epochs: f64 = a.num("--epochs", 1.0)?;
+            let rows = train::rows_of(&exs, seq, a.has("--pack")).len();
+            opt.steps = ((rows as f64 * epochs) / (batch * accum) as f64).ceil().max(1.0) as usize;
+        }
+        exs.retain(|e| e.n_targets() > 0);
+        let c = train::SftCfg {
+            opt,
+            batch,
+            grad_accum: accum,
+            seq,
+            pack: a.has("--pack"),
+            eval_every: a.num("--eval-every", 50)?,
+            eval_max_batches: a.num("--eval-batches", 0)?,
+        };
+        train::sft_deepseek(&mut trainer, &c, &exs, &eval)
+    }
+}
+
+struct DeepSeekDpoCmd {
+    a: Args,
+    o: ModelOpts,
+}
+
+impl WithDeepSeekTrainer for DeepSeekDpoCmd {
+    type Out = train::DpoReport;
+    fn run<B: Backend>(
+        self,
+        mut trainer: train::DeepSeekTrainer<B>,
+        tok: chat::MoeTokenizer,
+        tmpl: chat::ChatTemplate,
+        _stops: Vec<i32>,
+    ) -> Result<train::DpoReport, String> {
+        let a = &self.a;
+        let seq: usize = a.num("--max-seq", a.num("--seq", 2048)?)?;
+        let rag = load_rag(a)?;
+        let sys = a.get("--system");
+        let fo = format_opts_raw(a, &tok, &tmpl, rag.as_ref(), sys.as_deref());
+        let pairs = data::load_jsonl(&a.path("--data")?, |l| data::encode_dpo_record(&fo, l))?;
+        let c = train::DpoCfg {
+            opt: opt_cfg(a, 5e-6, 100, &self.o)?,
+            pairs: a.num("--pairs", 2)?,
+            grad_accum: a.num("--grad-accum", 1)?,
+            seq,
+            beta: a.num("--beta", 0.1)?,
+            label_smoothing: a.num("--label-smoothing", 0.0)?,
+            ref_base: a.get("--ref").as_deref() == Some("base"),
+        };
+        train::dpo_deepseek(&mut trainer, &c, &pairs)
+    }
+}
+
+struct DeepSeekGrpoCmd {
+    a: Args,
+    o: ModelOpts,
+    max_seq: usize,
+}
+
+impl WithDeepSeekTrainer for DeepSeekGrpoCmd {
+    type Out = train::GrpoReport;
+    fn run<B: Backend>(
+        self,
+        mut trainer: train::DeepSeekTrainer<B>,
+        tok: chat::MoeTokenizer,
+        tmpl: chat::ChatTemplate,
+        stops: Vec<i32>,
+    ) -> Result<train::GrpoReport, String> {
+        let a = &self.a;
+        let rag = load_rag(a)?;
+        let sys = a.get("--system");
+        let fo = format_opts_raw(a, &tok, &tmpl, rag.as_ref(), sys.as_deref());
+        let think = !a.has("--no-think");
+        let prompts = data::load_jsonl(&a.path("--prompts")?, |l| data::encode_grpo_record(&fo, l, think))?;
+        let c = grpo_cfg(a, &self.o)?;
+        let reward = reward_from(a)?;
+        train::grpo_deepseek(&mut trainer, &tok, &tmpl, &stops, &c, &prompts, &reward, self.max_seq)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ serve
 
 struct ServeWorker {
     stream_chunk: usize,
+    prefix_cache_mb: usize,
+    prefix_stats: Arc<serve::PrefixCacheCounters>,
     jobs: std::sync::mpsc::Receiver<serve::Job>,
     ready: std::sync::mpsc::Sender<Result<(chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String>>,
 }
@@ -1221,8 +1548,9 @@ struct ServeWorker {
 impl WithEngine for ServeWorker {
     type Out = ();
     fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
+        eng.model.set_prefix_cache_mb(self.prefix_cache_mb);
         let _ = self.ready.send(Ok((eng.tok.clone(), eng.tmpl.clone(), eng.stops.clone())));
-        serve::worker_loop(&mut eng, self.jobs, self.stream_chunk);
+        serve::worker_loop_with_stats(&mut eng, self.jobs, self.stream_chunk, Some(&self.prefix_stats));
         Ok(())
     }
 }
@@ -1233,12 +1561,15 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
     let (jtx, jrx) = std::sync::mpsc::channel();
     let (rtx, rrx) = std::sync::mpsc::channel();
     let stream_chunk: usize = a.num("--stream-chunk", 16)?;
+    let prefix_cache_mb: usize = if a.has("--no-prefix-cache") { 0 } else { a.num("--prefix-cache-mb", 256)? };
+    let prefix_stats = Arc::new(serve::PrefixCacheCounters::default());
     let mb: usize = a.num("--max-batch", 1)?;
     let ms: usize = a.num("--max-seq", 1024)?;
     let o2 = o.clone();
+    let worker_stats = Arc::clone(&prefix_stats);
     let h = std::thread::spawn(move || {
         let ready = rtx.clone();
-        if let Err(e) = dispatch(&o2, mb, ms, ServeWorker { stream_chunk, jobs: jrx, ready: rtx }) {
+        if let Err(e) = dispatch(&o2, mb, ms, ServeWorker { stream_chunk, prefix_cache_mb, prefix_stats: worker_stats, jobs: jrx, ready: rtx }) {
             let _ = ready.send(Err(e.clone()));
             eprintln!("[moe serve] worker error: {e}");
         }
@@ -1257,6 +1588,7 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
         rag: load_rag(a)?,
         rag_top_k: a.num("--rag-top-k", 3)?,
         system: a.get("--system"),
+        prefix_stats,
     };
     Ok((Arc::new(engine), h))
 }

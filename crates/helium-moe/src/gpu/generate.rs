@@ -7,8 +7,213 @@
 use super::*;
 use crate::gpu::backend::{AttnBatchDev, KvDev, SampleArgs};
 use helium_core::SamplerConfig;
-use helium_kernels::decode_gpu::KvPageTable;
+use helium_kernels::decode_gpu::{KvDtype, KvPageTable};
 use std::collections::{HashMap, HashSet};
+
+/// Cached KV-cache prefix snapshot stored in host memory.
+///
+/// Stores the raw paged K/V bytes for every partition and layer (`k_pages[pi][j]` / `v_pages[pi][j]`)
+/// together with the token IDs and KV layout metadata (`page_size`, `dtype`, `lora_enabled`, `adam_step`)
+/// so incompatible or stale snapshots are never restored.
+#[derive(Clone, Debug)]
+pub struct KvPrefixSnapshot {
+    /// Cached prefix token IDs (`tokens.len() == len`).
+    pub tokens: Vec<u32>,
+    /// Number of cached prefix tokens.
+    pub len: usize,
+    /// KV page size at snapshot time.
+    pub page_size: usize,
+    /// Bytes per KV page per layer (`n_kv_heads * page_size * head_dim * dtype.bytes()`).
+    pub page_bytes: usize,
+    /// KV cache element dtype at snapshot time.
+    pub dtype: KvDtype,
+    /// Whether LoRA adapters were enabled when this snapshot was computed.
+    pub lora_enabled: bool,
+    /// Optimizer step count when this snapshot was computed.
+    pub adam_step: u64,
+    /// Per-partition, per-layer raw K page bytes: `k_pages[pi][j]` has `n_pages * page_bytes` bytes.
+    pub k_pages: Vec<Vec<Vec<u8>>>,
+    /// Per-partition, per-layer raw V page bytes: `v_pages[pi][j]` has `n_pages * page_bytes` bytes.
+    pub v_pages: Vec<Vec<Vec<u8>>>,
+    /// Total host memory occupied by `k_pages` and `v_pages` in bytes.
+    pub bytes: usize,
+}
+
+/// Observability counters for [`PrefixCache`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub saved_prefill_tokens: u64,
+    pub total_prefill_tokens: u64,
+    pub entries: usize,
+    pub bytes_used: usize,
+}
+
+/// Default minimum shared prefix length (in tokens) required to trigger a prefix-cache hit.
+pub const DEFAULT_MIN_PREFIX_TOKENS: usize = 16;
+/// Default maximum number of cached prefix snapshots.
+pub const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 32;
+
+/// Host-side LRU cache of KV-cache prefix snapshots.
+///
+/// Entries are ordered from least-recently-used (front) to most-recently-used (back).
+#[derive(Clone, Debug)]
+pub struct PrefixCache {
+    entries: Vec<KvPrefixSnapshot>,
+    max_entries: usize,
+    max_bytes: usize,
+    min_prefix_tokens: usize,
+    bytes_used: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub saved_prefill_tokens: u64,
+    pub total_prefill_tokens: u64,
+}
+
+impl Default for PrefixCache {
+    fn default() -> Self {
+        Self::new(0, 0)
+    }
+}
+
+#[allow(dead_code)]
+impl PrefixCache {
+    /// Create a prefix cache with a host memory budget in MiB and a maximum entry count.
+    /// Passing `max_mb == 0` or `max_entries == 0` disables caching.
+    pub fn new(max_mb: usize, max_entries: usize) -> Self {
+        Self::with_max_bytes(max_mb.saturating_mul(1024 * 1024), max_entries, DEFAULT_MIN_PREFIX_TOKENS)
+    }
+
+    /// Create a prefix cache with an exact byte budget, max entry count, and minimum prefix length.
+    pub fn with_max_bytes(max_bytes: usize, max_entries: usize, min_prefix_tokens: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries,
+            max_bytes,
+            min_prefix_tokens: min_prefix_tokens.max(1),
+            bytes_used: 0,
+            hits: 0,
+            misses: 0,
+            saved_prefill_tokens: 0,
+            total_prefill_tokens: 0,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.max_bytes > 0 && self.max_entries > 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn min_prefix_tokens(&self) -> usize {
+        self.min_prefix_tokens
+    }
+
+    pub fn stats(&self) -> PrefixCacheStats {
+        PrefixCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            saved_prefill_tokens: self.saved_prefill_tokens,
+            total_prefill_tokens: self.total_prefill_tokens,
+            entries: self.entries.len(),
+            bytes_used: self.bytes_used,
+        }
+    }
+
+    /// Drop all cached snapshots while keeping configuration and cumulative stats.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes_used = 0;
+    }
+
+    /// Find the cached snapshot sharing the longest prefix with `tokens` (at least `min_prefix_tokens`,
+    /// and strictly less than `tokens.len()` so at least 1 token is still prefilled to produce fresh logits).
+    /// Promotes the matched entry to MRU and updates hit/miss/token counters.
+    pub fn longest_prefix_match(&mut self, tokens: &[u32]) -> Option<(&KvPrefixSnapshot, usize)> {
+        self.longest_prefix_match_filtered(tokens, |_| true)
+    }
+
+    /// Like [`Self::longest_prefix_match`], restricted to snapshots matching the active KV layout and model state.
+    pub fn longest_prefix_match_compat(
+        &mut self, tokens: &[u32], page_size: usize, dtype: KvDtype, lora_enabled: bool, adam_step: u64,
+    ) -> Option<(&KvPrefixSnapshot, usize)> {
+        self.longest_prefix_match_filtered(tokens, |s| {
+            s.page_size == page_size && s.dtype == dtype && s.lora_enabled == lora_enabled && s.adam_step == adam_step
+        })
+    }
+
+    fn longest_prefix_match_filtered<F: Fn(&KvPrefixSnapshot) -> bool>(
+        &mut self, tokens: &[u32], pred: F,
+    ) -> Option<(&KvPrefixSnapshot, usize)> {
+        self.total_prefill_tokens += tokens.len() as u64;
+        let max_match = tokens.len().saturating_sub(1);
+        if !self.is_enabled() || max_match < self.min_prefix_tokens {
+            self.misses += 1;
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, snap) in self.entries.iter().enumerate() {
+            if !pred(snap) {
+                continue;
+            }
+            let limit = snap.len.min(snap.tokens.len()).min(max_match);
+            if limit < self.min_prefix_tokens {
+                continue;
+            }
+            let common = snap.tokens[..limit].iter().zip(&tokens[..limit]).take_while(|(a, b)| a == b).count();
+            if common >= self.min_prefix_tokens && best.is_none_or(|(_, bl)| common > bl) {
+                best = Some((idx, common));
+            }
+        }
+        let Some((idx, matched_len)) = best else {
+            self.misses += 1;
+            return None;
+        };
+        // Promote matched entry to MRU (back of Vec).
+        let entry = self.entries.remove(idx);
+        self.entries.push(entry);
+        self.hits += 1;
+        self.saved_prefill_tokens += matched_len as u64;
+        Some((self.entries.last().unwrap(), matched_len))
+    }
+
+    /// Insert a snapshot into the LRU cache, evicting oldest entries as needed to stay within
+    /// `max_entries` and `max_bytes`.
+    pub fn insert(&mut self, snapshot: KvPrefixSnapshot) {
+        if !self.is_enabled() || snapshot.len < self.min_prefix_tokens || snapshot.bytes > self.max_bytes {
+            return;
+        }
+        // Replace an identical entry (same tokens + layout + weights) if already cached.
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.tokens == snapshot.tokens
+                && e.page_size == snapshot.page_size
+                && e.dtype == snapshot.dtype
+                && e.lora_enabled == snapshot.lora_enabled
+                && e.adam_step == snapshot.adam_step
+        }) {
+            let old = self.entries.remove(pos);
+            self.bytes_used = self.bytes_used.saturating_sub(old.bytes);
+        }
+        while !self.entries.is_empty() && (self.entries.len() >= self.max_entries || self.bytes_used + snapshot.bytes > self.max_bytes) {
+            let evicted = self.entries.remove(0);
+            self.bytes_used = self.bytes_used.saturating_sub(evicted.bytes);
+        }
+        self.bytes_used += snapshot.bytes;
+        self.entries.push(snapshot);
+    }
+}
 
 /// One generated sequence.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +300,8 @@ pub(super) struct GenState {
     nograph: HashSet<GraphKey>,
     /// Host staging of the metadata block.
     hmeta: Vec<i32>,
+    /// Host-side LRU prefix KV cache (disabled by default; enabled via `set_prefix_cache_mb`).
+    prefix_cache: PrefixCache,
 }
 
 type GraphKey = (usize, usize, bool);
@@ -117,7 +324,7 @@ fn sargs(s: &SamplerConfig, seed: u64) -> SampleArgs {
 }
 
 impl<B: Backend> GpuQwen3Moe<B> {
-    /// Set the KV-cache options (drops any existing generation state).
+    /// Set the KV-cache options (drops any existing generation state; preserves prefix-cache config/stats).
     pub fn set_gen_options(&mut self, o: GenOptions) -> BResult {
         if !o.page_size.is_power_of_two() || o.page_size > 1024 {
             return Err("page_size must be a power of two <= 1024".into());
@@ -125,6 +332,14 @@ impl<B: Backend> GpuQwen3Moe<B> {
         if o.kv_f32 && o.kv_fp8 {
             return Err("cannot enable both kv_f32 and kv_fp8".into());
         }
+        let mut prev_cache = self.genst.as_mut().map(|g| {
+            let changed = g.opts.page_size != o.page_size || g.opts.kv_dtype() != o.kv_dtype();
+            let mut c = std::mem::take(&mut g.prefix_cache);
+            if changed {
+                c.clear();
+            }
+            c
+        });
         self.free_gen();
         self.genst = Some(GenState {
             opts: o,
@@ -143,8 +358,45 @@ impl<B: Backend> GpuQwen3Moe<B> {
             seen: HashSet::new(),
             nograph: HashSet::new(),
             hmeta: Vec::new(),
+            prefix_cache: prev_cache.take().unwrap_or_default(),
         });
         Ok(())
+    }
+
+    /// Enable (or disable when `max_mb == 0`) the host-side LRU prefix KV cache.
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) {
+        let entries = if max_mb == 0 { 0 } else { DEFAULT_PREFIX_CACHE_ENTRIES };
+        self.set_prefix_cache_config(max_mb.saturating_mul(1024 * 1024), entries, DEFAULT_MIN_PREFIX_TOKENS);
+    }
+
+    /// Configure the host-side LRU prefix KV cache with exact byte budget, max entries, and minimum prefix tokens.
+    pub fn set_prefix_cache_config(&mut self, max_bytes: usize, max_entries: usize, min_prefix_tokens: usize) {
+        if self.genst.is_none() {
+            let _ = self.set_gen_options(GenOptions::default());
+        }
+        if let Some(g) = self.genst.as_mut() {
+            g.prefix_cache = PrefixCache::with_max_bytes(max_bytes, max_entries, min_prefix_tokens);
+        }
+    }
+
+    /// Clear all cached prefix snapshots while keeping configuration and stats.
+    pub fn clear_prefix_cache(&mut self) {
+        if let Some(g) = self.genst.as_mut() {
+            g.prefix_cache.clear();
+        }
+    }
+
+    /// Return `(hits, misses, saved_prefill_tokens, total_prefill_tokens)` for the prefix KV cache.
+    pub fn prefix_cache_stats(&self) -> (u64, u64, u64, u64) {
+        match &self.genst {
+            Some(g) => (
+                g.prefix_cache.hits,
+                g.prefix_cache.misses,
+                g.prefix_cache.saved_prefill_tokens,
+                g.prefix_cache.total_prefill_tokens,
+            ),
+            None => (0, 0, 0, 0),
+        }
     }
 
     fn free_gen(&mut self) {
@@ -258,6 +510,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
             return Err(format!("allocating the generation KV cache ({:.2} GiB per layer pair): {e}", 2.0 * pool as f64 / (1u64 << 30) as f64));
         }
+        let prev_cache = self.genst.as_mut().map(|g| std::mem::take(&mut g.prefix_cache)).unwrap_or_default();
         self.genst = Some(GenState {
             opts,
             num_pages: pages,
@@ -275,7 +528,81 @@ impl<B: Backend> GpuQwen3Moe<B> {
             seen: HashSet::new(),
             nograph: HashSet::new(),
             hmeta: Vec::new(),
+            prefix_cache: prev_cache,
         });
+        Ok(())
+    }
+
+    /// Copy the paged K/V state of sequence `seq_id` (first `tokens.len()` tokens) from device pools to host.
+    fn snapshot_prefix(&self, table: &KvPageTable, seq_id: usize, tokens: &[u32]) -> BResult<KvPrefixSnapshot> {
+        let g = self.genst.as_ref().ok_or("generation state not initialized")?;
+        let len = tokens.len();
+        let ps = g.opts.page_size;
+        let dtype = g.opts.kv_dtype();
+        let n_pages = len.div_ceil(ps);
+        let pages = table.pages(seq_id)?;
+        if pages.len() < n_pages {
+            return Err(format!("snapshot_prefix: seq {seq_id} has {} pages < needed {n_pages}", pages.len()));
+        }
+        let page_bytes = self.cfg.num_key_value_heads * ps * self.cfg.head_dim * dtype.bytes();
+        let mut k_pages = Vec::with_capacity(self.parts.len());
+        let mut v_pages = Vec::with_capacity(self.parts.len());
+        let mut total_bytes = 0usize;
+        for (pi, p) in self.parts.iter().enumerate() {
+            self.be.set_device(p.dev)?;
+            let gp = &g.parts[pi];
+            let mut pk = Vec::with_capacity(gp.k.len());
+            let mut pv = Vec::with_capacity(gp.v.len());
+            for j in 0..gp.k.len() {
+                let mut kb = vec![0u8; n_pages * page_bytes];
+                let mut vb = vec![0u8; n_pages * page_bytes];
+                for (i, &pg) in pages[..n_pages].iter().enumerate() {
+                    let off = (pg as usize * page_bytes) as u64;
+                    self.be.d2h(&mut kb[i * page_bytes..(i + 1) * page_bytes], gp.k[j] + off)?;
+                    self.be.d2h(&mut vb[i * page_bytes..(i + 1) * page_bytes], gp.v[j] + off)?;
+                }
+                total_bytes += kb.len() + vb.len();
+                pk.push(kb);
+                pv.push(vb);
+            }
+            k_pages.push(pk);
+            v_pages.push(pv);
+        }
+        Ok(KvPrefixSnapshot {
+            tokens: tokens.to_vec(),
+            len,
+            page_size: ps,
+            page_bytes,
+            dtype,
+            lora_enabled: self.lora_enabled,
+            adam_step: self.adam_step,
+            k_pages,
+            v_pages,
+            bytes: total_bytes,
+        })
+    }
+
+    /// Restore `matched_len` tokens from `snap` into `seq_id`'s freshly grown KV pages across all partitions.
+    fn restore_prefix_pages(
+        be: &B, parts: &[Part], gparts: &[GenPart], table: &mut KvPageTable, seq_id: usize, snap: &KvPrefixSnapshot, matched_len: usize,
+    ) -> BResult {
+        table.grow(seq_id, matched_len)?;
+        let n_pages = matched_len.div_ceil(snap.page_size);
+        let pages = table.pages(seq_id)?;
+        let page_bytes = snap.page_bytes;
+        for (pi, p) in parts.iter().enumerate() {
+            be.set_device(p.dev)?;
+            let gp = &gparts[pi];
+            for j in 0..gp.k.len() {
+                let kb = &snap.k_pages[pi][j];
+                let vb = &snap.v_pages[pi][j];
+                for (i, &pg) in pages[..n_pages].iter().enumerate() {
+                    let off = (pg as usize * page_bytes) as u64;
+                    be.h2d(gp.k[j] + off, &kb[i * page_bytes..(i + 1) * page_bytes])?;
+                    be.h2d(gp.v[j] + off, &vb[i * page_bytes..(i + 1) * page_bytes])?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -437,11 +764,27 @@ impl<B: Backend> GpuQwen3Moe<B> {
         Ok((download(&self.be, g.tok, nr)?, download(&self.be, g.lp, nr)?))
     }
 
-    /// Chunked prefill of `seqs` (prompts in `hist`); for every sequence whose prompt completes, samples
-    /// `replicate` first tokens (streams `stream + k`). Returns, per sequence, the sampled (tokens, logprobs).
+    /// Chunked prefill of `seqs` (prompts in `hist`); when the prefix cache is enabled, any sequence whose
+    /// prompt shares a cached prefix of length `L` restores `kv[0..L]` and only runs forward on `tokens[L..]`.
+    /// For every sequence whose prompt completes, samples `replicate` first tokens (streams `stream + k`).
+    /// Returns, per sequence, the sampled (tokens, logprobs).
     fn gen_prefill(&mut self, table: &mut KvPageTable, seqs: &[Seq], replicate: usize, sp: &SampleArgs) -> BResult<Vec<(Vec<i32>, Vec<f32>)>> {
         let cap = self.geo.max_tokens();
         let mut off = vec![0usize; seqs.len()];
+        if self.genst.as_ref().is_some_and(|g| g.prefix_cache.is_enabled()) {
+            let lora_on = self.lora_enabled;
+            let step = self.adam_step;
+            let g = self.genst.as_mut().unwrap();
+            let ps = g.opts.page_size;
+            let dtype = g.opts.kv_dtype();
+            for (si, s) in seqs.iter().enumerate() {
+                let toks_u32: Vec<u32> = s.hist.iter().map(|&t| t as u32).collect();
+                if let Some((snap, matched_len)) = g.prefix_cache.longest_prefix_match_compat(&toks_u32, ps, dtype, lora_on, step) {
+                    Self::restore_prefix_pages(&self.be, &self.parts, &g.parts, table, s.id, snap, matched_len)?;
+                    off[si] = matched_len;
+                }
+            }
+        }
         let mut first = vec![(Vec::new(), Vec::new()); seqs.len()];
         while off.iter().zip(seqs).any(|(&o, s)| o < s.hist.len()) {
             let (mut ids, mut qls, mut toks, mut done) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -736,6 +1079,16 @@ impl<B: Backend> GpuQwen3Moe<B> {
         }
         self.gen_decode(&mut table, &mut seqs, max_new, &sp, stop)?;
         self.be.sync()?;
+        if let Some(min_p) = self.genst.as_ref().filter(|g| g.prefix_cache.is_enabled()).map(|g| g.prefix_cache.min_prefix_tokens()) {
+            for s in &seqs {
+                let kv_len = s.hist.len().saturating_sub(1).min(table.len(s.id)?);
+                if kv_len >= min_p {
+                    let toks_u32: Vec<u32> = s.hist[..kv_len].iter().map(|&t| t as u32).collect();
+                    let snap = self.snapshot_prefix(&table, s.id, &toks_u32)?;
+                    self.genst.as_mut().unwrap().prefix_cache.insert(snap);
+                }
+            }
+        }
         Ok(seqs.into_iter().map(|s| s.out).collect())
     }
 
@@ -760,6 +1113,14 @@ impl<B: Backend> GpuQwen3Moe<B> {
         let sp = sargs(sampler, seed);
         let root = Seq { id: table.add_seq(), stream: 0, hist: prompt.to_vec(), out: GenOut { tokens: Vec::new(), logprobs: Vec::new(), finished: false } };
         let first = self.gen_prefill(&mut table, std::slice::from_ref(&root), n, &sp)?;
+        if let Some(min_p) = self.genst.as_ref().filter(|g| g.prefix_cache.is_enabled()).map(|g| g.prefix_cache.min_prefix_tokens()) {
+            if prompt.len() >= min_p {
+                self.be.sync()?;
+                let toks_u32: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+                let snap = self.snapshot_prefix(&table, root.id, &toks_u32)?;
+                self.genst.as_mut().unwrap().prefix_cache.insert(snap);
+            }
+        }
         let (t0, l0) = &first[0];
         let mut seqs = Vec::with_capacity(n);
         let mut copies = Vec::new();
@@ -791,6 +1152,16 @@ impl<B: Backend> GpuQwen3Moe<B> {
         }
         self.gen_decode(&mut table, &mut seqs, max_new, &sp, stop)?;
         self.be.sync()?;
+        if let Some(min_p) = self.genst.as_ref().filter(|g| g.prefix_cache.is_enabled()).map(|g| g.prefix_cache.min_prefix_tokens()) {
+            for s in &seqs {
+                let kv_len = s.hist.len().saturating_sub(1).min(table.len(s.id)?);
+                if kv_len >= min_p {
+                    let toks_u32: Vec<u32> = s.hist[..kv_len].iter().map(|&t| t as u32).collect();
+                    let snap = self.snapshot_prefix(&table, s.id, &toks_u32)?;
+                    self.genst.as_mut().unwrap().prefix_cache.insert(snap);
+                }
+            }
+        }
         Ok(seqs.into_iter().map(|s| s.out).collect())
     }
 }
@@ -837,6 +1208,148 @@ mod graph_path_tests {
                     assert!((x - y).abs() < 1e-4, "logprob {x} vs {y}");
                 }
             }
+        }
+    }
+
+    fn dummy_snap(tokens: Vec<u32>, bytes: usize) -> super::KvPrefixSnapshot {
+        let len = tokens.len();
+        super::KvPrefixSnapshot {
+            tokens,
+            len,
+            page_size: 4,
+            page_bytes: 16,
+            dtype: helium_kernels::decode_gpu::KvDtype::F32,
+            lora_enabled: true,
+            adam_step: 0,
+            k_pages: vec![vec![vec![0u8; bytes / 2]]],
+            v_pages: vec![vec![vec![0u8; bytes - bytes / 2]]],
+            bytes,
+        }
+    }
+
+    #[test]
+    fn prefix_cache_lru_eviction_and_memory_cap() {
+        // Max 2 entries, max 250 bytes, min_prefix_tokens = 4
+        let mut cache = super::PrefixCache::with_max_bytes(250, 2, 4);
+        assert!(cache.is_enabled());
+
+        let t1: Vec<u32> = (1..=8).collect();
+        let t2: Vec<u32> = (101..=108).collect();
+        let t3: Vec<u32> = (201..=208).collect();
+
+        cache.insert(dummy_snap(t1.clone(), 100));
+        cache.insert(dummy_snap(t2.clone(), 100));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes_used(), 200);
+
+        // Touch t1 so t2 becomes LRU.
+        let mut q1 = t1.clone();
+        q1.push(999);
+        let (_, m) = cache.longest_prefix_match(&q1).expect("t1 should hit");
+        assert_eq!(m, 8);
+
+        // Insert t3 -> evicts t2 (LRU), keeping t1 and t3.
+        cache.insert(dummy_snap(t3.clone(), 100));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes_used(), 200);
+
+        let mut q2 = t2.clone();
+        q2.push(999);
+        assert!(cache.longest_prefix_match(&q2).is_none(), "t2 should have been evicted");
+        assert!(cache.longest_prefix_match(&q1).is_some(), "t1 should still be cached");
+
+        // Memory cap enforcement: inserting a 200-byte entry evicts older entries until <= 250 bytes.
+        let t4: Vec<u32> = (301..=308).collect();
+        cache.insert(dummy_snap(t4.clone(), 200));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.bytes_used(), 200);
+
+        // Single entry larger than max_bytes is ignored without evicting existing entries.
+        let t5: Vec<u32> = (401..=408).collect();
+        cache.insert(dummy_snap(t5, 300));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.bytes_used(), 200);
+    }
+
+    #[test]
+    fn prefix_cache_longest_prefix_match_multi_turn() {
+        let mut cache = super::PrefixCache::with_max_bytes(10_000, 8, 4);
+        let sys: Vec<u32> = (1..=10).collect();
+        let mut turn1 = sys.clone();
+        turn1.extend(20..30);
+        let mut turn2 = turn1.clone();
+        turn2.extend(40..50);
+
+        cache.insert(dummy_snap(sys.clone(), 64));
+        cache.insert(dummy_snap(turn1.clone(), 128));
+
+        // Query extending turn1 matches turn1 (len 20), not just sys (len 10).
+        let (_, m) = cache.longest_prefix_match(&turn2).expect("should match turn1");
+        assert_eq!(m, turn1.len());
+
+        // Exact repeat of turn1 clamps matched_len to turn1.len() - 1 so at least 1 token prefills.
+        let (_, m_exact) = cache.longest_prefix_match(&turn1).expect("exact prompt should still hit at N-1");
+        assert_eq!(m_exact, turn1.len() - 1);
+
+        // Query shorter than min_prefix_tokens misses.
+        assert!(cache.longest_prefix_match(&[1, 2, 3, 4]).is_none());
+
+        let st = cache.stats();
+        assert_eq!(st.hits, 2);
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.saved_prefill_tokens, (turn1.len() + turn1.len() - 1) as u64);
+    }
+
+    #[test]
+    fn prefix_cache_bit_exact_parity_across_kv_dtypes() {
+        let w = gpu_tiny_weights(0, 41).unwrap();
+        let lora = test_lora(&w.config, 42);
+        let opts = GpuOptions { devices: vec![0, 1], split: Some(vec![2, 2]), max_batch: 2, max_seq: 64, lm_chunk: 4, capacities: None, micro_batches: 1 };
+        let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+
+        // Non-page-aligned turn-1 length (19 tokens with page_size=4) + turn-2 extension (10 tokens).
+        let prompt1: Vec<i32> = (0..19).map(|i| ((i * 17 + 3) % 384) as i32).collect();
+        let mut prompt2 = prompt1.clone();
+        prompt2.extend((0..10).map(|i| ((i * 29 + 7) % 384) as i32));
+
+        for (label, gen_opts) in [
+            ("f32", GenOptions { page_size: 4, kv_f32: true, kv_fp8: false, max_seqs: 0, max_len: 0 }),
+            ("bf16", GenOptions { page_size: 4, kv_f32: false, kv_fp8: false, max_seqs: 0, max_len: 0 }),
+            ("fp8", GenOptions { page_size: 4, kv_f32: false, kv_fp8: true, max_seqs: 0, max_len: 0 }),
+        ] {
+            // Cold (prefix cache disabled)
+            let mut g_cold = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
+            g_cold.set_gen_options(gen_opts).unwrap();
+            let cold1 = g_cold.generate_batch(std::slice::from_ref(&prompt1), 5, &greedy, 1, &[]).unwrap();
+            let cold2 = g_cold.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+
+            // Warm (prefix cache enabled)
+            let mut g_warm = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &lora, &opts).unwrap();
+            g_warm.set_gen_options(gen_opts).unwrap();
+            g_warm.set_prefix_cache_mb(32);
+            let warm1 = g_warm.generate_batch(std::slice::from_ref(&prompt1), 5, &greedy, 1, &[]).unwrap();
+            let warm2 = g_warm.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+
+            assert_eq!(warm1[0].tokens, cold1[0].tokens, "{label}: turn-1 tokens differ");
+            assert_eq!(warm2[0].tokens, cold2[0].tokens, "{label}: turn-2 tokens differ");
+            // f32 KV is bit-exact (< 1e-5); quantized bf16/fp8 KV can flip 1 ULP on different GEMM batch sizes.
+            let tol = if gen_opts.kv_f32 { 1e-5 } else { 1e-3 };
+            for (a, b) in warm2[0].logprobs.iter().zip(&cold2[0].logprobs) {
+                assert!((a - b).abs() < tol, "{label}: turn-2 logprob diff {a} vs {b} (tol {tol})");
+            }
+
+            let (hits, misses, saved, total) = g_warm.prefix_cache_stats();
+            assert_eq!(hits, 1, "{label}: expected 1 hit on turn 2");
+            assert_eq!(misses, 1, "{label}: expected 1 miss on turn 1");
+            assert!(saved >= prompt1.len() as u64, "{label}: saved {saved} < prompt1.len() {}", prompt1.len());
+            assert_eq!(total, (prompt1.len() + prompt2.len()) as u64, "{label}: total prefill tokens mismatch");
+
+            // Toggling LoRA off must not reuse a LoRA-on cached prefix.
+            g_warm.set_lora_enabled(false);
+            g_cold.set_lora_enabled(false);
+            let cold_nolora = g_cold.generate_batch(std::slice::from_ref(&prompt2), 4, &greedy, 1, &[]).unwrap();
+            let warm_nolora = g_warm.generate_batch(std::slice::from_ref(&prompt2), 4, &greedy, 1, &[]).unwrap();
+            assert_eq!(warm_nolora[0].tokens, cold_nolora[0].tokens, "{label}: LoRA-off tokens differ");
         }
     }
 }

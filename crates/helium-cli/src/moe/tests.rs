@@ -1042,3 +1042,282 @@ fn moe_serve_response_format_json_constraint() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn serve_prefix_cache_multiturn_parity_and_health() {
+    let run_server = |extra: &[&str]| -> (String, String, JsonValue) {
+        let mut flags = vec!["--max-ctx", "256", "--stream-chunk", "8", "--max-seq", "128", "--model-id", "tiny-moe"];
+        flags.extend_from_slice(extra);
+        let a = args(&flags);
+        let (engine, _worker) = start_serve_engine(&a).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let th = std::thread::spawn(move || helium_serve::serve_engine_listener(l, engine, Some(3)).unwrap());
+
+        let post = |path: &str, body: &str| -> String {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            s.write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut o = String::new();
+            s.read_to_string(&mut o).unwrap();
+            o
+        };
+        let get = |path: &str| -> String {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+            let mut o = String::new();
+            s.read_to_string(&mut o).unwrap();
+            o
+        };
+
+        // Turn 1: system prompt + user turn 1 (>= 16 tokens so it is cached)
+        let turn1_body = r#"{"model":"tiny-moe","messages":[{"role":"system","content":"You are a concise helpful assistant."},{"role":"user","content":"Hello there, please tell me a short greeting."}],"max_tokens":6,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let r1 = post("/v1/chat/completions", turn1_body);
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        let j1 = parse_json(&r1[r1.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let c1 = j1.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        // Turn 2: shares exact system prompt + turn-1 prefix, plus assistant + follow-up user turn
+        let turn2_body = r#"{"model":"tiny-moe","messages":[{"role":"system","content":"You are a concise helpful assistant."},{"role":"user","content":"Hello there, please tell me a short greeting."},{"role":"assistant","content":"Hi!"},{"role":"user","content":"Now say goodbye."}],"max_tokens":6,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#;
+        let r2 = post("/v1/chat/completions", turn2_body);
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        let j2 = parse_json(&r2[r2.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let c2 = j2.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        // Check /health exposes prefix cache counters alongside existing fields
+        let rh = get("/health");
+        assert!(rh.starts_with("HTTP/1.1 200 OK"), "{rh}");
+        let jh = parse_json(&rh[rh.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+
+        th.join().unwrap();
+        (c1, c2, jh)
+    };
+
+    let (cold1, cold2, health_cold) = run_server(&["--prefix-cache-mb", "0"]);
+    let (warm1, warm2, health_warm) = run_server(&["--prefix-cache-mb", "64"]);
+
+    assert_eq!(warm1, cold1, "turn-1 output must match with prefix cache enabled vs disabled");
+    assert_eq!(warm2, cold2, "turn-2 output must match with prefix cache enabled vs disabled");
+
+    // Existing /health fields preserved
+    assert_eq!(health_warm.get("backend").and_then(JsonValue::as_str), Some("cpu"));
+    assert_eq!(health_warm.get("family").and_then(JsonValue::as_str), Some("qwen3_moe"));
+    assert_eq!(health_warm.get("max_context").and_then(JsonValue::as_usize), Some(256));
+
+    // Prefix cache stats: warm server must have hit and saved prefill tokens; cold server must have 0 hits/saved
+    let warm_hits = health_warm.get("prefix_cache_hits").and_then(JsonValue::as_usize).unwrap();
+    let warm_saved = health_warm.get("saved_prefill_tokens").and_then(JsonValue::as_usize).unwrap();
+    assert!(warm_hits >= 1, "expected prefix_cache_hits >= 1, got {warm_hits} (health={health_warm:?})");
+    assert!(warm_saved > 0, "expected saved_prefill_tokens > 0, got {warm_saved} (health={health_warm:?})");
+
+    let cold_hits = health_cold.get("prefix_cache_hits").and_then(JsonValue::as_usize).unwrap();
+    let cold_saved = health_cold.get("saved_prefill_tokens").and_then(JsonValue::as_usize).unwrap();
+    assert_eq!(cold_hits, 0);
+    assert_eq!(cold_saved, 0);
+}
+
+#[test]
+fn deepseek_v4_cli_sft_dpo_and_grpo_e2e() {
+    let d = tmp("dsv4_train_e2e");
+    let hf_dir = d.join("v4_hf");
+    let hsfq = d.join("v4_mxfp4.hsfq");
+
+    // 1. fixture --deepseek-v4
+    super::cmd_moe(&[
+        "fixture".into(),
+        "--deepseek-v4".into(),
+        "--out".into(),
+        hf_dir.display().to_string(),
+        "--seed".into(),
+        "23".into(),
+    ])
+    .unwrap();
+
+    // 2. convert --quant mxfp4
+    super::cmd_moe(&[
+        "convert".into(),
+        "--model".into(),
+        hf_dir.display().to_string(),
+        "--out".into(),
+        hsfq.display().to_string(),
+        "--quant".into(),
+        "mxfp4".into(),
+    ])
+    .unwrap();
+    assert!(hsfq.is_file());
+
+    // 3. SFT (with --devices 0,1 GPipe layer sharding) -> loss decreases & saves adapter
+    let sft_data = d.join("sft.jsonl");
+    {
+        let mut f = std::fs::File::create(&sft_data).unwrap();
+        for (q, a) in [("one", "1"), ("two", "2"), ("three", "3"), ("four", "4")] {
+            writeln!(f, r#"{{"messages":[{{"role":"user","content":"{q}"}},{{"role":"assistant","content":"{a}"}}]}}"#).unwrap();
+        }
+    }
+    let sft_out = d.join("sft_out");
+    super::cmd_moe(&[
+        "sft".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--devices".into(),
+        "0,1".into(),
+        "--data".into(),
+        sft_data.display().to_string(),
+        "--out".into(),
+        sft_out.display().to_string(),
+        "--lora-r".into(),
+        "4".into(),
+        "--lora-alpha".into(),
+        "8".into(),
+        "--lr".into(),
+        "2e-2".into(),
+        "--min-lr".into(),
+        "2e-2".into(),
+        "--warmup".into(),
+        "0".into(),
+        "--steps".into(),
+        "6".into(),
+        "--batch".into(),
+        "2".into(),
+        "--seq".into(),
+        "48".into(),
+    ])
+    .unwrap();
+    assert!(sft_out.join("adapter_model.safetensors").is_file());
+    assert!(sft_out.join("adapter_config.json").is_file());
+    let sft_metrics = std::fs::read_to_string(sft_out.join("metrics.jsonl")).unwrap();
+    let sft_losses: Vec<f64> = sft_metrics
+        .lines()
+        .filter_map(|l| parse_json(l).ok())
+        .filter_map(|j| j.get("loss").and_then(JsonValue::as_f64))
+        .collect();
+    assert_eq!(sft_losses.len(), 6);
+    assert!(
+        *sft_losses.last().unwrap() < sft_losses[0],
+        "DeepSeek-V4 CLI SFT loss did not decrease: {:?}",
+        sft_losses
+    );
+
+    // 4. DPO (with --devices 0,1 GPipe layer sharding) -> margin increases & saves adapter
+    let dpo_data = d.join("dpo.jsonl");
+    {
+        let mut f = std::fs::File::create(&dpo_data).unwrap();
+        for (q, c, r) in [("color?", "blue", "zzz"), ("animal?", "cat", "qqq")] {
+            writeln!(f, r#"{{"prompt":"{q}","chosen":"{c}","rejected":"{r}"}}"#).unwrap();
+        }
+    }
+    let dpo_out = d.join("dpo_out");
+    super::cmd_moe(&[
+        "dpo".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--devices".into(),
+        "0,1".into(),
+        "--data".into(),
+        dpo_data.display().to_string(),
+        "--out".into(),
+        dpo_out.display().to_string(),
+        "--lora-r".into(),
+        "4".into(),
+        "--lora-alpha".into(),
+        "8".into(),
+        "--lr".into(),
+        "2e-2".into(),
+        "--min-lr".into(),
+        "2e-2".into(),
+        "--warmup".into(),
+        "0".into(),
+        "--steps".into(),
+        "6".into(),
+        "--pairs".into(),
+        "1".into(),
+        "--seq".into(),
+        "48".into(),
+        "--beta".into(),
+        "0.2".into(),
+    ])
+    .unwrap();
+    assert!(dpo_out.join("adapter_model.safetensors").is_file());
+    let dpo_metrics = std::fs::read_to_string(dpo_out.join("metrics.jsonl")).unwrap();
+    let dpo_margins: Vec<f64> = dpo_metrics
+        .lines()
+        .filter_map(|l| parse_json(l).ok())
+        .filter_map(|j| j.get("margin").and_then(JsonValue::as_f64))
+        .collect();
+    assert_eq!(dpo_margins.len(), 6);
+    assert!(
+        *dpo_margins.last().unwrap() > dpo_margins[0] + 0.05,
+        "DeepSeek-V4 CLI DPO margin did not increase: {:?}",
+        dpo_margins
+    );
+
+    // 5. GRPO (with --devices 0,1 GPipe layer sharding) -> completes & saves adapter
+    let grpo_prompts = d.join("prompts.jsonl");
+    {
+        let mut f = std::fs::File::create(&grpo_prompts).unwrap();
+        writeln!(f, r#"{{"prompt":"pick a","answer":"a"}}"#).unwrap();
+        writeln!(f, r#"{{"prompt":"pick b","answer":"b"}}"#).unwrap();
+    }
+    let grpo_out = d.join("grpo_out");
+    super::cmd_moe(&[
+        "grpo".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--devices".into(),
+        "0,1".into(),
+        "--prompts".into(),
+        grpo_prompts.display().to_string(),
+        "--out".into(),
+        grpo_out.display().to_string(),
+        "--reward".into(),
+        "exact".into(),
+        "--lora-r".into(),
+        "4".into(),
+        "--lora-alpha".into(),
+        "8".into(),
+        "--lr".into(),
+        "2e-2".into(),
+        "--min-lr".into(),
+        "2e-2".into(),
+        "--warmup".into(),
+        "0".into(),
+        "--steps".into(),
+        "2".into(),
+        "--prompts-per-step".into(),
+        "1".into(),
+        "--group".into(),
+        "2".into(),
+        "--max-new".into(),
+        "3".into(),
+        "--beta".into(),
+        "0.02".into(),
+        "--no-think".into(),
+    ])
+    .unwrap();
+    assert!(grpo_out.join("adapter_model.safetensors").is_file());
+    assert!(grpo_out.join("metrics.jsonl").is_file());
+
+    let _ = std::fs::remove_dir_all(&d);
+}

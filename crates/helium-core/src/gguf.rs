@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-dependency GGUF v3 binary reader and exporter for `llama.cpp` / Ollama / LM Studio.
 //!
-//! Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and `Q4_K` quantization with 32-byte alignment
-//! and standard Llama / Qwen2 / Qwen3 / Mistral metadata + optional GPT-2 / SentencePiece tokenizer tables.
+//! Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, and `Q6_K`
+//! with 32-byte alignment and standard Llama / Qwen2 / Qwen3 / Mistral metadata + optional GPT-2 / SentencePiece tokenizer tables.
 
 use crate::config::{ActFn, ModelConfig};
 use crate::model::{BlockWeights, Transformer};
@@ -23,10 +23,14 @@ pub const GGUF_VERSION: u32 = 3;
 pub const GGUF_ALIGNMENT: usize = 32;
 /// Block size for `Q8_0` and `Q4_0` quantization.
 pub const QK_BLOCK_SIZE: usize = 32;
-/// Super-block size for K-quant (`Q4_K`) quantization (`QK_K = 256`).
+/// Super-block size for K-quant (`Q4_K`, `Q5_K`, `Q6_K`) quantization (`QK_K = 256`).
 pub const QK_K_BLOCK_SIZE: usize = 256;
 /// Byte size of one `ggml` `block_q4_K` super-block (2 + 2 + 12 + 128 = 144 bytes = 4.50 bpw).
 pub const Q4_K_BLOCK_BYTES: usize = 144;
+/// Byte size of one `ggml` `block_q5_K` super-block (2 + 2 + 12 + 32 + 128 = 176 bytes = 5.50 bpw).
+pub const Q5_K_BLOCK_BYTES: usize = 176;
+/// Byte size of one `ggml` `block_q6_K` super-block (128 + 64 + 16 + 2 = 210 bytes = 6.56 bpw).
+pub const Q6_K_BLOCK_BYTES: usize = 210;
 
 /// GGUF metadata value type tags (`gguf_metadata_value_type`).
 #[repr(u32)]
@@ -82,12 +86,22 @@ pub enum GgufQuant {
     Q8_0,
     /// Symmetric 4-bit block quantization, 32 elements / 18 bytes (`ggml_type = 2`).
     Q4_0,
+    /// Asymmetric 4-bit block quantization, 32 elements / 20 bytes (`ggml_type = 3`).
+    Q4_1,
+    /// Symmetric 5-bit block quantization, 32 elements / 22 bytes (`ggml_type = 6`).
+    Q5_0,
+    /// Asymmetric 5-bit block quantization, 32 elements / 24 bytes (`ggml_type = 7`).
+    Q5_1,
     /// Asymmetric 4-bit K-quant super-block, 256 elements / 144 bytes (`ggml_type = 12`).
     Q4K,
+    /// Asymmetric 5-bit K-quant super-block, 256 elements / 176 bytes (`ggml_type = 13`).
+    Q5K,
+    /// Symmetric 6-bit K-quant super-block, 256 elements / 210 bytes (`ggml_type = 14`).
+    Q6K,
 }
 
 impl GgufQuant {
-    /// Parse a CLI/config quantization string (`f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_k`, `q4_k_m`).
+    /// Parse a CLI/config quantization string (`f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_k`, `q4_k_m`, `q5_k`, `q6_k`).
     pub fn from_str_name(s: &str) -> Result<Self, String> {
         match s.trim().to_lowercase().as_str() {
             "f32" | "fp32" => Ok(Self::F32),
@@ -95,7 +109,12 @@ impl GgufQuant {
             "bf16" => Ok(Self::BF16),
             "q8_0" | "q8" => Ok(Self::Q8_0),
             "q4_0" | "q4" => Ok(Self::Q4_0),
+            "q4_1" => Ok(Self::Q4_1),
+            "q5_0" => Ok(Self::Q5_0),
+            "q5_1" => Ok(Self::Q5_1),
             "q4_k" | "q4_k_m" | "q4k" => Ok(Self::Q4K),
+            "q5_k" | "q5_k_m" | "q5k" => Ok(Self::Q5K),
+            "q6_k" | "q6k" => Ok(Self::Q6K),
             other => Err(format!(
                 "Unsupported GGUF quant '{other}'. Expected one of: f32, f16, bf16, q8_0, q4_0, q4_k, q4_k_m"
             )),
@@ -110,7 +129,12 @@ impl GgufQuant {
             Self::BF16 => "bf16",
             Self::Q8_0 => "q8_0",
             Self::Q4_0 => "q4_0",
+            Self::Q4_1 => "q4_1",
+            Self::Q5_0 => "q5_0",
+            Self::Q5_1 => "q5_1",
             Self::Q4K => "q4_k",
+            Self::Q5K => "q5_k",
+            Self::Q6K => "q6_k",
         }
     }
 
@@ -120,8 +144,13 @@ impl GgufQuant {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
             Self::Q8_0 => 8,
             Self::Q4K => 12,
+            Self::Q5K => 13,
+            Self::Q6K => 14,
             Self::BF16 => 30,
         }
     }
@@ -132,11 +161,16 @@ impl GgufQuant {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
+            3 => Ok(Self::Q4_1),
+            6 => Ok(Self::Q5_0),
+            7 => Ok(Self::Q5_1),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4K),
+            13 => Ok(Self::Q5K),
+            14 => Ok(Self::Q6K),
             30 => Ok(Self::BF16),
             other => Err(format!(
-                "Unsupported GGUF ggml_type {other} (supported: F32=0, F16=1, Q4_0=2, Q8_0=8, Q4_K=12, BF16=30)"
+                "Unsupported GGUF ggml_type {other} (supported: F32=0, F16=1, Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, BF16=30)"
             )),
         }
     }
@@ -147,24 +181,39 @@ impl GgufQuant {
             Self::F32 => 0,   // ALL_F32
             Self::F16 => 1,   // MOSTLY_F16
             Self::Q4_0 => 2,  // MOSTLY_Q4_0
+            Self::Q4_1 => 3,  // MOSTLY_Q4_1
+            Self::Q5_0 => 8,  // MOSTLY_Q5_0
+            Self::Q5_1 => 9,  // MOSTLY_Q5_1
             Self::Q8_0 => 7,  // MOSTLY_Q8_0
             Self::Q4K => 15,  // MOSTLY_Q4_K_M
+            Self::Q5K => 17,  // MOSTLY_Q5_K_M
+            Self::Q6K => 18,  // MOSTLY_Q6_K
             Self::BF16 => 32, // MOSTLY_BF16
         }
     }
 
-    /// Required element block size for this format (1 for unquantized, 32 for Q4_0/Q8_0, 256 for Q4_K).
+    /// Required element block size for this format (1 for unquantized, 32 for Q4/Q5/Q8, 256 for K-quants).
     pub fn block_size(&self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q8_0 | Self::Q4_0 => QK_BLOCK_SIZE,
-            Self::Q4K => QK_K_BLOCK_SIZE,
+            Self::Q8_0 | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 => QK_BLOCK_SIZE,
+            Self::Q4K | Self::Q5K | Self::Q6K => QK_K_BLOCK_SIZE,
         }
     }
 
     /// Whether this format is block-quantized (requires innermost dimension divisible by `block_size()`).
     pub fn is_block_quantized(&self) -> bool {
-        matches!(self, Self::Q8_0 | Self::Q4_0 | Self::Q4K)
+        matches!(
+            self,
+            Self::Q8_0
+                | Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+        )
     }
 }
 
@@ -732,6 +781,150 @@ pub fn dequantize_q4_k_bytes(src: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Dequantize `ggml` `block_q4_1` bytes (20 bytes per 32 elements) back to `f32`.
+pub fn dequantize_q4_1_bytes(src: &[u8]) -> Vec<f32> {
+    assert_eq!(src.len() % 20, 0, "Q4_1 byte length must be a multiple of 20");
+    let n_blocks = src.len() / 20;
+    let mut out = vec![0.0f32; n_blocks * QK_BLOCK_SIZE];
+    for (bi, block) in src.chunks_exact(20).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let dst = &mut out[bi * QK_BLOCK_SIZE..(bi + 1) * QK_BLOCK_SIZE];
+        for j in 0..16 {
+            let byte = block[4 + j];
+            dst[j] = ((byte & 0x0f) as f32) * d + m;
+            dst[j + 16] = ((byte >> 4) as f32) * d + m;
+        }
+    }
+    out
+}
+
+/// Dequantize `ggml` `block_q5_0` bytes (22 bytes per 32 elements) back to `f32`.
+pub fn dequantize_q5_0_bytes(src: &[u8]) -> Vec<f32> {
+    assert_eq!(src.len() % 22, 0, "Q5_0 byte length must be a multiple of 22");
+    let n_blocks = src.len() / 22;
+    let mut out = vec![0.0f32; n_blocks * QK_BLOCK_SIZE];
+    for (bi, block) in src.chunks_exact(22).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        let dst = &mut out[bi * QK_BLOCK_SIZE..(bi + 1) * QK_BLOCK_SIZE];
+        for j in 0..16 {
+            let byte = block[6 + j];
+            let xh0 = (((qh >> j) & 1) << 4) as u8;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+            let x0 = (((byte & 0x0f) | xh0) as i32) - 16;
+            let x1 = (((byte >> 4) | xh1) as i32) - 16;
+            dst[j] = (x0 as f32) * d;
+            dst[j + 16] = (x1 as f32) * d;
+        }
+    }
+    out
+}
+
+/// Dequantize `ggml` `block_q5_1` bytes (24 bytes per 32 elements) back to `f32`.
+pub fn dequantize_q5_1_bytes(src: &[u8]) -> Vec<f32> {
+    assert_eq!(src.len() % 24, 0, "Q5_1 byte length must be a multiple of 24");
+    let n_blocks = src.len() / 24;
+    let mut out = vec![0.0f32; n_blocks * QK_BLOCK_SIZE];
+    for (bi, block) in src.chunks_exact(24).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let dst = &mut out[bi * QK_BLOCK_SIZE..(bi + 1) * QK_BLOCK_SIZE];
+        for j in 0..16 {
+            let byte = block[8 + j];
+            let xh0 = (((qh >> j) & 1) << 4) as u8;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+            let x0 = ((byte & 0x0f) | xh0) as f32;
+            let x1 = ((byte >> 4) | xh1) as f32;
+            dst[j] = x0 * d + m;
+            dst[j + 16] = x1 * d + m;
+        }
+    }
+    out
+}
+
+/// Dequantize `ggml` `block_q5_K` bytes (176 bytes per 256-element super-block) back to `f32`.
+pub fn dequantize_q5_k_bytes(src: &[u8]) -> Vec<f32> {
+    assert_eq!(
+        src.len() % Q5_K_BLOCK_BYTES,
+        0,
+        "Q5_K byte length must be a multiple of 176"
+    );
+    let n_blocks = src.len() / Q5_K_BLOCK_BYTES;
+    let mut out = Vec::with_capacity(n_blocks * QK_K_BLOCK_SIZE);
+
+    for block in src.chunks_exact(Q5_K_BLOCK_BYTES) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let scales: &[u8; 12] = block[4..16].try_into().unwrap();
+        let qh = &block[16..48];
+        let qs = &block[48..176];
+
+        for g in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+            let u1 = 1u8 << (2 * g);
+            let u2 = 2u8 << (2 * g);
+
+            let q_chunk = &qs[g * QK_BLOCK_SIZE..(g + 1) * QK_BLOCK_SIZE];
+            for l in 0..QK_BLOCK_SIZE {
+                let hi = if (qh[l] & u1) != 0 { 16 } else { 0 };
+                out.push(d1 * (((q_chunk[l] & 0x0f) + hi) as f32) - min1);
+            }
+            for l in 0..QK_BLOCK_SIZE {
+                let hi = if (qh[l] & u2) != 0 { 16 } else { 0 };
+                out.push(d2 * (((q_chunk[l] >> 4) + hi) as f32) - min2);
+            }
+        }
+    }
+
+    out
+}
+
+/// Dequantize `ggml` `block_q6_K` bytes (210 bytes per 256-element super-block) back to `f32`.
+pub fn dequantize_q6_k_bytes(src: &[u8]) -> Vec<f32> {
+    assert_eq!(
+        src.len() % Q6_K_BLOCK_BYTES,
+        0,
+        "Q6_K byte length must be a multiple of 210"
+    );
+    let n_blocks = src.len() / Q6_K_BLOCK_BYTES;
+    let mut out = vec![0.0f32; n_blocks * QK_K_BLOCK_SIZE];
+
+    for (bi, block) in src.chunks_exact(Q6_K_BLOCK_BYTES).enumerate() {
+        let ql_all = &block[0..128];
+        let qh_all = &block[128..192];
+        let sc_all = &block[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+
+        for half in 0..2 {
+            let y = &mut out[bi * QK_K_BLOCK_SIZE + half * 128..bi * QK_K_BLOCK_SIZE + (half + 1) * 128];
+            let ql = &ql_all[half * 64..(half + 1) * 64];
+            let qh = &qh_all[half * 32..(half + 1) * 32];
+            let sc = &sc_all[half * 8..(half + 1) * 8];
+
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) as i32) - 32;
+                let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32) - 32;
+                let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32) - 32;
+                let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32) - 32;
+                y[l] = d * ((sc[is] as i8) as f32) * (q1 as f32);
+                y[l + 32] = d * ((sc[is + 2] as i8) as f32) * (q2 as f32);
+                y[l + 64] = d * ((sc[is + 4] as i8) as f32) * (q3 as f32);
+                y[l + 96] = d * ((sc[is + 6] as i8) as f32) * (q4 as f32);
+            }
+        }
+    }
+
+    out
+}
+
 fn encode_tensor_bytes(data: &[f32], quant: GgufQuant) -> Vec<u8> {
     match quant {
         GgufQuant::F32 => {
@@ -758,6 +951,9 @@ fn encode_tensor_bytes(data: &[f32], quant: GgufQuant) -> Vec<u8> {
         GgufQuant::Q8_0 => quantize_q8_0_bytes(data),
         GgufQuant::Q4_0 => quantize_q4_0_bytes(data),
         GgufQuant::Q4K => quantize_q4_k_bytes(data),
+        GgufQuant::Q4_1 | GgufQuant::Q5_0 | GgufQuant::Q5_1 | GgufQuant::Q5K | GgufQuant::Q6K => {
+            unreachable!("export_gguf validates quant before encoding")
+        }
     }
 }
 
@@ -941,7 +1137,12 @@ fn encoded_byte_len(numel: usize, quant: GgufQuant) -> usize {
         GgufQuant::F16 | GgufQuant::BF16 => numel * 2,
         GgufQuant::Q8_0 => (numel / QK_BLOCK_SIZE) * 34,
         GgufQuant::Q4_0 => (numel / QK_BLOCK_SIZE) * 18,
+        GgufQuant::Q4_1 => (numel / QK_BLOCK_SIZE) * 20,
+        GgufQuant::Q5_0 => (numel / QK_BLOCK_SIZE) * 22,
+        GgufQuant::Q5_1 => (numel / QK_BLOCK_SIZE) * 24,
         GgufQuant::Q4K => (numel / QK_K_BLOCK_SIZE) * Q4_K_BLOCK_BYTES,
+        GgufQuant::Q5K => (numel / QK_K_BLOCK_SIZE) * Q5_K_BLOCK_BYTES,
+        GgufQuant::Q6K => (numel / QK_K_BLOCK_SIZE) * Q6_K_BLOCK_BYTES,
     }
 }
 
@@ -974,6 +1175,15 @@ pub fn export_gguf(
     quant: GgufQuant,
     model_name: Option<&str>,
 ) -> Result<GgufExportReport, String> {
+    if matches!(
+        quant,
+        GgufQuant::Q4_1 | GgufQuant::Q5_0 | GgufQuant::Q5_1 | GgufQuant::Q5K | GgufQuant::Q6K
+    ) {
+        return Err(format!(
+            "GGUF export does not support '{}' (supported for export: f32, f16, bf16, q8_0, q4_0, q4_k)",
+            quant.as_str()
+        ));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -1493,6 +1703,51 @@ fn decode_tensor_bytes(bytes: &[u8], quant: GgufQuant, numel: usize) -> Result<V
             }
             Ok(dequantize_q4_0_bytes(bytes))
         }
+        GgufQuant::Q4_1 => {
+            if numel % QK_BLOCK_SIZE != 0 {
+                return Err(format!(
+                    "Q4_1 tensor numel {numel} is not a multiple of {QK_BLOCK_SIZE}"
+                ));
+            }
+            let expected = (numel / QK_BLOCK_SIZE) * 20;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "Q4_1 tensor byte length mismatch: expected {expected}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(dequantize_q4_1_bytes(bytes))
+        }
+        GgufQuant::Q5_0 => {
+            if numel % QK_BLOCK_SIZE != 0 {
+                return Err(format!(
+                    "Q5_0 tensor numel {numel} is not a multiple of {QK_BLOCK_SIZE}"
+                ));
+            }
+            let expected = (numel / QK_BLOCK_SIZE) * 22;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "Q5_0 tensor byte length mismatch: expected {expected}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(dequantize_q5_0_bytes(bytes))
+        }
+        GgufQuant::Q5_1 => {
+            if numel % QK_BLOCK_SIZE != 0 {
+                return Err(format!(
+                    "Q5_1 tensor numel {numel} is not a multiple of {QK_BLOCK_SIZE}"
+                ));
+            }
+            let expected = (numel / QK_BLOCK_SIZE) * 24;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "Q5_1 tensor byte length mismatch: expected {expected}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(dequantize_q5_1_bytes(bytes))
+        }
         GgufQuant::Q4K => {
             if numel % QK_K_BLOCK_SIZE != 0 {
                 return Err(format!(
@@ -1507,6 +1762,36 @@ fn decode_tensor_bytes(bytes: &[u8], quant: GgufQuant, numel: usize) -> Result<V
                 ));
             }
             Ok(dequantize_q4_k_bytes(bytes))
+        }
+        GgufQuant::Q5K => {
+            if numel % QK_K_BLOCK_SIZE != 0 {
+                return Err(format!(
+                    "Q5_K tensor numel {numel} is not a multiple of {QK_K_BLOCK_SIZE}"
+                ));
+            }
+            let expected = (numel / QK_K_BLOCK_SIZE) * Q5_K_BLOCK_BYTES;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "Q5_K tensor byte length mismatch: expected {expected}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(dequantize_q5_k_bytes(bytes))
+        }
+        GgufQuant::Q6K => {
+            if numel % QK_K_BLOCK_SIZE != 0 {
+                return Err(format!(
+                    "Q6_K tensor numel {numel} is not a multiple of {QK_K_BLOCK_SIZE}"
+                ));
+            }
+            let expected = (numel / QK_K_BLOCK_SIZE) * Q6_K_BLOCK_BYTES;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "Q6_K tensor byte length mismatch: expected {expected}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(dequantize_q6_k_bytes(bytes))
         }
     }
 }
@@ -1560,6 +1845,16 @@ pub fn load_gguf_tokenizer(path: &Path) -> Result<Option<GgufTokenizer>, String>
     Ok(extract_gguf_tokenizer(&meta))
 }
 
+/// Inspect a GGUF v2/v3 file header and return `true` if any tensor uses a block-quantized
+/// format (`Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`).
+pub fn gguf_is_quantized(path: &Path) -> Result<bool, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut reader = CountingReader::new(BufReader::new(file));
+    let (tensor_count, _meta) = parse_gguf_preamble(&mut reader)?;
+    let infos = parse_gguf_tensor_infos(&mut reader, tensor_count)?;
+    Ok(infos.iter().any(|t| t.quant.is_block_quantized()))
+}
+
 /// Load a `Transformer` (and optional embedded `GgufTokenizer`) from a GGUF v2/v3 file.
 ///
 /// Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and `Q4_K` tensors and Llama / Qwen2 / Qwen3 / Mistral
@@ -1609,6 +1904,11 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
     let head_dim = meta
         .get(&format!("{arch}.attention.key_length"))
         .and_then(|v| v.as_usize())
+        .or_else(|| {
+            tensor_map
+                .get("blk.0.attn_q.weight")
+                .and_then(|info| (info.gguf_dims.len() == 2).then(|| info.gguf_dims[1] as usize / n_heads))
+        })
         .unwrap_or(dim / n_heads);
     if head_dim == 0 {
         return Err(format!(
@@ -1630,16 +1930,14 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
 
     let tokenizer = extract_gguf_tokenizer(&meta);
 
-    let vocab_size = meta
-        .get(&format!("{arch}.vocab_size"))
-        .and_then(|v| v.as_usize())
+    let vocab_size = tensor_map
+        .get("token_embd.weight")
+        .and_then(|info| (info.gguf_dims.len() == 2).then(|| info.gguf_dims[1] as usize))
+        .or_else(|| meta.get(&format!("{arch}.vocab_size")).and_then(|v| v.as_usize()))
         .or_else(|| tokenizer.as_ref().map(|t| t.tokens.len()))
-        .or_else(|| {
-            tensor_map
-                .get("token_embd.weight")
-                .and_then(|info| info.gguf_dims.last().map(|&d| d as usize))
-        })
-        .ok_or_else(|| format!("Could not determine vocab_size from GGUF metadata or token_embd.weight"))?;
+        .ok_or_else(|| {
+            "Could not determine vocab_size from GGUF metadata or token_embd.weight".to_string()
+        })?;
 
     let qk_norm = tensor_map.contains_key("blk.0.attn_q_norm.weight");
     let qkv_bias = tensor_map.contains_key("blk.0.attn_q.bias");
@@ -1928,6 +2226,17 @@ fn read_gguf_quant_linear<R: Read + Seek>(
                 in_dim,
             }))
         }
+        GgufQuant::Q6K | GgufQuant::Q5K | GgufQuant::Q5_0 | GgufQuant::Q5_1 | GgufQuant::Q4_1
+            if in_dim % QK_BLOCK_SIZE == 0 =>
+        {
+            let data = decode_tensor_bytes(&raw, quant, out_dim * in_dim)
+                .map_err(|e| format!("Failed to decode GGUF tensor '{name}': {e}"))?;
+            let t = Tensor {
+                data,
+                shape: vec![out_dim, in_dim],
+            };
+            Ok(QuantLinear::Q8(Q8Linear::from_tensor(&t)))
+        }
         other => {
             let data = decode_tensor_bytes(&raw, other, out_dim * in_dim)
                 .map_err(|e| format!("Failed to decode GGUF tensor '{name}': {e}"))?;
@@ -1992,6 +2301,11 @@ pub fn load_gguf_quantized(
     let head_dim = meta
         .get(&format!("{arch}.attention.key_length"))
         .and_then(|v| v.as_usize())
+        .or_else(|| {
+            tensor_map
+                .get("blk.0.attn_q.weight")
+                .and_then(|info| (info.gguf_dims.len() == 2).then(|| info.gguf_dims[1] as usize / n_heads))
+        })
         .unwrap_or(dim / n_heads);
     if head_dim == 0 {
         return Err(format!(
@@ -2013,15 +2327,11 @@ pub fn load_gguf_quantized(
 
     let tokenizer = extract_gguf_tokenizer(&meta);
 
-    let vocab_size = meta
-        .get(&format!("{arch}.vocab_size"))
-        .and_then(|v| v.as_usize())
+    let vocab_size = tensor_map
+        .get("token_embd.weight")
+        .and_then(|info| (info.gguf_dims.len() == 2).then(|| info.gguf_dims[1] as usize))
+        .or_else(|| meta.get(&format!("{arch}.vocab_size")).and_then(|v| v.as_usize()))
         .or_else(|| tokenizer.as_ref().map(|t| t.tokens.len()))
-        .or_else(|| {
-            tensor_map
-                .get("token_embd.weight")
-                .and_then(|info| info.gguf_dims.last().map(|&d| d as usize))
-        })
         .ok_or_else(|| {
             "Could not determine vocab_size from GGUF metadata or token_embd.weight".to_string()
         })?;
@@ -2637,7 +2947,14 @@ mod tests {
                         quant.as_str()
                     );
                 }
-                GgufQuant::Q8_0 | GgufQuant::Q4_0 | GgufQuant::Q4K => {
+                GgufQuant::Q8_0
+                | GgufQuant::Q4_0
+                | GgufQuant::Q4_1
+                | GgufQuant::Q5_0
+                | GgufQuant::Q5_1
+                | GgufQuant::Q4K
+                | GgufQuant::Q5K
+                | GgufQuant::Q6K => {
                     assert!(
                         cos > 0.98,
                         "{} GGUF roundtrip cosine similarity too low: cos={cos:.6} (max_diff={max_diff})",
@@ -3047,5 +3364,158 @@ mod tests {
             }
         }
         helium_kernels::set_backend(prev_backend);
+    }
+
+    #[test]
+    fn test_dequantize_q6_k_and_q5_k_exact_layout() {
+        // 1. Q6_K: 210-byte super-block (ql[128], qh[64], scales[16], d: f16)
+        assert_eq!(GgufQuant::from_ggml_type_id(14).unwrap(), GgufQuant::Q6K);
+        assert_eq!(GgufQuant::from_ggml_type_id(13).unwrap(), GgufQuant::Q5K);
+        assert_eq!(GgufQuant::Q6K.block_size(), 256);
+        assert_eq!(GgufQuant::Q5K.block_size(), 256);
+
+        let mut q6 = vec![0u8; Q6_K_BLOCK_BYTES];
+        // Super-block scale d = 0.5
+        let d_bits = f32_to_f16(0.5).to_le_bytes();
+        q6[208] = d_bits[0];
+        q6[209] = d_bits[1];
+        // scales[0..16]: set signed scales including negative values
+        for i in 0..16 {
+            q6[192 + i] = (if i % 2 == 0 { 2i8 } else { -3i8 }) as u8;
+        }
+        // Set known 6-bit quants at l=0 in half 0:
+        // q1 (y[0]):  low4=5,  hi2=1 => (5 | 16) - 32 = -11; scale=sc[0]=2  => 0.5 * 2 * (-11) = -11.0
+        // q2 (y[32]): low4=10, hi2=2 => (10 | 32) - 32 = 10; scale=sc[2]=2  => 0.5 * 2 * 10 = 10.0
+        // q3 (y[64]): low4=15, hi2=3 => (15 | 48) - 32 = 31; scale=sc[4]=2  => 0.5 * 2 * 31 = 31.0
+        // q4 (y[96]): low4=0,  hi2=0 => (0 | 0) - 32 = -32;  scale=sc[6]=2  => 0.5 * 2 * (-32) = -32.0
+        q6[0] = 5 | (15 << 4);        // ql[0]: q1 low4=5, q3 low4=15
+        q6[32] = 10 | (0 << 4);       // ql[32]: q2 low4=10, q4 low4=0
+        q6[128] = 1 | (2 << 2) | (3 << 4) | (0 << 6); // qh[0]
+
+        let dq6 = dequantize_q6_k_bytes(&q6);
+        assert_eq!(dq6.len(), 256);
+        assert!((dq6[0] - (-11.0)).abs() < 1e-4, "dq6[0]={}", dq6[0]);
+        assert!((dq6[32] - 10.0).abs() < 1e-4, "dq6[32]={}", dq6[32]);
+        assert!((dq6[64] - 31.0).abs() < 1e-4, "dq6[64]={}", dq6[64]);
+        assert!((dq6[96] - (-32.0)).abs() < 1e-4, "dq6[96]={}", dq6[96]);
+
+        // 2. Q5_K: 176-byte super-block (d: f16, dmin: f16, scales[12], qh[32], qs[128])
+        let mut q5 = vec![0u8; Q5_K_BLOCK_BYTES];
+        let d5 = f32_to_f16(0.25).to_le_bytes();
+        let dm5 = f32_to_f16(0.5).to_le_bytes();
+        q5[0] = d5[0];
+        q5[1] = d5[1];
+        q5[2] = dm5[0];
+        q5[3] = dm5[1];
+        let sc = [4u8, 8, 2, 6, 10, 12, 14, 16];
+        let m = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let packed_sc = pack_scales_k4(&sc, &m);
+        q5[4..16].copy_from_slice(&packed_sc);
+        // Group 0, l=0: low nibble=7, hi bit u1=1 set => q=7+16=23; d1=0.25*4=1.0, min1=0.5*1=0.5 => 22.5
+        // Group 0, l=0: high nibble=3, hi bit u2=2 clear => q=3; d2=0.25*8=2.0, min2=0.5*2=1.0 => 5.0
+        q5[16] = 0b0000_0001; // qh[0]: u1=1 set, u2=2 clear
+        q5[48] = 7 | (3 << 4); // qs[0]
+
+        let dq5 = dequantize_q5_k_bytes(&q5);
+        assert_eq!(dq5.len(), 256);
+        assert!((dq5[0] - 22.5).abs() < 1e-4, "dq5[0]={}", dq5[0]);
+        assert!((dq5[32] - 5.0).abs() < 1e-4, "dq5[32]={}", dq5[32]);
+
+        // 3. Q5_0 & Q4_1 sanity checks
+        let mut q5_0 = vec![0u8; 22];
+        let d_one = f32_to_f16(1.0).to_le_bytes();
+        q5_0[0] = d_one[0];
+        q5_0[1] = d_one[1];
+        q5_0[2..6].copy_from_slice(&(1u32 | (1u32 << 16)).to_le_bytes()); // hi bits for j=0 and j=16
+        q5_0[6] = 5 | (2 << 4); // j=0: (5|16)-16 = 5; j=16: (2|16)-16 = 2
+        let dq50 = dequantize_q5_0_bytes(&q5_0);
+        assert!((dq50[0] - 5.0).abs() < 1e-4);
+        assert!((dq50[16] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_gguf_quantized_qwen2_bias_and_qwen3_qk_norm_head_dim() {
+        use crate::model::KvCache;
+
+        // Test Qwen2 (qkv_bias=true, tied embeddings, Q4_K)
+        let qwen2_cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 256,
+            hidden_dim: 512,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 64,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: true,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut q2_model = Transformer::new(qwen2_cfg.clone(), 555).unwrap();
+        for (i, v) in q2_model.layers[0].bq.as_mut().unwrap().data.iter_mut().enumerate() {
+            *v = (i as f32 - 128.0) * 0.005;
+        }
+        let q2_path = std::env::temp_dir().join("helium_test_qwen2_q4k_quant.gguf");
+        export_gguf(&q2_path, &q2_model, None, GgufQuant::Q4K, Some("qwen2-q4k")).unwrap();
+        assert!(gguf_is_quantized(&q2_path).unwrap());
+        let (q2_loaded, _) = load_gguf_quantized(&q2_path).unwrap();
+        let (q2_fp32, _) = load_gguf(&q2_path).unwrap();
+        let _ = fs::remove_file(&q2_path);
+
+        assert!(q2_loaded.config.qkv_bias);
+        assert!(q2_loaded.config.tie_word_embeddings);
+        assert_eq!(q2_loaded.format, QuantFormat::Q4K);
+        assert!(q2_loaded.layers[0].bq.is_some());
+        assert!(q2_loaded.layers[0].wq.is_q4k());
+
+        let mut kv_a = KvCache::new(&q2_fp32.config);
+        let mut kv_b = KvCache::new(&q2_loaded.config);
+        let la = q2_fp32.forward_infer(&[1, 7, 13], &mut kv_a).unwrap();
+        let lb = q2_loaded.forward_infer(&[1, 7, 13], &mut kv_b).unwrap();
+        assert!(cosine_sim(&la, &lb) > 0.9999);
+
+        // Test Qwen3 (qk_norm=true, explicit head_dim != dim/n_heads: dim=256, n_heads=4, head_dim=128 => q_dim=512!)
+        let qwen3_cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 256,
+            hidden_dim: 512,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 128, // explicit key_length != dim / n_heads (64)
+            max_seq_len: 64,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let q3_model = Transformer::new(qwen3_cfg.clone(), 666).unwrap();
+        let q3_path = std::env::temp_dir().join("helium_test_qwen3_q4k_quant.gguf");
+        export_gguf(&q3_path, &q3_model, None, GgufQuant::Q4K, Some("qwen3-q4k")).unwrap();
+        let (q3_loaded, _) = load_gguf_quantized(&q3_path).unwrap();
+        let (q3_fp32, _) = load_gguf(&q3_path).unwrap();
+        let _ = fs::remove_file(&q3_path);
+
+        assert_eq!(q3_loaded.config.head_dim, 128);
+        assert!(q3_loaded.config.qk_norm);
+        assert!(q3_loaded.layers[0].q_norm.is_some());
+        assert!(q3_loaded.layers[0].k_norm.is_some());
+
+        let mut kv_c = KvCache::new(&q3_fp32.config);
+        let mut kv_d = KvCache::new(&q3_loaded.config);
+        let lc = q3_fp32.forward_infer(&[2, 9, 21], &mut kv_c).unwrap();
+        let ld = q3_loaded.forward_infer(&[2, 9, 21], &mut kv_d).unwrap();
+        assert!(cosine_sim(&lc, &ld) > 0.9999);
     }
 }

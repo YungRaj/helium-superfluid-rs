@@ -1,11 +1,17 @@
 //! SFT / DPO / GRPO training loops for Qwen3-MoE QLoRA (generic over the device backend).
 
 use super::algo::{dpo_pair, group_advantages, grpo_loss_masked, lr_at, row_sums, GrpoConfig, SplitMix};
-use super::chat::{ChatTemplate, Msg};
+use super::chat::{ChatTemplate, MoeTokenizer, Msg};
 use super::data::{example_row, pack_examples, pad_rows, DpoPair, Example, GrpoPrompt, RowBatch};
 use super::engine::Engine;
 use super::reward::{Reward, RewardSample, ToolInput, ToolReply, ToolRunner};
 use helium_core::SamplerConfig;
+use helium_moe::deepseek::DeepSeekLoraSet;
+use helium_moe::deepseek_gpu::{
+    DeepSeekDpoStats, DeepSeekGrpoSample, DeepSeekGrpoStats, DeepSeekV3BackendRunner,
+    DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner,
+};
+use helium_moe::deepseek_v4::DeepSeekV4Lora;
 use helium_moe::gpu::{AdamWConfig, Backend, Batch, Input, PipeLoss, TokenLoss};
 use helium_moe::LoraSet;
 use std::io::Write;
@@ -771,5 +777,663 @@ pub fn grpo<B: Backend>(eng: &mut Engine<B>, c: &GrpoCfg, prompts: &[GrpoPrompt]
         }
     }
     save_final(eng, &c.opt)?;
+    Ok(rep)
+}
+
+// ------------------------------------------------------------------------------------------------ DeepSeek-V3 / V4 Training
+
+/// Snapshot of DeepSeek LoRA weights for GRPO reference policy (`--ref init`).
+#[derive(Clone)]
+pub enum DeepSeekLoraSnapshot {
+    V3(DeepSeekLoraSet),
+    V4(DeepSeekV4Lora),
+}
+
+/// Unified single-device / multi-GPU GPipe trainer for DeepSeek-V2/V3/R1 and DeepSeek-V4.
+pub enum DeepSeekTrainer<B: Backend> {
+    V3Single(DeepSeekV3BackendRunner<B>),
+    V3Pipe(DeepSeekV3PipeRunner<B>),
+    V4Single(DeepSeekV4BackendRunner<B>),
+    V4Pipe(DeepSeekV4PipeRunner<B>),
+}
+
+impl<B: Backend> DeepSeekTrainer<B> {
+    pub fn model_type(&self) -> &str {
+        match self {
+            Self::V3Single(r) => &r.cfg.model_type,
+            Self::V3Pipe(r) => &r.cfg.model_type,
+            Self::V4Single(r) => &r.cfg.model_type,
+            Self::V4Pipe(r) => &r.cfg.model_type,
+        }
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::V3Single(r) => r.cfg.vocab_size,
+            Self::V3Pipe(r) => r.cfg.vocab_size,
+            Self::V4Single(r) => r.cfg.vocab_size,
+            Self::V4Pipe(r) => r.cfg.vocab_size,
+        }
+    }
+
+    pub fn max_position_embeddings(&self) -> usize {
+        match self {
+            Self::V3Single(r) => r.cfg.max_position_embeddings,
+            Self::V3Pipe(r) => r.cfg.max_position_embeddings,
+            Self::V4Single(r) => r.cfg.max_position_embeddings,
+            Self::V4Pipe(r) => r.cfg.max_position_embeddings,
+        }
+    }
+
+    pub fn stage_count(&self) -> usize {
+        match self {
+            Self::V3Single(_) | Self::V4Single(_) => 1,
+            Self::V3Pipe(r) => r.stage_ranges().len(),
+            Self::V4Pipe(r) => r.stage_ranges().len(),
+        }
+    }
+
+    pub fn lora_meta(&self) -> (usize, f32) {
+        match self {
+            Self::V3Single(r) => r.lora.as_ref().map_or((0, 0.0), |l| (l.r, l.alpha)),
+            Self::V3Pipe(r) => r.lora_snapshot().map_or((0, 0.0), |l| (l.r, l.alpha)),
+            Self::V4Single(r) => r.lora.as_ref().map_or((0, 0.0), |l| (l.r, l.alpha)),
+            Self::V4Pipe(r) => r.lora_snapshot().map_or((0, 0.0), |l| (l.r, l.alpha)),
+        }
+    }
+
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        match self {
+            Self::V3Single(r) => r.set_lora_enabled(enabled),
+            Self::V3Pipe(r) => r.set_lora_enabled(enabled),
+            Self::V4Single(r) => r.set_lora_enabled(enabled),
+            Self::V4Pipe(r) => r.set_lora_enabled(enabled),
+        }
+    }
+
+    pub fn snapshot_lora(&self) -> Option<DeepSeekLoraSnapshot> {
+        match self {
+            Self::V3Single(r) => r.lora.clone().map(DeepSeekLoraSnapshot::V3),
+            Self::V3Pipe(r) => r.lora_snapshot().map(DeepSeekLoraSnapshot::V3),
+            Self::V4Single(r) => r.lora.clone().map(DeepSeekLoraSnapshot::V4),
+            Self::V4Pipe(r) => r.lora_snapshot().map(DeepSeekLoraSnapshot::V4),
+        }
+    }
+
+    pub fn restore_lora(&mut self, snap: &DeepSeekLoraSnapshot) -> Result<(), String> {
+        match (self, snap) {
+            (Self::V3Single(r), DeepSeekLoraSnapshot::V3(s)) => {
+                r.lora = Some(s.clone());
+                Ok(())
+            }
+            (Self::V3Pipe(r), DeepSeekLoraSnapshot::V3(s)) => r.set_lora_snapshot(s),
+            (Self::V4Single(r), DeepSeekLoraSnapshot::V4(s)) => {
+                r.lora = Some(s.clone());
+                Ok(())
+            }
+            (Self::V4Pipe(r), DeepSeekLoraSnapshot::V4(s)) => r.set_lora_snapshot(s),
+            _ => Err("DeepSeek lora snapshot architecture mismatch".into()),
+        }
+    }
+
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        match self {
+            Self::V3Single(r) => r.forward_logits_and_logprobs(tokens, targets),
+            Self::V3Pipe(r) => r.forward_logits_and_logprobs(tokens, targets),
+            Self::V4Single(r) => r.forward_logits_and_logprobs(tokens, targets),
+            Self::V4Pipe(r) => r.forward_logits_and_logprobs(tokens, targets),
+        }
+    }
+
+    pub fn generate_with_sampler(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        match self {
+            Self::V3Single(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
+            Self::V3Pipe(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
+            Self::V4Single(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
+            Self::V4Pipe(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
+        }
+    }
+
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> Result<f32, String> {
+        match self {
+            Self::V3Single(r) => r.sft_step_batch(batch, lr, weight_decay),
+            Self::V3Pipe(r) => r.sft_step_batch(batch, lr, weight_decay),
+            Self::V4Single(r) => r.sft_step_batch(batch, lr, weight_decay),
+            Self::V4Pipe(r) => r.sft_step_batch(batch, lr, weight_decay),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> Result<DeepSeekDpoStats, String> {
+        match self {
+            Self::V3Single(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
+            Self::V3Pipe(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
+            Self::V4Single(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
+            Self::V4Pipe(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> Result<DeepSeekGrpoStats, String> {
+        match self {
+            Self::V3Single(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
+            Self::V3Pipe(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
+            Self::V4Single(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
+            Self::V4Pipe(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
+        }
+    }
+
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        match self {
+            Self::V3Single(r) => r.save_lora(path),
+            Self::V3Pipe(r) => r.save_lora(path),
+            Self::V4Single(r) => r.save_lora(path),
+            Self::V4Pipe(r) => r.save_lora(path),
+        }
+    }
+
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        match self {
+            Self::V3Single(r) => r.load_lora(path),
+            Self::V3Pipe(r) => r.load_lora(path),
+            Self::V4Single(r) => r.load_lora(path),
+            Self::V4Pipe(r) => r.load_lora(path),
+        }
+    }
+}
+
+fn save_deepseek_ckpt<B: Backend>(trainer: &DeepSeekTrainer<B>, o: &OptCfg, step: usize) -> Result<(), String> {
+    if let Some(d) = &o.out_dir {
+        let p = d.join(format!("checkpoint-{step}.safetensors"));
+        trainer.save_lora(&p)?;
+        println!("[moe deepseek] saved {}", p.display());
+    }
+    Ok(())
+}
+
+fn save_deepseek_final<B: Backend>(trainer: &DeepSeekTrainer<B>, o: &OptCfg) -> Result<(), String> {
+    if let Some(d) = &o.out_dir {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        let p = d.join("adapter_model.safetensors");
+        trainer.save_lora(&p)?;
+        let (r, alpha) = trainer.lora_meta();
+        let cfg_json = format!(
+            "{{\n  \"model_type\": \"{}\",\n  \"base_model_name_or_path\": \"{}\",\n  \"r\": {},\n  \"lora_alpha\": {},\n  \"stages\": {}\n}}\n",
+            trainer.model_type(),
+            o.base_model_name.replace('"', "\\\""),
+            r,
+            alpha,
+            trainer.stage_count()
+        );
+        std::fs::write(d.join("adapter_config.json"), cfg_json).map_err(|e| e.to_string())?;
+        println!("[moe deepseek] saved {} and {}", p.display(), d.join("adapter_config.json").display());
+    }
+    Ok(())
+}
+
+fn eval_rows_deepseek<B: Backend>(
+    trainer: &mut DeepSeekTrainer<B>,
+    rows: &[(Vec<u32>, Vec<i32>)],
+    max_rows: usize,
+) -> Result<f64, String> {
+    let (mut nll, mut n) = (0.0f64, 0usize);
+    for (i, (toks, tgs)) in rows.iter().enumerate() {
+        if max_rows > 0 && i >= max_rows {
+            break;
+        }
+        let (_, lp) = trainer.forward_logits_and_logprobs(toks, tgs)?;
+        for (&l, &t) in lp.iter().zip(tgs.iter()) {
+            if t != -100 && t >= 0 {
+                nll -= l as f64;
+                n += 1;
+            }
+        }
+    }
+    Ok(if n > 0 { nll / n as f64 } else { f64::NAN })
+}
+
+/// QLoRA SFT training loop for DeepSeek-V2/V3/R1 and DeepSeek-V4 (single-device or multi-GPU GPipe).
+pub fn sft_deepseek<B: Backend>(
+    trainer: &mut DeepSeekTrainer<B>,
+    c: &SftCfg,
+    train: &[Example],
+    eval: &[Example],
+) -> Result<SftReport, String> {
+    let mut rows = rows_of(train, c.seq, c.pack);
+    let eval_rows_v = rows_of(eval, c.seq, c.pack);
+    if rows.is_empty() {
+        return Err("no trainable rows".into());
+    }
+    println!(
+        "[sft deepseek] model={} stages={} | {} examples -> {} rows | eval {} | batch {} x accum {} | steps {} | lr {:.2e}",
+        trainer.model_type(),
+        trainer.stage_count(),
+        train.len(),
+        rows.len(),
+        eval_rows_v.len(),
+        c.batch,
+        c.grad_accum,
+        c.opt.steps,
+        c.opt.lr
+    );
+    let mut rng = SplitMix(c.opt.seed ^ 0x5F7);
+    rng.shuffle(&mut rows);
+    let mut cursor = 0usize;
+    let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "sft")?;
+    let mut rep = SftReport::default();
+    let t0 = Instant::now();
+    let mut tokens_seen = 0usize;
+    let step_batch = (c.batch.max(1) * c.grad_accum.max(1)).max(1);
+
+    for step in 0..c.opt.steps {
+        let mut chosen: Vec<(Vec<u32>, Vec<i32>)> = Vec::with_capacity(step_batch);
+        for _ in 0..step_batch {
+            if cursor >= rows.len() {
+                cursor = 0;
+                rng.shuffle(&mut rows);
+            }
+            chosen.push(rows[cursor].clone());
+            cursor += 1;
+        }
+        let refs: Vec<(&[u32], &[i32])> = chosen.iter().map(|(t, g)| (t.as_slice(), g.as_slice())).collect();
+        let a = c.opt.adam(step);
+        let loss = trainer.sft_step_batch(&refs, a.lr, a.weight_decay)?;
+        let n_valid: usize = chosen.iter().map(|(_, g)| g.iter().filter(|&&t| t != -100 && t >= 0).count()).sum();
+        tokens_seen += chosen.iter().map(|(t, _)| t.len()).sum::<usize>();
+        rep.losses.push(loss);
+        let last = step + 1 == c.opt.steps;
+        if c.opt.log_every > 0 && (step % c.opt.log_every == 0 || last) || last {
+            let el = t0.elapsed().as_secs_f64();
+            metrics.log(
+                &[
+                    ("step", (step + 1) as f64),
+                    ("loss", loss as f64),
+                    ("lr", a.lr as f64),
+                    ("targets", n_valid as f64),
+                    ("tok_s", tokens_seen as f64 / el.max(1e-9)),
+                ],
+                true,
+            );
+        }
+        if !eval_rows_v.is_empty() && c.eval_every > 0 && ((step + 1) % c.eval_every == 0 || last) {
+            let l = eval_rows_deepseek(trainer, &eval_rows_v, c.eval_max_batches * c.batch.max(1))?;
+            rep.evals.push((step + 1, l));
+            metrics.log(&[("step", (step + 1) as f64), ("eval_loss", l), ("eval_ppl", l.exp())], true);
+        }
+        if c.opt.save_every > 0 && (step + 1) % c.opt.save_every == 0 && !last {
+            save_deepseek_ckpt(trainer, &c.opt, step + 1)?;
+        }
+    }
+    save_deepseek_final(trainer, &c.opt)?;
+    Ok(rep)
+}
+
+/// Bradley-Terry DPO training loop for DeepSeek-V2/V3/R1 and DeepSeek-V4 (single-device or multi-GPU GPipe).
+pub fn dpo_deepseek<B: Backend>(
+    trainer: &mut DeepSeekTrainer<B>,
+    c: &DpoCfg,
+    pairs: &[DpoPair],
+) -> Result<DpoReport, String> {
+    if pairs.is_empty() {
+        return Err("no DPO pairs".into());
+    }
+    let t0 = Instant::now();
+    if c.ref_base {
+        trainer.set_lora_enabled(false);
+    }
+    let mut encoded: Vec<(Vec<u32>, Vec<i32>, Vec<u32>, Vec<i32>, f64, f64)> = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let (ct, cg) = example_row(&p.chosen, c.seq);
+        let (rt, rg) = example_row(&p.rejected, c.seq);
+        let (_, lpc) = trainer.forward_logits_and_logprobs(&ct, &cg)?;
+        let (_, lpr) = trainer.forward_logits_and_logprobs(&rt, &rg)?;
+        let ref_c: f64 = lpc.iter().map(|&x| x as f64).sum();
+        let ref_r: f64 = lpr.iter().map(|&x| x as f64).sum();
+        encoded.push((ct, cg, rt, rg, ref_c, ref_r));
+    }
+    trainer.set_lora_enabled(true);
+    println!(
+        "[dpo deepseek] model={} stages={} | {} pairs | ref={} ({:.1}s) | beta {} | {} pairs x accum {} | steps {}",
+        trainer.model_type(),
+        trainer.stage_count(),
+        pairs.len(),
+        if c.ref_base { "LoRA disabled" } else { "initial policy" },
+        t0.elapsed().as_secs_f64(),
+        c.beta,
+        c.pairs,
+        c.grad_accum,
+        c.opt.steps
+    );
+
+    let mut order: Vec<usize> = (0..encoded.len()).collect();
+    let mut rng = SplitMix(c.opt.seed ^ 0xD90);
+    rng.shuffle(&mut order);
+    let mut cursor = 0usize;
+    let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "dpo")?;
+    let mut rep = DpoReport::default();
+    let total_pairs = (c.pairs.max(1) * c.grad_accum.max(1)).max(1);
+
+    for step in 0..c.opt.steps {
+        let mut idx = Vec::with_capacity(total_pairs);
+        for _ in 0..total_pairs {
+            if cursor >= order.len() {
+                cursor = 0;
+                rng.shuffle(&mut order);
+            }
+            idx.push(order[cursor]);
+            cursor += 1;
+        }
+        let batch_refs: Vec<(&[u32], &[i32], &[u32], &[i32], f64, f64)> = idx
+            .iter()
+            .map(|&i| {
+                let e = &encoded[i];
+                (e.0.as_slice(), e.1.as_slice(), e.2.as_slice(), e.3.as_slice(), e.4, e.5)
+            })
+            .collect();
+        let a = c.opt.adam(step);
+        let st = trainer.dpo_step_batch(&batch_refs, c.beta, c.label_smoothing, a.lr, a.weight_decay)?;
+        rep.losses.push(st.loss);
+        rep.margins.push(st.margin);
+        rep.accuracies.push(st.accuracy);
+        let last = step + 1 == c.opt.steps;
+        if c.opt.log_every > 0 && step % c.opt.log_every == 0 || last {
+            metrics.log(
+                &[
+                    ("step", (step + 1) as f64),
+                    ("loss", st.loss),
+                    ("margin", st.margin),
+                    ("acc", st.accuracy),
+                    ("chosen_reward", st.chosen_reward),
+                    ("rejected_reward", st.rejected_reward),
+                    ("lr", a.lr as f64),
+                ],
+                true,
+            );
+        }
+        if c.opt.save_every > 0 && (step + 1) % c.opt.save_every == 0 && !last {
+            save_deepseek_ckpt(trainer, &c.opt, step + 1)?;
+        }
+    }
+    save_deepseek_final(trainer, &c.opt)?;
+    Ok(rep)
+}
+
+/// Clipped GRPO training loop (single- and multi-turn tool use) for DeepSeek-V2/V3/R1 and DeepSeek-V4.
+#[allow(clippy::too_many_arguments)]
+pub fn grpo_deepseek<B: Backend>(
+    trainer: &mut DeepSeekTrainer<B>,
+    tok: &MoeTokenizer,
+    tmpl: &ChatTemplate,
+    stops: &[i32],
+    c: &GrpoCfg,
+    prompts: &[GrpoPrompt],
+    reward: &Reward,
+    max_seq: usize,
+) -> Result<GrpoReport, String> {
+    if prompts.is_empty() {
+        return Err("no GRPO prompts".into());
+    }
+    let init_lora = if c.ref_base || c.algo.beta == 0.0 {
+        None
+    } else {
+        trainer.snapshot_lora()
+    };
+    let max_turns = c.max_turns.max(1);
+    let multi_turn = max_turns > 1 && c.tool.is_some();
+    let im_end_id = tok.token_id("<|im_end|>");
+    let stops_u32: Vec<u32> = stops.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+    let max_pos = trainer.max_position_embeddings();
+    let token_norm = matches!(c.algo.norm, super::algo::LossNorm::Token);
+
+    println!(
+        "[grpo deepseek] model={} stages={} | {} prompts | {} prompts x group {} | max_new {} | temp {} | mu {} | beta {}{}",
+        trainer.model_type(),
+        trainer.stage_count(),
+        prompts.len(),
+        c.prompts_per_step,
+        c.group,
+        c.max_new,
+        c.sampler.temperature,
+        c.ppo_epochs,
+        c.algo.beta,
+        if multi_turn { format!(" | max_turns {max_turns}") } else { String::new() }
+    );
+
+    let decode_comp = |toks: &[i32]| -> String {
+        let end = if toks.last().is_some_and(|t| stops.contains(t)) {
+            toks.len() - 1
+        } else {
+            toks.len()
+        };
+        tok.decode(&toks[..end])
+    };
+
+    let mut order: Vec<usize> = (0..prompts.len()).collect();
+    let mut rng = SplitMix(c.opt.seed ^ 0x6A0);
+    rng.shuffle(&mut order);
+    let mut cursor = 0usize;
+    let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "grpo")?;
+    let mut rep = GrpoReport::default();
+
+    for step in 0..c.opt.steps {
+        let t0 = Instant::now();
+        let mut picked = Vec::with_capacity(c.prompts_per_step);
+        for _ in 0..c.prompts_per_step.max(1) {
+            if cursor >= order.len() {
+                cursor = 0;
+                rng.shuffle(&mut order);
+            }
+            picked.push(order[cursor]);
+            cursor += 1;
+        }
+
+        let mut states: Vec<RolloutState> = Vec::with_capacity(picked.len() * c.group);
+        for (k, &pi) in picked.iter().enumerate() {
+            let prompt_u32: Vec<u32> = prompts[pi].tokens.iter().map(|&t| t as u32).collect();
+            for g in 0..c.group {
+                let seed = c
+                    .opt
+                    .seed
+                    .wrapping_mul(1_000_003)
+                    .wrapping_add((step * 7919 + k * 97 + g) as u64);
+                let out_u32 = trainer.generate_with_sampler(&prompt_u32, c.max_new, &c.sampler, seed, &stops_u32)?;
+                let out_i32: Vec<i32> = out_u32.into_iter().map(|t| t as i32).collect();
+                let mut traj = Trajectory::from_prompt(&prompts[pi].tokens);
+                traj.push_assistant(&out_i32);
+                let text = decode_comp(&out_i32);
+                let last_ended_with_im_end = im_end_id.is_some() && out_i32.last().copied() == im_end_id;
+                let done = !multi_turn || out_i32.is_empty();
+                states.push(RolloutState {
+                    prompt_idx: pi,
+                    traj,
+                    turns_text: vec![text],
+                    last_ended_with_im_end,
+                    done,
+                });
+            }
+        }
+
+        if let Some(tool) = c.tool.as_ref().filter(|_| max_turns > 1) {
+            for turn in 1..max_turns {
+                let active_idx: Vec<usize> = states.iter().enumerate().filter(|(_, s)| !s.done).map(|(i, _)| i).collect();
+                if active_idx.is_empty() {
+                    break;
+                }
+                let histories: Vec<String> = active_idx.iter().map(|&i| states[i].turns_text.join("\n---\n")).collect();
+                let tool_inputs: Vec<ToolInput<'_>> = active_idx
+                    .iter()
+                    .zip(&histories)
+                    .map(|(&i, hist)| ToolInput {
+                        completion: states[i].turns_text.last().map(String::as_str).unwrap_or(""),
+                        sample: &prompts[states[i].prompt_idx].sample,
+                        turn,
+                        history: hist.as_str(),
+                    })
+                    .collect();
+                let replies = tool.run_all(&tool_inputs, c.reward_jobs);
+                for (&i, reply) in active_idx.iter().zip(replies) {
+                    match reply {
+                        ToolReply::Done => states[i].done = true,
+                        ToolReply::Feedback(fb) => {
+                            let fb_str = format_tool_feedback(tmpl, &fb, states[i].last_ended_with_im_end, c.enable_thinking, c.raw);
+                            let fb_toks = tok.encode(&fb_str);
+                            states[i].traj.push_tool_feedback(&fb_toks);
+                            if states[i].traj.tokens.len() < max_pos {
+                                let p_u32: Vec<u32> = states[i].traj.tokens.iter().map(|&t| t as u32).collect();
+                                let turn_seed = c
+                                    .opt
+                                    .seed
+                                    .wrapping_mul(1_000_003)
+                                    .wrapping_add((step * 7919 + turn * 131_071 + i) as u64);
+                                let out_u32 = trainer.generate_with_sampler(&p_u32, c.max_new, &c.sampler, turn_seed, &stops_u32)?;
+                                let out_i32: Vec<i32> = out_u32.into_iter().map(|t| t as i32).collect();
+                                if out_i32.is_empty() {
+                                    states[i].done = true;
+                                } else {
+                                    states[i].last_ended_with_im_end = im_end_id.is_some() && out_i32.last().copied() == im_end_id;
+                                    states[i].traj.push_assistant(&out_i32);
+                                    states[i].turns_text.push(decode_comp(&out_i32));
+                                }
+                            } else {
+                                states[i].done = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let t_gen = t0.elapsed().as_secs_f64();
+        let texts: Vec<String> = states.iter().map(|s| s.turns_text.last().cloned().unwrap_or_default()).collect();
+        let items: Vec<(String, &RewardSample, usize)> = states
+            .iter()
+            .zip(&texts)
+            .map(|(s, t)| (t.clone(), &prompts[s.prompt_idx].sample, s.turns_text.len()))
+            .collect();
+        let rewards = reward.score_all_with_turns(&items, c.reward_jobs);
+        let adv = group_advantages(&rewards, c.group, c.scale_std, 1e-4);
+        let mean_r = rewards.iter().map(|&r| r as f64).sum::<f64>() / rewards.len() as f64;
+        let mean_len = states.iter().map(|s| s.traj.train.iter().filter(|&&t| t).count() as f64).sum::<f64>() / states.len() as f64;
+        let mean_turns = states.iter().map(|s| s.turns_text.len() as f64).sum::<f64>() / states.len() as f64;
+        if c.show_every > 0 && step % c.show_every == 0 {
+            let best = (0..rewards.len()).max_by(|&a, &b| rewards[a].total_cmp(&rewards[b])).unwrap_or(0);
+            println!(
+                "[grpo deepseek] step {} sample (reward {}): {:?}",
+                step + 1,
+                rewards[best],
+                texts[best].chars().take(300).collect::<String>()
+            );
+        }
+
+        let mut rows: Vec<(Vec<u32>, Vec<i32>, f32)> = Vec::new();
+        for (i, s) in states.into_iter().enumerate() {
+            if s.traj.n_targets(max_seq) == 0 {
+                continue;
+            }
+            if c.algo.beta == 0.0 && adv[i] == 0.0 {
+                continue;
+            }
+            let (inp, tg) = s.traj.to_row(max_seq);
+            rows.push((inp, tg, adv[i]));
+        }
+
+        let mut old_lps: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
+        if c.ppo_epochs > 1 {
+            for (k, (inp, tg, _)) in rows.iter().enumerate() {
+                old_lps[k] = Some(trainer.forward_logits_and_logprobs(inp, tg)?.1);
+            }
+        }
+        let mut ref_lps: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
+        if c.algo.beta != 0.0 && !rows.is_empty() {
+            let cur = if init_lora.is_some() { trainer.snapshot_lora() } else { None };
+            match &init_lora {
+                Some(init) => trainer.restore_lora(init)?,
+                None => trainer.set_lora_enabled(false),
+            }
+            for (k, (inp, tg, _)) in rows.iter().enumerate() {
+                ref_lps[k] = Some(trainer.forward_logits_and_logprobs(inp, tg)?.1);
+            }
+            match cur {
+                Some(snap) => trainer.restore_lora(&snap)?,
+                None => trainer.set_lora_enabled(true),
+            }
+        }
+
+        let a = c.opt.adam(step);
+        let mut last_st = DeepSeekGrpoStats::default();
+        if !rows.is_empty() {
+            let samples: Vec<DeepSeekGrpoSample<'_>> = rows
+                .iter()
+                .enumerate()
+                .map(|(k, (inp, tg, adv_k))| DeepSeekGrpoSample {
+                    tokens: inp.as_slice(),
+                    targets: tg.as_slice(),
+                    advantage: *adv_k,
+                    old_logprobs: old_lps[k].as_deref(),
+                    ref_logprobs: ref_lps[k].as_deref(),
+                })
+                .collect();
+            for _ in 0..c.ppo_epochs.max(1) {
+                last_st = trainer.grpo_step(
+                    &samples,
+                    c.algo.eps_lo,
+                    c.algo.eps_hi,
+                    c.algo.beta,
+                    token_norm,
+                    a.lr,
+                    a.weight_decay,
+                )?;
+            }
+        }
+
+        rep.mean_rewards.push(mean_r);
+        rep.kls.push(last_st.kl_mean);
+        rep.mean_turns.push(mean_turns);
+        let last = step + 1 == c.opt.steps;
+        if c.opt.log_every > 0 && step % c.opt.log_every == 0 || last {
+            let solved = rewards.chunks(c.group).filter(|g| g.iter().any(|&r| r > 0.0)).count() as f64 / picked.len() as f64;
+            let mut fields: Vec<(&str, f64)> = vec![
+                ("step", (step + 1) as f64),
+                ("reward", mean_r),
+                ("groups_with_reward", solved),
+                ("loss", last_st.loss),
+                ("kl", last_st.kl_mean),
+                ("clip_frac", if last_st.tokens > 0 { last_st.clipped as f64 / last_st.tokens as f64 } else { 0.0 }),
+                ("completion_len", mean_len),
+            ];
+            if max_turns > 1 {
+                fields.push(("turns", mean_turns));
+            }
+            fields.extend_from_slice(&[("lr", a.lr as f64), ("gen_s", t_gen), ("step_s", t0.elapsed().as_secs_f64())]);
+            metrics.log(&fields, true);
+        }
+        if c.opt.save_every > 0 && (step + 1) % c.opt.save_every == 0 && !last {
+            save_deepseek_ckpt(trainer, &c.opt, step + 1)?;
+        }
+    }
+    save_deepseek_final(trainer, &c.opt)?;
     Ok(rep)
 }

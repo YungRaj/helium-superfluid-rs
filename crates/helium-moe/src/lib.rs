@@ -16,6 +16,7 @@ pub mod convert;
 pub mod deepseek;
 pub mod deepseek_gpu;
 pub mod deepseek_v4;
+pub mod engram;
 pub mod fixture;
 pub mod gpu;
 pub mod hub;

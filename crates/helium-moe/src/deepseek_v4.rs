@@ -11,6 +11,7 @@
 //!
 //! Pure Rust, zero external crates.
 
+use crate::engram::{EngramConfig, EngramDecodeState, EngramDtype, EngramLayer, EngramTable};
 use crate::lora::LoraAdapter;
 use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd};
 use crate::st::{f32_to_bf16, f32_to_f16, json_str, Dtype, StCollection, StWriter};
@@ -108,6 +109,8 @@ pub struct DeepSeekV4Config {
     pub rope_original_max_position_embeddings: usize,
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
+    /// Optional Engram Conditional Memory configuration (`None` by default for backwards compatibility).
+    pub engram: Option<EngramConfig>,
 }
 
 fn get_usize(v: &JsonValue, key: &str) -> Result<usize, String> {
@@ -199,6 +202,11 @@ impl DeepSeekV4Config {
                 (1.0, 4096)
             };
 
+        let engram = match get_opt(&v, "engram") {
+            Some(ev) => Some(EngramConfig::from_json(ev)?),
+            None => None,
+        };
+
         let cfg = Self {
             model_type: model_type.to_string(),
             vocab_size: get_usize(&v, "vocab_size")?,
@@ -231,6 +239,7 @@ impl DeepSeekV4Config {
             rope_original_max_position_embeddings,
             max_position_embeddings,
             tie_word_embeddings,
+            engram,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -273,6 +282,9 @@ impl DeepSeekV4Config {
         }
         if self.num_experts_per_tok > self.n_routed_experts {
             return Err("deepseek_v4 config: num_experts_per_tok must be <= n_routed_experts".into());
+        }
+        if let Some(ref e) = self.engram {
+            e.validate(self.num_hidden_layers)?;
         }
         Ok(())
     }
@@ -342,6 +354,7 @@ impl DeepSeekV4Config {
             rope_original_max_position_embeddings: 4096,
             max_position_embeddings: 1_048_576,
             tie_word_embeddings: false,
+            engram: None,
         }
     }
 
@@ -379,6 +392,7 @@ impl DeepSeekV4Config {
             rope_original_max_position_embeddings: 4096,
             max_position_embeddings: 1_048_576,
             tie_word_embeddings: false,
+            engram: None,
         }
     }
 
@@ -416,6 +430,7 @@ impl DeepSeekV4Config {
             rope_original_max_position_embeddings: 1024,
             max_position_embeddings: 1024,
             tie_word_embeddings: false,
+            engram: None,
         }
     }
 
@@ -439,6 +454,10 @@ impl DeepSeekV4Config {
             )
         } else {
             "null".to_string()
+        };
+        let engram_field = match &self.engram {
+            Some(e) => format!(",\n  \"engram\": {}", e.to_json_string()),
+            None => String::new(),
         };
         format!(
             r#"{{
@@ -472,7 +491,7 @@ impl DeepSeekV4Config {
   "rope_theta": {},
   "rope_scaling": {rope_scaling},
   "max_position_embeddings": {},
-  "tie_word_embeddings": {}
+  "tie_word_embeddings": {}{engram_field}
 }}
 "#,
             json_str(&self.model_type),
@@ -1135,10 +1154,17 @@ pub struct CsaKvCache {
     pub index_head_dim: usize,
     pub layers: Vec<Vec<f32>>,
     pub seq_len: usize,
+    /// Optional incremental decode state for Engram (N-gram token history + causal conv buffers).
+    pub engram_state: Option<EngramDecodeState>,
 }
 
 impl CsaKvCache {
     pub fn new(cfg: &DeepSeekV4Config) -> Self {
+        let engram_state = cfg
+            .engram
+            .as_ref()
+            .filter(|e| e.enabled)
+            .map(|e| EngramDecodeState::new(e, cfg.num_hidden_layers, cfg.hidden_size));
         Self {
             num_layers: cfg.num_hidden_layers,
             head_dim: cfg.head_dim,
@@ -1146,6 +1172,7 @@ impl CsaKvCache {
             index_head_dim: cfg.index_head_dim,
             layers: vec![Vec::new(); cfg.num_hidden_layers],
             seq_len: 0,
+            engram_state,
         }
     }
 
@@ -2059,6 +2086,10 @@ pub struct DeepSeekV4Model {
     pub norm: Vec<f32>,
     /// `[vocab_size, hidden_size]`
     pub lm_head: Vec<f32>,
+    /// Optional host-RAM / `mmap`-backed Engram N-gram hash table (zero GPU VRAM).
+    pub engram_table: Option<EngramTable>,
+    /// Per-layer optional context-aware Engram fusion modules (length `num_hidden_layers`).
+    pub engram_layers: Vec<Option<EngramLayer>>,
 }
 
 struct V4LayerSaved {
@@ -2129,12 +2160,29 @@ impl DeepSeekV4Model {
         } else {
             rand_weight(&mut rng, cfg.vocab_size * h, 0.08)
         };
+        let (engram_table, engram_layers) = if let Some(ref ecfg) = cfg.engram.as_ref().filter(|e| e.enabled) {
+            let table = EngramTable::init_random(ecfg, rng.next_u64());
+            let elayers = (0..cfg.num_hidden_layers)
+                .map(|li| {
+                    if ecfg.has_layer(li) {
+                        Some(EngramLayer::random(ecfg, h, cfg.rms_norm_eps, &mut rng))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (Some(table), elayers)
+        } else {
+            (None, vec![None; cfg.num_hidden_layers])
+        };
         Self {
             cfg,
             embed_tokens,
             layers,
             norm,
             lm_head,
+            engram_table,
+            engram_layers,
         }
     }
 
@@ -2222,6 +2270,15 @@ impl DeepSeekV4Model {
                 add_f!(format!("{p}.mlp.experts.{ei}.up_proj.weight"), vec![im, h], &ex.up_proj, dtype);
                 add_f!(format!("{p}.mlp.experts.{ei}.down_proj.weight"), vec![h, im], &ex.down_proj, dtype);
             }
+            if let Some(Some(el)) = self.engram_layers.get(li) {
+                add_f!(format!("{p}.engram.w_k.weight"), vec![h, el.engram_total_dim], &el.w_k, dtype);
+                add_f!(format!("{p}.engram.w_v.weight"), vec![h, el.engram_total_dim], &el.w_v, dtype);
+                add_f!(format!("{p}.engram.norm_h.weight"), vec![h], &el.norm_h, Dtype::F32);
+                add_f!(format!("{p}.engram.norm_k.weight"), vec![h], &el.norm_k, Dtype::F32);
+                if el.conv_kernel > 0 {
+                    add_f!(format!("{p}.engram.conv.weight"), vec![h, el.conv_kernel], &el.conv_weight, Dtype::F32);
+                }
+            }
         }
         add_f!("model.norm.weight".into(), vec![h], &self.norm, Dtype::F32);
         if !self.cfg.tie_word_embeddings {
@@ -2246,7 +2303,12 @@ impl DeepSeekV4Model {
                 _ => unreachable!(),
             }
         }
-        writer.finish()
+        writer.finish()?;
+
+        if let Some(ref table) = self.engram_table {
+            table.save_file(&dir.join("engram.bin"), EngramDtype::from_st_dtype(dtype))?;
+        }
+        Ok(())
     }
 
     /// Load a DeepSeek-V4 model from a HuggingFace checkpoint directory.
@@ -2391,12 +2453,51 @@ impl DeepSeekV4Model {
             });
         }
 
+        let (engram_table, engram_layers) = if let Some(ecfg) = cfg.engram.as_ref().filter(|e| e.enabled) {
+            let table = EngramTable::mmap_open(&dir.join("engram.bin"))?;
+            table.validate_against(ecfg)?;
+            let total_dim = ecfg.total_dim();
+            let mut elayers = Vec::with_capacity(cfg.num_hidden_layers);
+            for li in 0..cfg.num_hidden_layers {
+                if ecfg.has_layer(li) {
+                    let p = format!("model.layers.{li}.engram");
+                    let w_k = load_st_f32(&st, &format!("{p}.w_k.weight"), &[h, total_dim])?;
+                    let w_v = load_st_f32(&st, &format!("{p}.w_v.weight"), &[h, total_dim])?;
+                    let norm_h = load_st_f32(&st, &format!("{p}.norm_h.weight"), &[h])?;
+                    let norm_k = load_st_f32(&st, &format!("{p}.norm_k.weight"), &[h])?;
+                    let conv_weight = if ecfg.conv_kernel > 0 {
+                        load_st_f32(&st, &format!("{p}.conv.weight"), &[h, ecfg.conv_kernel])?
+                    } else {
+                        Vec::new()
+                    };
+                    elayers.push(Some(EngramLayer {
+                        hidden_size: h,
+                        engram_total_dim: total_dim,
+                        conv_kernel: ecfg.conv_kernel,
+                        rms_norm_eps: cfg.rms_norm_eps,
+                        w_k,
+                        w_v,
+                        norm_h,
+                        norm_k,
+                        conv_weight,
+                    }));
+                } else {
+                    elayers.push(None);
+                }
+            }
+            (Some(table), elayers)
+        } else {
+            (None, vec![None; cfg.num_hidden_layers])
+        };
+
         Ok(Self {
             cfg,
             embed_tokens,
             layers,
             norm,
             lm_head,
+            engram_table,
+            engram_layers,
         })
     }
 
@@ -2434,6 +2535,21 @@ impl DeepSeekV4Model {
         hidden
     }
 
+    /// Add a per-token Engram residual `delta [T, H]` across all `hc_mult` parallel residual streams `[T, M, H]`.
+    fn fuse_engram_streams(&self, streams: &mut [f32], delta: &[f32], n_tok: usize) {
+        let h = self.cfg.hidden_size;
+        let m = self.cfg.hc_mult;
+        for t in 0..n_tok {
+            let dt = &delta[t * h..(t + 1) * h];
+            for s in 0..m {
+                let dst = &mut streams[(t * m + s) * h..(t * m + s + 1) * h];
+                for d in 0..h {
+                    dst[d] += dt[d];
+                }
+            }
+        }
+    }
+
     /// Full-sequence forward pass returning logits `[tokens.len(), vocab_size]`.
     pub fn forward(&self, tokens: &[u32], lora: Option<&DeepSeekV4Lora>) -> Vec<f32> {
         let n_tok = tokens.len();
@@ -2443,7 +2559,18 @@ impl DeepSeekV4Model {
         let mut x_norm = vec![0.0f32; n_tok * h];
         let mut inv = vec![0.0f32; n_tok];
 
+        let engram_emb = match (self.cfg.engram.as_ref().filter(|e| e.enabled), self.engram_table.as_ref()) {
+            (Some(ecfg), Some(table)) => Some(table.lookup_sequence(ecfg, tokens, &[])),
+            _ => None,
+        };
+
         for (li, layer) in self.layers.iter().enumerate() {
+            if let (Some(Some(el)), Some(e_seq)) = (self.engram_layers.get(li), &engram_emb) {
+                let h_ctx = self.collapse_streams(&streams, n_tok);
+                let delta = el.forward(&h_ctx, e_seq, n_tok, None);
+                self.fuse_engram_streams(&mut streams, &delta, n_tok);
+            }
+
             let (attn_in, _, h_post1, h_res1) = layer.attn_hc.pre_forward(&streams, n_tok);
             rmsnorm_rows(&attn_in, &layer.input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
             let attn_out = layer.self_attn.forward(&x_norm, n_tok, None, lora.map(|l| &l.layers[li]), lora_scale);
@@ -2471,7 +2598,29 @@ impl DeepSeekV4Model {
         let mut x_norm = vec![0.0f32; n_tok * h];
         let mut inv = vec![0.0f32; n_tok];
 
+        let engram_emb = match (self.cfg.engram.as_ref().filter(|e| e.enabled), self.engram_table.as_ref()) {
+            (Some(ecfg), Some(table)) => {
+                let prev = cache
+                    .engram_state
+                    .as_ref()
+                    .map_or(&[][..], |s| s.prev_tokens.as_slice());
+                Some(table.lookup_sequence(ecfg, tokens, prev))
+            }
+            _ => None,
+        };
+
         for (li, layer) in self.layers.iter().enumerate() {
+            if let (Some(Some(el)), Some(e_seq)) = (self.engram_layers.get(li), &engram_emb) {
+                let h_ctx = self.collapse_streams(&streams, n_tok);
+                let conv_st = cache
+                    .engram_state
+                    .as_mut()
+                    .and_then(|s| s.conv_states.get_mut(li))
+                    .and_then(|o| o.as_mut());
+                let delta = el.forward(&h_ctx, e_seq, n_tok, conv_st);
+                self.fuse_engram_streams(&mut streams, &delta, n_tok);
+            }
+
             let (attn_in, _, h_post1, h_res1) = layer.attn_hc.pre_forward(&streams, n_tok);
             rmsnorm_rows(&attn_in, &layer.input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
             let attn_out = layer.self_attn.forward(&x_norm, n_tok, Some((cache, li)), lora.map(|l| &l.layers[li]), lora_scale);
@@ -2483,6 +2632,9 @@ impl DeepSeekV4Model {
             streams = layer.ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok);
         }
         cache.advance(n_tok);
+        if let Some(ref mut es) = cache.engram_state {
+            es.push_tokens(tokens);
+        }
 
         let hidden = self.collapse_streams(&streams, n_tok);
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
@@ -2839,6 +2991,78 @@ mod tests {
         // Greedy generation smoke test
         let generated = loaded.generate_greedy(&[3, 11, 7], 4, None);
         assert_eq!(generated.len(), 4);
+    }
+
+    #[test]
+    fn engram_hf_save_load_mmap_and_kv_cache_parity() {
+        let mut cfg = DeepSeekV4Config::tiny_fixture();
+        cfg.engram = Some(EngramConfig::tiny_fixture());
+        cfg.validate().unwrap();
+
+        // Config JSON roundtrip with Engram
+        let cfg_rt = DeepSeekV4Config::from_json_str(&cfg.to_json_string()).unwrap();
+        assert_eq!(cfg.engram, cfg_rt.engram);
+
+        let model = DeepSeekV4Model::init_random(cfg.clone(), 314);
+        assert!(model.engram_table.is_some());
+        assert!(model.engram_layers[0].is_some());
+        assert!(model.engram_layers[1].is_some());
+        assert!(model.engram_layers[2].is_none());
+
+        let dir = std::env::temp_dir().join(format!("helium_dsv4_engram_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        model.save_hf_dir(&dir, Dtype::F32).unwrap();
+        assert!(dir.join("engram.bin").exists());
+
+        let loaded = DeepSeekV4Model::load_hf_dir(&dir).unwrap();
+        #[cfg(unix)]
+        assert!(
+            loaded.engram_table.as_ref().unwrap().is_mmap(),
+            "load_hf_dir must mmap engram.bin zero-copy"
+        );
+
+        let tokens = [3u32, 11, 7, 25, 2, 9, 11];
+        let l1 = model.forward(&tokens, None);
+        let l2 = loaded.forward(&tokens, None);
+        assert_eq!(l1, l2, "F32 HF+Engram save/load must be bit-exact");
+
+        // Verify Engram actually contributes to logits (disabling changes output)
+        let mut no_engram = model.clone();
+        no_engram.engram_table = None;
+        let l_no = no_engram.forward(&tokens, None);
+        let engram_delta = l1
+            .iter()
+            .zip(l_no.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(engram_delta > 1e-5, "Engram should visibly affect logits (delta={engram_delta})");
+
+        // KV-cache incremental decode parity vs full prefill (prefill [0..3], then 1 token at a time)
+        let mut cache = CsaKvCache::new(&cfg);
+        assert!(cache.engram_state.is_some());
+        let mut cat = loaded.forward_with_cache(&tokens[..3], &mut cache, None);
+        for t in 3..tokens.len() {
+            let step = loaded.forward_with_cache(&tokens[t..t + 1], &mut cache, None);
+            cat.extend_from_slice(&step);
+        }
+        assert_eq!(cat.len(), l2.len());
+        let max_err = cat.iter().zip(l2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "Engram KV cache parity error {max_err}");
+
+        // Also test BF16 save/load roundtrip (2x smaller engram.bin)
+        let dir_bf16 = std::env::temp_dir().join(format!("helium_dsv4_engram_bf16_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_bf16);
+        model.save_hf_dir(&dir_bf16, Dtype::BF16).unwrap();
+        let loaded_bf16 = DeepSeekV4Model::load_hf_dir(&dir_bf16).unwrap();
+        assert_eq!(loaded_bf16.engram_table.as_ref().unwrap().dtype, EngramDtype::BF16);
+        let l_bf16 = loaded_bf16.forward(&tokens, None);
+        assert!(l_bf16.iter().all(|x| x.is_finite()));
+
+        // Drop mmap'd models before cleaning up temp dirs
+        drop(loaded);
+        drop(loaded_bf16);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_bf16);
     }
 
     #[test]

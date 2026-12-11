@@ -204,6 +204,33 @@ pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// When `--gguf <path>` is passed without an explicit `--quantize` override and the GGUF file
+/// contains block-quantized tensors, load it directly into a native [`helium_core::QuantizedTransformer`]
+/// without expanding projections to FP32.
+fn try_load_native_quantized_gguf(
+    args: &[String],
+) -> Result<Option<(helium_core::QuantizedTransformer, Option<Tokenizer>)>, String> {
+    let Some(gguf_path) = get_arg(args, "--gguf") else {
+        return Ok(None);
+    };
+    if get_arg(args, "--quantize").is_some() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(&gguf_path);
+    if !helium_core::gguf::gguf_is_quantized(&path)? {
+        return Ok(None);
+    }
+    let (q, gt) = helium_core::QuantizedTransformer::from_gguf(&path)?;
+    let tok = if get_arg(args, "--tok").is_some() {
+        Some(load_tokenizer_from_args(args)?)
+    } else if let Some(gt) = gt {
+        Some(crate::args::gguf_tokenizer_to_tokenizer(&gt)?)
+    } else {
+        None
+    };
+    Ok(Some((q, tok)))
+}
+
 pub fn cmd_serve(args: &[String]) -> Result<(), String> {
     let port: u16 = get_arg(args, "--port")
         .unwrap_or_else(|| "8080".into())
@@ -219,20 +246,31 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
 
-    let tok = load_tokenizer_from_args(args)?;
-    let (model, _) = load_model_from_args(args)?;
-    let serve_model = match quant_scheme {
-        Some(helium_core::QuantScheme::Q8_0) => {
-            let q = helium_core::QuantizedTransformer::from_transformer(&model);
-            drop(model);
-            helium_serve::ServeModel::Q8(q)
-        }
-        Some(helium_core::QuantScheme::Q4_0) => {
-            let q = helium_core::QuantizedTransformer::from_transformer_q4(&model);
-            drop(model);
-            helium_serve::ServeModel::Q4(q)
-        }
-        None => helium_serve::ServeModel::Fp32(model),
+    let (serve_model, tok) = if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
+        let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
+        let sm = match q.format {
+            helium_core::quantized::QuantFormat::Q8_0 => helium_serve::ServeModel::Q8(q),
+            helium_core::quantized::QuantFormat::Q4_0
+            | helium_core::quantized::QuantFormat::Q4K => helium_serve::ServeModel::Q4(q),
+        };
+        (sm, tok)
+    } else {
+        let tok = load_tokenizer_from_args(args)?;
+        let (model, _) = load_model_from_args(args)?;
+        let sm = match quant_scheme {
+            Some(helium_core::QuantScheme::Q8_0) => {
+                let q = helium_core::QuantizedTransformer::from_transformer(&model);
+                drop(model);
+                helium_serve::ServeModel::Q8(q)
+            }
+            Some(helium_core::QuantScheme::Q4_0) => {
+                let q = helium_core::QuantizedTransformer::from_transformer_q4(&model);
+                drop(model);
+                helium_serve::ServeModel::Q4(q)
+            }
+            None => helium_serve::ServeModel::Fp32(model),
+        };
+        (sm, tok)
     };
     let addr = format!("127.0.0.1:{port}");
     serve(
@@ -269,12 +307,38 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
         raw_prompt
     };
 
-    let tok = load_tokenizer_from_args(args)?;
-    let (model, step) = load_model_from_args(args)?;
     let sampler = SamplerConfig {
         temperature: temp,
         ..Default::default()
     };
+
+    if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
+        let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
+        let params = q.config.param_count();
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        println!(
+            "[Helium Generate] backend={} | quant={} ({:.1} MB, native GGUF) | params={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            params
+        );
+        print!("{prompt}");
+        let t0 = Instant::now();
+        let out = generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+        let gen_toks = tok.encode(&out).len();
+        println!(
+            "[Helium Generate] {} tokens in {:.2}s ({:.1} tok/s)",
+            gen_toks,
+            dt,
+            gen_toks as f64 / dt
+        );
+        return Ok(());
+    }
+
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
     if let Some(scheme) = quant_scheme {
         let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
         let params = model.config.param_count();
@@ -289,7 +353,16 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
             params
         );
         print!("{prompt}");
-        generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let t0 = Instant::now();
+        let out = generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+        let gen_toks = tok.encode(&out).len();
+        println!(
+            "[Helium Generate] {} tokens in {:.2}s ({:.1} tok/s)",
+            gen_toks,
+            dt,
+            gen_toks as f64 / dt
+        );
     } else {
         println!(
             "[Helium Generate] backend={} | quant=fp32 | step={} | params={}",
@@ -298,7 +371,16 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
             model.config.param_count()
         );
         print!("{prompt}");
-        generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let t0 = Instant::now();
+        let out = generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+        let gen_toks = tok.encode(&out).len();
+        println!(
+            "[Helium Generate] {} tokens in {:.2}s ({:.1} tok/s)",
+            gen_toks,
+            dt,
+            gen_toks as f64 / dt
+        );
     }
     Ok(())
 }
@@ -353,6 +435,21 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
+        let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        println!(
+            "[Helium Agent] backend={} | quant={} ({:.1} MB, native GGUF) | temp={} | workspace={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            temp,
+            workspace.display()
+        );
+        run_agent(&q, &tok, &prompt, &cfg)?;
+        return Ok(());
+    }
+
     let quant_scheme = parse_quantize_arg(args)?;
     let tok = load_tokenizer_from_args(args)?;
     let (model, step) = load_model_from_args(args)?;
@@ -391,8 +488,6 @@ pub fn cmd_chat(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("{e}"))?;
     let quant_scheme = parse_quantize_arg(args)?;
 
-    let tok = load_tokenizer_from_args(args)?;
-    let (model, step) = load_model_from_args(args)?;
     let skills_dir = get_arg(args, "--skills-dir").map(PathBuf::from);
     let rag_index = get_arg(args, "--rag").map(PathBuf::from);
     let rag_top_k = get_arg(args, "--rag-top-k")
@@ -406,6 +501,23 @@ pub fn cmd_chat(args: &[String]) -> Result<(), String> {
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
+    if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
+        let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
+        let params = q.config.param_count();
+        let mem_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+        println!(
+            "[Helium Chat REPL] backend={} | quant={} ({:.1} MB, native GGUF) | params={} | workspace={}",
+            backend_name(),
+            q.quant_label(),
+            mem_mb,
+            params,
+            workspace.display()
+        );
+        run_repl(&q, &tok, &cfg)?;
+        return Ok(());
+    }
+    let tok = load_tokenizer_from_args(args)?;
+    let (model, step) = load_model_from_args(args)?;
     if let Some(scheme) = quant_scheme {
         let q = helium_core::QuantizedTransformer::from_transformer_with_scheme(&model, scheme);
         let params = model.config.param_count();
@@ -435,6 +547,65 @@ pub fn cmd_chat(args: &[String]) -> Result<(), String> {
 }
 
 pub fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    if let Some((q, _)) = try_load_native_quantized_gguf(args)? {
+        let cfg = &q.config;
+        let total = cfg.param_count();
+        let embed = cfg.vocab_size * cfg.dim;
+        let lm_head = if cfg.tie_word_embeddings { 0 } else { embed };
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let per_layer_attn = cfg.dim * q_dim + 2 * cfg.dim * kv_dim + q_dim * cfg.dim;
+        let per_layer_mlp = 3 * cfg.dim * cfg.hidden_dim * cfg.n_experts.max(1);
+        let per_layer_norm = 2 * cfg.dim;
+        let fp32_mb = (total * 4) as f64 / (1024.0 * 1024.0);
+        let bf16_mb = (total * 2) as f64 / (1024.0 * 1024.0);
+        let native_mb = q.memory_bytes() as f64 / (1024.0 * 1024.0);
+
+        println!("=== Helium Superfluid Model Inspection (Native GGUF) ===");
+        println!("  quant_format        : {} ({native_mb:.1} MB resident)", q.quant_label());
+        println!("  total_params        : {total} ({:.2}M)", total as f64 / 1e6);
+        println!(
+            "  architecture        : dim={}, hidden_dim={}, layers={}, heads={}/{} (GQA {}x), head_dim={}",
+            cfg.dim,
+            cfg.hidden_dim,
+            cfg.n_layers,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.n_heads / cfg.n_kv_heads.max(1),
+            cfg.head_dim
+        );
+        println!(
+            "  vocab / seq_len     : vocab={}, max_seq_len={}, rope_theta={:.1} (2x={:.1}, 4x={:.1})",
+            cfg.vocab_size,
+            cfg.max_seq_len,
+            cfg.rope_theta,
+            cfg.effective_rope_theta(2.0),
+            cfg.effective_rope_theta(4.0)
+        );
+        println!(
+            "  features            : act={}, qk_norm={}, qkv_bias={}, tie_emb={}, experts={}/{} top-k",
+            cfg.act_fn.as_str(),
+            cfg.qk_norm,
+            cfg.qkv_bias,
+            cfg.tie_word_embeddings,
+            cfg.n_experts,
+            cfg.n_experts_per_tok
+        );
+        println!(
+            "  param_breakdown     : embed={:.2}M, attn={:.2}M, mlp/moe={:.2}M, norms={:.3}M, lm_head={:.2}M",
+            embed as f64 / 1e6,
+            (per_layer_attn * cfg.n_layers) as f64 / 1e6,
+            (per_layer_mlp * cfg.n_layers) as f64 / 1e6,
+            ((per_layer_norm * cfg.n_layers + cfg.dim) as f64) / 1e6,
+            lm_head as f64 / 1e6
+        );
+        println!(
+            "  memory_footprint    : native_{}={native_mb:.1} MB | fp32_equiv={fp32_mb:.1} MB | bf16_equiv={bf16_mb:.1} MB",
+            q.quant_label()
+        );
+        return Ok(());
+    }
+
     let (model, step) = load_model_from_args(args)?;
     let cfg = &model.config;
     let total = cfg.param_count();

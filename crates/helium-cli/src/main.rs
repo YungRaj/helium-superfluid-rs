@@ -53,6 +53,7 @@ fn main() {
         "eval" => cmd_infer::cmd_eval(&args[2..]),
         "eval-base" => cmd_infer::cmd_eval_base(&args[2..]),
         "fetch-bench" => cmd_data::cmd_fetch_bench(&args[2..]),
+        "pull" => cmd_data::cmd_pull(&args[2..]),
         "cuda-selftest" => cmd_infer::cmd_cuda_selftest(&args[2..]),
         "cuda-attn-bench" => cmd_infer::cmd_cuda_attn_bench(&args[2..]),
         "preflight" => cmd_train::cmd_preflight(&args[2..]),

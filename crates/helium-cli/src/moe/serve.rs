@@ -15,8 +15,28 @@ use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner}
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gpu::{Backend, HostBackend, Input};
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams, JsonConstraint, ResponseFormat};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Atomic prefix-cache counters shared between the model worker thread and HTTP `/health` handlers.
+#[derive(Default)]
+pub struct PrefixCacheCounters {
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub saved_prefill_tokens: AtomicU64,
+    pub total_prefill_tokens: AtomicU64,
+}
+
+fn sync_prefix_stats<B: Backend>(eng: &Engine<B>, counters: Option<&PrefixCacheCounters>) {
+    if let Some(c) = counters {
+        let (hits, misses, saved, total) = eng.model.prefix_cache_stats();
+        c.hits.store(hits, Ordering::Relaxed);
+        c.misses.store(misses, Ordering::Relaxed);
+        c.saved_prefill_tokens.store(saved, Ordering::Relaxed);
+        c.total_prefill_tokens.store(total, Ordering::Relaxed);
+    }
+}
 
 pub enum Ev {
     Toks(Vec<i32>),
@@ -152,7 +172,15 @@ fn run_constrained_job<B: Backend>(eng: &mut Engine<B>, job: &mut ActiveJob) {
 }
 
 /// Worker loop: runs jobs with continuous / dynamic request batching until every sender is dropped.
+#[allow(dead_code)]
 pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_chunk: usize) {
+    worker_loop_with_stats(eng, jobs, stream_chunk, None);
+}
+
+/// Worker loop with optional shared prefix-cache observability counters.
+pub fn worker_loop_with_stats<B: Backend>(
+    eng: &mut Engine<B>, jobs: Receiver<Job>, stream_chunk: usize, stats: Option<&PrefixCacheCounters>,
+) {
     let max_batch = eng.max_batch.max(1);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(max_batch);
     let mut disconnected = false;
@@ -206,7 +234,9 @@ pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_
                 let res = if eng.draft.is_some() {
                     eng.generate_speculative(&job.ctx, n, &job.sampler, seed).map(|(g, _)| g)
                 } else {
-                    eng.generate(std::slice::from_ref(&job.ctx), n, &job.sampler, seed).map(|mut v| v.remove(0))
+                    let out = eng.generate(std::slice::from_ref(&job.ctx), n, &job.sampler, seed).map(|mut v| v.remove(0));
+                    sync_prefix_stats(eng, stats);
+                    out
                 };
                 job.iter += 1;
                 match res {
@@ -268,6 +298,7 @@ pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_
             let seed = active[group[0]].seed.wrapping_add(active[group[0]].iter.wrapping_mul(0x9E37_79B9));
             let prompts: Vec<Vec<i32>> = group.iter().map(|&i| active[i].ctx.clone()).collect();
             let res = eng.generate(&prompts, batch_n, &sampler, seed);
+            sync_prefix_stats(eng, stats);
             for &i in &group {
                 active[i].iter += 1;
             }
@@ -327,6 +358,7 @@ pub struct MoeChat {
     pub rag: Option<RagIndex>,
     pub rag_top_k: usize,
     pub system: Option<String>,
+    pub prefix_stats: Arc<PrefixCacheCounters>,
 }
 
 impl MoeChat {
@@ -508,7 +540,13 @@ impl ChatEngine for MoeChat {
         self.model_id.clone()
     }
     fn health_fields(&self) -> String {
-        format!("\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{}", self.backend, self.max_ctx)
+        let hits = self.prefix_stats.hits.load(Ordering::Relaxed);
+        let misses = self.prefix_stats.misses.load(Ordering::Relaxed);
+        let saved = self.prefix_stats.saved_prefill_tokens.load(Ordering::Relaxed);
+        format!(
+            "\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{},\"prefix_cache_hits\":{},\"prefix_cache_misses\":{},\"saved_prefill_tokens\":{}",
+            self.backend, self.max_ctx, hits, misses, saved
+        )
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
         let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);

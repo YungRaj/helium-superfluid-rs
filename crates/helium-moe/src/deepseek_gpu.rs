@@ -9,11 +9,12 @@
 
 use crate::deepseek::{
     route_group_limited, DeepSeekFfn, DeepSeekLoraSet, DeepSeekV3Config, DeepSeekV3Model,
-    MlaKvCache, MlaQProj, RouteResult, ScoringFunc,
+    MlaKvCache, MlaLoraLayer, MlaQProj, RouteResult, ScoringFunc,
 };
 use crate::deepseek_v4::{
     rope_inv_freq_yarn, sigmoid, silu, sinkhorn_knopp, sqrtsoftplus, sqrtsoftplus_grad,
-    CsaKvCache, DeepSeekV4Config, DeepSeekV4Lora, DeepSeekV4Model, HyperConnection, V4ScoringFunc,
+    CsaKvCache, CsaLoraLayer, DeepSeekV4Config, DeepSeekV4Lora, DeepSeekV4Model, HyperConnection,
+    V4ScoringFunc,
 };
 use crate::gpu::backend::{download, upload, Backend, BResult, DPtr};
 use crate::lora::LoraAdapter;
@@ -26,6 +27,7 @@ use helium_core::{Rng, SamplerConfig};
 use helium_kernels::sgemm;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 pub const HSFQ_DEEPSEEK_V3_FORMAT: &str = "helium-deepseek-v3-hsfq";
@@ -856,6 +858,554 @@ fn rope_cs_simple(inv: &[f32], pos: usize, cos: &mut [f32], sin: &mut [f32]) {
     }
 }
 
+// ----------------------------------------------------------------------------------------------- Shared DPO / GRPO / GPipe Helpers
+
+/// Result of one Bradley-Terry DPO optimization step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeepSeekDpoStats {
+    pub loss: f64,
+    pub margin: f64,
+    pub accuracy: f64,
+    pub chosen_reward: f64,
+    pub rejected_reward: f64,
+}
+
+/// One rollout sample for `grpo_step`.
+/// `targets` uses `-100` to mask prompt / tool-feedback tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct DeepSeekGrpoSample<'a> {
+    pub tokens: &'a [u32],
+    pub targets: &'a [i32],
+    pub advantage: f32,
+    pub old_logprobs: Option<&'a [f32]>,
+    pub ref_logprobs: Option<&'a [f32]>,
+}
+
+/// Result of one clipped GRPO optimization step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeepSeekGrpoStats {
+    pub loss: f64,
+    pub kl_mean: f64,
+    pub clipped: usize,
+    pub tokens: usize,
+}
+
+fn log_sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        -(-x).exp().ln_1p()
+    } else {
+        x - x.exp().ln_1p()
+    }
+}
+
+fn sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Exact Bradley-Terry DPO loss + gradients w.r.t. `(pi_c, pi_r)` (with optional cDPO label smoothing).
+fn dpo_pair_loss(
+    pi_c: f64,
+    pi_r: f64,
+    ref_c: f64,
+    ref_r: f64,
+    beta: f64,
+    label_smoothing: f64,
+) -> (f64, f64, f64) {
+    let z = beta * ((pi_c - ref_c) - (pi_r - ref_r));
+    let eps = label_smoothing;
+    let loss = -(1.0 - eps) * log_sigmoid_f64(z) - eps * log_sigmoid_f64(-z);
+    let dz = -(1.0 - eps) * sigmoid_f64(-z) + eps * sigmoid_f64(z);
+    (loss, beta * dz, -beta * dz)
+}
+
+/// Schulman's unbiased k3 KL estimator `exp(ref - logp) - (ref - logp) - 1` and its derivative w.r.t. `logp`.
+fn kl_k3_f64(logp: f64, ref_logp: f64) -> (f64, f64) {
+    let d = (ref_logp - logp).clamp(-30.0, 30.0);
+    let e = d.exp();
+    (e - d - 1.0, 1.0 - e)
+}
+
+/// Clipped PPO/GRPO per-token surrogate objective and derivative w.r.t. `logp`.
+fn clipped_surrogate_f64(
+    logp: f64,
+    old_logp: f64,
+    adv: f64,
+    eps_lo: f64,
+    eps_hi: f64,
+) -> (f64, f64, bool) {
+    let rho = (logp - old_logp).clamp(-30.0, 30.0).exp();
+    let unclipped = rho * adv;
+    let rc = rho.clamp(1.0 - eps_lo, 1.0 + eps_hi);
+    let clipped = rc * adv;
+    if clipped < unclipped {
+        (clipped, 0.0, true)
+    } else {
+        (unclipped, unclipped, false)
+    }
+}
+
+/// Compute per-token log-probabilities for `targets` (returns `0.0` at ignored `-100` positions).
+fn logprobs_from_logits(logits: &[f32], targets: &[i32], vocab: usize) -> Vec<f32> {
+    let n = targets.len();
+    let mut out = vec![0.0f32; n];
+    for t in 0..n {
+        let tg = targets[t];
+        if tg < 0 || (tg as usize) >= vocab {
+            continue;
+        }
+        let row = &logits[t * vocab..(t + 1) * vocab];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_e = 0.0f64;
+        for &x in row {
+            sum_e += ((x - mx) as f64).exp();
+        }
+        let lse = mx as f64 + sum_e.ln();
+        out[t] = (row[tg as usize] as f64 - lse) as f32;
+    }
+    out
+}
+
+/// Backpropagate per-token `dloss/dlogp` to `dloss/dlogits` (`[n_tok, vocab]`).
+/// Ignored targets (`-100`) or zero `dlogp` produce zero rows.
+fn dlogits_from_dlogp(logits: &[f32], targets: &[i32], dlogp: &[f32], vocab: usize) -> Vec<f32> {
+    let n = targets.len();
+    let mut dlogits = vec![0.0f32; n * vocab];
+    for t in 0..n {
+        let tg = targets[t];
+        let g = dlogp[t];
+        if tg < 0 || (tg as usize) >= vocab || g == 0.0 {
+            continue;
+        }
+        let row = &logits[t * vocab..(t + 1) * vocab];
+        let dst = &mut dlogits[t * vocab..(t + 1) * vocab];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_e = 0.0f64;
+        for &x in row {
+            sum_e += ((x - mx) as f64).exp();
+        }
+        let inv_sum = 1.0 / sum_e;
+        let gf = g as f64;
+        for j in 0..vocab {
+            let p = ((row[j] - mx) as f64).exp() * inv_sum;
+            let ind = if j == tg as usize { 1.0 } else { 0.0 };
+            dst[j] = (gf * (ind - p)) as f32;
+        }
+    }
+    dlogits
+}
+
+/// Compute masked GRPO loss, KL sum, clip count, token count, and per-token `dloss/dlogp` for one sequence.
+#[allow(clippy::too_many_arguments)]
+fn grpo_sample_loss(
+    targets: &[i32],
+    adv: f32,
+    logp: &[f32],
+    old_logp: &[f32],
+    ref_logp: &[f32],
+    eps_lo: f64,
+    eps_hi: f64,
+    beta: f64,
+    token_norm: bool,
+    denom: f64,
+) -> (f64, f64, usize, usize, Vec<f32>) {
+    let n = targets.len().min(logp.len());
+    let mut dlogp = vec![0.0f32; n];
+    let n_valid = targets[..n].iter().filter(|&&t| t != -100 && t >= 0).count();
+    if n_valid == 0 {
+        return (0.0, 0.0, 0, 0, dlogp);
+    }
+    let w = if token_norm { 1.0 } else { 1.0 / n_valid as f64 } / denom;
+    let mut loss = 0.0f64;
+    let mut kl_sum = 0.0f64;
+    let mut clipped = 0usize;
+    for t in 0..n {
+        if targets[t] == -100 || targets[t] < 0 {
+            continue;
+        }
+        let (obj, dobj, is_clip) =
+            clipped_surrogate_f64(logp[t] as f64, old_logp[t] as f64, adv as f64, eps_lo, eps_hi);
+        let (mut k, mut dk) = (0.0, 0.0);
+        if beta != 0.0 && t < ref_logp.len() {
+            (k, dk) = kl_k3_f64(logp[t] as f64, ref_logp[t] as f64);
+        }
+        loss -= w * (obj - beta * k);
+        dlogp[t] = (-w * (dobj - beta * dk)) as f32;
+        kl_sum += k;
+        clipped += usize::from(is_clip);
+    }
+    (loss, kl_sum, clipped, n_valid, dlogp)
+}
+
+/// Auto-balance `num_layers` evenly across `num_stages` GPipe stages.
+pub fn balanced_layer_split(num_layers: usize, num_stages: usize) -> Result<Vec<Range<usize>>, String> {
+    if num_stages == 0 {
+        return Err("gpipe: need at least 1 backend stage".into());
+    }
+    let base = num_layers / num_stages;
+    let rem = num_layers % num_stages;
+    let mut ranges = Vec::with_capacity(num_stages);
+    let mut start = 0usize;
+    for i in 0..num_stages {
+        let count = base + usize::from(i < rem);
+        ranges.push(start..start + count);
+        start += count;
+    }
+    Ok(ranges)
+}
+
+fn ranges_from_split(
+    num_layers: usize,
+    num_stages: usize,
+    split: Option<&[usize]>,
+) -> Result<Vec<Range<usize>>, String> {
+    match split {
+        None => balanced_layer_split(num_layers, num_stages),
+        Some(counts) => {
+            if counts.len() != num_stages {
+                return Err(format!(
+                    "gpipe: --split has {} entries but {} devices were provided",
+                    counts.len(),
+                    num_stages
+                ));
+            }
+            let sum: usize = counts.iter().sum();
+            if sum != num_layers {
+                return Err(format!(
+                    "gpipe: --split sums to {sum} layers, expected {num_layers}"
+                ));
+            }
+            let mut ranges = Vec::with_capacity(num_stages);
+            let mut start = 0usize;
+            for &c in counts {
+                ranges.push(start..start + c);
+                start += c;
+            }
+            Ok(ranges)
+        }
+    }
+}
+
+fn v3_lora_layers_numel(layers: &[MlaLoraLayer]) -> usize {
+    let mut n = 0;
+    for l in layers {
+        for ad in [&l.q_a, &l.q_b, &l.q_proj, &l.kv_a, &l.kv_b, &l.o_proj]
+            .into_iter()
+            .flatten()
+        {
+            n += ad.a.len() + ad.b.len();
+        }
+    }
+    n
+}
+
+fn v3_lora_layers_zeros_like(layers: &[MlaLoraLayer]) -> Vec<MlaLoraLayer> {
+    let z = |opt: &Option<LoraAdapter>| opt.as_ref().map(|a| LoraAdapter::zeros(a.r, a.in_dim, a.out_dim));
+    layers
+        .iter()
+        .map(|l| MlaLoraLayer {
+            q_a: z(&l.q_a),
+            q_b: z(&l.q_b),
+            q_proj: z(&l.q_proj),
+            kv_a: z(&l.kv_a),
+            kv_b: z(&l.kv_b),
+            o_proj: z(&l.o_proj),
+        })
+        .collect()
+}
+
+fn v3_adam_update_layers(
+    layers: &mut [MlaLoraLayer],
+    grads: &[MlaLoraLayer],
+    adam: &mut AdamState,
+    lr: f32,
+    weight_decay: f32,
+) {
+    adam.step += 1;
+    let bc1 = 1.0 - 0.9f32.powi(adam.step as i32);
+    let bc2 = 1.0 - 0.999f32.powi(adam.step as i32);
+    let mut off = 0usize;
+    for (lp, lg) in layers.iter_mut().zip(grads.iter()) {
+        let pairs = [
+            (&mut lp.q_a, &lg.q_a),
+            (&mut lp.q_b, &lg.q_b),
+            (&mut lp.q_proj, &lg.q_proj),
+            (&mut lp.kv_a, &lg.kv_a),
+            (&mut lp.kv_b, &lg.kv_b),
+            (&mut lp.o_proj, &lg.o_proj),
+        ];
+        for (ap, ag) in pairs {
+            if let (Some(p), Some(g)) = (ap.as_mut(), ag.as_ref()) {
+                let na = p.a.len();
+                AdamState::update_slice(
+                    &mut p.a,
+                    &g.a,
+                    &mut adam.m[off..off + na],
+                    &mut adam.v[off..off + na],
+                    lr,
+                    weight_decay,
+                    bc1,
+                    bc2,
+                );
+                off += na;
+                let nb = p.b.len();
+                AdamState::update_slice(
+                    &mut p.b,
+                    &g.b,
+                    &mut adam.m[off..off + nb],
+                    &mut adam.v[off..off + nb],
+                    lr,
+                    weight_decay,
+                    bc1,
+                    bc2,
+                );
+                off += nb;
+            }
+        }
+    }
+}
+
+fn save_v3_lora_file(
+    path: &Path,
+    cfg: &DeepSeekV3Config,
+    r: usize,
+    alpha: f32,
+    layers: &[MlaLoraLayer],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    let mut plan: Vec<(String, Dtype, Vec<usize>)> = Vec::new();
+    let mut data: Vec<(String, Vec<f32>)> = Vec::new();
+    for (li, l) in layers.iter().enumerate() {
+        let p = format!("model.layers.{li}.self_attn");
+        for (sub, opt) in [
+            ("q_a_proj", &l.q_a),
+            ("q_b_proj", &l.q_b),
+            ("q_proj", &l.q_proj),
+            ("kv_a_proj_with_mqa", &l.kv_a),
+            ("kv_b_proj", &l.kv_b),
+            ("o_proj", &l.o_proj),
+        ] {
+            if let Some(ad) = opt {
+                let na = format!("{p}.{sub}.lora_A.weight");
+                let nb = format!("{p}.{sub}.lora_B.weight");
+                plan.push((na.clone(), Dtype::F32, vec![ad.r, ad.in_dim]));
+                plan.push((nb.clone(), Dtype::F32, vec![ad.out_dim, ad.r]));
+                data.push((na, ad.a.clone()));
+                data.push((nb, ad.b.clone()));
+            }
+        }
+    }
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), "helium-deepseek-v3-lora".into());
+    meta.insert("model_type".into(), cfg.model_type.clone());
+    meta.insert("r".into(), r.to_string());
+    meta.insert("alpha".into(), format!("{alpha}"));
+    meta.insert("num_hidden_layers".into(), cfg.num_hidden_layers.to_string());
+    let mut w = StWriter::create(path, plan, &meta)?;
+    for (name, vals) in &data {
+        w.write_f32(name, vals)?;
+    }
+    w.finish()?;
+    Ok(())
+}
+
+fn load_v3_lora_file(path: &Path, cfg: &DeepSeekV3Config) -> Result<DeepSeekLoraSet, String> {
+    let f = StFile::open(path)?;
+    let r: usize = f
+        .metadata
+        .get("r")
+        .ok_or("lora: missing metadata 'r'")?
+        .parse()
+        .map_err(|_| "lora: bad 'r'")?;
+    let alpha: f32 = f
+        .metadata
+        .get("alpha")
+        .ok_or("lora: missing metadata 'alpha'")?
+        .parse()
+        .map_err(|_| "lora: bad 'alpha'")?;
+    let mut rng = Rng::new(0);
+    let mut set = DeepSeekLoraSet::init(cfg, r, alpha, &mut rng);
+    for (li, l) in set.layers.iter_mut().enumerate() {
+        let p = format!("model.layers.{li}.self_attn");
+        for (sub, opt) in [
+            ("q_a_proj", &mut l.q_a),
+            ("q_b_proj", &mut l.q_b),
+            ("q_proj", &mut l.q_proj),
+            ("kv_a_proj_with_mqa", &mut l.kv_a),
+            ("kv_b_proj", &mut l.kv_b),
+            ("o_proj", &mut l.o_proj),
+        ] {
+            if let Some(ad) = opt.as_mut() {
+                let na = format!("{p}.{sub}.lora_A.weight");
+                let nb = format!("{p}.{sub}.lora_B.weight");
+                ad.a = f.read_f32(&na)?;
+                ad.b = f.read_f32(&nb)?;
+            }
+        }
+    }
+    Ok(set)
+}
+
+fn v4_lora_layers_numel(layers: &[CsaLoraLayer]) -> usize {
+    let mut n = 0;
+    for l in layers {
+        for ad in [&l.q_a, &l.q_b, &l.kv_a, &l.o_b].into_iter().flatten() {
+            n += ad.a.len() + ad.b.len();
+        }
+    }
+    n
+}
+
+fn v4_lora_layers_zeros_like(layers: &[CsaLoraLayer]) -> Vec<CsaLoraLayer> {
+    let z = |opt: &Option<LoraAdapter>| opt.as_ref().map(|a| LoraAdapter::zeros(a.r, a.in_dim, a.out_dim));
+    layers
+        .iter()
+        .map(|l| CsaLoraLayer {
+            q_a: z(&l.q_a),
+            q_b: z(&l.q_b),
+            kv_a: z(&l.kv_a),
+            o_b: z(&l.o_b),
+        })
+        .collect()
+}
+
+fn v4_adam_update_layers(
+    layers: &mut [CsaLoraLayer],
+    grads: &[CsaLoraLayer],
+    adam: &mut AdamState,
+    lr: f32,
+    weight_decay: f32,
+) {
+    adam.step += 1;
+    let bc1 = 1.0 - 0.9f32.powi(adam.step as i32);
+    let bc2 = 1.0 - 0.999f32.powi(adam.step as i32);
+    let mut off = 0usize;
+    for (lp, lg) in layers.iter_mut().zip(grads.iter()) {
+        for (ap, ag) in [
+            (&mut lp.q_a, &lg.q_a),
+            (&mut lp.q_b, &lg.q_b),
+            (&mut lp.kv_a, &lg.kv_a),
+            (&mut lp.o_b, &lg.o_b),
+        ] {
+            if let (Some(p), Some(g)) = (ap.as_mut(), ag.as_ref()) {
+                let na = p.a.len();
+                AdamState::update_slice(
+                    &mut p.a,
+                    &g.a,
+                    &mut adam.m[off..off + na],
+                    &mut adam.v[off..off + na],
+                    lr,
+                    weight_decay,
+                    bc1,
+                    bc2,
+                );
+                off += na;
+                let nb = p.b.len();
+                AdamState::update_slice(
+                    &mut p.b,
+                    &g.b,
+                    &mut adam.m[off..off + nb],
+                    &mut adam.v[off..off + nb],
+                    lr,
+                    weight_decay,
+                    bc1,
+                    bc2,
+                );
+                off += nb;
+            }
+        }
+    }
+}
+
+fn save_v4_lora_file(
+    path: &Path,
+    cfg: &DeepSeekV4Config,
+    r: usize,
+    alpha: f32,
+    layers: &[CsaLoraLayer],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    let mut plan: Vec<(String, Dtype, Vec<usize>)> = Vec::new();
+    let mut data: Vec<(String, Vec<f32>)> = Vec::new();
+    for (li, l) in layers.iter().enumerate() {
+        let p = format!("model.layers.{li}.self_attn");
+        for (sub, opt) in [
+            ("q_a_proj", &l.q_a),
+            ("q_b_proj", &l.q_b),
+            ("kv_a_proj", &l.kv_a),
+            ("o_b_proj", &l.o_b),
+        ] {
+            if let Some(ad) = opt {
+                let na = format!("{p}.{sub}.lora_A.weight");
+                let nb = format!("{p}.{sub}.lora_B.weight");
+                plan.push((na.clone(), Dtype::F32, vec![ad.r, ad.in_dim]));
+                plan.push((nb.clone(), Dtype::F32, vec![ad.out_dim, ad.r]));
+                data.push((na, ad.a.clone()));
+                data.push((nb, ad.b.clone()));
+            }
+        }
+    }
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), "helium-deepseek-v4-lora".into());
+    meta.insert("model_type".into(), cfg.model_type.clone());
+    meta.insert("r".into(), r.to_string());
+    meta.insert("alpha".into(), format!("{alpha}"));
+    meta.insert("num_hidden_layers".into(), cfg.num_hidden_layers.to_string());
+    let mut w = StWriter::create(path, plan, &meta)?;
+    for (name, vals) in &data {
+        w.write_f32(name, vals)?;
+    }
+    w.finish()?;
+    Ok(())
+}
+
+fn load_v4_lora_file(path: &Path, cfg: &DeepSeekV4Config) -> Result<DeepSeekV4Lora, String> {
+    let f = StFile::open(path)?;
+    let r: usize = f
+        .metadata
+        .get("r")
+        .ok_or("lora: missing metadata 'r'")?
+        .parse()
+        .map_err(|_| "lora: bad 'r'")?;
+    let alpha: f32 = f
+        .metadata
+        .get("alpha")
+        .ok_or("lora: missing metadata 'alpha'")?
+        .parse()
+        .map_err(|_| "lora: bad 'alpha'")?;
+    let mut rng = Rng::new(0);
+    let mut set = DeepSeekV4Lora::init(cfg, r, alpha, &mut rng);
+    for (li, l) in set.layers.iter_mut().enumerate() {
+        let p = format!("model.layers.{li}.self_attn");
+        for (sub, opt) in [
+            ("q_a_proj", &mut l.q_a),
+            ("q_b_proj", &mut l.q_b),
+            ("kv_a_proj", &mut l.kv_a),
+            ("o_b_proj", &mut l.o_b),
+        ] {
+            if let Some(ad) = opt.as_mut() {
+                let na = format!("{p}.{sub}.lora_A.weight");
+                let nb = format!("{p}.{sub}.lora_B.weight");
+                ad.a = f.read_f32(&na)?;
+                ad.b = f.read_f32(&nb)?;
+            }
+        }
+    }
+    Ok(set)
+}
+
 // ----------------------------------------------------------------------------------------------- DeepSeek-V3 Backend Runner
 
 enum DevMlaQ {
@@ -891,6 +1441,803 @@ struct DevV3Layer {
     ffn: DevV3Ffn,
 }
 
+fn load_v3_layer_hsfq<B: Backend>(
+    be: &B,
+    f: &StFile,
+    cfg: &DeepSeekV3Config,
+    li: usize,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevV3Layer, String> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let qk_d = cfg.qk_head_dim();
+    let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+    let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+    let o_in = nh * cfg.v_head_dim;
+    let p = format!("model.layers.{li}");
+    let input_layernorm = f.read_f32(&format!("{p}.input_layernorm.weight"))?;
+    let q_path = if let Some(qr) = cfg.q_lora_rank {
+        let q_a = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_a_proj.weight"), qr, h)?, allocs)?;
+        let q_a_norm = f.read_f32(&format!("{p}.self_attn.q_a_layernorm.weight"))?;
+        let q_b = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_b_proj.weight"), nh * qk_d, qr)?, allocs)?;
+        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank: qr }
+    } else {
+        let q_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_proj.weight"), nh * qk_d, h)?, allocs)?;
+        DevMlaQ::Direct { q_proj }
+    };
+    let kv_a_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), kv_a_out, h)?, allocs)?;
+    let kv_a_norm = f.read_f32(&format!("{p}.self_attn.kv_a_layernorm.weight"))?;
+    let kv_b_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.kv_b_proj.weight"), kv_b_out, cfg.kv_lora_rank)?, allocs)?;
+    let o_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.o_proj.weight"), h, o_in)?, allocs)?;
+    let post_attention_layernorm = f.read_f32(&format!("{p}.post_attention_layernorm.weight"))?;
+
+    let ffn = if cfg.is_moe_layer(li) {
+        let gate_weight = f.read_f32(&format!("{p}.mlp.gate.weight"))?;
+        let bias_name = format!("{p}.mlp.gate.e_score_correction_bias");
+        let e_score_correction_bias = if f.info(&bias_name).is_some() {
+            Some(f.read_f32(&bias_name)?)
+        } else {
+            None
+        };
+        let shared_experts = if cfg.n_shared_experts > 0 {
+            let sim = cfg.n_shared_experts * cfg.moe_intermediate_size;
+            Some(DevMlp {
+                gate_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.shared_experts.gate_proj.weight"), sim, h)?, allocs)?,
+                up_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.shared_experts.up_proj.weight"), sim, h)?, allocs)?,
+                down_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.shared_experts.down_proj.weight"), h, sim)?, allocs)?,
+            })
+        } else {
+            None
+        };
+        let im = cfg.moe_intermediate_size;
+        let mut experts = Vec::with_capacity(cfg.n_routed_experts);
+        for ei in 0..cfg.n_routed_experts {
+            experts.push(DevMlp {
+                gate_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.experts.{ei}.gate_proj.weight"), im, h)?, allocs)?,
+                up_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.experts.{ei}.up_proj.weight"), im, h)?, allocs)?,
+                down_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.experts.{ei}.down_proj.weight"), h, im)?, allocs)?,
+            });
+        }
+        DevV3Ffn::Moe { gate_weight, e_score_correction_bias, shared_experts, experts }
+    } else {
+        let im = cfg.intermediate_size;
+        DevV3Ffn::Dense(DevMlp {
+            gate_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.gate_proj.weight"), im, h)?, allocs)?,
+            up_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.up_proj.weight"), im, h)?, allocs)?,
+            down_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.down_proj.weight"), h, im)?, allocs)?,
+        })
+    };
+
+    Ok(DevV3Layer {
+        input_layernorm,
+        q_path,
+        kv_a_proj,
+        kv_a_norm,
+        kv_b_proj,
+        o_proj,
+        post_attention_layernorm,
+        ffn,
+    })
+}
+
+fn load_v3_layer_model<B: Backend>(
+    be: &B,
+    cfg: &DeepSeekV3Config,
+    layer: &crate::deepseek::DeepSeekDecoderLayer,
+    fmt: LinearFormat,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevV3Layer, String> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let qk_d = cfg.qk_head_dim();
+    let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+    let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
+    let o_in = nh * cfg.v_head_dim;
+    let q_path = match &layer.self_attn.q_path {
+        MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj, q_lora_rank } => DevMlaQ::Lora {
+            q_a: DevLinear::from_f32(be, q_a_proj, *q_lora_rank, h, fmt, allocs)?,
+            q_a_norm: q_a_layernorm.clone(),
+            q_b: DevLinear::from_f32(be, q_b_proj, nh * qk_d, *q_lora_rank, fmt, allocs)?,
+            q_lora_rank: *q_lora_rank,
+        },
+        MlaQProj::Direct { q_proj } => DevMlaQ::Direct {
+            q_proj: DevLinear::from_f32(be, q_proj, nh * qk_d, h, fmt, allocs)?,
+        },
+    };
+    let ffn = match &layer.ffn {
+        DeepSeekFfn::Dense(m) => DevV3Ffn::Dense(DevMlp {
+            gate_proj: DevLinear::from_f32(be, &m.gate_proj, m.intermediate_size, h, fmt, allocs)?,
+            up_proj: DevLinear::from_f32(be, &m.up_proj, m.intermediate_size, h, fmt, allocs)?,
+            down_proj: DevLinear::from_f32(be, &m.down_proj, h, m.intermediate_size, fmt, allocs)?,
+        }),
+        DeepSeekFfn::Moe(moe) => {
+            let shared_experts = match &moe.shared_experts {
+                Some(sh) => Some(DevMlp {
+                    gate_proj: DevLinear::from_f32(be, &sh.gate_proj, sh.intermediate_size, h, fmt, allocs)?,
+                    up_proj: DevLinear::from_f32(be, &sh.up_proj, sh.intermediate_size, h, fmt, allocs)?,
+                    down_proj: DevLinear::from_f32(be, &sh.down_proj, h, sh.intermediate_size, fmt, allocs)?,
+                }),
+                None => None,
+            };
+            let mut experts = Vec::with_capacity(moe.experts.len());
+            for ex in &moe.experts {
+                experts.push(DevMlp {
+                    gate_proj: DevLinear::from_f32(be, &ex.gate_proj, ex.intermediate_size, h, fmt, allocs)?,
+                    up_proj: DevLinear::from_f32(be, &ex.up_proj, ex.intermediate_size, h, fmt, allocs)?,
+                    down_proj: DevLinear::from_f32(be, &ex.down_proj, h, ex.intermediate_size, fmt, allocs)?,
+                });
+            }
+            DevV3Ffn::Moe {
+                gate_weight: moe.gate_weight.clone(),
+                e_score_correction_bias: moe.e_score_correction_bias.clone(),
+                shared_experts,
+                experts,
+            }
+        }
+    };
+    Ok(DevV3Layer {
+        input_layernorm: layer.input_layernorm.clone(),
+        q_path,
+        kv_a_proj: DevLinear::from_f32(be, &layer.self_attn.kv_a_proj_with_mqa, kv_a_out, h, fmt, allocs)?,
+        kv_a_norm: layer.self_attn.kv_a_layernorm.clone(),
+        kv_b_proj: DevLinear::from_f32(be, &layer.self_attn.kv_b_proj, kv_b_out, cfg.kv_lora_rank, fmt, allocs)?,
+        o_proj: DevLinear::from_f32(be, &layer.self_attn.o_proj, h, o_in, fmt, allocs)?,
+        post_attention_layernorm: layer.post_attention_layernorm.clone(),
+        ffn,
+    })
+}
+
+fn count_v3_quantized_layers(layers: &[DevV3Layer]) -> usize {
+    let is_q = |l: &DevLinear| matches!(l.storage, DevStorage::Nf4 { .. } | DevStorage::MxFp4 { .. });
+    let mut n = 0;
+    for l in layers {
+        match &l.q_path {
+            DevMlaQ::Lora { q_a, q_b, .. } => {
+                n += usize::from(is_q(q_a)) + usize::from(is_q(q_b));
+            }
+            DevMlaQ::Direct { q_proj } => n += usize::from(is_q(q_proj)),
+        }
+        n += usize::from(is_q(&l.kv_a_proj)) + usize::from(is_q(&l.kv_b_proj)) + usize::from(is_q(&l.o_proj));
+        match &l.ffn {
+            DevV3Ffn::Dense(m) => {
+                n += usize::from(is_q(&m.gate_proj)) + usize::from(is_q(&m.up_proj)) + usize::from(is_q(&m.down_proj));
+            }
+            DevV3Ffn::Moe { shared_experts, experts, .. } => {
+                if let Some(sh) = shared_experts {
+                    n += usize::from(is_q(&sh.gate_proj)) + usize::from(is_q(&sh.up_proj)) + usize::from(is_q(&sh.down_proj));
+                }
+                for ex in experts {
+                    n += usize::from(is_q(&ex.gate_proj)) + usize::from(is_q(&ex.up_proj)) + usize::from(is_q(&ex.down_proj));
+                }
+            }
+        }
+    }
+    n
+}
+
+struct V3Saved {
+    h_in: Vec<f32>,
+    inv1: Vec<f32>,
+    x_norm1: Vec<f32>,
+    q_lat: Vec<f32>,
+    q_lat_inv: Vec<f32>,
+    q_lat_norm: Vec<f32>,
+    q_nope: Vec<f32>,
+    q_rope: Vec<f32>,
+    c_kv_raw: Vec<f32>,
+    c_kv_inv: Vec<f32>,
+    c_kv: Vec<f32>,
+    k_pe: Vec<f32>,
+    kv_b: Vec<f32>,
+    probs: Vec<f32>,
+    ctx: Vec<f32>,
+    h_mid: Vec<f32>,
+    inv2: Vec<f32>,
+    x_norm2: Vec<f32>,
+    route: Option<RouteResult>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v3_mla_forward_infer<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV3Layer,
+    global_li: usize,
+    x: &[f32],
+    n_tok: usize,
+    lora: Option<&MlaLoraLayer>,
+    lscale: f32,
+    cache: Option<&mut MlaKvCache>,
+) -> BResult<Vec<f32>> {
+    let nh = cfg.num_attention_heads;
+    let nope = cfg.qk_nope_head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let vd = cfg.v_head_dim;
+    let qk_d = nope + rd;
+    let kvr = cfg.kv_lora_rank;
+    let start_pos = cache.as_ref().map_or(0, |c| c.seq_len);
+
+    let q_full = match &layer.q_path {
+        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
+            let qa_ad = lora.and_then(|l| l.q_a.as_ref());
+            let qb_ad = lora.and_then(|l| l.q_b.as_ref());
+            let q_lat = q_a.forward_lora(be, scratch, x, n_tok, qa_ad, lscale)?;
+            let mut q_lat_norm = vec![0.0f32; n_tok * *q_lora_rank];
+            let mut inv = vec![0.0f32; n_tok];
+            rmsnorm_rows(&q_lat, q_a_norm, n_tok, *q_lora_rank, cfg.rms_norm_eps, &mut q_lat_norm, &mut inv);
+            q_b.forward_lora(be, scratch, &q_lat_norm, n_tok, qb_ad, lscale)?
+        }
+        DevMlaQ::Direct { q_proj } => {
+            let qp_ad = lora.and_then(|l| l.q_proj.as_ref());
+            q_proj.forward_lora(be, scratch, x, n_tok, qp_ad, lscale)?
+        }
+    };
+
+    let mut q_nope = vec![0.0f32; n_tok * nh * nope];
+    let mut q_rope = vec![0.0f32; n_tok * nh * rd];
+    let mut cos = vec![0.0f32; rd / 2];
+    let mut sin = vec![0.0f32; rd / 2];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
+        for head in 0..nh {
+            let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
+            q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
+            let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            qr.copy_from_slice(&src[nope..]);
+            rope_apply(qr, &cos, &sin);
+        }
+    }
+
+    let kva_ad = lora.and_then(|l| l.kv_a.as_ref());
+    let kv_a = layer.kv_a_proj.forward_lora(be, scratch, x, n_tok, kva_ad, lscale)?;
+    let kv_out = kvr + rd;
+    let mut c_kv_raw = vec![0.0f32; n_tok * kvr];
+    let mut k_pe_new = vec![0.0f32; n_tok * rd];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
+        c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
+        let kp = &mut k_pe_new[t * rd..(t + 1) * rd];
+        kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
+        rope_apply(kp, &cos, &sin);
+    }
+    let mut c_kv_new = vec![0.0f32; n_tok * kvr];
+    let mut inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(&c_kv_raw, &layer.kv_a_norm, n_tok, kvr, cfg.rms_norm_eps, &mut c_kv_new, &mut inv);
+
+    let (total_kv, c_kv_all, k_pe_all) = if let Some(c) = cache {
+        let ed = c.entry_dim();
+        let mut packed = vec![0.0f32; n_tok * ed];
+        for t in 0..n_tok {
+            packed[t * ed..t * ed + kvr].copy_from_slice(&c_kv_new[t * kvr..(t + 1) * kvr]);
+            packed[t * ed + kvr..(t + 1) * ed].copy_from_slice(&k_pe_new[t * rd..(t + 1) * rd]);
+        }
+        c.append(global_li, &packed);
+        let total = start_pos + n_tok;
+        let buf = &c.layers[global_li];
+        let mut ck = vec![0.0f32; total * kvr];
+        let mut kp = vec![0.0f32; total * rd];
+        for s in 0..total {
+            ck[s * kvr..(s + 1) * kvr].copy_from_slice(&buf[s * ed..s * ed + kvr]);
+            kp[s * rd..(s + 1) * rd].copy_from_slice(&buf[s * ed + kvr..(s + 1) * ed]);
+        }
+        (total, ck, kp)
+    } else {
+        (n_tok, c_kv_new, k_pe_new)
+    };
+
+    let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
+    let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv_all, total_kv, kvb_ad, lscale)?;
+    let kv_b_stride = nope + vd;
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let mut ctx = vec![0.0f32; n_tok * nh * vd];
+
+    for t in 0..n_tok {
+        let max_s = start_pos + t + 1;
+        for head in 0..nh {
+            let qn = &q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
+            let qr = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            let mut scores = vec![0.0f32; max_s];
+            let mut mx = f32::NEG_INFINITY;
+            for s in 0..max_s {
+                let kn = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head) * kv_b_stride + nope];
+                let kp = &k_pe_all[s * rd..(s + 1) * rd];
+                let mut dot = 0.0f32;
+                for d in 0..nope {
+                    dot += qn[d] * kn[d];
+                }
+                for d in 0..rd {
+                    dot += qr[d] * kp[d];
+                }
+                let sc = dot * attn_scale;
+                scores[s] = sc;
+                if sc > mx {
+                    mx = sc;
+                }
+            }
+            let mut se = 0.0f32;
+            for sc in &mut scores {
+                *sc = (*sc - mx).exp();
+                se += *sc;
+            }
+            let inv_e = 1.0 / se;
+            let dst = &mut ctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
+            for s in 0..max_s {
+                let p = scores[s] * inv_e;
+                let v = &kv_b[(s * nh + head) * kv_b_stride + nope..(s * nh + head + 1) * kv_b_stride];
+                for d in 0..vd {
+                    dst[d] += p * v[d];
+                }
+            }
+        }
+    }
+
+    let o_ad = lora.and_then(|l| l.o_proj.as_ref());
+    layer.o_proj.forward_lora(be, scratch, &ctx, n_tok, o_ad, lscale)
+}
+
+fn v3_ffn_forward<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    layer: &DevV3Layer,
+    x: &[f32],
+    n_tok: usize,
+) -> BResult<(Vec<f32>, Option<RouteResult>)> {
+    let h = cfg.hidden_size;
+    match &layer.ffn {
+        DevV3Ffn::Dense(m) => Ok((m.forward(be, scratch, x, n_tok)?, None)),
+        DevV3Ffn::Moe { gate_weight, e_score_correction_bias, shared_experts, experts } => {
+            let e = cfg.n_routed_experts;
+            let k = cfg.num_experts_per_tok;
+            let mut logits = vec![0.0f32; n_tok * e];
+            sgemm(false, true, n_tok, e, h, 1.0, x, gate_weight, 0.0, &mut logits);
+            let route = route_group_limited(
+                &logits,
+                n_tok,
+                e,
+                k,
+                cfg.n_group,
+                cfg.topk_group,
+                cfg.scoring_func,
+                e_score_correction_bias.as_deref(),
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+            );
+            let mut out = match shared_experts {
+                Some(sh) => sh.forward(be, scratch, x, n_tok)?,
+                None => vec![0.0f32; n_tok * h],
+            };
+            for t in 0..n_tok {
+                let xt = &x[t * h..(t + 1) * h];
+                for j in 0..k {
+                    let eid = route.indices[t * k + j];
+                    let w = route.weights[t * k + j];
+                    let y = experts[eid].forward(be, scratch, xt, 1)?;
+                    for d in 0..h {
+                        out[t * h + d] += w * y[d];
+                    }
+                }
+            }
+            Ok((out, Some(route)))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v3_layer_forward_infer<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV3Layer,
+    global_li: usize,
+    hidden: &mut [f32],
+    n_tok: usize,
+    lora: Option<&MlaLoraLayer>,
+    lscale: f32,
+    cache: Option<&mut MlaKvCache>,
+) -> BResult {
+    let h = cfg.hidden_size;
+    let mut x_norm = vec![0.0f32; n_tok * h];
+    let mut inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(hidden, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
+    let attn = v3_mla_forward_infer(be, scratch, cfg, rope_inv_freq, layer, global_li, &x_norm, n_tok, lora, lscale, cache)?;
+    for i in 0..n_tok * h {
+        hidden[i] += attn[i];
+    }
+    rmsnorm_rows(hidden, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
+    let (ffn_out, _) = v3_ffn_forward(be, scratch, cfg, layer, &x_norm, n_tok)?;
+    for i in 0..n_tok * h {
+        hidden[i] += ffn_out[i];
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v3_layer_forward_train<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV3Layer,
+    hidden: &mut [f32],
+    n_tok: usize,
+    lora: Option<&MlaLoraLayer>,
+    lscale: f32,
+) -> BResult<V3Saved> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let nope = cfg.qk_nope_head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let vd = cfg.v_head_dim;
+    let qk_d = nope + rd;
+    let kvr = cfg.kv_lora_rank;
+    let mut cos = vec![0.0f32; rd / 2];
+    let mut sin = vec![0.0f32; rd / 2];
+
+    let h_in = hidden.to_vec();
+    let mut x_norm1 = vec![0.0f32; n_tok * h];
+    let mut inv1 = vec![0.0f32; n_tok];
+    rmsnorm_rows(&h_in, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm1, &mut inv1);
+
+    let (q_lat, q_lat_inv, q_lat_norm, q_full) = match &layer.q_path {
+        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
+            let qa_ad = lora.and_then(|l| l.q_a.as_ref());
+            let qb_ad = lora.and_then(|l| l.q_b.as_ref());
+            let ql = q_a.forward_lora(be, scratch, &x_norm1, n_tok, qa_ad, lscale)?;
+            let mut qln = vec![0.0f32; n_tok * *q_lora_rank];
+            let mut qli = vec![0.0f32; n_tok];
+            rmsnorm_rows(&ql, q_a_norm, n_tok, *q_lora_rank, cfg.rms_norm_eps, &mut qln, &mut qli);
+            let qf = q_b.forward_lora(be, scratch, &qln, n_tok, qb_ad, lscale)?;
+            (ql, qli, qln, qf)
+        }
+        DevMlaQ::Direct { q_proj } => {
+            let qp_ad = lora.and_then(|l| l.q_proj.as_ref());
+            let qf = q_proj.forward_lora(be, scratch, &x_norm1, n_tok, qp_ad, lscale)?;
+            (Vec::new(), Vec::new(), Vec::new(), qf)
+        }
+    };
+
+    let mut q_nope = vec![0.0f32; n_tok * nh * nope];
+    let mut q_rope = vec![0.0f32; n_tok * nh * rd];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        for head in 0..nh {
+            let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
+            q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
+            let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            qr.copy_from_slice(&src[nope..]);
+            rope_apply(qr, &cos, &sin);
+        }
+    }
+
+    let kva_ad = lora.and_then(|l| l.kv_a.as_ref());
+    let kv_a = layer.kv_a_proj.forward_lora(be, scratch, &x_norm1, n_tok, kva_ad, lscale)?;
+    let kv_out = kvr + rd;
+    let mut c_kv_raw = vec![0.0f32; n_tok * kvr];
+    let mut k_pe = vec![0.0f32; n_tok * rd];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
+        let kp = &mut k_pe[t * rd..(t + 1) * rd];
+        kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
+        rope_apply(kp, &cos, &sin);
+    }
+    let mut c_kv = vec![0.0f32; n_tok * kvr];
+    let mut c_kv_inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(&c_kv_raw, &layer.kv_a_norm, n_tok, kvr, cfg.rms_norm_eps, &mut c_kv, &mut c_kv_inv);
+
+    let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
+    let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv, n_tok, kvb_ad, lscale)?;
+    let kv_b_stride = nope + vd;
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let mut probs = vec![0.0f32; nh * n_tok * n_tok];
+    let mut ctx = vec![0.0f32; n_tok * nh * vd];
+    for head in 0..nh {
+        for t in 0..n_tok {
+            let qn = &q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
+            let qr = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            let pr = &mut probs[(head * n_tok + t) * n_tok..(head * n_tok + t + 1) * n_tok];
+            let mut mx = f32::NEG_INFINITY;
+            for s in 0..=t {
+                let kn = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head) * kv_b_stride + nope];
+                let kp = &k_pe[s * rd..(s + 1) * rd];
+                let mut dot = 0.0f32;
+                for d in 0..nope {
+                    dot += qn[d] * kn[d];
+                }
+                for d in 0..rd {
+                    dot += qr[d] * kp[d];
+                }
+                pr[s] = dot * attn_scale;
+                if pr[s] > mx {
+                    mx = pr[s];
+                }
+            }
+            let mut se = 0.0f32;
+            for s in 0..=t {
+                pr[s] = (pr[s] - mx).exp();
+                se += pr[s];
+            }
+            let inv_e = 1.0 / se;
+            let dst = &mut ctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
+            for s in 0..=t {
+                pr[s] *= inv_e;
+                let v_s = &kv_b[(s * nh + head) * kv_b_stride + nope..(s * nh + head + 1) * kv_b_stride];
+                for d in 0..vd {
+                    dst[d] += pr[s] * v_s[d];
+                }
+            }
+        }
+    }
+    let o_ad = lora.and_then(|l| l.o_proj.as_ref());
+    let attn_out = layer.o_proj.forward_lora(be, scratch, &ctx, n_tok, o_ad, lscale)?;
+    for i in 0..n_tok * h {
+        hidden[i] += attn_out[i];
+    }
+    let h_mid = hidden.to_vec();
+    let mut x_norm2 = vec![0.0f32; n_tok * h];
+    let mut inv2 = vec![0.0f32; n_tok];
+    rmsnorm_rows(&h_mid, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm2, &mut inv2);
+    let (ffn_out, route) = v3_ffn_forward(be, scratch, cfg, layer, &x_norm2, n_tok)?;
+    for i in 0..n_tok * h {
+        hidden[i] += ffn_out[i];
+    }
+    Ok(V3Saved {
+        h_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm, q_nope, q_rope,
+        c_kv_raw, c_kv_inv, c_kv, k_pe, kv_b, probs, ctx, h_mid, inv2, x_norm2, route,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v3_layer_backward_train<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV3Layer,
+    s: &V3Saved,
+    dh: Vec<f32>,
+    n_tok: usize,
+    lora: Option<&MlaLoraLayer>,
+    mut grad: Option<&mut MlaLoraLayer>,
+    lscale: f32,
+) -> BResult<Vec<f32>> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let nope = cfg.qk_nope_head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let vd = cfg.v_head_dim;
+    let qk_d = nope + rd;
+    let kvr = cfg.kv_lora_rank;
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let kv_b_stride = nope + vd;
+    let mut cos = vec![0.0f32; rd / 2];
+    let mut sin = vec![0.0f32; rd / 2];
+
+    let mut dx_norm2 = vec![0.0f32; n_tok * h];
+    match &layer.ffn {
+        DevV3Ffn::Dense(mlp) => mlp.backward(be, scratch, &s.x_norm2, &dh, n_tok, &mut dx_norm2)?,
+        DevV3Ffn::Moe { gate_weight, shared_experts, experts, .. } => {
+            if let Some(sh) = shared_experts {
+                sh.backward(be, scratch, &s.x_norm2, &dh, n_tok, &mut dx_norm2)?;
+            }
+            let route = s.route.as_ref().unwrap();
+            let e = cfg.n_routed_experts;
+            let k = cfg.num_experts_per_tok;
+            let mut dgate_l = vec![0.0f32; n_tok * e];
+            let mut scaled_dout = vec![0.0f32; h];
+            let mut dw = vec![0.0f32; k];
+            let mut dsc = vec![0.0f32; k];
+            for t in 0..n_tok {
+                let xt = &s.x_norm2[t * h..(t + 1) * h];
+                let dxt = &mut dx_norm2[t * h..(t + 1) * h];
+                let dt = &dh[t * h..(t + 1) * h];
+                for j in 0..k {
+                    let eid = route.indices[t * k + j];
+                    let w = route.weights[t * k + j];
+                    let y = experts[eid].forward(be, scratch, xt, 1)?;
+                    let mut d = 0.0f32;
+                    for i in 0..h {
+                        d += dt[i] * y[i];
+                        scaled_dout[i] = dt[i] * w;
+                    }
+                    dw[j] = d;
+                    experts[eid].backward(be, scratch, xt, &scaled_dout, 1, dxt)?;
+                }
+                let sc_row = &route.scores[t * e..(t + 1) * e];
+                if cfg.norm_topk_prob && k > 1 {
+                    let sum_s: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]]).sum();
+                    let denom = sum_s + 1e-20;
+                    let dot_ws: f32 = (0..k)
+                        .map(|j| dw[j] * cfg.routed_scaling_factor * (sc_row[route.indices[t * k + j]] / denom))
+                        .sum();
+                    for j in 0..k {
+                        dsc[j] = (dw[j] * cfg.routed_scaling_factor - dot_ws) / denom;
+                    }
+                } else {
+                    for j in 0..k {
+                        dsc[j] = dw[j] * cfg.routed_scaling_factor;
+                    }
+                }
+                let dl = &mut dgate_l[t * e..(t + 1) * e];
+                match cfg.scoring_func {
+                    ScoringFunc::Sigmoid => {
+                        for j in 0..k {
+                            let eid = route.indices[t * k + j];
+                            let sv = sc_row[eid];
+                            dl[eid] += dsc[j] * sv * (1.0 - sv);
+                        }
+                    }
+                    ScoringFunc::Softmax => {
+                        let dot_p: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]] * dsc[j]).sum();
+                        for j in 0..k {
+                            let eid = route.indices[t * k + j];
+                            dl[eid] += sc_row[eid] * dsc[j];
+                        }
+                        for eid in 0..e {
+                            dl[eid] -= sc_row[eid] * dot_p;
+                        }
+                    }
+                }
+            }
+            sgemm(false, false, n_tok, h, e, 1.0, &dgate_l, gate_weight, 1.0, &mut dx_norm2);
+        }
+    }
+    let mut dh_mid = dh;
+    rmsnorm_rows_bwd(&s.h_mid, &layer.post_attention_layernorm, &s.inv2, &dx_norm2, n_tok, h, &mut dh_mid);
+
+    let mut dctx = vec![0.0f32; n_tok * nh * vd];
+    layer.o_proj.backward_lora(
+        be,
+        scratch,
+        &s.ctx,
+        &dh_mid,
+        n_tok,
+        lora.and_then(|l| l.o_proj.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.o_proj.as_mut()),
+        lscale,
+        &mut dctx,
+    )?;
+
+    let mut dq_nope = vec![0.0f32; n_tok * nh * nope];
+    let mut dq_rope = vec![0.0f32; n_tok * nh * rd];
+    let mut dkv_b = vec![0.0f32; n_tok * nh * kv_b_stride];
+    let mut dk_pe = vec![0.0f32; n_tok * rd];
+    for head in 0..nh {
+        for t in 0..n_tok {
+            let pr = &s.probs[(head * n_tok + t) * n_tok..(head * n_tok + t + 1) * n_tok];
+            let dctx_h = &dctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
+            let mut dprobs = vec![0.0f32; t + 1];
+            let mut dot_pd = 0.0f32;
+            for ss in 0..=t {
+                let v_s = &s.kv_b[(ss * nh + head) * kv_b_stride + nope..(ss * nh + head + 1) * kv_b_stride];
+                let dv_s = &mut dkv_b[(ss * nh + head) * kv_b_stride + nope..(ss * nh + head + 1) * kv_b_stride];
+                let mut dp = 0.0f32;
+                for d in 0..vd {
+                    dp += dctx_h[d] * v_s[d];
+                    dv_s[d] += pr[ss] * dctx_h[d];
+                }
+                dprobs[ss] = dp;
+                dot_pd += pr[ss] * dp;
+            }
+            let qn = &s.q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
+            let qr = &s.q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            let dqn = &mut dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
+            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            for ss in 0..=t {
+                let ds = pr[ss] * (dprobs[ss] - dot_pd) * attn_scale;
+                let kn = &s.kv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head) * kv_b_stride + nope];
+                let dkn = &mut dkv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head) * kv_b_stride + nope];
+                let kp = &s.k_pe[ss * rd..(ss + 1) * rd];
+                for d in 0..nope {
+                    dqn[d] += ds * kn[d];
+                    dkn[d] += ds * qn[d];
+                }
+                for d in 0..rd {
+                    dqr[d] += ds * kp[d];
+                    dk_pe[ss * rd + d] += ds * qr[d];
+                }
+            }
+        }
+    }
+
+    let mut dc_kv = vec![0.0f32; n_tok * kvr];
+    layer.kv_b_proj.backward_lora(
+        be,
+        scratch,
+        &s.c_kv,
+        &dkv_b,
+        n_tok,
+        lora.and_then(|l| l.kv_b.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.kv_b.as_mut()),
+        lscale,
+        &mut dc_kv,
+    )?;
+    let mut dc_kv_raw = vec![0.0f32; n_tok * kvr];
+    rmsnorm_rows_bwd(&s.c_kv_raw, &layer.kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, kvr, &mut dc_kv_raw);
+    let kv_out = kvr + rd;
+    let mut dkv_a = vec![0.0f32; n_tok * kv_out];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        dkv_a[t * kv_out..t * kv_out + kvr].copy_from_slice(&dc_kv_raw[t * kvr..(t + 1) * kvr]);
+        let dkp = &mut dk_pe[t * rd..(t + 1) * rd];
+        rope_apply_bwd(dkp, &cos, &sin);
+        dkv_a[t * kv_out + kvr..(t + 1) * kv_out].copy_from_slice(dkp);
+    }
+    let mut dx_norm1 = vec![0.0f32; n_tok * h];
+    layer.kv_a_proj.backward_lora(
+        be,
+        scratch,
+        &s.x_norm1,
+        &dkv_a,
+        n_tok,
+        lora.and_then(|l| l.kv_a.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.kv_a.as_mut()),
+        lscale,
+        &mut dx_norm1,
+    )?;
+
+    let mut dq_full = vec![0.0f32; n_tok * nh * qk_d];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        for head in 0..nh {
+            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            rope_apply_bwd(dqr, &cos, &sin);
+            let dst = &mut dq_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
+            dst[..nope].copy_from_slice(&dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope]);
+            dst[nope..].copy_from_slice(dqr);
+        }
+    }
+    match &layer.q_path {
+        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
+            let mut dq_lat_norm = vec![0.0f32; n_tok * *q_lora_rank];
+            q_b.backward_lora(
+                be,
+                scratch,
+                &s.q_lat_norm,
+                &dq_full,
+                n_tok,
+                lora.and_then(|l| l.q_b.as_ref()),
+                grad.as_deref_mut().and_then(|g| g.q_b.as_mut()),
+                lscale,
+                &mut dq_lat_norm,
+            )?;
+            let mut dq_lat = vec![0.0f32; n_tok * *q_lora_rank];
+            rmsnorm_rows_bwd(&s.q_lat, q_a_norm, &s.q_lat_inv, &dq_lat_norm, n_tok, *q_lora_rank, &mut dq_lat);
+            q_a.backward_lora(
+                be,
+                scratch,
+                &s.x_norm1,
+                &dq_lat,
+                n_tok,
+                lora.and_then(|l| l.q_a.as_ref()),
+                grad.as_deref_mut().and_then(|g| g.q_a.as_mut()),
+                lscale,
+                &mut dx_norm1,
+            )?;
+        }
+        DevMlaQ::Direct { q_proj } => {
+            q_proj.backward_lora(
+                be,
+                scratch,
+                &s.x_norm1,
+                &dq_full,
+                n_tok,
+                lora.and_then(|l| l.q_proj.as_ref()),
+                grad.as_deref_mut().and_then(|g| g.q_proj.as_mut()),
+                lscale,
+                &mut dx_norm1,
+            )?;
+        }
+    }
+    let mut dh_prev = dh_mid;
+    rmsnorm_rows_bwd(&s.h_in, &layer.input_layernorm, &s.inv1, &dx_norm1, n_tok, h, &mut dh_prev);
+    Ok(dh_prev)
+}
+
 /// Quantized DeepSeek-V3 / V2 runner generic over any `Backend` (`HostBackend` or `CudaBackend`).
 pub struct DeepSeekV3BackendRunner<B: Backend> {
     pub be: B,
@@ -904,6 +2251,7 @@ pub struct DeepSeekV3BackendRunner<B: Backend> {
     allocs: Vec<DPtr>,
     scratch: DevScratch,
     pub lora: Option<DeepSeekLoraSet>,
+    lora_enabled: bool,
     adam: Option<AdamState>,
 }
 
@@ -926,12 +2274,6 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         }
         let cfg = DeepSeekV3Config::from_json(f.metadata.get("config_json").ok_or("hsfq: missing config_json")?)?;
         let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("nf4"))?;
-        let h = cfg.hidden_size;
-        let nh = cfg.num_attention_heads;
-        let qk_d = cfg.qk_head_dim();
-        let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
-        let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
-        let o_in = nh * cfg.v_head_dim;
 
         let embed_tokens = f.read_f32("model.embed_tokens.weight")?;
         let norm = f.read_f32("model.norm.weight")?;
@@ -944,70 +2286,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let mut allocs = Vec::new();
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for li in 0..cfg.num_hidden_layers {
-            let p = format!("model.layers.{li}");
-            let input_layernorm = f.read_f32(&format!("{p}.input_layernorm.weight"))?;
-            let q_path = if let Some(qr) = cfg.q_lora_rank {
-                let q_a = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.q_a_proj.weight"), qr, h)?, &mut allocs)?;
-                let q_a_norm = f.read_f32(&format!("{p}.self_attn.q_a_layernorm.weight"))?;
-                let q_b = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.q_b_proj.weight"), nh * qk_d, qr)?, &mut allocs)?;
-                DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank: qr }
-            } else {
-                let q_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.q_proj.weight"), nh * qk_d, h)?, &mut allocs)?;
-                DevMlaQ::Direct { q_proj }
-            };
-            let kv_a_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), kv_a_out, h)?, &mut allocs)?;
-            let kv_a_norm = f.read_f32(&format!("{p}.self_attn.kv_a_layernorm.weight"))?;
-            let kv_b_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.kv_b_proj.weight"), kv_b_out, cfg.kv_lora_rank)?, &mut allocs)?;
-            let o_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.o_proj.weight"), h, o_in)?, &mut allocs)?;
-            let post_attention_layernorm = f.read_f32(&format!("{p}.post_attention_layernorm.weight"))?;
-
-            let ffn = if cfg.is_moe_layer(li) {
-                let gate_weight = f.read_f32(&format!("{p}.mlp.gate.weight"))?;
-                let bias_name = format!("{p}.mlp.gate.e_score_correction_bias");
-                let e_score_correction_bias = if f.info(&bias_name).is_some() {
-                    Some(f.read_f32(&bias_name)?)
-                } else {
-                    None
-                };
-                let shared_experts = if cfg.n_shared_experts > 0 {
-                    let sim = cfg.n_shared_experts * cfg.moe_intermediate_size;
-                    Some(DevMlp {
-                        gate_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.shared_experts.gate_proj.weight"), sim, h)?, &mut allocs)?,
-                        up_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.shared_experts.up_proj.weight"), sim, h)?, &mut allocs)?,
-                        down_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.shared_experts.down_proj.weight"), h, sim)?, &mut allocs)?,
-                    })
-                } else {
-                    None
-                };
-                let im = cfg.moe_intermediate_size;
-                let mut experts = Vec::with_capacity(cfg.n_routed_experts);
-                for ei in 0..cfg.n_routed_experts {
-                    experts.push(DevMlp {
-                        gate_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.experts.{ei}.gate_proj.weight"), im, h)?, &mut allocs)?,
-                        up_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.experts.{ei}.up_proj.weight"), im, h)?, &mut allocs)?,
-                        down_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.experts.{ei}.down_proj.weight"), h, im)?, &mut allocs)?,
-                    });
-                }
-                DevV3Ffn::Moe { gate_weight, e_score_correction_bias, shared_experts, experts }
-            } else {
-                let im = cfg.intermediate_size;
-                DevV3Ffn::Dense(DevMlp {
-                    gate_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.gate_proj.weight"), im, h)?, &mut allocs)?,
-                    up_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.up_proj.weight"), im, h)?, &mut allocs)?,
-                    down_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.down_proj.weight"), h, im)?, &mut allocs)?,
-                })
-            };
-
-            layers.push(DevV3Layer {
-                input_layernorm,
-                q_path,
-                kv_a_proj,
-                kv_a_norm,
-                kv_b_proj,
-                o_proj,
-                post_attention_layernorm,
-                ffn,
-            });
+            layers.push(load_v3_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
         }
 
         let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
@@ -1023,6 +2302,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             allocs,
             scratch: DevScratch::new(),
             lora: None,
+            lora_enabled: true,
             adam: None,
         })
     }
@@ -1032,67 +2312,10 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         be.set_device(0)?;
         let model = DeepSeekV3Model::load_hf_dir(dir)?;
         let cfg = model.cfg.clone();
-        let h = cfg.hidden_size;
-        let nh = cfg.num_attention_heads;
-        let qk_d = cfg.qk_head_dim();
-        let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
-        let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
-        let o_in = nh * cfg.v_head_dim;
         let mut allocs = Vec::new();
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for layer in &model.layers {
-            let q_path = match &layer.self_attn.q_path {
-                MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj, q_lora_rank } => DevMlaQ::Lora {
-                    q_a: DevLinear::from_f32(&be, q_a_proj, *q_lora_rank, h, fmt, &mut allocs)?,
-                    q_a_norm: q_a_layernorm.clone(),
-                    q_b: DevLinear::from_f32(&be, q_b_proj, nh * qk_d, *q_lora_rank, fmt, &mut allocs)?,
-                    q_lora_rank: *q_lora_rank,
-                },
-                MlaQProj::Direct { q_proj } => DevMlaQ::Direct {
-                    q_proj: DevLinear::from_f32(&be, q_proj, nh * qk_d, h, fmt, &mut allocs)?,
-                },
-            };
-            let ffn = match &layer.ffn {
-                DeepSeekFfn::Dense(m) => DevV3Ffn::Dense(DevMlp {
-                    gate_proj: DevLinear::from_f32(&be, &m.gate_proj, m.intermediate_size, h, fmt, &mut allocs)?,
-                    up_proj: DevLinear::from_f32(&be, &m.up_proj, m.intermediate_size, h, fmt, &mut allocs)?,
-                    down_proj: DevLinear::from_f32(&be, &m.down_proj, h, m.intermediate_size, fmt, &mut allocs)?,
-                }),
-                DeepSeekFfn::Moe(moe) => {
-                    let shared_experts = match &moe.shared_experts {
-                        Some(sh) => Some(DevMlp {
-                            gate_proj: DevLinear::from_f32(&be, &sh.gate_proj, sh.intermediate_size, h, fmt, &mut allocs)?,
-                            up_proj: DevLinear::from_f32(&be, &sh.up_proj, sh.intermediate_size, h, fmt, &mut allocs)?,
-                            down_proj: DevLinear::from_f32(&be, &sh.down_proj, h, sh.intermediate_size, fmt, &mut allocs)?,
-                        }),
-                        None => None,
-                    };
-                    let mut experts = Vec::with_capacity(moe.experts.len());
-                    for ex in &moe.experts {
-                        experts.push(DevMlp {
-                            gate_proj: DevLinear::from_f32(&be, &ex.gate_proj, ex.intermediate_size, h, fmt, &mut allocs)?,
-                            up_proj: DevLinear::from_f32(&be, &ex.up_proj, ex.intermediate_size, h, fmt, &mut allocs)?,
-                            down_proj: DevLinear::from_f32(&be, &ex.down_proj, h, ex.intermediate_size, fmt, &mut allocs)?,
-                        });
-                    }
-                    DevV3Ffn::Moe {
-                        gate_weight: moe.gate_weight.clone(),
-                        e_score_correction_bias: moe.e_score_correction_bias.clone(),
-                        shared_experts,
-                        experts,
-                    }
-                }
-            };
-            layers.push(DevV3Layer {
-                input_layernorm: layer.input_layernorm.clone(),
-                q_path,
-                kv_a_proj: DevLinear::from_f32(&be, &layer.self_attn.kv_a_proj_with_mqa, kv_a_out, h, fmt, &mut allocs)?,
-                kv_a_norm: layer.self_attn.kv_a_layernorm.clone(),
-                kv_b_proj: DevLinear::from_f32(&be, &layer.self_attn.kv_b_proj, kv_b_out, cfg.kv_lora_rank, fmt, &mut allocs)?,
-                o_proj: DevLinear::from_f32(&be, &layer.self_attn.o_proj, h, o_in, fmt, &mut allocs)?,
-                post_attention_layernorm: layer.post_attention_layernorm.clone(),
-                ffn,
-            });
+            layers.push(load_v3_layer_model(&be, &cfg, layer, fmt, &mut allocs)?);
         }
         let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
         Ok(Self {
@@ -1107,56 +2330,45 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             allocs,
             scratch: DevScratch::new(),
             lora: None,
+            lora_enabled: true,
             adam: None,
         })
     }
 
     /// Number of quantized (NF4 or MXFP4) device-resident linear layers currently loaded.
     pub fn quantized_linear_count(&self) -> usize {
-        let is_q = |l: &DevLinear| matches!(l.storage, DevStorage::Nf4 { .. } | DevStorage::MxFp4 { .. });
-        let mut n = 0;
-        for l in &self.layers {
-            match &l.q_path {
-                DevMlaQ::Lora { q_a, q_b, .. } => {
-                    n += usize::from(is_q(q_a)) + usize::from(is_q(q_b));
-                }
-                DevMlaQ::Direct { q_proj } => n += usize::from(is_q(q_proj)),
-            }
-            n += usize::from(is_q(&l.kv_a_proj)) + usize::from(is_q(&l.kv_b_proj)) + usize::from(is_q(&l.o_proj));
-            match &l.ffn {
-                DevV3Ffn::Dense(m) => {
-                    n += usize::from(is_q(&m.gate_proj)) + usize::from(is_q(&m.up_proj)) + usize::from(is_q(&m.down_proj));
-                }
-                DevV3Ffn::Moe { shared_experts, experts, .. } => {
-                    if let Some(sh) = shared_experts {
-                        n += usize::from(is_q(&sh.gate_proj)) + usize::from(is_q(&sh.up_proj)) + usize::from(is_q(&sh.down_proj));
-                    }
-                    for ex in experts {
-                        n += usize::from(is_q(&ex.gate_proj)) + usize::from(is_q(&ex.up_proj)) + usize::from(is_q(&ex.down_proj));
-                    }
-                }
-            }
-        }
-        n
+        count_v3_quantized_layers(&self.layers)
     }
 
     /// Initialize QLoRA adapters + AdamW optimizer state.
     pub fn init_lora(&mut self, r: usize, alpha: f32, seed: u64) {
         let mut rng = Rng::new(seed);
         let set = DeepSeekLoraSet::init(&self.cfg, r, alpha, &mut rng);
-        let total = Self::lora_numel(&set);
+        let total = v3_lora_layers_numel(&set.layers);
         self.lora = Some(set);
+        self.lora_enabled = true;
         self.adam = Some(AdamState::new(total));
     }
 
-    fn lora_numel(set: &DeepSeekLoraSet) -> usize {
-        let mut n = 0;
-        for l in &set.layers {
-            for ad in [&l.q_a, &l.q_b, &l.q_proj, &l.kv_a, &l.kv_b, &l.o_proj].into_iter().flatten() {
-                n += ad.a.len() + ad.b.len();
-            }
-        }
-        n
+    /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        self.lora_enabled = enabled;
+    }
+
+    /// Save LoRA adapters to a safetensors file.
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        let lora = self.lora.as_ref().ok_or("save_lora: LoRA not initialized")?;
+        save_v3_lora_file(path, &self.cfg, lora.r, lora.alpha, &lora.layers)
+    }
+
+    /// Load LoRA adapters from a safetensors file and reset AdamW state.
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        let set = load_v3_lora_file(path, &self.cfg)?;
+        let total = v3_lora_layers_numel(&set.layers);
+        self.lora = Some(set);
+        self.lora_enabled = true;
+        self.adam = Some(AdamState::new(total));
+        Ok(())
     }
 
     fn embed(&self, tokens: &[u32]) -> Vec<f32> {
@@ -1169,214 +2381,50 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         out
     }
 
-    fn mla_forward(
-        &mut self,
-        li: usize,
-        x: &[f32],
-        n_tok: usize,
-        cache: Option<&mut MlaKvCache>,
-    ) -> BResult<Vec<f32>> {
-        let nh = self.cfg.num_attention_heads;
-        let nope = self.cfg.qk_nope_head_dim;
-        let rd = self.cfg.qk_rope_head_dim;
-        let vd = self.cfg.v_head_dim;
-        let qk_d = nope + rd;
-        let kvr = self.cfg.kv_lora_rank;
-        let start_pos = cache.as_ref().map_or(0, |c| c.seq_len);
-        let lscale = self.lora.as_ref().map_or(0.0, |l| l.scale());
-
-        let q_full = match &self.layers[li].q_path {
-            DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
-                let qa_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_a.as_ref());
-                let qb_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_b.as_ref());
-                let q_lat = q_a.forward_lora(&self.be, &mut self.scratch, x, n_tok, qa_ad, lscale)?;
-                let mut q_lat_norm = vec![0.0f32; n_tok * *q_lora_rank];
-                let mut inv = vec![0.0f32; n_tok];
-                rmsnorm_rows(&q_lat, q_a_norm, n_tok, *q_lora_rank, self.cfg.rms_norm_eps, &mut q_lat_norm, &mut inv);
-                q_b.forward_lora(&self.be, &mut self.scratch, &q_lat_norm, n_tok, qb_ad, lscale)?
-            }
-            DevMlaQ::Direct { q_proj } => {
-                let qp_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_proj.as_ref());
-                q_proj.forward_lora(&self.be, &mut self.scratch, x, n_tok, qp_ad, lscale)?
-            }
-        };
-
-        let mut q_nope = vec![0.0f32; n_tok * nh * nope];
-        let mut q_rope = vec![0.0f32; n_tok * nh * rd];
-        let mut cos = vec![0.0f32; rd / 2];
-        let mut sin = vec![0.0f32; rd / 2];
-        for t in 0..n_tok {
-            rope_cs_simple(&self.rope_inv_freq, start_pos + t, &mut cos, &mut sin);
-            for head in 0..nh {
-                let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-                q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
-                let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                qr.copy_from_slice(&src[nope..]);
-                rope_apply(qr, &cos, &sin);
-            }
-        }
-
-        let kva_ad = self.lora.as_ref().and_then(|l| l.layers[li].kv_a.as_ref());
-        let kv_a = self.layers[li].kv_a_proj.forward_lora(&self.be, &mut self.scratch, x, n_tok, kva_ad, lscale)?;
-        let kv_out = kvr + rd;
-        let mut c_kv_raw = vec![0.0f32; n_tok * kvr];
-        let mut k_pe_new = vec![0.0f32; n_tok * rd];
-        for t in 0..n_tok {
-            rope_cs_simple(&self.rope_inv_freq, start_pos + t, &mut cos, &mut sin);
-            c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
-            let kp = &mut k_pe_new[t * rd..(t + 1) * rd];
-            kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
-            rope_apply(kp, &cos, &sin);
-        }
-        let mut c_kv_new = vec![0.0f32; n_tok * kvr];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&c_kv_raw, &self.layers[li].kv_a_norm, n_tok, kvr, self.cfg.rms_norm_eps, &mut c_kv_new, &mut inv);
-
-        let (total_kv, c_kv_all, k_pe_all) = if let Some(c) = cache {
-            let ed = c.entry_dim();
-            let mut packed = vec![0.0f32; n_tok * ed];
-            for t in 0..n_tok {
-                packed[t * ed..t * ed + kvr].copy_from_slice(&c_kv_new[t * kvr..(t + 1) * kvr]);
-                packed[t * ed + kvr..(t + 1) * ed].copy_from_slice(&k_pe_new[t * rd..(t + 1) * rd]);
-            }
-            c.append(li, &packed);
-            let total = start_pos + n_tok;
-            let buf = &c.layers[li];
-            let mut ck = vec![0.0f32; total * kvr];
-            let mut kp = vec![0.0f32; total * rd];
-            for s in 0..total {
-                ck[s * kvr..(s + 1) * kvr].copy_from_slice(&buf[s * ed..s * ed + kvr]);
-                kp[s * rd..(s + 1) * rd].copy_from_slice(&buf[s * ed + kvr..(s + 1) * ed]);
-            }
-            (total, ck, kp)
-        } else {
-            (n_tok, c_kv_new, k_pe_new)
-        };
-
-        let kvb_ad = self.lora.as_ref().and_then(|l| l.layers[li].kv_b.as_ref());
-        let kv_b = self.layers[li].kv_b_proj.forward_lora(&self.be, &mut self.scratch, &c_kv_all, total_kv, kvb_ad, lscale)?;
-        let kv_b_stride = nope + vd;
-        let attn_scale = 1.0 / (qk_d as f32).sqrt();
-        let mut ctx = vec![0.0f32; n_tok * nh * vd];
-
-        for t in 0..n_tok {
-            let max_s = start_pos + t + 1;
-            for head in 0..nh {
-                let qn = &q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-                let qr = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                let mut scores = vec![0.0f32; max_s];
-                let mut mx = f32::NEG_INFINITY;
-                for s in 0..max_s {
-                    let kn = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head) * kv_b_stride + nope];
-                    let kp = &k_pe_all[s * rd..(s + 1) * rd];
-                    let mut dot = 0.0f32;
-                    for d in 0..nope {
-                        dot += qn[d] * kn[d];
-                    }
-                    for d in 0..rd {
-                        dot += qr[d] * kp[d];
-                    }
-                    let sc = dot * attn_scale;
-                    scores[s] = sc;
-                    if sc > mx {
-                        mx = sc;
-                    }
-                }
-                let mut se = 0.0f32;
-                for sc in &mut scores {
-                    *sc = (*sc - mx).exp();
-                    se += *sc;
-                }
-                let inv_e = 1.0 / se;
-                let dst = &mut ctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
-                for s in 0..max_s {
-                    let p = scores[s] * inv_e;
-                    let v = &kv_b[(s * nh + head) * kv_b_stride + nope..(s * nh + head + 1) * kv_b_stride];
-                    for d in 0..vd {
-                        dst[d] += p * v[d];
-                    }
-                }
-            }
-        }
-
-        let o_ad = self.lora.as_ref().and_then(|l| l.layers[li].o_proj.as_ref());
-        self.layers[li].o_proj.forward_lora(&self.be, &mut self.scratch, &ctx, n_tok, o_ad, lscale)
-    }
-
-    fn ffn_forward(&mut self, li: usize, x: &[f32], n_tok: usize) -> BResult<(Vec<f32>, Option<RouteResult>)> {
-        let h = self.cfg.hidden_size;
-        match &self.layers[li].ffn {
-            DevV3Ffn::Dense(_) => {
-                let y = match &self.layers[li].ffn {
-                    DevV3Ffn::Dense(m) => m.forward(&self.be, &mut self.scratch, x, n_tok)?,
-                    _ => unreachable!(),
-                };
-                Ok((y, None))
-            }
-            DevV3Ffn::Moe { gate_weight, e_score_correction_bias, .. } => {
-                let e = self.cfg.n_routed_experts;
-                let k = self.cfg.num_experts_per_tok;
-                let mut logits = vec![0.0f32; n_tok * e];
-                sgemm(false, true, n_tok, e, h, 1.0, x, gate_weight, 0.0, &mut logits);
-                let route = route_group_limited(
-                    &logits,
-                    n_tok,
-                    e,
-                    k,
-                    self.cfg.n_group,
-                    self.cfg.topk_group,
-                    self.cfg.scoring_func,
-                    e_score_correction_bias.as_deref(),
-                    self.cfg.norm_topk_prob,
-                    self.cfg.routed_scaling_factor,
-                );
-                let mut out = match &self.layers[li].ffn {
-                    DevV3Ffn::Moe { shared_experts: Some(sh), .. } => sh.forward(&self.be, &mut self.scratch, x, n_tok)?,
-                    _ => vec![0.0f32; n_tok * h],
-                };
-                for t in 0..n_tok {
-                    let xt = &x[t * h..(t + 1) * h];
-                    for j in 0..k {
-                        let eid = route.indices[t * k + j];
-                        let w = route.weights[t * k + j];
-                        let y = match &self.layers[li].ffn {
-                            DevV3Ffn::Moe { experts, .. } => experts[eid].forward(&self.be, &mut self.scratch, xt, 1)?,
-                            _ => unreachable!(),
-                        };
-                        for d in 0..h {
-                            out[t * h + d] += w * y[d];
-                        }
-                    }
-                }
-                Ok((out, Some(route)))
-            }
-        }
-    }
-
     /// Full-sequence quantized forward pass returning logits `[tokens.len(), vocab_size]`.
     pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let mut hidden = self.embed(tokens);
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
+        for li in 0..self.cfg.num_hidden_layers {
+            let lora_l = if self.lora_enabled {
+                self.lora.as_ref().map(|l| &l.layers[li])
+            } else {
+                None
+            };
+            v3_layer_forward_infer(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                li,
+                &mut hidden,
+                n_tok,
+                lora_l,
+                lscale,
+                None,
+            )?;
+        }
         let mut x_norm = vec![0.0f32; n_tok * h];
         let mut inv = vec![0.0f32; n_tok];
-        for li in 0..self.cfg.num_hidden_layers {
-            rmsnorm_rows(&hidden, &self.layers[li].input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let attn = self.mla_forward(li, &x_norm, n_tok, None)?;
-            for i in 0..n_tok * h {
-                hidden[i] += attn[i];
-            }
-            rmsnorm_rows(&hidden, &self.layers[li].post_attention_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let (ffn_out, _) = self.ffn_forward(li, &x_norm, n_tok)?;
-            for i in 0..n_tok * h {
-                hidden[i] += ffn_out[i];
-            }
-        }
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
         let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
         sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
         Ok(logits)
+    }
+
+    /// Forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward(tokens)?;
+        let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
+        Ok((logits, lp))
     }
 
     /// Incremental quantized forward pass with compressed `MlaKvCache`.
@@ -1385,21 +2433,34 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let mut hidden = self.embed(tokens);
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
         for li in 0..self.cfg.num_hidden_layers {
-            rmsnorm_rows(&hidden, &self.layers[li].input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let attn = self.mla_forward(li, &x_norm, n_tok, Some(cache))?;
-            for i in 0..n_tok * h {
-                hidden[i] += attn[i];
-            }
-            rmsnorm_rows(&hidden, &self.layers[li].post_attention_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let (ffn_out, _) = self.ffn_forward(li, &x_norm, n_tok)?;
-            for i in 0..n_tok * h {
-                hidden[i] += ffn_out[i];
-            }
+            let lora_l = if self.lora_enabled {
+                self.lora.as_ref().map(|l| &l.layers[li])
+            } else {
+                None
+            };
+            v3_layer_forward_infer(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                li,
+                &mut hidden,
+                n_tok,
+                lora_l,
+                lscale,
+                Some(cache),
+            )?;
         }
         cache.advance(n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
         let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
         sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
@@ -1450,432 +2511,986 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         Ok(generated)
     }
 
-    /// Run one QLoRA SFT step (forward + quantized backward through `nf4_bwd`/`mxfp4_bwd` + AdamW update).
-    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+    fn forward_train(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<V3Saved>)> {
         self.be.set_device(0)?;
-        if self.lora.is_none() {
-            return Err("sft_step: call init_lora first".into());
-        }
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
-        let nh = self.cfg.num_attention_heads;
-        let nope = self.cfg.qk_nope_head_dim;
-        let rd = self.cfg.qk_rope_head_dim;
-        let vd = self.cfg.v_head_dim;
-        let qk_d = nope + rd;
-        let kvr = self.cfg.kv_lora_rank;
-        let lscale = self.lora.as_ref().unwrap().scale();
-
-        struct V3Saved {
-            h_in: Vec<f32>,
-            inv1: Vec<f32>,
-            x_norm1: Vec<f32>,
-            q_lat: Vec<f32>,
-            q_lat_inv: Vec<f32>,
-            q_lat_norm: Vec<f32>,
-            q_nope: Vec<f32>,
-            q_rope: Vec<f32>,
-            c_kv_raw: Vec<f32>,
-            c_kv_inv: Vec<f32>,
-            c_kv: Vec<f32>,
-            k_pe: Vec<f32>,
-            kv_b: Vec<f32>,
-            probs: Vec<f32>,
-            ctx: Vec<f32>,
-            h_mid: Vec<f32>,
-            inv2: Vec<f32>,
-            x_norm2: Vec<f32>,
-            route: Option<RouteResult>,
-        }
-
+        let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
         let mut hidden = self.embed(tokens);
         let mut saved = Vec::with_capacity(self.cfg.num_hidden_layers);
-        let mut cos = vec![0.0f32; rd / 2];
-        let mut sin = vec![0.0f32; rd / 2];
-
         for li in 0..self.cfg.num_hidden_layers {
-            let h_in = hidden.clone();
-            let mut x_norm1 = vec![0.0f32; n_tok * h];
-            let mut inv1 = vec![0.0f32; n_tok];
-            rmsnorm_rows(&h_in, &self.layers[li].input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm1, &mut inv1);
-
-            let (q_lat, q_lat_inv, q_lat_norm, q_full) = match &self.layers[li].q_path {
-                DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
-                    let qa_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_a.as_ref());
-                    let qb_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_b.as_ref());
-                    let ql = q_a.forward_lora(&self.be, &mut self.scratch, &x_norm1, n_tok, qa_ad, lscale)?;
-                    let mut qln = vec![0.0f32; n_tok * *q_lora_rank];
-                    let mut qli = vec![0.0f32; n_tok];
-                    rmsnorm_rows(&ql, q_a_norm, n_tok, *q_lora_rank, self.cfg.rms_norm_eps, &mut qln, &mut qli);
-                    let qf = q_b.forward_lora(&self.be, &mut self.scratch, &qln, n_tok, qb_ad, lscale)?;
-                    (ql, qli, qln, qf)
-                }
-                DevMlaQ::Direct { q_proj } => {
-                    let qp_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_proj.as_ref());
-                    let qf = q_proj.forward_lora(&self.be, &mut self.scratch, &x_norm1, n_tok, qp_ad, lscale)?;
-                    (Vec::new(), Vec::new(), Vec::new(), qf)
-                }
-            };
-
-            let mut q_nope = vec![0.0f32; n_tok * nh * nope];
-            let mut q_rope = vec![0.0f32; n_tok * nh * rd];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                for head in 0..nh {
-                    let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-                    q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
-                    let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    qr.copy_from_slice(&src[nope..]);
-                    rope_apply(qr, &cos, &sin);
-                }
-            }
-
-            let kva_ad = self.lora.as_ref().and_then(|l| l.layers[li].kv_a.as_ref());
-            let kv_a = self.layers[li].kv_a_proj.forward_lora(&self.be, &mut self.scratch, &x_norm1, n_tok, kva_ad, lscale)?;
-            let kv_out = kvr + rd;
-            let mut c_kv_raw = vec![0.0f32; n_tok * kvr];
-            let mut k_pe = vec![0.0f32; n_tok * rd];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
-                let kp = &mut k_pe[t * rd..(t + 1) * rd];
-                kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
-                rope_apply(kp, &cos, &sin);
-            }
-            let mut c_kv = vec![0.0f32; n_tok * kvr];
-            let mut c_kv_inv = vec![0.0f32; n_tok];
-            rmsnorm_rows(&c_kv_raw, &self.layers[li].kv_a_norm, n_tok, kvr, self.cfg.rms_norm_eps, &mut c_kv, &mut c_kv_inv);
-
-            let kvb_ad = self.lora.as_ref().and_then(|l| l.layers[li].kv_b.as_ref());
-            let kv_b = self.layers[li].kv_b_proj.forward_lora(&self.be, &mut self.scratch, &c_kv, n_tok, kvb_ad, lscale)?;
-            let kv_b_stride = nope + vd;
-            let attn_scale = 1.0 / (qk_d as f32).sqrt();
-            let mut probs = vec![0.0f32; nh * n_tok * n_tok];
-            let mut ctx = vec![0.0f32; n_tok * nh * vd];
-            for head in 0..nh {
-                for t in 0..n_tok {
-                    let qn = &q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-                    let qr = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    let pr = &mut probs[(head * n_tok + t) * n_tok..(head * n_tok + t + 1) * n_tok];
-                    let mut mx = f32::NEG_INFINITY;
-                    for s in 0..=t {
-                        let kn = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head) * kv_b_stride + nope];
-                        let kp = &k_pe[s * rd..(s + 1) * rd];
-                        let mut dot = 0.0f32;
-                        for d in 0..nope {
-                            dot += qn[d] * kn[d];
-                        }
-                        for d in 0..rd {
-                            dot += qr[d] * kp[d];
-                        }
-                        pr[s] = dot * attn_scale;
-                        if pr[s] > mx {
-                            mx = pr[s];
-                        }
-                    }
-                    let mut se = 0.0f32;
-                    for s in 0..=t {
-                        pr[s] = (pr[s] - mx).exp();
-                        se += pr[s];
-                    }
-                    let inv_e = 1.0 / se;
-                    let dst = &mut ctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
-                    for s in 0..=t {
-                        pr[s] *= inv_e;
-                        let v_s = &kv_b[(s * nh + head) * kv_b_stride + nope..(s * nh + head + 1) * kv_b_stride];
-                        for d in 0..vd {
-                            dst[d] += pr[s] * v_s[d];
-                        }
-                    }
-                }
-            }
-            let o_ad = self.lora.as_ref().and_then(|l| l.layers[li].o_proj.as_ref());
-            let attn_out = self.layers[li].o_proj.forward_lora(&self.be, &mut self.scratch, &ctx, n_tok, o_ad, lscale)?;
-            for i in 0..n_tok * h {
-                hidden[i] += attn_out[i];
-            }
-            let h_mid = hidden.clone();
-            let mut x_norm2 = vec![0.0f32; n_tok * h];
-            let mut inv2 = vec![0.0f32; n_tok];
-            rmsnorm_rows(&h_mid, &self.layers[li].post_attention_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm2, &mut inv2);
-            let (ffn_out, route) = self.ffn_forward(li, &x_norm2, n_tok)?;
-            for i in 0..n_tok * h {
-                hidden[i] += ffn_out[i];
-            }
-            saved.push(V3Saved {
-                h_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm, q_nope, q_rope,
-                c_kv_raw, c_kv_inv, c_kv, k_pe, kv_b, probs, ctx, h_mid, inv2, x_norm2, route,
-            });
+            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
+            let s = v3_layer_forward_train(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                &mut hidden,
+                n_tok,
+                lora_l,
+                lscale,
+            )?;
+            saved.push(s);
         }
-
         let mut h_final = vec![0.0f32; n_tok * h];
         let mut inv_final = vec![0.0f32; n_tok];
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
         let mut logits = vec![0.0f32; n_tok * v];
         sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
-        let (loss, dlogits) = cross_entropy(&logits, targets, v, -100);
+        Ok((logits, hidden, inv_final, saved))
+    }
 
+    fn backward_from_dlogits(
+        &mut self,
+        hidden: &[f32],
+        inv_final: &[f32],
+        saved: &[V3Saved],
+        dlogits: &[f32],
+        n_tok: usize,
+        grads: &mut [MlaLoraLayer],
+    ) -> BResult {
+        self.be.set_device(0)?;
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
         let mut dh_final = vec![0.0f32; n_tok * h];
-        sgemm(false, false, n_tok, h, v, 1.0, &dlogits, &self.lm_head, 0.0, &mut dh_final);
+        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
         let mut dh = vec![0.0f32; n_tok * h];
-        rmsnorm_rows_bwd(&hidden, &self.norm, &inv_final, &dh_final, n_tok, h, &mut dh);
-
-        let mut grads = self.lora.as_ref().unwrap().zeros_like();
-        let attn_scale = 1.0 / (qk_d as f32).sqrt();
-        let kv_b_stride = nope + vd;
+        rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
 
         for li in (0..self.cfg.num_hidden_layers).rev() {
-            let s = &saved[li];
-            let mut dx_norm2 = vec![0.0f32; n_tok * h];
-            match &self.layers[li].ffn {
-                DevV3Ffn::Dense(mlp) => mlp.backward(&self.be, &mut self.scratch, &s.x_norm2, &dh, n_tok, &mut dx_norm2)?,
-                DevV3Ffn::Moe { gate_weight, shared_experts, experts, .. } => {
-                    if let Some(sh) = shared_experts {
-                        sh.backward(&self.be, &mut self.scratch, &s.x_norm2, &dh, n_tok, &mut dx_norm2)?;
-                    }
-                    let route = s.route.as_ref().unwrap();
-                    let e = self.cfg.n_routed_experts;
-                    let k = self.cfg.num_experts_per_tok;
-                    let mut dgate_l = vec![0.0f32; n_tok * e];
-                    let mut scaled_dout = vec![0.0f32; h];
-                    let mut dw = vec![0.0f32; k];
-                    let mut dsc = vec![0.0f32; k];
-                    for t in 0..n_tok {
-                        let xt = &s.x_norm2[t * h..(t + 1) * h];
-                        let dxt = &mut dx_norm2[t * h..(t + 1) * h];
-                        let dt = &dh[t * h..(t + 1) * h];
-                        for j in 0..k {
-                            let eid = route.indices[t * k + j];
-                            let w = route.weights[t * k + j];
-                            let y = experts[eid].forward(&self.be, &mut self.scratch, xt, 1)?;
-                            let mut d = 0.0f32;
-                            for i in 0..h {
-                                d += dt[i] * y[i];
-                                scaled_dout[i] = dt[i] * w;
-                            }
-                            dw[j] = d;
-                            experts[eid].backward(&self.be, &mut self.scratch, xt, &scaled_dout, 1, dxt)?;
-                        }
-                        let sc_row = &route.scores[t * e..(t + 1) * e];
-                        if self.cfg.norm_topk_prob && k > 1 {
-                            let sum_s: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]]).sum();
-                            let denom = sum_s + 1e-20;
-                            let dot_ws: f32 = (0..k)
-                                .map(|j| dw[j] * self.cfg.routed_scaling_factor * (sc_row[route.indices[t * k + j]] / denom))
-                                .sum();
-                            for j in 0..k {
-                                dsc[j] = (dw[j] * self.cfg.routed_scaling_factor - dot_ws) / denom;
-                            }
-                        } else {
-                            for j in 0..k {
-                                dsc[j] = dw[j] * self.cfg.routed_scaling_factor;
-                            }
-                        }
-                        let dl = &mut dgate_l[t * e..(t + 1) * e];
-                        match self.cfg.scoring_func {
-                            ScoringFunc::Sigmoid => {
-                                for j in 0..k {
-                                    let eid = route.indices[t * k + j];
-                                    let sv = sc_row[eid];
-                                    dl[eid] += dsc[j] * sv * (1.0 - sv);
-                                }
-                            }
-                            ScoringFunc::Softmax => {
-                                let dot_p: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]] * dsc[j]).sum();
-                                for j in 0..k {
-                                    let eid = route.indices[t * k + j];
-                                    dl[eid] += sc_row[eid] * dsc[j];
-                                }
-                                for eid in 0..e {
-                                    dl[eid] -= sc_row[eid] * dot_p;
-                                }
-                            }
-                        }
-                    }
-                    sgemm(false, false, n_tok, h, e, 1.0, &dgate_l, gate_weight, 1.0, &mut dx_norm2);
-                }
-            }
-            let mut dh_mid = dh;
-            rmsnorm_rows_bwd(&s.h_mid, &self.layers[li].post_attention_layernorm, &s.inv2, &dx_norm2, n_tok, h, &mut dh_mid);
-
-            // MLA backward
-            let mut dctx = vec![0.0f32; n_tok * nh * vd];
-            self.layers[li].o_proj.backward_lora(
+            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
+            dh = v3_layer_backward_train(
                 &self.be,
                 &mut self.scratch,
-                &s.ctx,
-                &dh_mid,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                &saved[li],
+                dh,
                 n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].o_proj.as_ref()),
-                grads.layers[li].o_proj.as_mut(),
+                lora_l,
+                Some(&mut grads[li]),
                 lscale,
-                &mut dctx,
             )?;
-
-            let mut dq_nope = vec![0.0f32; n_tok * nh * nope];
-            let mut dq_rope = vec![0.0f32; n_tok * nh * rd];
-            let mut dkv_b = vec![0.0f32; n_tok * nh * kv_b_stride];
-            let mut dk_pe = vec![0.0f32; n_tok * rd];
-            for head in 0..nh {
-                for t in 0..n_tok {
-                    let pr = &s.probs[(head * n_tok + t) * n_tok..(head * n_tok + t + 1) * n_tok];
-                    let dctx_h = &dctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
-                    let mut dprobs = vec![0.0f32; t + 1];
-                    let mut dot_pd = 0.0f32;
-                    for ss in 0..=t {
-                        let v_s = &s.kv_b[(ss * nh + head) * kv_b_stride + nope..(ss * nh + head + 1) * kv_b_stride];
-                        let dv_s = &mut dkv_b[(ss * nh + head) * kv_b_stride + nope..(ss * nh + head + 1) * kv_b_stride];
-                        let mut dp = 0.0f32;
-                        for d in 0..vd {
-                            dp += dctx_h[d] * v_s[d];
-                            dv_s[d] += pr[ss] * dctx_h[d];
-                        }
-                        dprobs[ss] = dp;
-                        dot_pd += pr[ss] * dp;
-                    }
-                    let qn = &s.q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-                    let qr = &s.q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    let dqn = &mut dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-                    let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    for ss in 0..=t {
-                        let ds = pr[ss] * (dprobs[ss] - dot_pd) * attn_scale;
-                        let kn = &s.kv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head) * kv_b_stride + nope];
-                        let dkn = &mut dkv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head) * kv_b_stride + nope];
-                        let kp = &s.k_pe[ss * rd..(ss + 1) * rd];
-                        for d in 0..nope {
-                            dqn[d] += ds * kn[d];
-                            dkn[d] += ds * qn[d];
-                        }
-                        for d in 0..rd {
-                            dqr[d] += ds * kp[d];
-                            dk_pe[ss * rd + d] += ds * qr[d];
-                        }
-                    }
-                }
-            }
-
-            let mut dc_kv = vec![0.0f32; n_tok * kvr];
-            self.layers[li].kv_b_proj.backward_lora(
-                &self.be,
-                &mut self.scratch,
-                &s.c_kv,
-                &dkv_b,
-                n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].kv_b.as_ref()),
-                grads.layers[li].kv_b.as_mut(),
-                lscale,
-                &mut dc_kv,
-            )?;
-            let mut dc_kv_raw = vec![0.0f32; n_tok * kvr];
-            rmsnorm_rows_bwd(&s.c_kv_raw, &self.layers[li].kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, kvr, &mut dc_kv_raw);
-            let kv_out = kvr + rd;
-            let mut dkv_a = vec![0.0f32; n_tok * kv_out];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                dkv_a[t * kv_out..t * kv_out + kvr].copy_from_slice(&dc_kv_raw[t * kvr..(t + 1) * kvr]);
-                let dkp = &mut dk_pe[t * rd..(t + 1) * rd];
-                rope_apply_bwd(dkp, &cos, &sin);
-                dkv_a[t * kv_out + kvr..(t + 1) * kv_out].copy_from_slice(dkp);
-            }
-            let mut dx_norm1 = vec![0.0f32; n_tok * h];
-            self.layers[li].kv_a_proj.backward_lora(
-                &self.be,
-                &mut self.scratch,
-                &s.x_norm1,
-                &dkv_a,
-                n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].kv_a.as_ref()),
-                grads.layers[li].kv_a.as_mut(),
-                lscale,
-                &mut dx_norm1,
-            )?;
-
-            let mut dq_full = vec![0.0f32; n_tok * nh * qk_d];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                for head in 0..nh {
-                    let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    rope_apply_bwd(dqr, &cos, &sin);
-                    let dst = &mut dq_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-                    dst[..nope].copy_from_slice(&dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope]);
-                    dst[nope..].copy_from_slice(dqr);
-                }
-            }
-            match &self.layers[li].q_path {
-                DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
-                    let mut dq_lat_norm = vec![0.0f32; n_tok * *q_lora_rank];
-                    q_b.backward_lora(
-                        &self.be,
-                        &mut self.scratch,
-                        &s.q_lat_norm,
-                        &dq_full,
-                        n_tok,
-                        self.lora.as_ref().and_then(|l| l.layers[li].q_b.as_ref()),
-                        grads.layers[li].q_b.as_mut(),
-                        lscale,
-                        &mut dq_lat_norm,
-                    )?;
-                    let mut dq_lat = vec![0.0f32; n_tok * *q_lora_rank];
-                    rmsnorm_rows_bwd(&s.q_lat, q_a_norm, &s.q_lat_inv, &dq_lat_norm, n_tok, *q_lora_rank, &mut dq_lat);
-                    q_a.backward_lora(
-                        &self.be,
-                        &mut self.scratch,
-                        &s.x_norm1,
-                        &dq_lat,
-                        n_tok,
-                        self.lora.as_ref().and_then(|l| l.layers[li].q_a.as_ref()),
-                        grads.layers[li].q_a.as_mut(),
-                        lscale,
-                        &mut dx_norm1,
-                    )?;
-                }
-                DevMlaQ::Direct { q_proj } => {
-                    q_proj.backward_lora(
-                        &self.be,
-                        &mut self.scratch,
-                        &s.x_norm1,
-                        &dq_full,
-                        n_tok,
-                        self.lora.as_ref().and_then(|l| l.layers[li].q_proj.as_ref()),
-                        grads.layers[li].q_proj.as_mut(),
-                        lscale,
-                        &mut dx_norm1,
-                    )?;
-                }
-            }
-            dh = dh_mid;
-            rmsnorm_rows_bwd(&s.h_in, &self.layers[li].input_layernorm, &s.inv1, &dx_norm1, n_tok, h, &mut dh);
         }
+        Ok(())
+    }
 
-        // AdamW step on LoRA adapters
-        let lora = self.lora.as_mut().unwrap();
-        let adam = self.adam.as_mut().unwrap();
-        adam.step += 1;
-        let bc1 = 1.0 - 0.9f32.powi(adam.step as i32);
-        let bc2 = 1.0 - 0.999f32.powi(adam.step as i32);
-        let mut off = 0usize;
-        for (lp, lg) in lora.layers.iter_mut().zip(grads.layers.iter()) {
-            let pairs = [
-                (&mut lp.q_a, &lg.q_a),
-                (&mut lp.q_b, &lg.q_b),
-                (&mut lp.q_proj, &lg.q_proj),
-                (&mut lp.kv_a, &lg.kv_a),
-                (&mut lp.kv_b, &lg.kv_b),
-                (&mut lp.o_proj, &lg.o_proj),
-            ];
-            for (ap, ag) in pairs {
-                if let (Some(p), Some(g)) = (ap.as_mut(), ag.as_ref()) {
-                    let na = p.a.len();
-                    AdamState::update_slice(&mut p.a, &g.a, &mut adam.m[off..off + na], &mut adam.v[off..off + na], lr, weight_decay, bc1, bc2);
-                    off += na;
-                    let nb = p.b.len();
-                    AdamState::update_slice(&mut p.b, &g.b, &mut adam.m[off..off + nb], &mut adam.v[off..off + nb], lr, weight_decay, bc1, bc2);
-                    off += nb;
+    /// Run one QLoRA SFT step (forward + quantized backward through `nf4_bwd`/`mxfp4_bwd` + AdamW update).
+    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+        self.sft_step_batch(&[(tokens, targets)], lr, weight_decay)
+    }
+
+    /// Run one QLoRA SFT step accumulating gradients across a micro-batch of `(tokens, targets)` sequences.
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> BResult<f32> {
+        if self.lora.is_none() {
+            return Err("sft_step: call init_lora first".into());
+        }
+        if batch.is_empty() {
+            return Err("sft_step_batch: empty batch".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut grads = v3_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let scale = 1.0 / batch.len() as f32;
+        let mut loss_sum = 0.0f32;
+        for &(tokens, targets) in batch {
+            let (logits, hidden, inv_final, saved) = self.forward_train(tokens)?;
+            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+            if batch.len() > 1 {
+                for g in &mut dlogits {
+                    *g *= scale;
                 }
+            }
+            loss_sum += loss * scale;
+            self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, tokens.len(), &mut grads)?;
+        }
+        v3_adam_update_layers(
+            &mut self.lora.as_mut().unwrap().layers,
+            &grads,
+            self.adam.as_mut().unwrap(),
+            lr,
+            weight_decay,
+        );
+        Ok(loss_sum)
+    }
+
+    /// Exact Bradley-Terry DPO step on one `(chosen, rejected)` pair with frozen reference log-probs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpo_step(
+        &mut self,
+        chosen_tokens: &[u32],
+        chosen_targets: &[i32],
+        rejected_tokens: &[u32],
+        rejected_targets: &[i32],
+        ref_chosen_logp: f64,
+        ref_rejected_logp: f64,
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        self.dpo_step_batch(
+            &[(
+                chosen_tokens,
+                chosen_targets,
+                rejected_tokens,
+                rejected_targets,
+                ref_chosen_logp,
+                ref_rejected_logp,
+            )],
+            beta,
+            label_smoothing,
+            lr,
+            weight_decay,
+        )
+    }
+
+    /// Exact Bradley-Terry DPO step accumulating gradients over a batch of `(chosen, rejected, ref_c, ref_r)` tuples.
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        if self.lora.is_none() {
+            return Err("dpo_step: call init_lora first".into());
+        }
+        if pairs.is_empty() {
+            return Err("dpo_step_batch: empty pairs".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut grads = v3_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let n_pairs = pairs.len() as f64;
+        let mut st = DeepSeekDpoStats::default();
+        for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
+            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train(c_toks)?;
+            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train(r_toks)?;
+            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+            let gc_s = (gc / n_pairs) as f32;
+            let gr_s = (gr / n_pairs) as f32;
+            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+            self.backward_from_dlogits(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+
+            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+            self.backward_from_dlogits(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+
+            let cr = beta * (pi_c - ref_c);
+            let rjr = beta * (pi_r - ref_r);
+            st.loss += loss / n_pairs;
+            st.margin += (cr - rjr) / n_pairs;
+            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+            st.chosen_reward += cr / n_pairs;
+            st.rejected_reward += rjr / n_pairs;
+        }
+        v3_adam_update_layers(
+            &mut self.lora.as_mut().unwrap().layers,
+            &grads,
+            self.adam.as_mut().unwrap(),
+            lr,
+            weight_decay,
+        );
+        Ok(st)
+    }
+
+    /// Exact clipped GRPO / masked policy-gradient step over grouped completions with `-100` prompt/tool masking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekGrpoStats> {
+        if self.lora.is_none() {
+            return Err("grpo_step: call init_lora first".into());
+        }
+        let v = self.cfg.vocab_size;
+        let denom = if token_norm {
+            samples
+                .iter()
+                .map(|s| s.targets.iter().filter(|&&t| t != -100 && t >= 0).count() as f64)
+                .sum::<f64>()
+        } else {
+            samples
+                .iter()
+                .filter(|s| s.targets.iter().any(|&t| t != -100 && t >= 0))
+                .count() as f64
+        }
+        .max(1.0);
+
+        let mut grads = v3_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let mut loss_sum = 0.0f64;
+        let mut kl_sum = 0.0f64;
+        let mut clipped = 0usize;
+        let mut total_tokens = 0usize;
+
+        for s in samples {
+            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
+                continue;
+            }
+            if beta == 0.0 && s.advantage == 0.0 {
+                continue;
+            }
+            let (logits, hidden, inv_final, saved) = self.forward_train(s.tokens)?;
+            let lp = logprobs_from_logits(&logits, s.targets, v);
+            let old_lp = s.old_logprobs.unwrap_or(&lp);
+            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                s.targets,
+                s.advantage,
+                &lp,
+                old_lp,
+                ref_lp,
+                eps_lo,
+                eps_hi,
+                beta,
+                token_norm,
+                denom,
+            );
+            if st > 0 {
+                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
+                self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut grads)?;
+                loss_sum += sl;
+                kl_sum += sk;
+                clipped += sc;
+                total_tokens += st;
             }
         }
-        Ok(loss)
+        if total_tokens > 0 {
+            v3_adam_update_layers(
+                &mut self.lora.as_mut().unwrap().layers,
+                &grads,
+                self.adam.as_mut().unwrap(),
+                lr,
+                weight_decay,
+            );
+        }
+        Ok(DeepSeekGrpoStats {
+            loss: loss_sum,
+            kl_mean: if total_tokens > 0 { kl_sum / total_tokens as f64 } else { 0.0 },
+            clipped,
+            tokens: total_tokens,
+        })
+    }
+}
+
+// ----------------------------------------------------------------------------------------------- DeepSeek-V3 Multi-GPU GPipe Runner
+
+struct DeepSeekV3Stage<B: Backend> {
+    be: B,
+    device_id: usize,
+    range: Range<usize>,
+    layers: Vec<DevV3Layer>,
+    allocs: Vec<DPtr>,
+    scratch: DevScratch,
+    lora: Option<Vec<MlaLoraLayer>>,
+    adam: Option<AdamState>,
+}
+
+impl<B: Backend> Drop for DeepSeekV3Stage<B> {
+    fn drop(&mut self) {
+        let _ = self.be.set_device(self.device_id);
+        self.scratch.free_all(&self.be);
+        for &p in &self.allocs {
+            self.be.free(p);
+        }
+    }
+}
+
+/// Multi-GPU GPipe layer-sharded runner for DeepSeek-V3 / R1 / V2-Lite.
+/// Each pipeline stage owns only its slice of quantized NF4/MXFP4 layers and LoRA weights on its assigned `Backend`.
+pub struct DeepSeekV3PipeRunner<B: Backend> {
+    pub cfg: DeepSeekV3Config,
+    pub linear_format: LinearFormat,
+    embed_tokens: Vec<f32>,
+    stages: Vec<DeepSeekV3Stage<B>>,
+    norm: Vec<f32>,
+    lm_head: Vec<f32>,
+    rope_inv_freq: Vec<f32>,
+    lora_r: usize,
+    lora_alpha: f32,
+    lora_enabled: bool,
+}
+
+impl<B: Backend> DeepSeekV3PipeRunner<B> {
+    /// Load a DeepSeek-V3/V2 `.hsfq` sharded evenly across `backends` (one backend per GPipe stage).
+    pub fn from_hsfq_sharded(
+        path: &Path,
+        backends: Vec<B>,
+        lora_r: usize,
+        lora_alpha: f32,
+    ) -> Result<Self, String> {
+        let devices: Vec<usize> = backends
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if i < b.device_count() { i } else { 0 })
+            .collect();
+        Self::from_hsfq_sharded_with_devices(path, backends, &devices, None, lora_r, lora_alpha, 42)
+    }
+
+    /// Load a DeepSeek-V3/V2 `.hsfq` sharded across explicit `devices` and optional `split` layer counts.
+    pub fn from_hsfq_sharded_with_devices(
+        path: &Path,
+        backends: Vec<B>,
+        devices: &[usize],
+        split: Option<&[usize]>,
+        lora_r: usize,
+        lora_alpha: f32,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if backends.is_empty() || backends.len() != devices.len() {
+            return Err("gpipe v3: backends and devices must be non-empty and equal length".into());
+        }
+        let f = StFile::open(path)?;
+        if f.metadata.get("format").map(|s| s.as_str()) != Some(HSFQ_DEEPSEEK_V3_FORMAT) {
+            return Err(format!("{}: not a DeepSeek-V3 hsfq file", path.display()));
+        }
+        let cfg = DeepSeekV3Config::from_json(f.metadata.get("config_json").ok_or("hsfq: missing config_json")?)?;
+        let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("nf4"))?;
+        let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
+
+        let embed_tokens = f.read_f32("model.embed_tokens.weight")?;
+        let norm = f.read_f32("model.norm.weight")?;
+        let lm_head = if f.info("lm_head.weight").is_some() {
+            f.read_f32("lm_head.weight")?
+        } else {
+            embed_tokens.clone()
+        };
+
+        let mut stages = Vec::with_capacity(backends.len());
+        for ((be, &dev), range) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()) {
+            be.set_device(dev)?;
+            let mut allocs = Vec::new();
+            let mut layers = Vec::with_capacity(range.len());
+            for li in range.clone() {
+                layers.push(load_v3_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
+            }
+            stages.push(DeepSeekV3Stage {
+                be,
+                device_id: dev,
+                range,
+                layers,
+                allocs,
+                scratch: DevScratch::new(),
+                lora: None,
+                adam: None,
+            });
+        }
+
+        let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
+        let mut runner = Self {
+            cfg,
+            linear_format,
+            embed_tokens,
+            stages,
+            norm,
+            lm_head,
+            rope_inv_freq,
+            lora_r: 0,
+            lora_alpha: 0.0,
+            lora_enabled: true,
+        };
+        if lora_r > 0 {
+            runner.init_lora(lora_r, lora_alpha, seed);
+        }
+        Ok(runner)
+    }
+
+    /// Load a DeepSeek-V3/V2 HF directory directly, quantizing and sharding evenly across `backends`.
+    pub fn from_hf_dir_sharded(
+        dir: &Path,
+        fmt: LinearFormat,
+        backends: Vec<B>,
+        lora_r: usize,
+        lora_alpha: f32,
+    ) -> Result<Self, String> {
+        let devices: Vec<usize> = backends
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if i < b.device_count() { i } else { 0 })
+            .collect();
+        Self::from_hf_dir_sharded_with_devices(dir, fmt, backends, &devices, None, lora_r, lora_alpha, 42)
+    }
+
+    /// Load a DeepSeek-V3/V2 HF directory sharded across explicit `devices` and optional `split` layer counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hf_dir_sharded_with_devices(
+        dir: &Path,
+        fmt: LinearFormat,
+        backends: Vec<B>,
+        devices: &[usize],
+        split: Option<&[usize]>,
+        lora_r: usize,
+        lora_alpha: f32,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if backends.is_empty() || backends.len() != devices.len() {
+            return Err("gpipe v3: backends and devices must be non-empty and equal length".into());
+        }
+        let model = DeepSeekV3Model::load_hf_dir(dir)?;
+        let cfg = model.cfg.clone();
+        let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
+
+        let mut stages = Vec::with_capacity(backends.len());
+        for ((be, &dev), range) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()) {
+            be.set_device(dev)?;
+            let mut allocs = Vec::new();
+            let mut layers = Vec::with_capacity(range.len());
+            for li in range.clone() {
+                layers.push(load_v3_layer_model(&be, &cfg, &model.layers[li], fmt, &mut allocs)?);
+            }
+            stages.push(DeepSeekV3Stage {
+                be,
+                device_id: dev,
+                range,
+                layers,
+                allocs,
+                scratch: DevScratch::new(),
+                lora: None,
+                adam: None,
+            });
+        }
+
+        let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
+        let mut runner = Self {
+            cfg,
+            linear_format: fmt,
+            embed_tokens: model.embed_tokens,
+            stages,
+            norm: model.norm,
+            lm_head: model.lm_head,
+            rope_inv_freq,
+            lora_r: 0,
+            lora_alpha: 0.0,
+            lora_enabled: true,
+        };
+        if lora_r > 0 {
+            runner.init_lora(lora_r, lora_alpha, seed);
+        }
+        Ok(runner)
+    }
+
+    /// Return the layer range owned by each pipeline stage.
+    pub fn stage_ranges(&self) -> Vec<Range<usize>> {
+        self.stages.iter().map(|s| s.range.clone()).collect()
+    }
+
+    /// Total quantized linear layers across all stages.
+    pub fn quantized_linear_count(&self) -> usize {
+        self.stages.iter().map(|s| count_v3_quantized_layers(&s.layers)).sum()
+    }
+
+    /// Initialize QLoRA adapters + per-stage AdamW state (identical RNG order to single-device runner).
+    pub fn init_lora(&mut self, r: usize, alpha: f32, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let full = DeepSeekLoraSet::init(&self.cfg, r, alpha, &mut rng);
+        self.lora_r = r;
+        self.lora_alpha = alpha;
+        self.lora_enabled = true;
+        for st in &mut self.stages {
+            let slice = full.layers[st.range.clone()].to_vec();
+            let total = v3_lora_layers_numel(&slice);
+            st.lora = Some(slice);
+            st.adam = Some(AdamState::new(total));
+        }
+    }
+
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        self.lora_enabled = enabled;
+    }
+
+    pub fn lora_snapshot(&self) -> Option<DeepSeekLoraSet> {
+        if self.lora_r == 0 || self.stages.iter().any(|s| s.lora.is_none()) {
+            return None;
+        }
+        let mut layers = Vec::with_capacity(self.cfg.num_hidden_layers);
+        for st in &self.stages {
+            layers.extend_from_slice(st.lora.as_ref().unwrap());
+        }
+        Some(DeepSeekLoraSet { r: self.lora_r, alpha: self.lora_alpha, layers })
+    }
+
+    pub fn set_lora_snapshot(&mut self, set: &DeepSeekLoraSet) -> Result<(), String> {
+        if set.layers.len() != self.cfg.num_hidden_layers {
+            return Err("gpipe v3: lora snapshot layer count mismatch".into());
+        }
+        self.lora_r = set.r;
+        self.lora_alpha = set.alpha;
+        for st in &mut self.stages {
+            let slice = set.layers[st.range.clone()].to_vec();
+            let total = v3_lora_layers_numel(&slice);
+            if st.adam.as_ref().map_or(true, |a| a.m.len() != total) {
+                st.adam = Some(AdamState::new(total));
+            }
+            st.lora = Some(slice);
+        }
+        Ok(())
+    }
+
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        let snap = self.lora_snapshot().ok_or("save_lora: LoRA not initialized")?;
+        save_v3_lora_file(path, &self.cfg, snap.r, snap.alpha, &snap.layers)
+    }
+
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        let set = load_v3_lora_file(path, &self.cfg)?;
+        self.lora_r = set.r;
+        self.lora_alpha = set.alpha;
+        self.lora_enabled = true;
+        for st in &mut self.stages {
+            let slice = set.layers[st.range.clone()].to_vec();
+            let total = v3_lora_layers_numel(&slice);
+            st.lora = Some(slice);
+            st.adam = Some(AdamState::new(total));
+        }
+        Ok(())
+    }
+
+    fn lora_scale(&self) -> f32 {
+        if self.lora_enabled && self.lora_r > 0 {
+            self.lora_alpha / self.lora_r as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let h = self.cfg.hidden_size;
+        let mut out = vec![0.0f32; tokens.len() * h];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let id = tok as usize;
+            out[t * h..(t + 1) * h].copy_from_slice(&self.embed_tokens[id * h..(id + 1) * h]);
+        }
+        out
+    }
+
+    /// Full-sequence sharded forward pass across all GPipe stages.
+    pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut hidden = self.embed(tokens);
+        let lscale = self.lora_scale();
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            for (local_i, layer) in st.layers.iter().enumerate() {
+                let global_li = st.range.start + local_i;
+                let lora_l = if self.lora_enabled {
+                    st.lora.as_ref().map(|v| &v[local_i])
+                } else {
+                    None
+                };
+                v3_layer_forward_infer(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    layer,
+                    global_li,
+                    &mut hidden,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                    None,
+                )?;
+            }
+        }
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
+        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
+        Ok(logits)
+    }
+
+    /// Sharded forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward(tokens)?;
+        let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
+        Ok((logits, lp))
+    }
+
+    /// Incremental sharded forward pass with compressed `MlaKvCache`.
+    pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut MlaKvCache) -> BResult<Vec<f32>> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut hidden = self.embed(tokens);
+        let lscale = self.lora_scale();
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            for (local_i, layer) in st.layers.iter().enumerate() {
+                let global_li = st.range.start + local_i;
+                let lora_l = if self.lora_enabled {
+                    st.lora.as_ref().map(|v| &v[local_i])
+                } else {
+                    None
+                };
+                v3_layer_forward_infer(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    layer,
+                    global_li,
+                    &mut hidden,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                    Some(cache),
+                )?;
+            }
+        }
+        cache.advance(n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
+        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
+        Ok(logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err("deepseek_v3 pipe runner: empty prompt".into());
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let mut cache = MlaKvCache::new(&self.cfg);
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut logits = self.forward_with_cache(prompt, &mut cache)?;
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache)?;
+            }
+        }
+        Ok(generated)
+    }
+
+    fn forward_train_stages(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<Vec<V3Saved>>)> {
+        if self.lora_r == 0 {
+            return Err("gpipe v3: call init_lora first".into());
+        }
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut hidden = self.embed(tokens);
+        let mut stage_saved = Vec::with_capacity(self.stages.len());
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            let mut saved = Vec::with_capacity(st.layers.len());
+            for (local_i, layer) in st.layers.iter().enumerate() {
+                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
+                let s = v3_layer_forward_train(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    layer,
+                    &mut hidden,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                )?;
+                saved.push(s);
+            }
+            stage_saved.push(saved);
+        }
+        let mut h_final = vec![0.0f32; n_tok * h];
+        let mut inv_final = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
+        let mut logits = vec![0.0f32; n_tok * v];
+        sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
+        Ok((logits, hidden, inv_final, stage_saved))
+    }
+
+    fn backward_train_stages(
+        &mut self,
+        hidden: &[f32],
+        inv_final: &[f32],
+        stage_saved: &[Vec<V3Saved>],
+        dlogits: &[f32],
+        n_tok: usize,
+        stage_grads: &mut [Vec<MlaLoraLayer>],
+    ) -> BResult {
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut dh_final = vec![0.0f32; n_tok * h];
+        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
+        let mut dh = vec![0.0f32; n_tok * h];
+        rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
+
+        for si in (0..self.stages.len()).rev() {
+            let st = &mut self.stages[si];
+            st.be.set_device(st.device_id)?;
+            for local_i in (0..st.layers.len()).rev() {
+                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
+                dh = v3_layer_backward_train(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    &st.layers[local_i],
+                    &stage_saved[si][local_i],
+                    dh,
+                    n_tok,
+                    lora_l,
+                    Some(&mut stage_grads[si][local_i]),
+                    lscale,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_stage_grads(&self) -> Result<Vec<Vec<MlaLoraLayer>>, String> {
+        let mut out = Vec::with_capacity(self.stages.len());
+        for st in &self.stages {
+            let l = st.lora.as_ref().ok_or("gpipe v3: call init_lora first")?;
+            out.push(v3_lora_layers_zeros_like(l));
+        }
+        Ok(out)
+    }
+
+    fn apply_stage_adam(&mut self, stage_grads: &[Vec<MlaLoraLayer>], lr: f32, weight_decay: f32) {
+        for (st, g) in self.stages.iter_mut().zip(stage_grads.iter()) {
+            v3_adam_update_layers(
+                st.lora.as_mut().unwrap(),
+                g,
+                st.adam.as_mut().unwrap(),
+                lr,
+                weight_decay,
+            );
+        }
+    }
+
+    /// Run one GPipe sharded SFT step.
+    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+        self.sft_step_batch(&[(tokens, targets)], lr, weight_decay)
+    }
+
+    /// Run one GPipe sharded SFT step with micro-batch gradient accumulation across stages.
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> BResult<f32> {
+        if batch.is_empty() {
+            return Err("gpipe v3 sft_step_batch: empty batch".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let scale = 1.0 / batch.len() as f32;
+        let mut loss_sum = 0.0f32;
+        for &(tokens, targets) in batch {
+            let (logits, hidden, inv_final, stage_saved) = self.forward_train_stages(tokens)?;
+            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+            if batch.len() > 1 {
+                for g in &mut dlogits {
+                    *g *= scale;
+                }
+            }
+            loss_sum += loss * scale;
+            self.backward_train_stages(&hidden, &inv_final, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
+        }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(loss_sum)
+    }
+
+    /// Run one GPipe sharded Bradley-Terry DPO step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpo_step(
+        &mut self,
+        chosen_tokens: &[u32],
+        chosen_targets: &[i32],
+        rejected_tokens: &[u32],
+        rejected_targets: &[i32],
+        ref_chosen_logp: f64,
+        ref_rejected_logp: f64,
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        self.dpo_step_batch(
+            &[(
+                chosen_tokens,
+                chosen_targets,
+                rejected_tokens,
+                rejected_targets,
+                ref_chosen_logp,
+                ref_rejected_logp,
+            )],
+            beta,
+            label_smoothing,
+            lr,
+            weight_decay,
+        )
+    }
+
+    /// Run one GPipe sharded Bradley-Terry DPO step with micro-batch gradient accumulation across stages.
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        if pairs.is_empty() {
+            return Err("gpipe v3 dpo_step_batch: empty pairs".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let n_pairs = pairs.len() as f64;
+        let mut st = DeepSeekDpoStats::default();
+        for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
+            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train_stages(c_toks)?;
+            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train_stages(r_toks)?;
+            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+            let gc_s = (gc / n_pairs) as f32;
+            let gr_s = (gr / n_pairs) as f32;
+            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+            self.backward_train_stages(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+
+            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+            self.backward_train_stages(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+
+            let cr = beta * (pi_c - ref_c);
+            let rjr = beta * (pi_r - ref_r);
+            st.loss += loss / n_pairs;
+            st.margin += (cr - rjr) / n_pairs;
+            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+            st.chosen_reward += cr / n_pairs;
+            st.rejected_reward += rjr / n_pairs;
+        }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(st)
+    }
+
+    /// Run one GPipe sharded clipped GRPO step across grouped completions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekGrpoStats> {
+        let v = self.cfg.vocab_size;
+        let denom = if token_norm {
+            samples
+                .iter()
+                .map(|s| s.targets.iter().filter(|&&t| t != -100 && t >= 0).count() as f64)
+                .sum::<f64>()
+        } else {
+            samples
+                .iter()
+                .filter(|s| s.targets.iter().any(|&t| t != -100 && t >= 0))
+                .count() as f64
+        }
+        .max(1.0);
+
+        let mut stage_grads = self.zero_stage_grads()?;
+        let mut loss_sum = 0.0f64;
+        let mut kl_sum = 0.0f64;
+        let mut clipped = 0usize;
+        let mut total_tokens = 0usize;
+
+        for s in samples {
+            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
+                continue;
+            }
+            if beta == 0.0 && s.advantage == 0.0 {
+                continue;
+            }
+            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s.tokens)?;
+            let lp = logprobs_from_logits(&logits, s.targets, v);
+            let old_lp = s.old_logprobs.unwrap_or(&lp);
+            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                s.targets,
+                s.advantage,
+                &lp,
+                old_lp,
+                ref_lp,
+                eps_lo,
+                eps_hi,
+                beta,
+                token_norm,
+                denom,
+            );
+            if st > 0 {
+                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
+                self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut stage_grads)?;
+                loss_sum += sl;
+                kl_sum += sk;
+                clipped += sc;
+                total_tokens += st;
+            }
+        }
+        if total_tokens > 0 {
+            self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        }
+        Ok(DeepSeekGrpoStats {
+            loss: loss_sum,
+            kl_mean: if total_tokens > 0 { kl_sum / total_tokens as f64 } else { 0.0 },
+            clipped,
+            tokens: total_tokens,
+        })
     }
 }
 
@@ -1903,6 +3518,966 @@ struct DevV4Layer {
     experts: Vec<DevMlp>,
 }
 
+fn load_v4_layer_hsfq<B: Backend>(
+    be: &B,
+    f: &StFile,
+    cfg: &DeepSeekV4Config,
+    li: usize,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevV4Layer, String> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let qk_d = cfg.qk_head_dim();
+    let qr = cfg.q_lora_rank;
+    let hpg = nh / cfg.o_groups;
+    let p = format!("model.layers.{li}");
+    let read_hc = |sub: &str| -> Result<HyperConnection, String> {
+        let sc = f.read_f32(&format!("{p}.{sub}.scale"))?;
+        Ok(HyperConnection {
+            hc_mult: cfg.hc_mult,
+            hidden_size: h,
+            hc_eps: cfg.hc_eps,
+            hc_sinkhorn_iters: cfg.hc_sinkhorn_iters,
+            base: f.read_f32(&format!("{p}.{sub}.base"))?,
+            fn_weight: f.read_f32(&format!("{p}.{sub}.fn"))?,
+            scale: [sc[0], sc[1], sc[2]],
+        })
+    };
+    let attn_hc = read_hc("attn_hc")?;
+    let input_layernorm = f.read_f32(&format!("{p}.input_layernorm.weight"))?;
+    let q_a_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_a_proj.weight"), qr, h)?, allocs)?;
+    let q_a_norm = f.read_f32(&format!("{p}.self_attn.q_a_layernorm.weight"))?;
+    let q_b_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_b_proj.weight"), nh * qk_d, qr)?, allocs)?;
+    let kv_a_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.kv_a_proj.weight"), hd + rd, h)?, allocs)?;
+    let kv_a_norm = f.read_f32(&format!("{p}.self_attn.kv_a_layernorm.weight"))?;
+    let o_a_proj = read_hsfq_linear(f, &format!("{p}.self_attn.o_a_proj.weight"), cfg.o_lora_rank, hpg * hd)?.to_f32();
+    let o_b_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.o_b_proj.weight"), h, cfg.o_lora_rank)?, allocs)?;
+    let idx_wq = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.indexer.wq.weight"), cfg.index_n_heads * cfg.index_head_dim, qr)?, allocs)?;
+    let idx_wk = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.indexer.wk.weight"), cfg.index_head_dim, h)?, allocs)?;
+    let idx_weights = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.indexer.weights_proj.weight"), cfg.index_n_heads, h)?, allocs)?;
+    let ffn_hc = read_hc("ffn_hc")?;
+    let post_attention_layernorm = f.read_f32(&format!("{p}.post_attention_layernorm.weight"))?;
+    let gate_weight = f.read_f32(&format!("{p}.mlp.gate.weight"))?;
+    let e_score_correction_bias = f.read_f32(&format!("{p}.mlp.gate.e_score_correction_bias"))?;
+    let tid_name = format!("{p}.mlp.tid2eid");
+    let tid2eid = if f.info(&tid_name).is_some() {
+        Some(f.read_i64(&tid_name)?)
+    } else {
+        None
+    };
+    let shared_experts = if cfg.n_shared_experts > 0 {
+        let sim = cfg.n_shared_experts * cfg.moe_intermediate_size;
+        Some(DevMlp {
+            gate_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.shared_experts.gate_proj.weight"), sim, h)?, allocs)?,
+            up_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.shared_experts.up_proj.weight"), sim, h)?, allocs)?,
+            down_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.shared_experts.down_proj.weight"), h, sim)?, allocs)?,
+        })
+    } else {
+        None
+    };
+    let im = cfg.moe_intermediate_size;
+    let mut experts = Vec::with_capacity(cfg.n_routed_experts);
+    for ei in 0..cfg.n_routed_experts {
+        experts.push(DevMlp {
+            gate_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.experts.{ei}.gate_proj.weight"), im, h)?, allocs)?,
+            up_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.experts.{ei}.up_proj.weight"), im, h)?, allocs)?,
+            down_proj: DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.mlp.experts.{ei}.down_proj.weight"), h, im)?, allocs)?,
+        });
+    }
+    Ok(DevV4Layer {
+        attn_hc, input_layernorm, q_a_proj, q_a_norm, q_b_proj, kv_a_proj, kv_a_norm,
+        o_a_proj, o_b_proj, idx_wq, idx_wk, idx_weights, ffn_hc, post_attention_layernorm,
+        gate_weight, e_score_correction_bias, tid2eid, shared_experts, experts,
+    })
+}
+
+fn load_v4_layer_model<B: Backend>(
+    be: &B,
+    cfg: &DeepSeekV4Config,
+    layer: &crate::deepseek_v4::DeepSeekV4DecoderLayer,
+    fmt: LinearFormat,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevV4Layer, String> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let qk_d = cfg.qk_head_dim();
+    let qr = cfg.q_lora_rank;
+    let a = &layer.self_attn;
+    let m = &layer.mlp;
+    let shared_experts = match &m.shared_experts {
+        Some(sh) => Some(DevMlp {
+            gate_proj: DevLinear::from_f32(be, &sh.gate_proj, sh.intermediate_size, h, fmt, allocs)?,
+            up_proj: DevLinear::from_f32(be, &sh.up_proj, sh.intermediate_size, h, fmt, allocs)?,
+            down_proj: DevLinear::from_f32(be, &sh.down_proj, h, sh.intermediate_size, fmt, allocs)?,
+        }),
+        None => None,
+    };
+    let mut experts = Vec::with_capacity(m.experts.len());
+    for ex in &m.experts {
+        experts.push(DevMlp {
+            gate_proj: DevLinear::from_f32(be, &ex.gate_proj, ex.intermediate_size, h, fmt, allocs)?,
+            up_proj: DevLinear::from_f32(be, &ex.up_proj, ex.intermediate_size, h, fmt, allocs)?,
+            down_proj: DevLinear::from_f32(be, &ex.down_proj, h, ex.intermediate_size, fmt, allocs)?,
+        });
+    }
+    Ok(DevV4Layer {
+        attn_hc: layer.attn_hc.clone(),
+        input_layernorm: layer.input_layernorm.clone(),
+        q_a_proj: DevLinear::from_f32(be, &a.q_a_proj, qr, h, fmt, allocs)?,
+        q_a_norm: a.q_a_layernorm.clone(),
+        q_b_proj: DevLinear::from_f32(be, &a.q_b_proj, nh * qk_d, qr, fmt, allocs)?,
+        kv_a_proj: DevLinear::from_f32(be, &a.kv_a_proj, hd + rd, h, fmt, allocs)?,
+        kv_a_norm: a.kv_a_layernorm.clone(),
+        o_a_proj: a.o_a_proj.clone(),
+        o_b_proj: DevLinear::from_f32(be, &a.o_b_proj, h, cfg.o_lora_rank, fmt, allocs)?,
+        idx_wq: DevLinear::from_f32(be, &a.idx_wq, cfg.index_n_heads * cfg.index_head_dim, qr, fmt, allocs)?,
+        idx_wk: DevLinear::from_f32(be, &a.idx_wk, cfg.index_head_dim, h, fmt, allocs)?,
+        idx_weights: DevLinear::from_f32(be, &a.idx_weights, cfg.index_n_heads, h, fmt, allocs)?,
+        ffn_hc: layer.ffn_hc.clone(),
+        post_attention_layernorm: layer.post_attention_layernorm.clone(),
+        gate_weight: m.gate_weight.clone(),
+        e_score_correction_bias: m.e_score_correction_bias.clone(),
+        tid2eid: m.tid2eid.clone(),
+        shared_experts,
+        experts,
+    })
+}
+
+fn count_v4_quantized_layers(layers: &[DevV4Layer]) -> usize {
+    let is_q = |l: &DevLinear| matches!(l.storage, DevStorage::Nf4 { .. } | DevStorage::MxFp4 { .. });
+    let mut n = 0;
+    for l in layers {
+        n += usize::from(is_q(&l.q_a_proj))
+            + usize::from(is_q(&l.q_b_proj))
+            + usize::from(is_q(&l.kv_a_proj))
+            + usize::from(is_q(&l.o_b_proj))
+            + usize::from(is_q(&l.idx_wq))
+            + usize::from(is_q(&l.idx_wk))
+            + usize::from(is_q(&l.idx_weights));
+        if let Some(ref sh) = l.shared_experts {
+            n += usize::from(is_q(&sh.gate_proj)) + usize::from(is_q(&sh.up_proj)) + usize::from(is_q(&sh.down_proj));
+        }
+        for ex in &l.experts {
+            n += usize::from(is_q(&ex.gate_proj)) + usize::from(is_q(&ex.up_proj)) + usize::from(is_q(&ex.down_proj));
+        }
+    }
+    n
+}
+
+fn v4_select_topk(
+    cfg: &DeepSeekV4Config,
+    q_idx_row: &[f32],
+    w_idx_row: &[f32],
+    k_idx_all: &[f32],
+    pos_q: usize,
+) -> Vec<usize> {
+    let causal_len = pos_q + 1;
+    if cfg.index_topk == 0 || causal_len <= cfg.index_topk {
+        return (0..causal_len).collect();
+    }
+    let ih = cfg.index_n_heads;
+    let id = cfg.index_head_dim;
+    let mut scores: Vec<(usize, f32)> = Vec::with_capacity(causal_len);
+    for s in 0..causal_len {
+        let ks = &k_idx_all[s * id..(s + 1) * id];
+        let mut total = 0.0f32;
+        for head in 0..ih {
+            let qh = &q_idx_row[head * id..(head + 1) * id];
+            let mut dot = 0.0f32;
+            for d in 0..id {
+                dot += qh[d] * ks[d];
+            }
+            if dot > 0.0 {
+                total += w_idx_row[head] * dot;
+            }
+        }
+        scores.push((s, total));
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
+    scores.truncate(cfg.index_topk);
+    let mut sel: Vec<usize> = scores.into_iter().map(|(s, _)| s).collect();
+    sel.sort_unstable();
+    sel
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_csa_forward_infer<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV4Layer,
+    global_li: usize,
+    x: &[f32],
+    n_tok: usize,
+    lora: Option<&CsaLoraLayer>,
+    lscale: f32,
+    cache: Option<&mut CsaKvCache>,
+) -> BResult<Vec<f32>> {
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let qk_d = hd + rd;
+    let qr = cfg.q_lora_rank;
+    let start_pos = cache.as_ref().map_or(0, |c| c.seq_len);
+
+    let qa_ad = lora.and_then(|l| l.q_a.as_ref());
+    let qb_ad = lora.and_then(|l| l.q_b.as_ref());
+    let kva_ad = lora.and_then(|l| l.kv_a.as_ref());
+    let ob_ad = lora.and_then(|l| l.o_b.as_ref());
+
+    let q_lat = layer.q_a_proj.forward_lora(be, scratch, x, n_tok, qa_ad, lscale)?;
+    let mut q_lat_norm = vec![0.0f32; n_tok * qr];
+    let mut inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(&q_lat, &layer.q_a_norm, n_tok, qr, cfg.rms_norm_eps, &mut q_lat_norm, &mut inv);
+    let q_full = layer.q_b_proj.forward_lora(be, scratch, &q_lat_norm, n_tok, qb_ad, lscale)?;
+
+    let mut q_nope = vec![0.0f32; n_tok * nh * hd];
+    let mut q_rope = vec![0.0f32; n_tok * nh * rd];
+    let mut cos = vec![0.0f32; rd / 2];
+    let mut sin = vec![0.0f32; rd / 2];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
+        for head in 0..nh {
+            let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
+            q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd].copy_from_slice(&src[..hd]);
+            let qrv = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            qrv.copy_from_slice(&src[hd..]);
+            rope_apply(qrv, &cos, &sin);
+        }
+    }
+
+    let kv_a = layer.kv_a_proj.forward_lora(be, scratch, x, n_tok, kva_ad, lscale)?;
+    let kv_out = hd + rd;
+    let mut c_kv_raw = vec![0.0f32; n_tok * hd];
+    let mut k_pe_new = vec![0.0f32; n_tok * rd];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
+        c_kv_raw[t * hd..(t + 1) * hd].copy_from_slice(&kv_a[t * kv_out..t * kv_out + hd]);
+        let kp = &mut k_pe_new[t * rd..(t + 1) * rd];
+        kp.copy_from_slice(&kv_a[t * kv_out + hd..(t + 1) * kv_out]);
+        rope_apply(kp, &cos, &sin);
+    }
+    let mut c_kv_new = vec![0.0f32; n_tok * hd];
+    rmsnorm_rows(&c_kv_raw, &layer.kv_a_norm, n_tok, hd, cfg.rms_norm_eps, &mut c_kv_new, &mut inv);
+
+    let q_idx = layer.idx_wq.forward(be, scratch, &q_lat_norm, n_tok)?;
+    let k_idx_new = layer.idx_wk.forward(be, scratch, x, n_tok)?;
+    let w_idx = layer.idx_weights.forward(be, scratch, x, n_tok)?;
+
+    let (c_kv_all, k_pe_all, k_idx_all) = if let Some(c) = cache {
+        let ed = c.entry_dim();
+        let id = cfg.index_head_dim;
+        let mut packed = vec![0.0f32; n_tok * ed];
+        for t in 0..n_tok {
+            let row = &mut packed[t * ed..(t + 1) * ed];
+            row[..hd].copy_from_slice(&c_kv_new[t * hd..(t + 1) * hd]);
+            row[hd..hd + rd].copy_from_slice(&k_pe_new[t * rd..(t + 1) * rd]);
+            row[hd + rd..].copy_from_slice(&k_idx_new[t * id..(t + 1) * id]);
+        }
+        c.append(global_li, &packed);
+        let total = start_pos + n_tok;
+        let buf = &c.layers[global_li];
+        let mut ck = vec![0.0f32; total * hd];
+        let mut kp = vec![0.0f32; total * rd];
+        let mut ki = vec![0.0f32; total * id];
+        for s in 0..total {
+            let row = &buf[s * ed..(s + 1) * ed];
+            ck[s * hd..(s + 1) * hd].copy_from_slice(&row[..hd]);
+            kp[s * rd..(s + 1) * rd].copy_from_slice(&row[hd..hd + rd]);
+            ki[s * id..(s + 1) * id].copy_from_slice(&row[hd + rd..]);
+        }
+        (ck, kp, ki)
+    } else {
+        (c_kv_new, k_pe_new, k_idx_new)
+    };
+
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let mut ctx = vec![0.0f32; n_tok * nh * hd];
+    let ih = cfg.index_n_heads;
+    let id = cfg.index_head_dim;
+    for t in 0..n_tok {
+        let sel = v4_select_topk(
+            cfg,
+            &q_idx[t * ih * id..(t + 1) * ih * id],
+            &w_idx[t * ih..(t + 1) * ih],
+            &k_idx_all,
+            start_pos + t,
+        );
+        for head in 0..nh {
+            let qn = &q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            let qrv = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            let mut scores = vec![0.0f32; sel.len()];
+            let mut mx = f32::NEG_INFINITY;
+            for (idx, &s) in sel.iter().enumerate() {
+                let kv_s = &c_kv_all[s * hd..(s + 1) * hd];
+                let kp_s = &k_pe_all[s * rd..(s + 1) * rd];
+                let mut dot = 0.0f32;
+                for d in 0..hd {
+                    dot += qn[d] * kv_s[d];
+                }
+                for d in 0..rd {
+                    dot += qrv[d] * kp_s[d];
+                }
+                let sc = dot * attn_scale;
+                scores[idx] = sc;
+                if sc > mx {
+                    mx = sc;
+                }
+            }
+            let mut se = 0.0f32;
+            for sc in &mut scores {
+                *sc = (*sc - mx).exp();
+                se += *sc;
+            }
+            let inv_e = 1.0 / se;
+            let dst = &mut ctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            for (idx, &s) in sel.iter().enumerate() {
+                let p = scores[idx] * inv_e;
+                let kv_s = &c_kv_all[s * hd..(s + 1) * hd];
+                for d in 0..hd {
+                    dst[d] += p * kv_s[d];
+                }
+            }
+        }
+    }
+
+    let g = cfg.o_groups;
+    let hpg = nh / g;
+    let g_in = hpg * hd;
+    let g_rank = cfg.o_lora_rank / g;
+    let mut o_lat = vec![0.0f32; n_tok * cfg.o_lora_rank];
+    for grp in 0..g {
+        let mut x_grp = vec![0.0f32; n_tok * g_in];
+        for t in 0..n_tok {
+            x_grp[t * g_in..(t + 1) * g_in]
+                .copy_from_slice(&ctx[t * nh * hd + grp * g_in..t * nh * hd + (grp + 1) * g_in]);
+        }
+        let w_grp = &layer.o_a_proj[grp * g_rank * g_in..(grp + 1) * g_rank * g_in];
+        let mut y_grp = vec![0.0f32; n_tok * g_rank];
+        sgemm(false, true, n_tok, g_rank, g_in, 1.0, &x_grp, w_grp, 0.0, &mut y_grp);
+        for t in 0..n_tok {
+            o_lat[t * cfg.o_lora_rank + grp * g_rank..t * cfg.o_lora_rank + (grp + 1) * g_rank]
+                .copy_from_slice(&y_grp[t * g_rank..(t + 1) * g_rank]);
+        }
+    }
+    layer.o_b_proj.forward_lora(be, scratch, &o_lat, n_tok, ob_ad, lscale)
+}
+
+#[allow(clippy::type_complexity)]
+fn v4_moe_forward<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    layer: &DevV4Layer,
+    x: &[f32],
+    tokens: &[u32],
+    n_tok: usize,
+) -> BResult<(Vec<f32>, Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let h = cfg.hidden_size;
+    let e = cfg.n_routed_experts;
+    let k = cfg.num_experts_per_tok;
+    let mut raw_logits = vec![0.0f32; n_tok * e];
+    sgemm(false, true, n_tok, e, h, 1.0, x, &layer.gate_weight, 0.0, &mut raw_logits);
+    let mut scores = vec![0.0f32; n_tok * e];
+    for t in 0..n_tok {
+        let lr = &raw_logits[t * e..(t + 1) * e];
+        let sr = &mut scores[t * e..(t + 1) * e];
+        match cfg.scoring_func {
+            V4ScoringFunc::SqrtSoftplus => {
+                for i in 0..e {
+                    sr[i] = sqrtsoftplus(lr[i]);
+                }
+            }
+            V4ScoringFunc::Sigmoid => {
+                for i in 0..e {
+                    sr[i] = sigmoid(lr[i]);
+                }
+            }
+            V4ScoringFunc::Softmax => {
+                let mx = lr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut se = 0.0f32;
+                for i in 0..e {
+                    sr[i] = (lr[i] - mx).exp();
+                    se += sr[i];
+                }
+                let inv = 1.0 / se;
+                for v in sr.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        }
+    }
+    let mut indices = vec![0usize; n_tok * k];
+    let mut weights = vec![0.0f32; n_tok * k];
+    for t in 0..n_tok {
+        let sr = &scores[t * e..(t + 1) * e];
+        if let Some(ref tbl) = layer.tid2eid {
+            let tid = tokens[t] as usize;
+            for j in 0..k {
+                let eid = (tbl[tid * k + j].rem_euclid(e as i64)) as usize;
+                indices[t * k + j] = eid;
+                weights[t * k + j] = sr[eid];
+            }
+        } else {
+            let mut cands: Vec<(usize, f32)> = (0..e)
+                .map(|i| (i, sr[i] + layer.e_score_correction_bias[i]))
+                .collect();
+            cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
+            for j in 0..k {
+                let eid = cands[j].0;
+                indices[t * k + j] = eid;
+                weights[t * k + j] = sr[eid];
+            }
+        }
+        if cfg.norm_topk_prob && k > 1 {
+            let sum: f32 = weights[t * k..(t + 1) * k].iter().sum();
+            let denom = sum + 1e-20;
+            for j in 0..k {
+                weights[t * k + j] = (weights[t * k + j] / denom) * cfg.routed_scaling_factor;
+            }
+        } else {
+            for j in 0..k {
+                weights[t * k + j] *= cfg.routed_scaling_factor;
+            }
+        }
+    }
+
+    let mut out = if let Some(ref sh) = layer.shared_experts {
+        sh.forward(be, scratch, x, n_tok)?
+    } else {
+        vec![0.0f32; n_tok * h]
+    };
+    for t in 0..n_tok {
+        let xt = &x[t * h..(t + 1) * h];
+        for j in 0..k {
+            let eid = indices[t * k + j];
+            let w = weights[t * k + j];
+            let y = layer.experts[eid].forward(be, scratch, xt, 1)?;
+            for d in 0..h {
+                out[t * h + d] += w * y[d];
+            }
+        }
+    }
+    Ok((out, indices, weights, raw_logits, scores))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_layer_forward_infer<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV4Layer,
+    global_li: usize,
+    streams: Vec<f32>,
+    tokens: &[u32],
+    n_tok: usize,
+    lora: Option<&CsaLoraLayer>,
+    lscale: f32,
+    cache: Option<&mut CsaKvCache>,
+) -> BResult<Vec<f32>> {
+    let h = cfg.hidden_size;
+    let mut x_norm = vec![0.0f32; n_tok * h];
+    let mut inv = vec![0.0f32; n_tok];
+
+    let (attn_in, _, h_post1, h_res1) = layer.attn_hc.pre_forward(&streams, n_tok);
+    rmsnorm_rows(&attn_in, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
+    let attn_out = v4_csa_forward_infer(be, scratch, cfg, rope_inv_freq, layer, global_li, &x_norm, n_tok, lora, lscale, cache)?;
+    let streams = layer.attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
+
+    let (ffn_in, _, h_post2, h_res2) = layer.ffn_hc.pre_forward(&streams, n_tok);
+    rmsnorm_rows(&ffn_in, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
+    let (ffn_out, _, _, _, _) = v4_moe_forward(be, scratch, cfg, layer, &x_norm, tokens, n_tok)?;
+    Ok(layer.ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok))
+}
+
+struct V4Saved {
+    h_pre1: Vec<f32>,
+    h_post1: Vec<f32>,
+    h_res1: Vec<f32>,
+    attn_in: Vec<f32>,
+    inv1: Vec<f32>,
+    x_norm1: Vec<f32>,
+    q_lat: Vec<f32>,
+    q_lat_inv: Vec<f32>,
+    q_lat_norm: Vec<f32>,
+    q_nope: Vec<f32>,
+    q_rope: Vec<f32>,
+    c_kv_raw: Vec<f32>,
+    c_kv_inv: Vec<f32>,
+    c_kv: Vec<f32>,
+    k_pe: Vec<f32>,
+    selected: Vec<Vec<usize>>,
+    probs: Vec<Vec<f32>>,
+    o_lat: Vec<f32>,
+    h_pre2: Vec<f32>,
+    h_post2: Vec<f32>,
+    h_res2: Vec<f32>,
+    ffn_in: Vec<f32>,
+    inv2: Vec<f32>,
+    x_norm2: Vec<f32>,
+    indices: Vec<usize>,
+    weights: Vec<f32>,
+    raw_logits: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_layer_forward_train<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV4Layer,
+    streams: Vec<f32>,
+    tokens: &[u32],
+    n_tok: usize,
+    lora: Option<&CsaLoraLayer>,
+    lscale: f32,
+) -> BResult<(Vec<f32>, V4Saved)> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let qk_d = hd + rd;
+    let qr = cfg.q_lora_rank;
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let g = cfg.o_groups;
+    let hpg = nh / g;
+    let g_in = hpg * hd;
+    let g_rank = cfg.o_lora_rank / g;
+    let mut cos = vec![0.0f32; rd / 2];
+    let mut sin = vec![0.0f32; rd / 2];
+
+    let (attn_in, h_pre1, h_post1, h_res1) = layer.attn_hc.pre_forward(&streams, n_tok);
+    let mut x_norm1 = vec![0.0f32; n_tok * h];
+    let mut inv1 = vec![0.0f32; n_tok];
+    rmsnorm_rows(&attn_in, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm1, &mut inv1);
+
+    let qa_ad = lora.and_then(|l| l.q_a.as_ref());
+    let qb_ad = lora.and_then(|l| l.q_b.as_ref());
+    let kva_ad = lora.and_then(|l| l.kv_a.as_ref());
+    let ob_ad = lora.and_then(|l| l.o_b.as_ref());
+
+    let q_lat = layer.q_a_proj.forward_lora(be, scratch, &x_norm1, n_tok, qa_ad, lscale)?;
+    let mut q_lat_norm = vec![0.0f32; n_tok * qr];
+    let mut q_lat_inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(&q_lat, &layer.q_a_norm, n_tok, qr, cfg.rms_norm_eps, &mut q_lat_norm, &mut q_lat_inv);
+    let q_full = layer.q_b_proj.forward_lora(be, scratch, &q_lat_norm, n_tok, qb_ad, lscale)?;
+
+    let mut q_nope = vec![0.0f32; n_tok * nh * hd];
+    let mut q_rope = vec![0.0f32; n_tok * nh * rd];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        for head in 0..nh {
+            let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
+            q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd].copy_from_slice(&src[..hd]);
+            let qrv = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            qrv.copy_from_slice(&src[hd..]);
+            rope_apply(qrv, &cos, &sin);
+        }
+    }
+
+    let kv_a = layer.kv_a_proj.forward_lora(be, scratch, &x_norm1, n_tok, kva_ad, lscale)?;
+    let kv_out = hd + rd;
+    let mut c_kv_raw = vec![0.0f32; n_tok * hd];
+    let mut k_pe = vec![0.0f32; n_tok * rd];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        c_kv_raw[t * hd..(t + 1) * hd].copy_from_slice(&kv_a[t * kv_out..t * kv_out + hd]);
+        let kp = &mut k_pe[t * rd..(t + 1) * rd];
+        kp.copy_from_slice(&kv_a[t * kv_out + hd..(t + 1) * kv_out]);
+        rope_apply(kp, &cos, &sin);
+    }
+    let mut c_kv = vec![0.0f32; n_tok * hd];
+    let mut c_kv_inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(&c_kv_raw, &layer.kv_a_norm, n_tok, hd, cfg.rms_norm_eps, &mut c_kv, &mut c_kv_inv);
+
+    let q_idx = layer.idx_wq.forward(be, scratch, &q_lat_norm, n_tok)?;
+    let k_idx = layer.idx_wk.forward(be, scratch, &x_norm1, n_tok)?;
+    let w_idx = layer.idx_weights.forward(be, scratch, &x_norm1, n_tok)?;
+
+    let mut ctx = vec![0.0f32; n_tok * nh * hd];
+    let mut selected = Vec::with_capacity(n_tok);
+    let mut probs = Vec::with_capacity(n_tok * nh);
+    let ih = cfg.index_n_heads;
+    let id = cfg.index_head_dim;
+    for t in 0..n_tok {
+        let sel = v4_select_topk(cfg, &q_idx[t * ih * id..(t + 1) * ih * id], &w_idx[t * ih..(t + 1) * ih], &k_idx, t);
+        for head in 0..nh {
+            let qn = &q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            let qrv = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            let mut scs = vec![0.0f32; sel.len()];
+            let mut mx = f32::NEG_INFINITY;
+            for (idx, &ss) in sel.iter().enumerate() {
+                let kv_s = &c_kv[ss * hd..(ss + 1) * hd];
+                let kp_s = &k_pe[ss * rd..(ss + 1) * rd];
+                let mut dot = 0.0f32;
+                for d in 0..hd {
+                    dot += qn[d] * kv_s[d];
+                }
+                for d in 0..rd {
+                    dot += qrv[d] * kp_s[d];
+                }
+                scs[idx] = dot * attn_scale;
+                if scs[idx] > mx {
+                    mx = scs[idx];
+                }
+            }
+            let mut se = 0.0f32;
+            for sc in &mut scs {
+                *sc = (*sc - mx).exp();
+                se += *sc;
+            }
+            let inv_e = 1.0 / se;
+            for sc in &mut scs {
+                *sc *= inv_e;
+            }
+            let dst = &mut ctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            for (idx, &ss) in sel.iter().enumerate() {
+                let p = scs[idx];
+                let kv_s = &c_kv[ss * hd..(ss + 1) * hd];
+                for d in 0..hd {
+                    dst[d] += p * kv_s[d];
+                }
+            }
+            probs.push(scs);
+        }
+        selected.push(sel);
+    }
+
+    let mut o_lat = vec![0.0f32; n_tok * cfg.o_lora_rank];
+    for grp in 0..g {
+        let mut x_grp = vec![0.0f32; n_tok * g_in];
+        for t in 0..n_tok {
+            x_grp[t * g_in..(t + 1) * g_in].copy_from_slice(&ctx[t * nh * hd + grp * g_in..t * nh * hd + (grp + 1) * g_in]);
+        }
+        let w_grp = &layer.o_a_proj[grp * g_rank * g_in..(grp + 1) * g_rank * g_in];
+        let mut y_grp = vec![0.0f32; n_tok * g_rank];
+        sgemm(false, true, n_tok, g_rank, g_in, 1.0, &x_grp, w_grp, 0.0, &mut y_grp);
+        for t in 0..n_tok {
+            o_lat[t * cfg.o_lora_rank + grp * g_rank..t * cfg.o_lora_rank + (grp + 1) * g_rank]
+                .copy_from_slice(&y_grp[t * g_rank..(t + 1) * g_rank]);
+        }
+    }
+    let attn_out = layer.o_b_proj.forward_lora(be, scratch, &o_lat, n_tok, ob_ad, lscale)?;
+    let streams = layer.attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
+
+    let (ffn_in, h_pre2, h_post2, h_res2) = layer.ffn_hc.pre_forward(&streams, n_tok);
+    let mut x_norm2 = vec![0.0f32; n_tok * h];
+    let mut inv2 = vec![0.0f32; n_tok];
+    rmsnorm_rows(&ffn_in, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm2, &mut inv2);
+    let (ffn_out, indices, weights, raw_logits, scores) = v4_moe_forward(be, scratch, cfg, layer, &x_norm2, tokens, n_tok)?;
+    let streams_out = layer.ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok);
+
+    let saved = V4Saved {
+        h_pre1, h_post1, h_res1, attn_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm,
+        q_nope, q_rope, c_kv_raw, c_kv_inv, c_kv, k_pe, selected, probs, o_lat,
+        h_pre2, h_post2, h_res2, ffn_in, inv2, x_norm2, indices, weights, raw_logits, scores,
+    };
+    Ok((streams_out, saved))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_layer_backward_train<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV4Layer,
+    s: &V4Saved,
+    dstreams: &[f32],
+    n_tok: usize,
+    lora: Option<&CsaLoraLayer>,
+    mut grad: Option<&mut CsaLoraLayer>,
+    lscale: f32,
+) -> BResult<Vec<f32>> {
+    let h = cfg.hidden_size;
+    let m = cfg.hc_mult;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let qk_d = hd + rd;
+    let qr = cfg.q_lora_rank;
+    let e = cfg.n_routed_experts;
+    let k = cfg.num_experts_per_tok;
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let g = cfg.o_groups;
+    let hpg = nh / g;
+    let g_in = hpg * hd;
+    let g_rank = cfg.o_lora_rank / g;
+    let mut cos = vec![0.0f32; rd / 2];
+    let mut sin = vec![0.0f32; rd / 2];
+
+    let mut dffn_out = vec![0.0f32; n_tok * h];
+    for t in 0..n_tok {
+        for i in 0..m {
+            let wp = s.h_post2[t * m + i];
+            let dso = &dstreams[(t * m + i) * h..(t * m + i + 1) * h];
+            for d in 0..h {
+                dffn_out[t * h + d] += wp * dso[d];
+            }
+        }
+    }
+    let mut dx_norm2 = vec![0.0f32; n_tok * h];
+    if let Some(ref sh) = layer.shared_experts {
+        sh.backward(be, scratch, &s.x_norm2, &dffn_out, n_tok, &mut dx_norm2)?;
+    }
+    let mut dgate_l = vec![0.0f32; n_tok * e];
+    let mut scaled_dout = vec![0.0f32; h];
+    let mut dw = vec![0.0f32; k];
+    let mut dsc = vec![0.0f32; k];
+    for t in 0..n_tok {
+        let xt = &s.x_norm2[t * h..(t + 1) * h];
+        let dxt = &mut dx_norm2[t * h..(t + 1) * h];
+        let dt = &dffn_out[t * h..(t + 1) * h];
+        for j in 0..k {
+            let eid = s.indices[t * k + j];
+            let w = s.weights[t * k + j];
+            let y = layer.experts[eid].forward(be, scratch, xt, 1)?;
+            let mut d = 0.0f32;
+            for i in 0..h {
+                d += dt[i] * y[i];
+                scaled_dout[i] = dt[i] * w;
+            }
+            dw[j] = d;
+            layer.experts[eid].backward(be, scratch, xt, &scaled_dout, 1, dxt)?;
+        }
+        let sc_row = &s.scores[t * e..(t + 1) * e];
+        let lr_row = &s.raw_logits[t * e..(t + 1) * e];
+        if cfg.norm_topk_prob && k > 1 {
+            let sum_s: f32 = (0..k).map(|j| sc_row[s.indices[t * k + j]]).sum();
+            let denom = sum_s + 1e-20;
+            let dot_ws: f32 = (0..k)
+                .map(|j| dw[j] * cfg.routed_scaling_factor * (sc_row[s.indices[t * k + j]] / denom))
+                .sum();
+            for j in 0..k {
+                dsc[j] = (dw[j] * cfg.routed_scaling_factor - dot_ws) / denom;
+            }
+        } else {
+            for j in 0..k {
+                dsc[j] = dw[j] * cfg.routed_scaling_factor;
+            }
+        }
+        let dl = &mut dgate_l[t * e..(t + 1) * e];
+        match cfg.scoring_func {
+            V4ScoringFunc::SqrtSoftplus => {
+                for j in 0..k {
+                    let eid = s.indices[t * k + j];
+                    dl[eid] += dsc[j] * sqrtsoftplus_grad(lr_row[eid]);
+                }
+            }
+            V4ScoringFunc::Sigmoid => {
+                for j in 0..k {
+                    let eid = s.indices[t * k + j];
+                    let sv = sc_row[eid];
+                    dl[eid] += dsc[j] * sv * (1.0 - sv);
+                }
+            }
+            V4ScoringFunc::Softmax => {
+                let dot_p: f32 = (0..k).map(|j| sc_row[s.indices[t * k + j]] * dsc[j]).sum();
+                for j in 0..k {
+                    let eid = s.indices[t * k + j];
+                    dl[eid] += sc_row[eid] * dsc[j];
+                }
+                for eid in 0..e {
+                    dl[eid] -= sc_row[eid] * dot_p;
+                }
+            }
+        }
+    }
+    sgemm(false, false, n_tok, h, e, 1.0, &dgate_l, &layer.gate_weight, 1.0, &mut dx_norm2);
+    let mut dffn_in = vec![0.0f32; n_tok * h];
+    rmsnorm_rows_bwd(&s.ffn_in, &layer.post_attention_layernorm, &s.inv2, &dx_norm2, n_tok, h, &mut dffn_in);
+
+    let mut dstreams_mid = vec![0.0f32; n_tok * m * h];
+    for t in 0..n_tok {
+        for j in 0..m {
+            let dst = &mut dstreams_mid[(t * m + j) * h..(t * m + j + 1) * h];
+            let wp = s.h_pre2[t * m + j];
+            for d in 0..h {
+                dst[d] = wp * dffn_in[t * h + d];
+            }
+            for i in 0..m {
+                let wr = s.h_res2[t * m * m + i * m + j];
+                let dso = &dstreams[(t * m + i) * h..(t * m + i + 1) * h];
+                for d in 0..h {
+                    dst[d] += wr * dso[d];
+                }
+            }
+        }
+    }
+
+    let mut dattn_out = vec![0.0f32; n_tok * h];
+    for t in 0..n_tok {
+        for i in 0..m {
+            let wp = s.h_post1[t * m + i];
+            let dso = &dstreams_mid[(t * m + i) * h..(t * m + i + 1) * h];
+            for d in 0..h {
+                dattn_out[t * h + d] += wp * dso[d];
+            }
+        }
+    }
+
+    let mut do_lat = vec![0.0f32; n_tok * cfg.o_lora_rank];
+    layer.o_b_proj.backward_lora(
+        be,
+        scratch,
+        &s.o_lat,
+        &dattn_out,
+        n_tok,
+        lora.and_then(|l| l.o_b.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.o_b.as_mut()),
+        lscale,
+        &mut do_lat,
+    )?;
+
+    let mut dctx = vec![0.0f32; n_tok * nh * hd];
+    for grp in 0..g {
+        let mut dy_grp = vec![0.0f32; n_tok * g_rank];
+        for t in 0..n_tok {
+            dy_grp[t * g_rank..(t + 1) * g_rank]
+                .copy_from_slice(&do_lat[t * cfg.o_lora_rank + grp * g_rank..t * cfg.o_lora_rank + (grp + 1) * g_rank]);
+        }
+        let w_grp = &layer.o_a_proj[grp * g_rank * g_in..(grp + 1) * g_rank * g_in];
+        let mut dx_grp = vec![0.0f32; n_tok * g_in];
+        sgemm(false, false, n_tok, g_in, g_rank, 1.0, &dy_grp, w_grp, 0.0, &mut dx_grp);
+        for t in 0..n_tok {
+            dctx[t * nh * hd + grp * g_in..t * nh * hd + (grp + 1) * g_in].copy_from_slice(&dx_grp[t * g_in..(t + 1) * g_in]);
+        }
+    }
+
+    let mut dq_nope = vec![0.0f32; n_tok * nh * hd];
+    let mut dq_rope = vec![0.0f32; n_tok * nh * rd];
+    let mut dc_kv = vec![0.0f32; n_tok * hd];
+    let mut dk_pe = vec![0.0f32; n_tok * rd];
+    for t in 0..n_tok {
+        let sel = &s.selected[t];
+        for head in 0..nh {
+            let pr = &s.probs[t * nh + head];
+            let dctx_h = &dctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            let mut dprobs = vec![0.0f32; sel.len()];
+            let mut dot_pd = 0.0f32;
+            for (idx, &ss) in sel.iter().enumerate() {
+                let kv_s = &s.c_kv[ss * hd..(ss + 1) * hd];
+                let mut dp = 0.0f32;
+                for d in 0..hd {
+                    dp += dctx_h[d] * kv_s[d];
+                    dc_kv[ss * hd + d] += pr[idx] * dctx_h[d];
+                }
+                dprobs[idx] = dp;
+                dot_pd += pr[idx] * dp;
+            }
+            let qn = &s.q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            let qrv = &s.q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            let dqn = &mut dq_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
+            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            for (idx, &ss) in sel.iter().enumerate() {
+                let ds = pr[idx] * (dprobs[idx] - dot_pd) * attn_scale;
+                let kv_s = &s.c_kv[ss * hd..(ss + 1) * hd];
+                let kp_s = &s.k_pe[ss * rd..(ss + 1) * rd];
+                for d in 0..hd {
+                    dqn[d] += ds * kv_s[d];
+                    dc_kv[ss * hd + d] += ds * qn[d];
+                }
+                for d in 0..rd {
+                    dqr[d] += ds * kp_s[d];
+                    dk_pe[ss * rd + d] += ds * qrv[d];
+                }
+            }
+        }
+    }
+
+    let mut dc_kv_raw = vec![0.0f32; n_tok * hd];
+    rmsnorm_rows_bwd(&s.c_kv_raw, &layer.kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, hd, &mut dc_kv_raw);
+    let kv_out = hd + rd;
+    let mut dkv_a = vec![0.0f32; n_tok * kv_out];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        dkv_a[t * kv_out..t * kv_out + hd].copy_from_slice(&dc_kv_raw[t * hd..(t + 1) * hd]);
+        let dkp = &mut dk_pe[t * rd..(t + 1) * rd];
+        rope_apply_bwd(dkp, &cos, &sin);
+        dkv_a[t * kv_out + hd..(t + 1) * kv_out].copy_from_slice(dkp);
+    }
+    let mut dx_norm1 = vec![0.0f32; n_tok * h];
+    layer.kv_a_proj.backward_lora(
+        be,
+        scratch,
+        &s.x_norm1,
+        &dkv_a,
+        n_tok,
+        lora.and_then(|l| l.kv_a.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.kv_a.as_mut()),
+        lscale,
+        &mut dx_norm1,
+    )?;
+
+    let mut dq_full = vec![0.0f32; n_tok * nh * qk_d];
+    for t in 0..n_tok {
+        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        for head in 0..nh {
+            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
+            rope_apply_bwd(dqr, &cos, &sin);
+            let dst = &mut dq_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
+            dst[..hd].copy_from_slice(&dq_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd]);
+            dst[hd..].copy_from_slice(dqr);
+        }
+    }
+    let mut dq_lat_norm = vec![0.0f32; n_tok * qr];
+    layer.q_b_proj.backward_lora(
+        be,
+        scratch,
+        &s.q_lat_norm,
+        &dq_full,
+        n_tok,
+        lora.and_then(|l| l.q_b.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.q_b.as_mut()),
+        lscale,
+        &mut dq_lat_norm,
+    )?;
+    let mut dq_lat = vec![0.0f32; n_tok * qr];
+    rmsnorm_rows_bwd(&s.q_lat, &layer.q_a_norm, &s.q_lat_inv, &dq_lat_norm, n_tok, qr, &mut dq_lat);
+    layer.q_a_proj.backward_lora(
+        be,
+        scratch,
+        &s.x_norm1,
+        &dq_lat,
+        n_tok,
+        lora.and_then(|l| l.q_a.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.q_a.as_mut()),
+        lscale,
+        &mut dx_norm1,
+    )?;
+
+    let mut dattn_in = vec![0.0f32; n_tok * h];
+    rmsnorm_rows_bwd(&s.attn_in, &layer.input_layernorm, &s.inv1, &dx_norm1, n_tok, h, &mut dattn_in);
+
+    let mut dstreams_prev = vec![0.0f32; n_tok * m * h];
+    for t in 0..n_tok {
+        for j in 0..m {
+            let dst = &mut dstreams_prev[(t * m + j) * h..(t * m + j + 1) * h];
+            let wp = s.h_pre1[t * m + j];
+            for d in 0..h {
+                dst[d] = wp * dattn_in[t * h + d];
+            }
+            for i in 0..m {
+                let wr = s.h_res1[t * m * m + i * m + j];
+                let dso = &dstreams_mid[(t * m + i) * h..(t * m + i + 1) * h];
+                for d in 0..h {
+                    dst[d] += wr * dso[d];
+                }
+            }
+        }
+    }
+    let _ = sinkhorn_knopp; // keep import clean
+    Ok(dstreams_prev)
+}
+
 /// Quantized DeepSeek-V4 runner generic over any `Backend` (`HostBackend` or `CudaBackend`).
 pub struct DeepSeekV4BackendRunner<B: Backend> {
     pub be: B,
@@ -1916,6 +4491,7 @@ pub struct DeepSeekV4BackendRunner<B: Backend> {
     allocs: Vec<DPtr>,
     scratch: DevScratch,
     pub lora: Option<DeepSeekV4Lora>,
+    lora_enabled: bool,
     adam: Option<AdamState>,
 }
 
@@ -1938,13 +4514,6 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         }
         let cfg = DeepSeekV4Config::from_json_str(f.metadata.get("config_json").ok_or("hsfq: missing config_json")?)?;
         let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("nf4"))?;
-        let h = cfg.hidden_size;
-        let nh = cfg.num_attention_heads;
-        let hd = cfg.head_dim;
-        let rd = cfg.qk_rope_head_dim;
-        let qk_d = cfg.qk_head_dim();
-        let qr = cfg.q_lora_rank;
-        let hpg = nh / cfg.o_groups;
 
         let embed_tokens = f.read_f32("model.embed_tokens.weight")?;
         let norm = f.read_f32("model.norm.weight")?;
@@ -1957,69 +4526,11 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut allocs = Vec::new();
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for li in 0..cfg.num_hidden_layers {
-            let p = format!("model.layers.{li}");
-            let read_hc = |sub: &str| -> Result<HyperConnection, String> {
-                let sc = f.read_f32(&format!("{p}.{sub}.scale"))?;
-                Ok(HyperConnection {
-                    hc_mult: cfg.hc_mult,
-                    hidden_size: h,
-                    hc_eps: cfg.hc_eps,
-                    hc_sinkhorn_iters: cfg.hc_sinkhorn_iters,
-                    base: f.read_f32(&format!("{p}.{sub}.base"))?,
-                    fn_weight: f.read_f32(&format!("{p}.{sub}.fn"))?,
-                    scale: [sc[0], sc[1], sc[2]],
-                })
-            };
-            let attn_hc = read_hc("attn_hc")?;
-            let input_layernorm = f.read_f32(&format!("{p}.input_layernorm.weight"))?;
-            let q_a_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.q_a_proj.weight"), qr, h)?, &mut allocs)?;
-            let q_a_norm = f.read_f32(&format!("{p}.self_attn.q_a_layernorm.weight"))?;
-            let q_b_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.q_b_proj.weight"), nh * qk_d, qr)?, &mut allocs)?;
-            let kv_a_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.kv_a_proj.weight"), hd + rd, h)?, &mut allocs)?;
-            let kv_a_norm = f.read_f32(&format!("{p}.self_attn.kv_a_layernorm.weight"))?;
-            let o_a_proj = read_hsfq_linear(&f, &format!("{p}.self_attn.o_a_proj.weight"), cfg.o_lora_rank, hpg * hd)?.to_f32();
-            let o_b_proj = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.o_b_proj.weight"), h, cfg.o_lora_rank)?, &mut allocs)?;
-            let idx_wq = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.indexer.wq.weight"), cfg.index_n_heads * cfg.index_head_dim, qr)?, &mut allocs)?;
-            let idx_wk = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.indexer.wk.weight"), cfg.index_head_dim, h)?, &mut allocs)?;
-            let idx_weights = DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.self_attn.indexer.weights_proj.weight"), cfg.index_n_heads, h)?, &mut allocs)?;
-            let ffn_hc = read_hc("ffn_hc")?;
-            let post_attention_layernorm = f.read_f32(&format!("{p}.post_attention_layernorm.weight"))?;
-            let gate_weight = f.read_f32(&format!("{p}.mlp.gate.weight"))?;
-            let e_score_correction_bias = f.read_f32(&format!("{p}.mlp.gate.e_score_correction_bias"))?;
-            let tid_name = format!("{p}.mlp.tid2eid");
-            let tid2eid = if f.info(&tid_name).is_some() {
-                Some(f.read_i64(&tid_name)?)
-            } else {
-                None
-            };
-            let shared_experts = if cfg.n_shared_experts > 0 {
-                let sim = cfg.n_shared_experts * cfg.moe_intermediate_size;
-                Some(DevMlp {
-                    gate_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.shared_experts.gate_proj.weight"), sim, h)?, &mut allocs)?,
-                    up_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.shared_experts.up_proj.weight"), sim, h)?, &mut allocs)?,
-                    down_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.shared_experts.down_proj.weight"), h, sim)?, &mut allocs)?,
-                })
-            } else {
-                None
-            };
-            let im = cfg.moe_intermediate_size;
-            let mut experts = Vec::with_capacity(cfg.n_routed_experts);
-            for ei in 0..cfg.n_routed_experts {
-                experts.push(DevMlp {
-                    gate_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.experts.{ei}.gate_proj.weight"), im, h)?, &mut allocs)?,
-                    up_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.experts.{ei}.up_proj.weight"), im, h)?, &mut allocs)?,
-                    down_proj: DevLinear::upload(&be, &read_hsfq_linear(&f, &format!("{p}.mlp.experts.{ei}.down_proj.weight"), h, im)?, &mut allocs)?,
-                });
-            }
-            layers.push(DevV4Layer {
-                attn_hc, input_layernorm, q_a_proj, q_a_norm, q_b_proj, kv_a_proj, kv_a_norm,
-                o_a_proj, o_b_proj, idx_wq, idx_wk, idx_weights, ffn_hc, post_attention_layernorm,
-                gate_weight, e_score_correction_bias, tid2eid, shared_experts, experts,
-            });
+            layers.push(load_v4_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
         }
 
         let rope_inv_freq = rope_inv_freq_yarn(
-            rd,
+            cfg.qk_rope_head_dim,
             cfg.rope_theta,
             cfg.rope_yarn_factor,
             cfg.rope_original_max_position_embeddings,
@@ -2036,44 +4547,78 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             allocs,
             scratch: DevScratch::new(),
             lora: None,
+            lora_enabled: true,
+            adam: None,
+        })
+    }
+
+    /// Load a DeepSeek-V4 HF directory directly onto `be`, quantizing linears on the fly.
+    pub fn load_hf_dir(be: B, dir: &Path, fmt: LinearFormat) -> Result<Self, String> {
+        be.set_device(0)?;
+        let model = DeepSeekV4Model::load_hf_dir(dir)?;
+        let cfg = model.cfg.clone();
+        let mut allocs = Vec::new();
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for layer in &model.layers {
+            layers.push(load_v4_layer_model(&be, &cfg, layer, fmt, &mut allocs)?);
+        }
+        let rope_inv_freq = rope_inv_freq_yarn(
+            cfg.qk_rope_head_dim,
+            cfg.rope_theta,
+            cfg.rope_yarn_factor,
+            cfg.rope_original_max_position_embeddings,
+        );
+        Ok(Self {
+            be,
+            cfg,
+            linear_format: fmt,
+            embed_tokens: model.embed_tokens,
+            layers,
+            norm: model.norm,
+            lm_head: model.lm_head,
+            rope_inv_freq,
+            allocs,
+            scratch: DevScratch::new(),
+            lora: None,
+            lora_enabled: true,
             adam: None,
         })
     }
 
     /// Number of quantized (NF4 or MXFP4) device-resident linear layers currently loaded.
     pub fn quantized_linear_count(&self) -> usize {
-        let is_q = |l: &DevLinear| matches!(l.storage, DevStorage::Nf4 { .. } | DevStorage::MxFp4 { .. });
-        let mut n = 0;
-        for l in &self.layers {
-            n += usize::from(is_q(&l.q_a_proj))
-                + usize::from(is_q(&l.q_b_proj))
-                + usize::from(is_q(&l.kv_a_proj))
-                + usize::from(is_q(&l.o_b_proj))
-                + usize::from(is_q(&l.idx_wq))
-                + usize::from(is_q(&l.idx_wk))
-                + usize::from(is_q(&l.idx_weights));
-            if let Some(ref sh) = l.shared_experts {
-                n += usize::from(is_q(&sh.gate_proj)) + usize::from(is_q(&sh.up_proj)) + usize::from(is_q(&sh.down_proj));
-            }
-            for ex in &l.experts {
-                n += usize::from(is_q(&ex.gate_proj)) + usize::from(is_q(&ex.up_proj)) + usize::from(is_q(&ex.down_proj));
-            }
-        }
-        n
+        count_v4_quantized_layers(&self.layers)
     }
 
     /// Initialize QLoRA adapters + AdamW optimizer state for DeepSeek-V4.
     pub fn init_lora(&mut self, r: usize, alpha: f32, seed: u64) {
         let mut rng = Rng::new(seed);
         let set = DeepSeekV4Lora::init(&self.cfg, r, alpha, &mut rng);
-        let mut total = 0;
-        for l in &set.layers {
-            for ad in [&l.q_a, &l.q_b, &l.kv_a, &l.o_b].into_iter().flatten() {
-                total += ad.a.len() + ad.b.len();
-            }
-        }
+        let total = v4_lora_layers_numel(&set.layers);
         self.lora = Some(set);
+        self.lora_enabled = true;
         self.adam = Some(AdamState::new(total));
+    }
+
+    /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        self.lora_enabled = enabled;
+    }
+
+    /// Save LoRA adapters to a safetensors file.
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        let lora = self.lora.as_ref().ok_or("save_lora: LoRA not initialized")?;
+        save_v4_lora_file(path, &self.cfg, lora.r, lora.alpha, &lora.layers)
+    }
+
+    /// Load LoRA adapters from a safetensors file and reset AdamW state.
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        let set = load_v4_lora_file(path, &self.cfg)?;
+        let total = v4_lora_layers_numel(&set.layers);
+        self.lora = Some(set);
+        self.lora_enabled = true;
+        self.adam = Some(AdamState::new(total));
+        Ok(())
     }
 
     fn embed_streams(&self, tokens: &[u32]) -> Vec<f32> {
@@ -2106,302 +4651,52 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         out
     }
 
-    fn select_topk(&self, q_idx_row: &[f32], w_idx_row: &[f32], k_idx_all: &[f32], pos_q: usize) -> Vec<usize> {
-        let causal_len = pos_q + 1;
-        if self.cfg.index_topk == 0 || causal_len <= self.cfg.index_topk {
-            return (0..causal_len).collect();
-        }
-        let ih = self.cfg.index_n_heads;
-        let id = self.cfg.index_head_dim;
-        let mut scores: Vec<(usize, f32)> = Vec::with_capacity(causal_len);
-        for s in 0..causal_len {
-            let ks = &k_idx_all[s * id..(s + 1) * id];
-            let mut total = 0.0f32;
-            for head in 0..ih {
-                let qh = &q_idx_row[head * id..(head + 1) * id];
-                let mut dot = 0.0f32;
-                for d in 0..id {
-                    dot += qh[d] * ks[d];
-                }
-                if dot > 0.0 {
-                    total += w_idx_row[head] * dot;
-                }
-            }
-            scores.push((s, total));
-        }
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
-        scores.truncate(self.cfg.index_topk);
-        let mut sel: Vec<usize> = scores.into_iter().map(|(s, _)| s).collect();
-        sel.sort_unstable();
-        sel
-    }
-
-    fn csa_forward(&mut self, li: usize, x: &[f32], n_tok: usize, cache: Option<&mut CsaKvCache>) -> BResult<Vec<f32>> {
-        let nh = self.cfg.num_attention_heads;
-        let hd = self.cfg.head_dim;
-        let rd = self.cfg.qk_rope_head_dim;
-        let qk_d = hd + rd;
-        let qr = self.cfg.q_lora_rank;
-        let start_pos = cache.as_ref().map_or(0, |c| c.seq_len);
-        let lscale = self.lora.as_ref().map_or(0.0, |l| l.scale());
-
-        let qa_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_a.as_ref());
-        let qb_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_b.as_ref());
-        let kva_ad = self.lora.as_ref().and_then(|l| l.layers[li].kv_a.as_ref());
-        let ob_ad = self.lora.as_ref().and_then(|l| l.layers[li].o_b.as_ref());
-
-        let q_lat = self.layers[li].q_a_proj.forward_lora(&self.be, &mut self.scratch, x, n_tok, qa_ad, lscale)?;
-        let mut q_lat_norm = vec![0.0f32; n_tok * qr];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&q_lat, &self.layers[li].q_a_norm, n_tok, qr, self.cfg.rms_norm_eps, &mut q_lat_norm, &mut inv);
-        let q_full = self.layers[li].q_b_proj.forward_lora(&self.be, &mut self.scratch, &q_lat_norm, n_tok, qb_ad, lscale)?;
-
-        let mut q_nope = vec![0.0f32; n_tok * nh * hd];
-        let mut q_rope = vec![0.0f32; n_tok * nh * rd];
-        let mut cos = vec![0.0f32; rd / 2];
-        let mut sin = vec![0.0f32; rd / 2];
-        for t in 0..n_tok {
-            rope_cs_simple(&self.rope_inv_freq, start_pos + t, &mut cos, &mut sin);
-            for head in 0..nh {
-                let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-                q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd].copy_from_slice(&src[..hd]);
-                let qrv = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                qrv.copy_from_slice(&src[hd..]);
-                rope_apply(qrv, &cos, &sin);
-            }
-        }
-
-        let kv_a = self.layers[li].kv_a_proj.forward_lora(&self.be, &mut self.scratch, x, n_tok, kva_ad, lscale)?;
-        let kv_out = hd + rd;
-        let mut c_kv_raw = vec![0.0f32; n_tok * hd];
-        let mut k_pe_new = vec![0.0f32; n_tok * rd];
-        for t in 0..n_tok {
-            rope_cs_simple(&self.rope_inv_freq, start_pos + t, &mut cos, &mut sin);
-            c_kv_raw[t * hd..(t + 1) * hd].copy_from_slice(&kv_a[t * kv_out..t * kv_out + hd]);
-            let kp = &mut k_pe_new[t * rd..(t + 1) * rd];
-            kp.copy_from_slice(&kv_a[t * kv_out + hd..(t + 1) * kv_out]);
-            rope_apply(kp, &cos, &sin);
-        }
-        let mut c_kv_new = vec![0.0f32; n_tok * hd];
-        rmsnorm_rows(&c_kv_raw, &self.layers[li].kv_a_norm, n_tok, hd, self.cfg.rms_norm_eps, &mut c_kv_new, &mut inv);
-
-        let q_idx = self.layers[li].idx_wq.forward(&self.be, &mut self.scratch, &q_lat_norm, n_tok)?;
-        let k_idx_new = self.layers[li].idx_wk.forward(&self.be, &mut self.scratch, x, n_tok)?;
-        let w_idx = self.layers[li].idx_weights.forward(&self.be, &mut self.scratch, x, n_tok)?;
-
-        let (c_kv_all, k_pe_all, k_idx_all) = if let Some(c) = cache {
-            let ed = c.entry_dim();
-            let id = self.cfg.index_head_dim;
-            let mut packed = vec![0.0f32; n_tok * ed];
-            for t in 0..n_tok {
-                let row = &mut packed[t * ed..(t + 1) * ed];
-                row[..hd].copy_from_slice(&c_kv_new[t * hd..(t + 1) * hd]);
-                row[hd..hd + rd].copy_from_slice(&k_pe_new[t * rd..(t + 1) * rd]);
-                row[hd + rd..].copy_from_slice(&k_idx_new[t * id..(t + 1) * id]);
-            }
-            c.append(li, &packed);
-            let total = start_pos + n_tok;
-            let buf = &c.layers[li];
-            let mut ck = vec![0.0f32; total * hd];
-            let mut kp = vec![0.0f32; total * rd];
-            let mut ki = vec![0.0f32; total * id];
-            for s in 0..total {
-                let row = &buf[s * ed..(s + 1) * ed];
-                ck[s * hd..(s + 1) * hd].copy_from_slice(&row[..hd]);
-                kp[s * rd..(s + 1) * rd].copy_from_slice(&row[hd..hd + rd]);
-                ki[s * id..(s + 1) * id].copy_from_slice(&row[hd + rd..]);
-            }
-            (ck, kp, ki)
-        } else {
-            (c_kv_new, k_pe_new, k_idx_new)
-        };
-
-        let attn_scale = 1.0 / (qk_d as f32).sqrt();
-        let mut ctx = vec![0.0f32; n_tok * nh * hd];
-        let ih = self.cfg.index_n_heads;
-        let id = self.cfg.index_head_dim;
-        for t in 0..n_tok {
-            let sel = self.select_topk(
-                &q_idx[t * ih * id..(t + 1) * ih * id],
-                &w_idx[t * ih..(t + 1) * ih],
-                &k_idx_all,
-                start_pos + t,
-            );
-            for head in 0..nh {
-                let qn = &q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                let qrv = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                let mut scores = vec![0.0f32; sel.len()];
-                let mut mx = f32::NEG_INFINITY;
-                for (idx, &s) in sel.iter().enumerate() {
-                    let kv_s = &c_kv_all[s * hd..(s + 1) * hd];
-                    let kp_s = &k_pe_all[s * rd..(s + 1) * rd];
-                    let mut dot = 0.0f32;
-                    for d in 0..hd {
-                        dot += qn[d] * kv_s[d];
-                    }
-                    for d in 0..rd {
-                        dot += qrv[d] * kp_s[d];
-                    }
-                    let sc = dot * attn_scale;
-                    scores[idx] = sc;
-                    if sc > mx {
-                        mx = sc;
-                    }
-                }
-                let mut se = 0.0f32;
-                for sc in &mut scores {
-                    *sc = (*sc - mx).exp();
-                    se += *sc;
-                }
-                let inv_e = 1.0 / se;
-                let dst = &mut ctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                for (idx, &s) in sel.iter().enumerate() {
-                    let p = scores[idx] * inv_e;
-                    let kv_s = &c_kv_all[s * hd..(s + 1) * hd];
-                    for d in 0..hd {
-                        dst[d] += p * kv_s[d];
-                    }
-                }
-            }
-        }
-
-        let g = self.cfg.o_groups;
-        let hpg = nh / g;
-        let g_in = hpg * hd;
-        let g_rank = self.cfg.o_lora_rank / g;
-        let mut o_lat = vec![0.0f32; n_tok * self.cfg.o_lora_rank];
-        for grp in 0..g {
-            let mut x_grp = vec![0.0f32; n_tok * g_in];
-            for t in 0..n_tok {
-                x_grp[t * g_in..(t + 1) * g_in]
-                    .copy_from_slice(&ctx[t * nh * hd + grp * g_in..t * nh * hd + (grp + 1) * g_in]);
-            }
-            let w_grp = &self.layers[li].o_a_proj[grp * g_rank * g_in..(grp + 1) * g_rank * g_in];
-            let mut y_grp = vec![0.0f32; n_tok * g_rank];
-            sgemm(false, true, n_tok, g_rank, g_in, 1.0, &x_grp, w_grp, 0.0, &mut y_grp);
-            for t in 0..n_tok {
-                o_lat[t * self.cfg.o_lora_rank + grp * g_rank..t * self.cfg.o_lora_rank + (grp + 1) * g_rank]
-                    .copy_from_slice(&y_grp[t * g_rank..(t + 1) * g_rank]);
-            }
-        }
-        self.layers[li].o_b_proj.forward_lora(&self.be, &mut self.scratch, &o_lat, n_tok, ob_ad, lscale)
-    }
-
-    fn moe_forward(&mut self, li: usize, x: &[f32], tokens: &[u32], n_tok: usize) -> BResult<(Vec<f32>, Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>)> {
-        let h = self.cfg.hidden_size;
-        let e = self.cfg.n_routed_experts;
-        let k = self.cfg.num_experts_per_tok;
-        let mut raw_logits = vec![0.0f32; n_tok * e];
-        sgemm(false, true, n_tok, e, h, 1.0, x, &self.layers[li].gate_weight, 0.0, &mut raw_logits);
-        let mut scores = vec![0.0f32; n_tok * e];
-        for t in 0..n_tok {
-            let lr = &raw_logits[t * e..(t + 1) * e];
-            let sr = &mut scores[t * e..(t + 1) * e];
-            match self.cfg.scoring_func {
-                V4ScoringFunc::SqrtSoftplus => {
-                    for i in 0..e {
-                        sr[i] = sqrtsoftplus(lr[i]);
-                    }
-                }
-                V4ScoringFunc::Sigmoid => {
-                    for i in 0..e {
-                        sr[i] = sigmoid(lr[i]);
-                    }
-                }
-                V4ScoringFunc::Softmax => {
-                    let mx = lr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut se = 0.0f32;
-                    for i in 0..e {
-                        sr[i] = (lr[i] - mx).exp();
-                        se += sr[i];
-                    }
-                    let inv = 1.0 / se;
-                    for v in sr.iter_mut() {
-                        *v *= inv;
-                    }
-                }
-            }
-        }
-        let mut indices = vec![0usize; n_tok * k];
-        let mut weights = vec![0.0f32; n_tok * k];
-        for t in 0..n_tok {
-            let sr = &scores[t * e..(t + 1) * e];
-            if let Some(ref tbl) = self.layers[li].tid2eid {
-                let tid = tokens[t] as usize;
-                for j in 0..k {
-                    let eid = (tbl[tid * k + j].rem_euclid(e as i64)) as usize;
-                    indices[t * k + j] = eid;
-                    weights[t * k + j] = sr[eid];
-                }
-            } else {
-                let mut cands: Vec<(usize, f32)> = (0..e)
-                    .map(|i| (i, sr[i] + self.layers[li].e_score_correction_bias[i]))
-                    .collect();
-                cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
-                for j in 0..k {
-                    let eid = cands[j].0;
-                    indices[t * k + j] = eid;
-                    weights[t * k + j] = sr[eid];
-                }
-            }
-            if self.cfg.norm_topk_prob && k > 1 {
-                let sum: f32 = weights[t * k..(t + 1) * k].iter().sum();
-                let denom = sum + 1e-20;
-                for j in 0..k {
-                    weights[t * k + j] = (weights[t * k + j] / denom) * self.cfg.routed_scaling_factor;
-                }
-            } else {
-                for j in 0..k {
-                    weights[t * k + j] *= self.cfg.routed_scaling_factor;
-                }
-            }
-        }
-
-        let mut out = if let Some(ref sh) = self.layers[li].shared_experts {
-            sh.forward(&self.be, &mut self.scratch, x, n_tok)?
-        } else {
-            vec![0.0f32; n_tok * h]
-        };
-        for t in 0..n_tok {
-            let xt = &x[t * h..(t + 1) * h];
-            for j in 0..k {
-                let eid = indices[t * k + j];
-                let w = weights[t * k + j];
-                let y = self.layers[li].experts[eid].forward(&self.be, &mut self.scratch, xt, 1)?;
-                for d in 0..h {
-                    out[t * h + d] += w * y[d];
-                }
-            }
-        }
-        Ok((out, indices, weights, raw_logits, scores))
-    }
-
     /// Full-sequence quantized forward pass returning logits `[tokens.len(), vocab_size]`.
     pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let mut streams = self.embed_streams(tokens);
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
+        for li in 0..self.cfg.num_hidden_layers {
+            let lora_l = if self.lora_enabled {
+                self.lora.as_ref().map(|l| &l.layers[li])
+            } else {
+                None
+            };
+            streams = v4_layer_forward_infer(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                li,
+                streams,
+                tokens,
+                n_tok,
+                lora_l,
+                lscale,
+                None,
+            )?;
+        }
+        let hidden = self.collapse_streams(&streams, n_tok);
         let mut x_norm = vec![0.0f32; n_tok * h];
         let mut inv = vec![0.0f32; n_tok];
-
-        for li in 0..self.cfg.num_hidden_layers {
-            let (attn_in, _, h_post1, h_res1) = self.layers[li].attn_hc.pre_forward(&streams, n_tok);
-            rmsnorm_rows(&attn_in, &self.layers[li].input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let attn_out = self.csa_forward(li, &x_norm, n_tok, None)?;
-            streams = self.layers[li].attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
-
-            let (ffn_in, _, h_post2, h_res2) = self.layers[li].ffn_hc.pre_forward(&streams, n_tok);
-            rmsnorm_rows(&ffn_in, &self.layers[li].post_attention_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let (ffn_out, _, _, _, _) = self.moe_forward(li, &x_norm, tokens, n_tok)?;
-            streams = self.layers[li].ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok);
-        }
-
-        let hidden = self.collapse_streams(&streams, n_tok);
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
         let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
         sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
         Ok(logits)
+    }
+
+    /// Forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward(tokens)?;
+        let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
+        Ok((logits, lp))
     }
 
     /// Incremental quantized forward pass using compressed `CsaKvCache`.
@@ -2410,23 +4705,36 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let mut streams = self.embed_streams(tokens);
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
-
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
         for li in 0..self.cfg.num_hidden_layers {
-            let (attn_in, _, h_post1, h_res1) = self.layers[li].attn_hc.pre_forward(&streams, n_tok);
-            rmsnorm_rows(&attn_in, &self.layers[li].input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let attn_out = self.csa_forward(li, &x_norm, n_tok, Some(cache))?;
-            streams = self.layers[li].attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
-
-            let (ffn_in, _, h_post2, h_res2) = self.layers[li].ffn_hc.pre_forward(&streams, n_tok);
-            rmsnorm_rows(&ffn_in, &self.layers[li].post_attention_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-            let (ffn_out, _, _, _, _) = self.moe_forward(li, &x_norm, tokens, n_tok)?;
-            streams = self.layers[li].ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok);
+            let lora_l = if self.lora_enabled {
+                self.lora.as_ref().map(|l| &l.layers[li])
+            } else {
+                None
+            };
+            streams = v4_layer_forward_infer(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                li,
+                streams,
+                tokens,
+                n_tok,
+                lora_l,
+                lscale,
+                Some(cache),
+            )?;
         }
         cache.advance(n_tok);
-
         let hidden = self.collapse_streams(&streams, n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
         let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
         sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
@@ -2477,205 +4785,58 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         Ok(generated)
     }
 
-    /// Run one DeepSeek-V4 QLoRA SFT step (quantized forward + backward via `nf4_bwd`/`mxfp4_bwd` + AdamW).
-    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+    fn forward_train(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<V4Saved>)> {
         self.be.set_device(0)?;
-        if self.lora.is_none() {
-            return Err("sft_step: call init_lora first".into());
-        }
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
-        let m = self.cfg.hc_mult;
         let v = self.cfg.vocab_size;
-        let nh = self.cfg.num_attention_heads;
-        let hd = self.cfg.head_dim;
-        let rd = self.cfg.qk_rope_head_dim;
-        let qk_d = hd + rd;
-        let qr = self.cfg.q_lora_rank;
-        let lscale = self.lora.as_ref().unwrap().scale();
-
-        struct V4Saved {
-            h_pre1: Vec<f32>,
-            h_post1: Vec<f32>,
-            h_res1: Vec<f32>,
-            attn_in: Vec<f32>,
-            inv1: Vec<f32>,
-            x_norm1: Vec<f32>,
-            q_lat: Vec<f32>,
-            q_lat_inv: Vec<f32>,
-            q_lat_norm: Vec<f32>,
-            q_nope: Vec<f32>,
-            q_rope: Vec<f32>,
-            c_kv_raw: Vec<f32>,
-            c_kv_inv: Vec<f32>,
-            c_kv: Vec<f32>,
-            k_pe: Vec<f32>,
-            selected: Vec<Vec<usize>>,
-            probs: Vec<Vec<f32>>,
-            o_lat: Vec<f32>,
-            h_pre2: Vec<f32>,
-            h_post2: Vec<f32>,
-            h_res2: Vec<f32>,
-            ffn_in: Vec<f32>,
-            inv2: Vec<f32>,
-            x_norm2: Vec<f32>,
-            indices: Vec<usize>,
-            weights: Vec<f32>,
-            raw_logits: Vec<f32>,
-            scores: Vec<f32>,
-        }
-
+        let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
         let mut streams = self.embed_streams(tokens);
         let mut saved = Vec::with_capacity(self.cfg.num_hidden_layers);
-        let mut cos = vec![0.0f32; rd / 2];
-        let mut sin = vec![0.0f32; rd / 2];
-        let attn_scale = 1.0 / (qk_d as f32).sqrt();
-        let g = self.cfg.o_groups;
-        let hpg = nh / g;
-        let g_in = hpg * hd;
-        let g_rank = self.cfg.o_lora_rank / g;
-
         for li in 0..self.cfg.num_hidden_layers {
-            let (attn_in, h_pre1, h_post1, h_res1) = self.layers[li].attn_hc.pre_forward(&streams, n_tok);
-            let mut x_norm1 = vec![0.0f32; n_tok * h];
-            let mut inv1 = vec![0.0f32; n_tok];
-            rmsnorm_rows(&attn_in, &self.layers[li].input_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm1, &mut inv1);
-
-            let qa_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_a.as_ref());
-            let qb_ad = self.lora.as_ref().and_then(|l| l.layers[li].q_b.as_ref());
-            let kva_ad = self.lora.as_ref().and_then(|l| l.layers[li].kv_a.as_ref());
-            let ob_ad = self.lora.as_ref().and_then(|l| l.layers[li].o_b.as_ref());
-
-            let q_lat = self.layers[li].q_a_proj.forward_lora(&self.be, &mut self.scratch, &x_norm1, n_tok, qa_ad, lscale)?;
-            let mut q_lat_norm = vec![0.0f32; n_tok * qr];
-            let mut q_lat_inv = vec![0.0f32; n_tok];
-            rmsnorm_rows(&q_lat, &self.layers[li].q_a_norm, n_tok, qr, self.cfg.rms_norm_eps, &mut q_lat_norm, &mut q_lat_inv);
-            let q_full = self.layers[li].q_b_proj.forward_lora(&self.be, &mut self.scratch, &q_lat_norm, n_tok, qb_ad, lscale)?;
-
-            let mut q_nope = vec![0.0f32; n_tok * nh * hd];
-            let mut q_rope = vec![0.0f32; n_tok * nh * rd];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                for head in 0..nh {
-                    let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-                    q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd].copy_from_slice(&src[..hd]);
-                    let qrv = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    qrv.copy_from_slice(&src[hd..]);
-                    rope_apply(qrv, &cos, &sin);
-                }
-            }
-
-            let kv_a = self.layers[li].kv_a_proj.forward_lora(&self.be, &mut self.scratch, &x_norm1, n_tok, kva_ad, lscale)?;
-            let kv_out = hd + rd;
-            let mut c_kv_raw = vec![0.0f32; n_tok * hd];
-            let mut k_pe = vec![0.0f32; n_tok * rd];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                c_kv_raw[t * hd..(t + 1) * hd].copy_from_slice(&kv_a[t * kv_out..t * kv_out + hd]);
-                let kp = &mut k_pe[t * rd..(t + 1) * rd];
-                kp.copy_from_slice(&kv_a[t * kv_out + hd..(t + 1) * kv_out]);
-                rope_apply(kp, &cos, &sin);
-            }
-            let mut c_kv = vec![0.0f32; n_tok * hd];
-            let mut c_kv_inv = vec![0.0f32; n_tok];
-            rmsnorm_rows(&c_kv_raw, &self.layers[li].kv_a_norm, n_tok, hd, self.cfg.rms_norm_eps, &mut c_kv, &mut c_kv_inv);
-
-            let q_idx = self.layers[li].idx_wq.forward(&self.be, &mut self.scratch, &q_lat_norm, n_tok)?;
-            let k_idx = self.layers[li].idx_wk.forward(&self.be, &mut self.scratch, &x_norm1, n_tok)?;
-            let w_idx = self.layers[li].idx_weights.forward(&self.be, &mut self.scratch, &x_norm1, n_tok)?;
-
-            let mut ctx = vec![0.0f32; n_tok * nh * hd];
-            let mut selected = Vec::with_capacity(n_tok);
-            let mut probs = Vec::with_capacity(n_tok * nh);
-            let ih = self.cfg.index_n_heads;
-            let id = self.cfg.index_head_dim;
-            for t in 0..n_tok {
-                let sel = self.select_topk(&q_idx[t * ih * id..(t + 1) * ih * id], &w_idx[t * ih..(t + 1) * ih], &k_idx, t);
-                for head in 0..nh {
-                    let qn = &q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                    let qrv = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    let mut scs = vec![0.0f32; sel.len()];
-                    let mut mx = f32::NEG_INFINITY;
-                    for (idx, &ss) in sel.iter().enumerate() {
-                        let kv_s = &c_kv[ss * hd..(ss + 1) * hd];
-                        let kp_s = &k_pe[ss * rd..(ss + 1) * rd];
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += qn[d] * kv_s[d];
-                        }
-                        for d in 0..rd {
-                            dot += qrv[d] * kp_s[d];
-                        }
-                        scs[idx] = dot * attn_scale;
-                        if scs[idx] > mx {
-                            mx = scs[idx];
-                        }
-                    }
-                    let mut se = 0.0f32;
-                    for sc in &mut scs {
-                        *sc = (*sc - mx).exp();
-                        se += *sc;
-                    }
-                    let inv_e = 1.0 / se;
-                    for sc in &mut scs {
-                        *sc *= inv_e;
-                    }
-                    let dst = &mut ctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                    for (idx, &ss) in sel.iter().enumerate() {
-                        let p = scs[idx];
-                        let kv_s = &c_kv[ss * hd..(ss + 1) * hd];
-                        for d in 0..hd {
-                            dst[d] += p * kv_s[d];
-                        }
-                    }
-                    probs.push(scs);
-                }
-                selected.push(sel);
-            }
-
-            let mut o_lat = vec![0.0f32; n_tok * self.cfg.o_lora_rank];
-            for grp in 0..g {
-                let mut x_grp = vec![0.0f32; n_tok * g_in];
-                for t in 0..n_tok {
-                    x_grp[t * g_in..(t + 1) * g_in].copy_from_slice(&ctx[t * nh * hd + grp * g_in..t * nh * hd + (grp + 1) * g_in]);
-                }
-                let w_grp = &self.layers[li].o_a_proj[grp * g_rank * g_in..(grp + 1) * g_rank * g_in];
-                let mut y_grp = vec![0.0f32; n_tok * g_rank];
-                sgemm(false, true, n_tok, g_rank, g_in, 1.0, &x_grp, w_grp, 0.0, &mut y_grp);
-                for t in 0..n_tok {
-                    o_lat[t * self.cfg.o_lora_rank + grp * g_rank..t * self.cfg.o_lora_rank + (grp + 1) * g_rank]
-                        .copy_from_slice(&y_grp[t * g_rank..(t + 1) * g_rank]);
-                }
-            }
-            let attn_out = self.layers[li].o_b_proj.forward_lora(&self.be, &mut self.scratch, &o_lat, n_tok, ob_ad, lscale)?;
-            streams = self.layers[li].attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
-
-            let (ffn_in, h_pre2, h_post2, h_res2) = self.layers[li].ffn_hc.pre_forward(&streams, n_tok);
-            let mut x_norm2 = vec![0.0f32; n_tok * h];
-            let mut inv2 = vec![0.0f32; n_tok];
-            rmsnorm_rows(&ffn_in, &self.layers[li].post_attention_layernorm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm2, &mut inv2);
-            let (ffn_out, indices, weights, raw_logits, scores) = self.moe_forward(li, &x_norm2, tokens, n_tok)?;
-            streams = self.layers[li].ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok);
-
-            saved.push(V4Saved {
-                h_pre1, h_post1, h_res1, attn_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm,
-                q_nope, q_rope, c_kv_raw, c_kv_inv, c_kv, k_pe, selected, probs, o_lat,
-                h_pre2, h_post2, h_res2, ffn_in, inv2, x_norm2, indices, weights, raw_logits, scores,
-            });
+            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
+            let (st_out, s) = v4_layer_forward_train(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                streams,
+                tokens,
+                n_tok,
+                lora_l,
+                lscale,
+            )?;
+            streams = st_out;
+            saved.push(s);
         }
-
         let hidden = self.collapse_streams(&streams, n_tok);
         let mut h_final = vec![0.0f32; n_tok * h];
         let mut inv_final = vec![0.0f32; n_tok];
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
         let mut logits = vec![0.0f32; n_tok * v];
         sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
-        let (loss, dlogits) = cross_entropy(&logits, targets, v, -100);
+        Ok((logits, hidden, inv_final, saved))
+    }
 
+    fn backward_from_dlogits(
+        &mut self,
+        hidden: &[f32],
+        inv_final: &[f32],
+        saved: &[V4Saved],
+        dlogits: &[f32],
+        n_tok: usize,
+        grads: &mut [CsaLoraLayer],
+    ) -> BResult {
+        self.be.set_device(0)?;
+        let h = self.cfg.hidden_size;
+        let m = self.cfg.hc_mult;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
         let mut dh_final = vec![0.0f32; n_tok * h];
-        sgemm(false, false, n_tok, h, v, 1.0, &dlogits, &self.lm_head, 0.0, &mut dh_final);
+        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
         let mut dh = vec![0.0f32; n_tok * h];
-        rmsnorm_rows_bwd(&hidden, &self.norm, &inv_final, &dh_final, n_tok, h, &mut dh);
+        rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
 
         let inv_m = 1.0 / m as f32;
         let mut dstreams = vec![0.0f32; n_tok * m * h];
@@ -2687,302 +4848,984 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             }
         }
 
-        let mut grads = self.lora.as_ref().unwrap().zeros_like();
-        let e = self.cfg.n_routed_experts;
-        let k = self.cfg.num_experts_per_tok;
-
         for li in (0..self.cfg.num_hidden_layers).rev() {
-            let s = &saved[li];
-            // FFN dy from mHC post
-            let mut dffn_out = vec![0.0f32; n_tok * h];
-            for t in 0..n_tok {
-                for i in 0..m {
-                    let wp = s.h_post2[t * m + i];
-                    let dso = &dstreams[(t * m + i) * h..(t * m + i + 1) * h];
-                    for d in 0..h {
-                        dffn_out[t * h + d] += wp * dso[d];
-                    }
+            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
+            dstreams = v4_layer_backward_train(
+                &self.be,
+                &mut self.scratch,
+                &self.cfg,
+                &self.rope_inv_freq,
+                &self.layers[li],
+                &saved[li],
+                &dstreams,
+                n_tok,
+                lora_l,
+                Some(&mut grads[li]),
+                lscale,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Run one DeepSeek-V4 QLoRA SFT step (quantized forward + backward via `nf4_bwd`/`mxfp4_bwd` + AdamW).
+    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+        self.sft_step_batch(&[(tokens, targets)], lr, weight_decay)
+    }
+
+    /// Run one DeepSeek-V4 QLoRA SFT step accumulating gradients across a micro-batch.
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> BResult<f32> {
+        if self.lora.is_none() {
+            return Err("sft_step: call init_lora first".into());
+        }
+        if batch.is_empty() {
+            return Err("sft_step_batch: empty batch".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut grads = v4_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let scale = 1.0 / batch.len() as f32;
+        let mut loss_sum = 0.0f32;
+        for &(tokens, targets) in batch {
+            let (logits, hidden, inv_final, saved) = self.forward_train(tokens)?;
+            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+            if batch.len() > 1 {
+                for g in &mut dlogits {
+                    *g *= scale;
                 }
             }
-            let mut dx_norm2 = vec![0.0f32; n_tok * h];
-            if let Some(ref sh) = self.layers[li].shared_experts {
-                sh.backward(&self.be, &mut self.scratch, &s.x_norm2, &dffn_out, n_tok, &mut dx_norm2)?;
+            loss_sum += loss * scale;
+            self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, tokens.len(), &mut grads)?;
+        }
+        v4_adam_update_layers(
+            &mut self.lora.as_mut().unwrap().layers,
+            &grads,
+            self.adam.as_mut().unwrap(),
+            lr,
+            weight_decay,
+        );
+        Ok(loss_sum)
+    }
+
+    /// Exact Bradley-Terry DPO step on one `(chosen, rejected)` pair with frozen reference log-probs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpo_step(
+        &mut self,
+        chosen_tokens: &[u32],
+        chosen_targets: &[i32],
+        rejected_tokens: &[u32],
+        rejected_targets: &[i32],
+        ref_chosen_logp: f64,
+        ref_rejected_logp: f64,
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        self.dpo_step_batch(
+            &[(
+                chosen_tokens,
+                chosen_targets,
+                rejected_tokens,
+                rejected_targets,
+                ref_chosen_logp,
+                ref_rejected_logp,
+            )],
+            beta,
+            label_smoothing,
+            lr,
+            weight_decay,
+        )
+    }
+
+    /// Exact Bradley-Terry DPO step accumulating gradients over a batch of preference pairs.
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        if self.lora.is_none() {
+            return Err("dpo_step: call init_lora first".into());
+        }
+        if pairs.is_empty() {
+            return Err("dpo_step_batch: empty pairs".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut grads = v4_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let n_pairs = pairs.len() as f64;
+        let mut st = DeepSeekDpoStats::default();
+        for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
+            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train(c_toks)?;
+            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train(r_toks)?;
+            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+            let gc_s = (gc / n_pairs) as f32;
+            let gr_s = (gr / n_pairs) as f32;
+            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+            self.backward_from_dlogits(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+
+            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+            self.backward_from_dlogits(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+
+            let cr = beta * (pi_c - ref_c);
+            let rjr = beta * (pi_r - ref_r);
+            st.loss += loss / n_pairs;
+            st.margin += (cr - rjr) / n_pairs;
+            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+            st.chosen_reward += cr / n_pairs;
+            st.rejected_reward += rjr / n_pairs;
+        }
+        v4_adam_update_layers(
+            &mut self.lora.as_mut().unwrap().layers,
+            &grads,
+            self.adam.as_mut().unwrap(),
+            lr,
+            weight_decay,
+        );
+        Ok(st)
+    }
+
+    /// Exact clipped GRPO / masked policy-gradient step over grouped completions with `-100` prompt/tool masking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekGrpoStats> {
+        if self.lora.is_none() {
+            return Err("grpo_step: call init_lora first".into());
+        }
+        let v = self.cfg.vocab_size;
+        let denom = if token_norm {
+            samples
+                .iter()
+                .map(|s| s.targets.iter().filter(|&&t| t != -100 && t >= 0).count() as f64)
+                .sum::<f64>()
+        } else {
+            samples
+                .iter()
+                .filter(|s| s.targets.iter().any(|&t| t != -100 && t >= 0))
+                .count() as f64
+        }
+        .max(1.0);
+
+        let mut grads = v4_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let mut loss_sum = 0.0f64;
+        let mut kl_sum = 0.0f64;
+        let mut clipped = 0usize;
+        let mut total_tokens = 0usize;
+
+        for s in samples {
+            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
+                continue;
             }
-            let mut dgate_l = vec![0.0f32; n_tok * e];
-            let mut scaled_dout = vec![0.0f32; h];
-            let mut dw = vec![0.0f32; k];
-            let mut dsc = vec![0.0f32; k];
-            for t in 0..n_tok {
-                let xt = &s.x_norm2[t * h..(t + 1) * h];
-                let dxt = &mut dx_norm2[t * h..(t + 1) * h];
-                let dt = &dffn_out[t * h..(t + 1) * h];
-                for j in 0..k {
-                    let eid = s.indices[t * k + j];
-                    let w = s.weights[t * k + j];
-                    let y = self.layers[li].experts[eid].forward(&self.be, &mut self.scratch, xt, 1)?;
-                    let mut d = 0.0f32;
-                    for i in 0..h {
-                        d += dt[i] * y[i];
-                        scaled_dout[i] = dt[i] * w;
-                    }
-                    dw[j] = d;
-                    self.layers[li].experts[eid].backward(&self.be, &mut self.scratch, xt, &scaled_dout, 1, dxt)?;
+            if beta == 0.0 && s.advantage == 0.0 {
+                continue;
+            }
+            let (logits, hidden, inv_final, saved) = self.forward_train(s.tokens)?;
+            let lp = logprobs_from_logits(&logits, s.targets, v);
+            let old_lp = s.old_logprobs.unwrap_or(&lp);
+            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                s.targets,
+                s.advantage,
+                &lp,
+                old_lp,
+                ref_lp,
+                eps_lo,
+                eps_hi,
+                beta,
+                token_norm,
+                denom,
+            );
+            if st > 0 {
+                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
+                self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut grads)?;
+                loss_sum += sl;
+                kl_sum += sk;
+                clipped += sc;
+                total_tokens += st;
+            }
+        }
+        if total_tokens > 0 {
+            v4_adam_update_layers(
+                &mut self.lora.as_mut().unwrap().layers,
+                &grads,
+                self.adam.as_mut().unwrap(),
+                lr,
+                weight_decay,
+            );
+        }
+        Ok(DeepSeekGrpoStats {
+            loss: loss_sum,
+            kl_mean: if total_tokens > 0 { kl_sum / total_tokens as f64 } else { 0.0 },
+            clipped,
+            tokens: total_tokens,
+        })
+    }
+}
+
+// ----------------------------------------------------------------------------------------------- DeepSeek-V4 Multi-GPU GPipe Runner
+
+struct DeepSeekV4Stage<B: Backend> {
+    be: B,
+    device_id: usize,
+    range: Range<usize>,
+    layers: Vec<DevV4Layer>,
+    allocs: Vec<DPtr>,
+    scratch: DevScratch,
+    lora: Option<Vec<CsaLoraLayer>>,
+    adam: Option<AdamState>,
+}
+
+impl<B: Backend> Drop for DeepSeekV4Stage<B> {
+    fn drop(&mut self) {
+        let _ = self.be.set_device(self.device_id);
+        self.scratch.free_all(&self.be);
+        for &p in &self.allocs {
+            self.be.free(p);
+        }
+    }
+}
+
+/// Multi-GPU GPipe layer-sharded runner for DeepSeek-V4 (passing mHC streams across stage boundaries).
+pub struct DeepSeekV4PipeRunner<B: Backend> {
+    pub cfg: DeepSeekV4Config,
+    pub linear_format: LinearFormat,
+    embed_tokens: Vec<f32>,
+    stages: Vec<DeepSeekV4Stage<B>>,
+    norm: Vec<f32>,
+    lm_head: Vec<f32>,
+    rope_inv_freq: Vec<f32>,
+    lora_r: usize,
+    lora_alpha: f32,
+    lora_enabled: bool,
+}
+
+impl<B: Backend> DeepSeekV4PipeRunner<B> {
+    /// Load a DeepSeek-V4 `.hsfq` sharded evenly across `backends` (one backend per GPipe stage).
+    pub fn from_hsfq_sharded(
+        path: &Path,
+        backends: Vec<B>,
+        lora_r: usize,
+        lora_alpha: f32,
+    ) -> Result<Self, String> {
+        let devices: Vec<usize> = backends
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if i < b.device_count() { i } else { 0 })
+            .collect();
+        Self::from_hsfq_sharded_with_devices(path, backends, &devices, None, lora_r, lora_alpha, 42)
+    }
+
+    /// Load a DeepSeek-V4 `.hsfq` sharded across explicit `devices` and optional `split` layer counts.
+    pub fn from_hsfq_sharded_with_devices(
+        path: &Path,
+        backends: Vec<B>,
+        devices: &[usize],
+        split: Option<&[usize]>,
+        lora_r: usize,
+        lora_alpha: f32,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if backends.is_empty() || backends.len() != devices.len() {
+            return Err("gpipe v4: backends and devices must be non-empty and equal length".into());
+        }
+        let f = StFile::open(path)?;
+        if f.metadata.get("format").map(|s| s.as_str()) != Some(HSFQ_DEEPSEEK_V4_FORMAT) {
+            return Err(format!("{}: not a DeepSeek-V4 hsfq file", path.display()));
+        }
+        let cfg = DeepSeekV4Config::from_json_str(f.metadata.get("config_json").ok_or("hsfq: missing config_json")?)?;
+        let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("nf4"))?;
+        let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
+
+        let embed_tokens = f.read_f32("model.embed_tokens.weight")?;
+        let norm = f.read_f32("model.norm.weight")?;
+        let lm_head = if f.info("lm_head.weight").is_some() {
+            f.read_f32("lm_head.weight")?
+        } else {
+            embed_tokens.clone()
+        };
+
+        let mut stages = Vec::with_capacity(backends.len());
+        for ((be, &dev), range) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()) {
+            be.set_device(dev)?;
+            let mut allocs = Vec::new();
+            let mut layers = Vec::with_capacity(range.len());
+            for li in range.clone() {
+                layers.push(load_v4_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
+            }
+            stages.push(DeepSeekV4Stage {
+                be,
+                device_id: dev,
+                range,
+                layers,
+                allocs,
+                scratch: DevScratch::new(),
+                lora: None,
+                adam: None,
+            });
+        }
+
+        let rope_inv_freq = rope_inv_freq_yarn(
+            cfg.qk_rope_head_dim,
+            cfg.rope_theta,
+            cfg.rope_yarn_factor,
+            cfg.rope_original_max_position_embeddings,
+        );
+        let mut runner = Self {
+            cfg,
+            linear_format,
+            embed_tokens,
+            stages,
+            norm,
+            lm_head,
+            rope_inv_freq,
+            lora_r: 0,
+            lora_alpha: 0.0,
+            lora_enabled: true,
+        };
+        if lora_r > 0 {
+            runner.init_lora(lora_r, lora_alpha, seed);
+        }
+        Ok(runner)
+    }
+
+    /// Load a DeepSeek-V4 HF directory directly, quantizing and sharding evenly across `backends`.
+    pub fn from_hf_dir_sharded(
+        dir: &Path,
+        fmt: LinearFormat,
+        backends: Vec<B>,
+        lora_r: usize,
+        lora_alpha: f32,
+    ) -> Result<Self, String> {
+        let devices: Vec<usize> = backends
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if i < b.device_count() { i } else { 0 })
+            .collect();
+        Self::from_hf_dir_sharded_with_devices(dir, fmt, backends, &devices, None, lora_r, lora_alpha, 42)
+    }
+
+    /// Load a DeepSeek-V4 HF directory sharded across explicit `devices` and optional `split` layer counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hf_dir_sharded_with_devices(
+        dir: &Path,
+        fmt: LinearFormat,
+        backends: Vec<B>,
+        devices: &[usize],
+        split: Option<&[usize]>,
+        lora_r: usize,
+        lora_alpha: f32,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if backends.is_empty() || backends.len() != devices.len() {
+            return Err("gpipe v4: backends and devices must be non-empty and equal length".into());
+        }
+        let model = DeepSeekV4Model::load_hf_dir(dir)?;
+        let cfg = model.cfg.clone();
+        let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
+
+        let mut stages = Vec::with_capacity(backends.len());
+        for ((be, &dev), range) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()) {
+            be.set_device(dev)?;
+            let mut allocs = Vec::new();
+            let mut layers = Vec::with_capacity(range.len());
+            for li in range.clone() {
+                layers.push(load_v4_layer_model(&be, &cfg, &model.layers[li], fmt, &mut allocs)?);
+            }
+            stages.push(DeepSeekV4Stage {
+                be,
+                device_id: dev,
+                range,
+                layers,
+                allocs,
+                scratch: DevScratch::new(),
+                lora: None,
+                adam: None,
+            });
+        }
+
+        let rope_inv_freq = rope_inv_freq_yarn(
+            cfg.qk_rope_head_dim,
+            cfg.rope_theta,
+            cfg.rope_yarn_factor,
+            cfg.rope_original_max_position_embeddings,
+        );
+        let mut runner = Self {
+            cfg,
+            linear_format: fmt,
+            embed_tokens: model.embed_tokens,
+            stages,
+            norm: model.norm,
+            lm_head: model.lm_head,
+            rope_inv_freq,
+            lora_r: 0,
+            lora_alpha: 0.0,
+            lora_enabled: true,
+        };
+        if lora_r > 0 {
+            runner.init_lora(lora_r, lora_alpha, seed);
+        }
+        Ok(runner)
+    }
+
+    /// Return the layer range owned by each pipeline stage.
+    pub fn stage_ranges(&self) -> Vec<Range<usize>> {
+        self.stages.iter().map(|s| s.range.clone()).collect()
+    }
+
+    /// Total quantized linear layers across all stages.
+    pub fn quantized_linear_count(&self) -> usize {
+        self.stages.iter().map(|s| count_v4_quantized_layers(&s.layers)).sum()
+    }
+
+    /// Initialize QLoRA adapters + per-stage AdamW state (identical RNG order to single-device runner).
+    pub fn init_lora(&mut self, r: usize, alpha: f32, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let full = DeepSeekV4Lora::init(&self.cfg, r, alpha, &mut rng);
+        self.lora_r = r;
+        self.lora_alpha = alpha;
+        self.lora_enabled = true;
+        for st in &mut self.stages {
+            let slice = full.layers[st.range.clone()].to_vec();
+            let total = v4_lora_layers_numel(&slice);
+            st.lora = Some(slice);
+            st.adam = Some(AdamState::new(total));
+        }
+    }
+
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        self.lora_enabled = enabled;
+    }
+
+    pub fn lora_snapshot(&self) -> Option<DeepSeekV4Lora> {
+        if self.lora_r == 0 || self.stages.iter().any(|s| s.lora.is_none()) {
+            return None;
+        }
+        let mut layers = Vec::with_capacity(self.cfg.num_hidden_layers);
+        for st in &self.stages {
+            layers.extend_from_slice(st.lora.as_ref().unwrap());
+        }
+        Some(DeepSeekV4Lora { r: self.lora_r, alpha: self.lora_alpha, layers })
+    }
+
+    pub fn set_lora_snapshot(&mut self, set: &DeepSeekV4Lora) -> Result<(), String> {
+        if set.layers.len() != self.cfg.num_hidden_layers {
+            return Err("gpipe v4: lora snapshot layer count mismatch".into());
+        }
+        self.lora_r = set.r;
+        self.lora_alpha = set.alpha;
+        for st in &mut self.stages {
+            let slice = set.layers[st.range.clone()].to_vec();
+            let total = v4_lora_layers_numel(&slice);
+            if st.adam.as_ref().map_or(true, |a| a.m.len() != total) {
+                st.adam = Some(AdamState::new(total));
+            }
+            st.lora = Some(slice);
+        }
+        Ok(())
+    }
+
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        let snap = self.lora_snapshot().ok_or("save_lora: LoRA not initialized")?;
+        save_v4_lora_file(path, &self.cfg, snap.r, snap.alpha, &snap.layers)
+    }
+
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        let set = load_v4_lora_file(path, &self.cfg)?;
+        self.lora_r = set.r;
+        self.lora_alpha = set.alpha;
+        self.lora_enabled = true;
+        for st in &mut self.stages {
+            let slice = set.layers[st.range.clone()].to_vec();
+            let total = v4_lora_layers_numel(&slice);
+            st.lora = Some(slice);
+            st.adam = Some(AdamState::new(total));
+        }
+        Ok(())
+    }
+
+    fn lora_scale(&self) -> f32 {
+        if self.lora_enabled && self.lora_r > 0 {
+            self.lora_alpha / self.lora_r as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn embed_streams(&self, tokens: &[u32]) -> Vec<f32> {
+        let h = self.cfg.hidden_size;
+        let m = self.cfg.hc_mult;
+        let mut out = vec![0.0f32; tokens.len() * m * h];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let emb = &self.embed_tokens[tok as usize * h..(tok as usize + 1) * h];
+            for s in 0..m {
+                out[(t * m + s) * h..(t * m + s + 1) * h].copy_from_slice(emb);
+            }
+        }
+        out
+    }
+
+    fn collapse_streams(&self, streams: &[f32], n_tok: usize) -> Vec<f32> {
+        let h = self.cfg.hidden_size;
+        let m = self.cfg.hc_mult;
+        let inv_m = 1.0 / m as f32;
+        let mut out = vec![0.0f32; n_tok * h];
+        for t in 0..n_tok {
+            let dst = &mut out[t * h..(t + 1) * h];
+            for s in 0..m {
+                let src = &streams[(t * m + s) * h..(t * m + s + 1) * h];
+                for d in 0..h {
+                    dst[d] += src[d] * inv_m;
                 }
-                let sc_row = &s.scores[t * e..(t + 1) * e];
-                let lr_row = &s.raw_logits[t * e..(t + 1) * e];
-                if self.cfg.norm_topk_prob && k > 1 {
-                    let sum_s: f32 = (0..k).map(|j| sc_row[s.indices[t * k + j]]).sum();
-                    let denom = sum_s + 1e-20;
-                    let dot_ws: f32 = (0..k)
-                        .map(|j| dw[j] * self.cfg.routed_scaling_factor * (sc_row[s.indices[t * k + j]] / denom))
-                        .sum();
-                    for j in 0..k {
-                        dsc[j] = (dw[j] * self.cfg.routed_scaling_factor - dot_ws) / denom;
-                    }
+            }
+        }
+        out
+    }
+
+    /// Full-sequence sharded forward pass across all GPipe stages (passing mHC streams across boundaries).
+    pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut streams = self.embed_streams(tokens);
+        let lscale = self.lora_scale();
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            for (local_i, layer) in st.layers.iter().enumerate() {
+                let global_li = st.range.start + local_i;
+                let lora_l = if self.lora_enabled {
+                    st.lora.as_ref().map(|v| &v[local_i])
                 } else {
-                    for j in 0..k {
-                        dsc[j] = dw[j] * self.cfg.routed_scaling_factor;
-                    }
-                }
-                let dl = &mut dgate_l[t * e..(t + 1) * e];
-                match self.cfg.scoring_func {
-                    V4ScoringFunc::SqrtSoftplus => {
-                        for j in 0..k {
-                            let eid = s.indices[t * k + j];
-                            dl[eid] += dsc[j] * sqrtsoftplus_grad(lr_row[eid]);
-                        }
-                    }
-                    V4ScoringFunc::Sigmoid => {
-                        for j in 0..k {
-                            let eid = s.indices[t * k + j];
-                            let sv = sc_row[eid];
-                            dl[eid] += dsc[j] * sv * (1.0 - sv);
-                        }
-                    }
-                    V4ScoringFunc::Softmax => {
-                        let dot_p: f32 = (0..k).map(|j| sc_row[s.indices[t * k + j]] * dsc[j]).sum();
-                        for j in 0..k {
-                            let eid = s.indices[t * k + j];
-                            dl[eid] += sc_row[eid] * dsc[j];
-                        }
-                        for eid in 0..e {
-                            dl[eid] -= sc_row[eid] * dot_p;
-                        }
-                    }
-                }
+                    None
+                };
+                streams = v4_layer_forward_infer(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    layer,
+                    global_li,
+                    streams,
+                    tokens,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                    None,
+                )?;
             }
-            sgemm(false, false, n_tok, h, e, 1.0, &dgate_l, &self.layers[li].gate_weight, 1.0, &mut dx_norm2);
-            let mut dffn_in = vec![0.0f32; n_tok * h];
-            rmsnorm_rows_bwd(&s.ffn_in, &self.layers[li].post_attention_layernorm, &s.inv2, &dx_norm2, n_tok, h, &mut dffn_in);
-
-            // Propagate through FFN mHC residual (linear part through H_res2^T and H_pre2)
-            let mut dstreams_mid = vec![0.0f32; n_tok * m * h];
-            for t in 0..n_tok {
-                for j in 0..m {
-                    let dst = &mut dstreams_mid[(t * m + j) * h..(t * m + j + 1) * h];
-                    let wp = s.h_pre2[t * m + j];
-                    for d in 0..h {
-                        dst[d] = wp * dffn_in[t * h + d];
-                    }
-                    for i in 0..m {
-                        let wr = s.h_res2[t * m * m + i * m + j];
-                        let dso = &dstreams[(t * m + i) * h..(t * m + i + 1) * h];
-                        for d in 0..h {
-                            dst[d] += wr * dso[d];
-                        }
-                    }
-                }
-            }
-
-            // CSA dy from mHC post
-            let mut dattn_out = vec![0.0f32; n_tok * h];
-            for t in 0..n_tok {
-                for i in 0..m {
-                    let wp = s.h_post1[t * m + i];
-                    let dso = &dstreams_mid[(t * m + i) * h..(t * m + i + 1) * h];
-                    for d in 0..h {
-                        dattn_out[t * h + d] += wp * dso[d];
-                    }
-                }
-            }
-
-            // o_b_proj backward
-            let mut do_lat = vec![0.0f32; n_tok * self.cfg.o_lora_rank];
-            self.layers[li].o_b_proj.backward_lora(
-                &self.be,
-                &mut self.scratch,
-                &s.o_lat,
-                &dattn_out,
-                n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].o_b.as_ref()),
-                grads.layers[li].o_b.as_mut(),
-                lscale,
-                &mut do_lat,
-            )?;
-
-            // Grouped o_a_proj backward
-            let mut dctx = vec![0.0f32; n_tok * nh * hd];
-            for grp in 0..g {
-                let mut dy_grp = vec![0.0f32; n_tok * g_rank];
-                for t in 0..n_tok {
-                    dy_grp[t * g_rank..(t + 1) * g_rank]
-                        .copy_from_slice(&do_lat[t * self.cfg.o_lora_rank + grp * g_rank..t * self.cfg.o_lora_rank + (grp + 1) * g_rank]);
-                }
-                let w_grp = &self.layers[li].o_a_proj[grp * g_rank * g_in..(grp + 1) * g_rank * g_in];
-                let mut dx_grp = vec![0.0f32; n_tok * g_in];
-                sgemm(false, false, n_tok, g_in, g_rank, 1.0, &dy_grp, w_grp, 0.0, &mut dx_grp);
-                for t in 0..n_tok {
-                    dctx[t * nh * hd + grp * g_in..t * nh * hd + (grp + 1) * g_in].copy_from_slice(&dx_grp[t * g_in..(t + 1) * g_in]);
-                }
-            }
-
-            // Sparse/Dense CSA attention backward
-            let mut dq_nope = vec![0.0f32; n_tok * nh * hd];
-            let mut dq_rope = vec![0.0f32; n_tok * nh * rd];
-            let mut dc_kv = vec![0.0f32; n_tok * hd];
-            let mut dk_pe = vec![0.0f32; n_tok * rd];
-            for t in 0..n_tok {
-                let sel = &s.selected[t];
-                for head in 0..nh {
-                    let pr = &s.probs[t * nh + head];
-                    let dctx_h = &dctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                    let mut dprobs = vec![0.0f32; sel.len()];
-                    let mut dot_pd = 0.0f32;
-                    for (idx, &ss) in sel.iter().enumerate() {
-                        let kv_s = &s.c_kv[ss * hd..(ss + 1) * hd];
-                        let mut dp = 0.0f32;
-                        for d in 0..hd {
-                            dp += dctx_h[d] * kv_s[d];
-                            dc_kv[ss * hd + d] += pr[idx] * dctx_h[d];
-                        }
-                        dprobs[idx] = dp;
-                        dot_pd += pr[idx] * dp;
-                    }
-                    let qn = &s.q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                    let qrv = &s.q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    let dqn = &mut dq_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-                    let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    for (idx, &ss) in sel.iter().enumerate() {
-                        let ds = pr[idx] * (dprobs[idx] - dot_pd) * attn_scale;
-                        let kv_s = &s.c_kv[ss * hd..(ss + 1) * hd];
-                        let kp_s = &s.k_pe[ss * rd..(ss + 1) * rd];
-                        for d in 0..hd {
-                            dqn[d] += ds * kv_s[d];
-                            dc_kv[ss * hd + d] += ds * qn[d];
-                        }
-                        for d in 0..rd {
-                            dqr[d] += ds * kp_s[d];
-                            dk_pe[ss * rd + d] += ds * qrv[d];
-                        }
-                    }
-                }
-            }
-
-            let mut dc_kv_raw = vec![0.0f32; n_tok * hd];
-            rmsnorm_rows_bwd(&s.c_kv_raw, &self.layers[li].kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, hd, &mut dc_kv_raw);
-            let kv_out = hd + rd;
-            let mut dkv_a = vec![0.0f32; n_tok * kv_out];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                dkv_a[t * kv_out..t * kv_out + hd].copy_from_slice(&dc_kv_raw[t * hd..(t + 1) * hd]);
-                let dkp = &mut dk_pe[t * rd..(t + 1) * rd];
-                rope_apply_bwd(dkp, &cos, &sin);
-                dkv_a[t * kv_out + hd..(t + 1) * kv_out].copy_from_slice(dkp);
-            }
-            let mut dx_norm1 = vec![0.0f32; n_tok * h];
-            self.layers[li].kv_a_proj.backward_lora(
-                &self.be,
-                &mut self.scratch,
-                &s.x_norm1,
-                &dkv_a,
-                n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].kv_a.as_ref()),
-                grads.layers[li].kv_a.as_mut(),
-                lscale,
-                &mut dx_norm1,
-            )?;
-
-            let mut dq_full = vec![0.0f32; n_tok * nh * qk_d];
-            for t in 0..n_tok {
-                rope_cs_simple(&self.rope_inv_freq, t, &mut cos, &mut sin);
-                for head in 0..nh {
-                    let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-                    rope_apply_bwd(dqr, &cos, &sin);
-                    let dst = &mut dq_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-                    dst[..hd].copy_from_slice(&dq_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd]);
-                    dst[hd..].copy_from_slice(dqr);
-                }
-            }
-            let mut dq_lat_norm = vec![0.0f32; n_tok * qr];
-            self.layers[li].q_b_proj.backward_lora(
-                &self.be,
-                &mut self.scratch,
-                &s.q_lat_norm,
-                &dq_full,
-                n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].q_b.as_ref()),
-                grads.layers[li].q_b.as_mut(),
-                lscale,
-                &mut dq_lat_norm,
-            )?;
-            let mut dq_lat = vec![0.0f32; n_tok * qr];
-            rmsnorm_rows_bwd(&s.q_lat, &self.layers[li].q_a_norm, &s.q_lat_inv, &dq_lat_norm, n_tok, qr, &mut dq_lat);
-            self.layers[li].q_a_proj.backward_lora(
-                &self.be,
-                &mut self.scratch,
-                &s.x_norm1,
-                &dq_lat,
-                n_tok,
-                self.lora.as_ref().and_then(|l| l.layers[li].q_a.as_ref()),
-                grads.layers[li].q_a.as_mut(),
-                lscale,
-                &mut dx_norm1,
-            )?;
-
-            let mut dattn_in = vec![0.0f32; n_tok * h];
-            rmsnorm_rows_bwd(&s.attn_in, &self.layers[li].input_layernorm, &s.inv1, &dx_norm1, n_tok, h, &mut dattn_in);
-
-            let mut dstreams_prev = vec![0.0f32; n_tok * m * h];
-            for t in 0..n_tok {
-                for j in 0..m {
-                    let dst = &mut dstreams_prev[(t * m + j) * h..(t * m + j + 1) * h];
-                    let wp = s.h_pre1[t * m + j];
-                    for d in 0..h {
-                        dst[d] = wp * dattn_in[t * h + d];
-                    }
-                    for i in 0..m {
-                        let wr = s.h_res1[t * m * m + i * m + j];
-                        let dso = &dstreams_mid[(t * m + i) * h..(t * m + i + 1) * h];
-                        for d in 0..h {
-                            dst[d] += wr * dso[d];
-                        }
-                    }
-                }
-            }
-            dstreams = dstreams_prev;
         }
+        let hidden = self.collapse_streams(&streams, n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
+        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
+        Ok(logits)
+    }
 
-        // AdamW step on LoRA adapters
-        let lora = self.lora.as_mut().unwrap();
-        let adam = self.adam.as_mut().unwrap();
-        adam.step += 1;
-        let bc1 = 1.0 - 0.9f32.powi(adam.step as i32);
-        let bc2 = 1.0 - 0.999f32.powi(adam.step as i32);
-        let mut off = 0usize;
-        for (lp, lg) in lora.layers.iter_mut().zip(grads.layers.iter()) {
-            for (ap, ag) in [(&mut lp.q_a, &lg.q_a), (&mut lp.q_b, &lg.q_b), (&mut lp.kv_a, &lg.kv_a), (&mut lp.o_b, &lg.o_b)] {
-                if let (Some(p), Some(g)) = (ap.as_mut(), ag.as_ref()) {
-                    let na = p.a.len();
-                    AdamState::update_slice(&mut p.a, &g.a, &mut adam.m[off..off + na], &mut adam.v[off..off + na], lr, weight_decay, bc1, bc2);
-                    off += na;
-                    let nb = p.b.len();
-                    AdamState::update_slice(&mut p.b, &g.b, &mut adam.m[off..off + nb], &mut adam.v[off..off + nb], lr, weight_decay, bc1, bc2);
-                    off += nb;
+    /// Sharded forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward(tokens)?;
+        let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
+        Ok((logits, lp))
+    }
+
+    /// Incremental sharded forward pass using compressed `CsaKvCache`.
+    pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut CsaKvCache) -> BResult<Vec<f32>> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut streams = self.embed_streams(tokens);
+        let lscale = self.lora_scale();
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            for (local_i, layer) in st.layers.iter().enumerate() {
+                let global_li = st.range.start + local_i;
+                let lora_l = if self.lora_enabled {
+                    st.lora.as_ref().map(|v| &v[local_i])
+                } else {
+                    None
+                };
+                streams = v4_layer_forward_infer(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    layer,
+                    global_li,
+                    streams,
+                    tokens,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                    Some(cache),
+                )?;
+            }
+        }
+        cache.advance(n_tok);
+        let hidden = self.collapse_streams(&streams, n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
+        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
+        Ok(logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err("deepseek_v4 pipe runner: empty prompt".into());
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let mut cache = CsaKvCache::new(&self.cfg);
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut logits = self.forward_with_cache(prompt, &mut cache)?;
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache)?;
+            }
+        }
+        Ok(generated)
+    }
+
+    fn forward_train_stages(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<Vec<V4Saved>>)> {
+        if self.lora_r == 0 {
+            return Err("gpipe v4: call init_lora first".into());
+        }
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut streams = self.embed_streams(tokens);
+        let mut stage_saved = Vec::with_capacity(self.stages.len());
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            let mut saved = Vec::with_capacity(st.layers.len());
+            for (local_i, layer) in st.layers.iter().enumerate() {
+                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
+                let (st_out, s) = v4_layer_forward_train(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    layer,
+                    streams,
+                    tokens,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                )?;
+                streams = st_out;
+                saved.push(s);
+            }
+            stage_saved.push(saved);
+        }
+        let hidden = self.collapse_streams(&streams, n_tok);
+        let mut h_final = vec![0.0f32; n_tok * h];
+        let mut inv_final = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
+        let mut logits = vec![0.0f32; n_tok * v];
+        sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
+        Ok((logits, hidden, inv_final, stage_saved))
+    }
+
+    fn backward_train_stages(
+        &mut self,
+        hidden: &[f32],
+        inv_final: &[f32],
+        stage_saved: &[Vec<V4Saved>],
+        dlogits: &[f32],
+        n_tok: usize,
+        stage_grads: &mut [Vec<CsaLoraLayer>],
+    ) -> BResult {
+        let h = self.cfg.hidden_size;
+        let m = self.cfg.hc_mult;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut dh_final = vec![0.0f32; n_tok * h];
+        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
+        let mut dh = vec![0.0f32; n_tok * h];
+        rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
+
+        let inv_m = 1.0 / m as f32;
+        let mut dstreams = vec![0.0f32; n_tok * m * h];
+        for t in 0..n_tok {
+            for s in 0..m {
+                for d in 0..h {
+                    dstreams[(t * m + s) * h + d] = dh[t * h + d] * inv_m;
                 }
             }
         }
-        let _ = sinkhorn_knopp; // keep import clean
-        Ok(loss)
+
+        for si in (0..self.stages.len()).rev() {
+            let st = &mut self.stages[si];
+            st.be.set_device(st.device_id)?;
+            for local_i in (0..st.layers.len()).rev() {
+                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
+                dstreams = v4_layer_backward_train(
+                    &st.be,
+                    &mut st.scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    &st.layers[local_i],
+                    &stage_saved[si][local_i],
+                    &dstreams,
+                    n_tok,
+                    lora_l,
+                    Some(&mut stage_grads[si][local_i]),
+                    lscale,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_stage_grads(&self) -> Result<Vec<Vec<CsaLoraLayer>>, String> {
+        let mut out = Vec::with_capacity(self.stages.len());
+        for st in &self.stages {
+            let l = st.lora.as_ref().ok_or("gpipe v4: call init_lora first")?;
+            out.push(v4_lora_layers_zeros_like(l));
+        }
+        Ok(out)
+    }
+
+    fn apply_stage_adam(&mut self, stage_grads: &[Vec<CsaLoraLayer>], lr: f32, weight_decay: f32) {
+        for (st, g) in self.stages.iter_mut().zip(stage_grads.iter()) {
+            v4_adam_update_layers(
+                st.lora.as_mut().unwrap(),
+                g,
+                st.adam.as_mut().unwrap(),
+                lr,
+                weight_decay,
+            );
+        }
+    }
+
+    /// Run one GPipe sharded DeepSeek-V4 SFT step.
+    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+        self.sft_step_batch(&[(tokens, targets)], lr, weight_decay)
+    }
+
+    /// Run one GPipe sharded DeepSeek-V4 SFT step with micro-batch gradient accumulation across stages.
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> BResult<f32> {
+        if batch.is_empty() {
+            return Err("gpipe v4 sft_step_batch: empty batch".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let scale = 1.0 / batch.len() as f32;
+        let mut loss_sum = 0.0f32;
+        for &(tokens, targets) in batch {
+            let (logits, hidden, inv_final, stage_saved) = self.forward_train_stages(tokens)?;
+            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+            if batch.len() > 1 {
+                for g in &mut dlogits {
+                    *g *= scale;
+                }
+            }
+            loss_sum += loss * scale;
+            self.backward_train_stages(&hidden, &inv_final, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
+        }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(loss_sum)
+    }
+
+    /// Run one GPipe sharded DeepSeek-V4 Bradley-Terry DPO step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpo_step(
+        &mut self,
+        chosen_tokens: &[u32],
+        chosen_targets: &[i32],
+        rejected_tokens: &[u32],
+        rejected_targets: &[i32],
+        ref_chosen_logp: f64,
+        ref_rejected_logp: f64,
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        self.dpo_step_batch(
+            &[(
+                chosen_tokens,
+                chosen_targets,
+                rejected_tokens,
+                rejected_targets,
+                ref_chosen_logp,
+                ref_rejected_logp,
+            )],
+            beta,
+            label_smoothing,
+            lr,
+            weight_decay,
+        )
+    }
+
+    /// Run one GPipe sharded DeepSeek-V4 Bradley-Terry DPO step with micro-batch gradient accumulation.
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        if pairs.is_empty() {
+            return Err("gpipe v4 dpo_step_batch: empty pairs".into());
+        }
+        let v = self.cfg.vocab_size;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let n_pairs = pairs.len() as f64;
+        let mut st = DeepSeekDpoStats::default();
+        for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
+            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train_stages(c_toks)?;
+            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train_stages(r_toks)?;
+            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+            let gc_s = (gc / n_pairs) as f32;
+            let gr_s = (gr / n_pairs) as f32;
+            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+            self.backward_train_stages(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+
+            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+            self.backward_train_stages(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+
+            let cr = beta * (pi_c - ref_c);
+            let rjr = beta * (pi_r - ref_r);
+            st.loss += loss / n_pairs;
+            st.margin += (cr - rjr) / n_pairs;
+            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+            st.chosen_reward += cr / n_pairs;
+            st.rejected_reward += rjr / n_pairs;
+        }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(st)
+    }
+
+    /// Run one GPipe sharded DeepSeek-V4 clipped GRPO step across grouped completions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekGrpoStats> {
+        let v = self.cfg.vocab_size;
+        let denom = if token_norm {
+            samples
+                .iter()
+                .map(|s| s.targets.iter().filter(|&&t| t != -100 && t >= 0).count() as f64)
+                .sum::<f64>()
+        } else {
+            samples
+                .iter()
+                .filter(|s| s.targets.iter().any(|&t| t != -100 && t >= 0))
+                .count() as f64
+        }
+        .max(1.0);
+
+        let mut stage_grads = self.zero_stage_grads()?;
+        let mut loss_sum = 0.0f64;
+        let mut kl_sum = 0.0f64;
+        let mut clipped = 0usize;
+        let mut total_tokens = 0usize;
+
+        for s in samples {
+            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
+                continue;
+            }
+            if beta == 0.0 && s.advantage == 0.0 {
+                continue;
+            }
+            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s.tokens)?;
+            let lp = logprobs_from_logits(&logits, s.targets, v);
+            let old_lp = s.old_logprobs.unwrap_or(&lp);
+            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                s.targets,
+                s.advantage,
+                &lp,
+                old_lp,
+                ref_lp,
+                eps_lo,
+                eps_hi,
+                beta,
+                token_norm,
+                denom,
+            );
+            if st > 0 {
+                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
+                self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut stage_grads)?;
+                loss_sum += sl;
+                kl_sum += sk;
+                clipped += sc;
+                total_tokens += st;
+            }
+        }
+        if total_tokens > 0 {
+            self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        }
+        Ok(DeepSeekGrpoStats {
+            loss: loss_sum,
+            kl_mean: if total_tokens > 0 { kl_sum / total_tokens as f64 } else { 0.0 },
+            clipped,
+            tokens: total_tokens,
+        })
     }
 }
 
@@ -3126,6 +5969,253 @@ mod tests {
             }
             assert!(last_loss < loss0, "V4 {} QLoRA loss did not decrease: {loss0} -> {last_loss}", fmt.name());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v3_gpipe_2stage_matches_single_device_fwd_bwd_and_sft() {
+        let cfg = tiny_v3_cfg();
+        let fp32 = DeepSeekV3Model::random_tiny(cfg, 19);
+        let dir = std::env::temp_dir().join(format!("helium_dsv3_gpipe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fp32.save_hf_dir(&dir, Dtype::F32).unwrap();
+
+        let hsfq = dir.join("v3_nf4.hsfq");
+        convert_deepseek_v3_to_hsfq(&dir, &hsfq, LinearFormat::Nf4).unwrap();
+
+        let mut single = DeepSeekV3BackendRunner::load_hsfq(HostBackend::new(1), &hsfq).unwrap();
+        let mut pipe = DeepSeekV3PipeRunner::from_hsfq_sharded(
+            &hsfq,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(pipe.stage_ranges(), vec![0..1, 1..2]);
+        assert_eq!(pipe.quantized_linear_count(), single.quantized_linear_count());
+
+        let tokens = [3u32, 9, 14, 2, 7];
+        let targets = [-100i32, 14, 2, 7, 11];
+
+        // Forward logits & logprobs parity
+        let (l_single, lp_single) = single.forward_logits_and_logprobs(&tokens, &targets).unwrap();
+        let (l_pipe, lp_pipe) = pipe.forward_logits_and_logprobs(&tokens, &targets).unwrap();
+        let max_fwd_diff = l_single
+            .iter()
+            .zip(l_pipe.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_fwd_diff < 1e-4, "V3 GPipe forward max_diff {max_fwd_diff}");
+        let max_lp_diff = lp_single
+            .iter()
+            .zip(lp_pipe.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_lp_diff < 1e-4, "V3 GPipe logprobs max_diff {max_lp_diff}");
+
+        // SFT parity + loss decrease
+        single.init_lora(4, 8.0, 77);
+        pipe.init_lora(4, 8.0, 77);
+        let mut first_loss = 0.0f32;
+        let mut last_loss = 0.0f32;
+        for step in 0..6 {
+            let ls = single.sft_step(&tokens, &targets, 2e-2, 0.0).unwrap();
+            let lp = pipe.sft_step(&tokens, &targets, 2e-2, 0.0).unwrap();
+            assert!((ls - lp).abs() < 1e-4, "V3 GPipe SFT step {step} loss mismatch: {ls} vs {lp}");
+            if step == 0 {
+                first_loss = lp;
+            }
+            last_loss = lp;
+        }
+        assert!(last_loss < first_loss, "V3 GPipe SFT loss did not decrease: {first_loss} -> {last_loss}");
+
+        // Post-SFT forward logits parity
+        let l_single_after = single.forward(&tokens).unwrap();
+        let l_pipe_after = pipe.forward(&tokens).unwrap();
+        let max_after_diff = l_single_after
+            .iter()
+            .zip(l_pipe_after.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_after_diff < 1e-4, "V3 GPipe post-SFT max_diff {max_after_diff}");
+
+        // Save/load LoRA round-trip parity
+        let lora_path = dir.join("v3_lora.safetensors");
+        pipe.save_lora(&lora_path).unwrap();
+        let mut pipe2 = DeepSeekV3PipeRunner::from_hsfq_sharded(
+            &hsfq,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        pipe2.load_lora(&lora_path).unwrap();
+        let l_reloaded = pipe2.forward(&tokens).unwrap();
+        let max_reload_diff = l_pipe_after
+            .iter()
+            .zip(l_reloaded.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_reload_diff < 1e-5, "V3 LoRA reload max_diff {max_reload_diff}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v4_gpipe_2stage_matches_single_device_fwd_bwd_dpo_and_grpo() {
+        let mut cfg = DeepSeekV4Config::tiny_fixture();
+        cfg.moe_intermediate_size = 64;
+        let fp32 = DeepSeekV4Model::init_random(cfg, 51);
+        let dir = std::env::temp_dir().join(format!("helium_dsv4_gpipe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fp32.save_hf_dir(&dir, Dtype::F32).unwrap();
+
+        let hsfq = dir.join("v4_mxfp4.hsfq");
+        convert_deepseek_v4_to_hsfq(&dir, &hsfq, LinearFormat::MxFp4).unwrap();
+
+        let mut single = DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &hsfq).unwrap();
+        let mut pipe = DeepSeekV4PipeRunner::from_hsfq_sharded(
+            &hsfq,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(pipe.stage_ranges().len(), 2);
+        assert_eq!(pipe.stage_ranges()[0].end, pipe.stage_ranges()[1].start);
+        assert_eq!(pipe.stage_ranges()[1].end, single.cfg.num_hidden_layers);
+        assert_eq!(pipe.quantized_linear_count(), single.quantized_linear_count());
+
+        let tokens = [4u32, 12, 8, 19, 5];
+        let targets = [-100i32, -100, 19, 5, 22];
+
+        // 1. Forward logits parity (mHC streams across stage boundary)
+        let l_single = single.forward(&tokens).unwrap();
+        let l_pipe = pipe.forward(&tokens).unwrap();
+        let max_fwd_diff = l_single
+            .iter()
+            .zip(l_pipe.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_fwd_diff < 1e-4, "V4 GPipe forward max_diff {max_fwd_diff}");
+
+        // 2. SFT parity + loss drop
+        single.init_lora(4, 8.0, 88);
+        pipe.init_lora(4, 8.0, 88);
+        let mut sft0 = 0.0f32;
+        let mut sft_last = 0.0f32;
+        for step in 0..5 {
+            let ls = single.sft_step(&tokens, &targets, 2e-2, 0.0).unwrap();
+            let lp = pipe.sft_step(&tokens, &targets, 2e-2, 0.0).unwrap();
+            assert!((ls - lp).abs() < 1e-4, "V4 GPipe SFT step {step} mismatch: {ls} vs {lp}");
+            if step == 0 {
+                sft0 = lp;
+            }
+            sft_last = lp;
+        }
+        assert!(sft_last < sft0, "V4 GPipe SFT loss did not drop: {sft0} -> {sft_last}");
+
+        let sft_diff = single
+            .forward(&tokens)
+            .unwrap()
+            .iter()
+            .zip(pipe.forward(&tokens).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(sft_diff < 1e-4, "V4 GPipe post-SFT logits max_diff {sft_diff}");
+
+        // 3. DPO parity + margin increase
+        single.init_lora(4, 8.0, 99);
+        pipe.init_lora(4, 8.0, 99);
+        let c_toks = [4u32, 12, 8, 19, 5];
+        let c_tgs = [-100i32, -100, 19, 5, 22];
+        let r_toks = [4u32, 12, 8, 3, 7];
+        let r_tgs = [-100i32, -100, 3, 7, 15];
+        let ref_c: f64 = single
+            .forward_logits_and_logprobs(&c_toks, &c_tgs)
+            .unwrap()
+            .1
+            .iter()
+            .map(|&x| x as f64)
+            .sum();
+        let ref_r: f64 = single
+            .forward_logits_and_logprobs(&r_toks, &r_tgs)
+            .unwrap()
+            .1
+            .iter()
+            .map(|&x| x as f64)
+            .sum();
+
+        let mut margin0 = 0.0f64;
+        let mut margin_last = 0.0f64;
+        for step in 0..6 {
+            let ds = single
+                .dpo_step(&c_toks, &c_tgs, &r_toks, &r_tgs, ref_c, ref_r, 0.2, 0.0, 2e-2, 0.0)
+                .unwrap();
+            let dp = pipe
+                .dpo_step(&c_toks, &c_tgs, &r_toks, &r_tgs, ref_c, ref_r, 0.2, 0.0, 2e-2, 0.0)
+                .unwrap();
+            assert!(
+                (ds.loss - dp.loss).abs() < 1e-4 && (ds.margin - dp.margin).abs() < 1e-4,
+                "V4 GPipe DPO step {step} mismatch: {ds:?} vs {dp:?}"
+            );
+            if step == 0 {
+                margin0 = dp.margin;
+            }
+            margin_last = dp.margin;
+        }
+        assert!(margin0.abs() < 1e-3, "initial DPO margin should be ~0, got {margin0}");
+        assert!(margin_last > 0.05, "V4 GPipe DPO margin did not increase: {margin0} -> {margin_last}");
+
+        let dpo_diff = single
+            .forward(&c_toks)
+            .unwrap()
+            .iter()
+            .zip(pipe.forward(&c_toks).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(dpo_diff < 1e-4, "V4 GPipe post-DPO logits max_diff {dpo_diff}");
+
+        // 4. GRPO parity (with -100 prompt masking + KL penalty)
+        single.init_lora(4, 8.0, 105);
+        pipe.init_lora(4, 8.0, 105);
+        let (_, ref_lp_c) = single.forward_logits_and_logprobs(&c_toks, &c_tgs).unwrap();
+        let (_, ref_lp_r) = single.forward_logits_and_logprobs(&r_toks, &r_tgs).unwrap();
+        let samples = [
+            DeepSeekGrpoSample {
+                tokens: &c_toks,
+                targets: &c_tgs,
+                advantage: 1.0,
+                old_logprobs: Some(&ref_lp_c),
+                ref_logprobs: Some(&ref_lp_c),
+            },
+            DeepSeekGrpoSample {
+                tokens: &r_toks,
+                targets: &r_tgs,
+                advantage: -1.0,
+                old_logprobs: Some(&ref_lp_r),
+                ref_logprobs: Some(&ref_lp_r),
+            },
+        ];
+        for step in 0..3 {
+            let gs = single.grpo_step(&samples, 0.2, 0.2, 0.02, false, 2e-2, 0.0).unwrap();
+            let gp = pipe.grpo_step(&samples, 0.2, 0.2, 0.02, false, 2e-2, 0.0).unwrap();
+            assert!(
+                (gs.loss - gp.loss).abs() < 1e-4 && (gs.kl_mean - gp.kl_mean).abs() < 1e-4,
+                "V4 GPipe GRPO step {step} mismatch: {gs:?} vs {gp:?}"
+            );
+            assert_eq!(gs.tokens, 6);
+            assert_eq!(gp.tokens, 6);
+        }
+        let grpo_diff = single
+            .forward(&c_toks)
+            .unwrap()
+            .iter()
+            .zip(pipe.forward(&c_toks).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(grpo_diff < 1e-4, "V4 GPipe post-GRPO logits max_diff {grpo_diff}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

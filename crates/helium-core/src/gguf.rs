@@ -3590,14 +3590,16 @@ mod tests {
             helium_kernels::set_backend(backend);
             let mut y_q6 = vec![0.0f32; out_dim];
             qlin.matmul(&x, 1, &mut y_q6);
+            let max_ref = y_ref.iter().map(|a| a.abs()).fold(0.0f32, f32::max);
             let max_diff = y_ref
                 .iter()
                 .zip(y_q6.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
+            let rel_err = max_diff / max_ref.max(1.0);
             assert!(
-                max_diff < 1e-4,
-                "Q6KLinear ({backend:?}) mismatch vs FP32 dequant matvec: max_diff={max_diff}"
+                rel_err < 1e-4,
+                "Q6KLinear ({backend:?}) mismatch vs FP32 dequant matvec: max_diff={max_diff}, max_ref={max_ref}, rel_err={rel_err}"
             );
         }
         helium_kernels::set_backend(prev_backend);

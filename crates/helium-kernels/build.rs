@@ -30,6 +30,10 @@ fn main() {
     for f in ["helium_decode.cu", "helium_decode_attn.cuh", "helium_decode_api.h"] {
         println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
     }
+    // DeepSeek-V3 / DeepSeek-V4 fused CUDA kernels (helium_deepseek.*).
+    for f in ["helium_deepseek.cu", "helium_deepseek.cuh", "helium_deepseek_api.h"] {
+        println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
+    }
     println!("cargo:rerun-if-env-changed=HSF_CUDA_ARCH_FLAGS");
     println!("cargo:rerun-if-env-changed=HSF_CUDA_STUBS");
 
@@ -231,6 +235,34 @@ fn main() {
         dcmd.arg(cpp_dir.join("helium_decode.cu")).arg("-o").arg(&obj_dec);
         assert!(dcmd.status().expect("Failed to invoke nvcc").success());
         objs.push(obj_dec);
+
+        // DeepSeek-V3 / DeepSeek-V4 fused kernels (Sinkhorn-Knopp mHC, sqrtsoftplus/hash routing, CSA attention).
+        let obj_ds = out_dir.join("helium_deepseek.o");
+        let mut dscmd = Command::new(&nvcc);
+        dscmd.args(&arch_flags);
+        dscmd.arg("-O3").arg("-std=c++17").arg("-Xcompiler").arg("-fPIC").arg("-I").arg(&cpp_dir).arg("-c");
+        dscmd.arg(cpp_dir.join("helium_deepseek.cu")).arg("-o").arg(&obj_ds);
+        assert!(dscmd.status().expect("Failed to invoke nvcc").success());
+        objs.push(obj_ds);
+    } else {
+        // Compile C++20 stubs for DeepSeek CUDA entry points so both non-CUDA builds and
+        // HSF_CUDA_STUBS=1 --features cuda link cleanly with zero warnings.
+        let obj_ds = out_dir.join("helium_deepseek.o");
+        let mut dscmd = Command::new(&compiler);
+        dscmd.arg("-std=c++20")
+            .arg("-O3")
+            .arg("-fPIC")
+            .arg("-x")
+            .arg("c++")
+            .arg("-DHSF_CUDA_STUBS=1")
+            .arg("-I")
+            .arg(&cpp_dir)
+            .arg("-c")
+            .arg(cpp_dir.join("helium_deepseek.cu"))
+            .arg("-o")
+            .arg(&obj_ds);
+        assert!(dscmd.status().expect("Failed to compile helium_deepseek.cu stubs").success());
+        objs.push(obj_ds);
     }
 
     let lib = out_dir.join("libhelium_kernels.a");

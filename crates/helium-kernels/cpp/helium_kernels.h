@@ -81,6 +81,101 @@ void helium_q4k_matmul_f32(
     int32_t in_dim
 );
 
+// Native GGUF Q6_K (ggml_type 14, 256-element super-blocks, 210 bytes/block) GEMV:
+// y[o] = sum_{i=0..in_dim} dequant_q6_k(blocks[o, i]) * x[i]
+// in_dim must be a multiple of 256.
+void helium_q6k_matvec_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t out_dim,
+    int32_t in_dim
+);
+
+// Batched native GGUF Q6_K GEMM:
+// y[m, o] = sum_{i=0..in_dim} x[m, i] * dequant_q6_k(blocks[o, i])
+// in_dim must be a multiple of 256.
+void helium_q6k_matmul_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim
+);
+
+// Apple Metal GPU decode compute shader entrypoints (return 1 on success, 0 if unavailable/fallback).
+int32_t helium_metal_rmsnorm(
+    const float* x,
+    const float* weight,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    float eps
+);
+int32_t helium_metal_rope_single(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos,
+    float theta
+);
+int32_t helium_metal_swiglu(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n
+);
+int32_t helium_metal_gqa_attn_decode(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* out,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    float scale
+);
+
+// Backend-dispatched decode ops (Apple Metal when active & available, else CPU SIMD fallback).
+void helium_decode_rmsnorm_f32(
+    const float* x,
+    const float* weight,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    float eps
+);
+void helium_decode_rope_f32(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos,
+    float theta
+);
+void helium_decode_swiglu_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n
+);
+void helium_decode_gqa_attn_f32(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* out,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    float scale
+);
+
 // C = alpha * op(A) * op(B) + beta * C (row-major)
 // trans_a, trans_b: 0 = NoTrans, 1 = Trans
 void hsf_sgemm(

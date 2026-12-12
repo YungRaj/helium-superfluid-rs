@@ -11,14 +11,15 @@ pub use cpt::{
     train_cpt, BoundaryMaskedSource, CptConfig, CptPackConfig, MixtureComponent, MixtureDataset,
 };
 pub use dataset::{
-    collect_corpus_text, collect_corpus_text_balanced, BatchSource, MmapTokenDataset, SftDataset,
-    SftExample, ShardedMmapDataset, TokenDataset, IGNORE_INDEX,
+    batch_doc_ids, collect_corpus_text, collect_corpus_text_balanced, restore_rng_state,
+    snapshot_rng_state, BatchSource, DatasetCursor, MmapTokenDataset, SftDataset, SftExample,
+    ShardedMmapDataset, TokenDataset, IGNORE_INDEX,
 };
 pub use pretrain::{cuda_attn_bench, cuda_attn_selftest, cuda_selftest, train_pretrain};
 pub use rl::{train_dpo, train_grpo};
 pub use sft::{train_lora, train_lora_adapter, train_sft};
 
-use helium_core::LrSchedule;
+use helium_core::{LrSchedule, OptimizerKind};
 use std::path::PathBuf;
 
 /// Hyperparameters and I/O configuration shared across pretraining, SFT, and LoRA runs.
@@ -62,6 +63,16 @@ pub struct TrainConfig {
     pub schedule: LrSchedule,
     /// CUDA device IDs to train on (default: `[0]`; multiple IDs enable multi-GPU DDP).
     pub devices: Vec<usize>,
+    /// Optimizer algorithm (`OptimizerKind::AdamW` or hybrid `OptimizerKind::Muon`).
+    pub optimizer: OptimizerKind,
+    /// Peak learning rate for Muon 2D hidden projection matrices (default `0.02`).
+    pub muon_lr: f32,
+    /// Nesterov momentum coefficient for Muon (default `0.95`).
+    pub muon_momentum: f32,
+    /// Enable document-boundary attention masking so packed sequences never cross-attend across `eos_id`.
+    pub doc_mask: bool,
+    /// End-of-sequence token ID used to split packed documents when `doc_mask` is enabled.
+    pub eos_id: i32,
 }
 
 impl Default for TrainConfig {
@@ -86,6 +97,11 @@ impl Default for TrainConfig {
             eval_batches: 4,
             schedule: LrSchedule::Cosine,
             devices: vec![0],
+            optimizer: OptimizerKind::AdamW,
+            muon_lr: 0.02,
+            muon_momentum: 0.95,
+            doc_mask: false,
+            eos_id: helium_tokenizer::EOS_ID,
         }
     }
 }
@@ -244,6 +260,7 @@ mod tests {
             seed,
             schedule: LrSchedule::Cosine,
             devices: vec![0],
+            ..Default::default()
         };
 
         let trained = train_pretrain(cfg.clone(), tcfg, &ds).unwrap();
@@ -507,6 +524,88 @@ mod tests {
         assert!(dpo_ckpt.is_file(), "DPO checkpoint not written");
         let (_, step) = helium_core::checkpoint::load_checkpoint(&dpo_ckpt, None).unwrap();
         assert_eq!(step, 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pretrain_muon_doc_mask_and_cursor_resume() {
+        let dir = std::env::temp_dir().join(format!(
+            "helium_muon_cursor_resume_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_dir = dir.join("shards");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+
+        // Create two domain shards with EOS boundaries separating packed repeating documents
+        let mut toks_a = Vec::new();
+        let mut toks_b = Vec::new();
+        for _ in 0..400 {
+            toks_a.extend_from_slice(&[3, 5, 7, 9, 11, EOS_ID]);
+            toks_b.extend_from_slice(&[13, 15, 17, 19, 21, EOS_ID]);
+        }
+        TokenDataset { tokens: toks_a }
+            .save_bin(&shard_dir.join("code.bin"))
+            .unwrap();
+        TokenDataset { tokens: toks_b }
+            .save_bin(&shard_dir.join("math.bin"))
+            .unwrap();
+
+        let ds = ShardedMmapDataset::open_dir(&shard_dir).unwrap();
+        let cfg = tiny_e2e_model_cfg(64);
+        let ckpt = dir.join("muon_run.hsf");
+        let cursor_path = ckpt.with_extension("cursor.json");
+
+        // Phase 1: train 5 steps with Muon + doc_mask
+        let tcfg1 = TrainConfig {
+            batch_size: 2,
+            seq_len: 12,
+            grad_accum_steps: 1,
+            steps: 5,
+            lr: 5e-3,
+            min_lr: 5e-4,
+            warmup_steps: 1,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            log_every: 5,
+            eval_every: 5,
+            eval_batches: 1,
+            save_every: 0,
+            checkpoint_out: ckpt.clone(),
+            resume_from: None,
+            grad_checkpoint: false,
+            seed: 42,
+            schedule: LrSchedule::Cosine,
+            devices: vec![0],
+            optimizer: OptimizerKind::Muon,
+            muon_lr: 0.04,
+            muon_momentum: 0.95,
+            doc_mask: true,
+            eos_id: EOS_ID,
+        };
+        let _m1 = train_pretrain(cfg.clone(), tcfg1.clone(), &ds).unwrap();
+        assert!(ckpt.is_file(), "Checkpoint not written");
+        assert!(cursor_path.is_file(), "Cursor JSON not written alongside checkpoint");
+        let cur1 = DatasetCursor::load(&cursor_path).unwrap();
+        assert_eq!(cur1.step, 5);
+        assert_eq!(cur1.shard_offsets.len(), 2);
+
+        // Phase 2: resume from step 5 to step 10 on a fresh ShardedMmapDataset (uses cursor restore)
+        let ds2 = ShardedMmapDataset::open_dir(&shard_dir).unwrap();
+        let mut tcfg2 = tcfg1;
+        tcfg2.steps = 10;
+        tcfg2.resume_from = Some(ckpt.clone());
+        let _m2 = train_pretrain(cfg, tcfg2, &ds2).unwrap();
+        let cur2 = DatasetCursor::load(&cursor_path).unwrap();
+        assert_eq!(cur2.step, 10);
+        let total_off1: usize = cur1.shard_offsets.iter().sum();
+        let total_off2: usize = cur2.shard_offsets.iter().sum();
+        assert!(
+            total_off2 > total_off1,
+            "Cursor offsets should advance after resume: {total_off1} -> {total_off2}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

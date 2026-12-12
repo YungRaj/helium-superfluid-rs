@@ -58,6 +58,10 @@ OPTIONS:
   --seq-len <S>                           Sequence length (default: 128)
   --grad-accum <G>                        Gradient accumulation steps (default: 1)
   --grad-checkpoint                       Enable activation checkpointing
+  --optimizer <adamw|muon>                Optimizer: AdamW or hybrid Muon+AdamW (default: adamw)
+  --muon-lr <LR>                          Muon learning rate for 2D projections (default: 0.02 or lr*20)
+  --muon-momentum <M>                     Muon Nesterov momentum (default: 0.95)
+  --doc-mask                              Block cross-document attention across EOS boundaries
   --devices <0|0,1|auto>                  CUDA device IDs for training / multi-GPU DDP (default: 0)
   --rank <R>                              LoRA rank (default: 16)
   --lr <LR>                               Peak learning rate (default: 6e-4; CPT default: 5e-5)
@@ -174,10 +178,27 @@ pub fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig
     if let Some(v) = get_arg(args, "--lr") {
         cfg.lr = v.parse().map_err(|e| format!("{e}"))?;
         cfg.min_lr = cfg.lr * 0.1;
+        cfg.muon_lr = cfg.lr * 20.0;
     }
     if let Some(v) = get_arg(args, "--min-lr") {
         cfg.min_lr = v.parse().map_err(|e| format!("--min-lr: {e}"))?;
     }
+    match get_arg(args, "--optimizer").as_deref() {
+        None | Some("adamw") => cfg.optimizer = helium_core::OptimizerKind::AdamW,
+        Some("muon") => cfg.optimizer = helium_core::OptimizerKind::Muon,
+        Some(other) => {
+            return Err(format!(
+                "Unknown --optimizer '{other}' (expected adamw|muon)"
+            ))
+        }
+    }
+    if let Some(v) = get_arg(args, "--muon-lr") {
+        cfg.muon_lr = v.parse().map_err(|e| format!("--muon-lr: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--muon-momentum") {
+        cfg.muon_momentum = v.parse().map_err(|e| format!("--muon-momentum: {e}"))?;
+    }
+    cfg.doc_mask = has_flag(args, "--doc-mask");
     if let Some(v) = get_arg(args, "--warmup") {
         cfg.warmup_steps = v.parse().map_err(|e| format!("--warmup: {e}"))?;
     }
@@ -377,11 +398,29 @@ mod tests {
         assert_eq!(custom.resume_from, Some(PathBuf::from("prev/ckpt.hsf")));
         assert_eq!(custom.seed, 99);
 
-        // --lr without --min-lr sets min_lr = lr * 0.1
+        // --lr without --min-lr sets min_lr = lr * 0.1 and muon_lr = lr * 20
         let lr_only = parse_train_cfg(&args(&["--lr", "2e-3"]), "x.hsf").unwrap();
         assert!((lr_only.min_lr - 2e-4).abs() < 1e-7);
+        assert!((lr_only.muon_lr - 4e-2).abs() < 1e-7);
+
+        // Muon + doc-mask flags
+        let muon_cfg = parse_train_cfg(
+            &args(&[
+                "--optimizer", "muon",
+                "--muon-lr", "0.03",
+                "--muon-momentum", "0.92",
+                "--doc-mask",
+            ]),
+            "x.hsf",
+        )
+        .unwrap();
+        assert_eq!(muon_cfg.optimizer, helium_core::OptimizerKind::Muon);
+        assert!((muon_cfg.muon_lr - 0.03).abs() < 1e-7);
+        assert!((muon_cfg.muon_momentum - 0.92).abs() < 1e-7);
+        assert!(muon_cfg.doc_mask);
 
         // Error cases
+        assert!(parse_train_cfg(&args(&["--optimizer", "sgd"]), "x.hsf").is_err());
         assert!(parse_train_cfg(&args(&["--schedule", "linear"]), "x.hsf").is_err());
         assert!(parse_train_cfg(&args(&["--devices", "0,0"]), "x.hsf").is_err());
         assert!(parse_train_cfg(&args(&["--devices", " , "]), "x.hsf").is_err());

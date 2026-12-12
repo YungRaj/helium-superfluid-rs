@@ -1,6 +1,6 @@
-//! `Q8_0`, `Q4_0`, and native `Q4_K` Quantized Transformer for ~3.5x–7.1x smaller memory footprint and fast local inference.
+//! `Q8_0`, `Q4_0`, native `Q4_K`, and native `Q6_K` Quantized Transformer for ~3.5x–7.1x smaller memory footprint and fast local inference.
 
-use crate::config::ModelConfig;
+use crate::config::{ActFn, ModelConfig};
 use crate::model::{gated_act_fwd, KvCache, Transformer};
 use crate::tensor::Tensor;
 
@@ -15,6 +15,12 @@ pub const Q4K_BLOCK_SIZE: usize = 256;
 
 /// Byte size of one GGUF `block_q4_K` super-block (144 bytes = 4.50 bpw).
 pub const Q4K_BLOCK_BYTES: usize = 144;
+
+/// Number of weights per GGUF `Q6_K` super-block (`QK_K = 256`).
+pub const Q6K_BLOCK_SIZE: usize = 256;
+
+/// Byte size of one GGUF `block_q6_K` super-block (210 bytes = 6.56 bpw).
+pub const Q6K_BLOCK_BYTES: usize = 210;
 
 /// Supported weight quantization schemes for [`QuantizedTransformer::from_transformer_with_scheme`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +243,56 @@ impl Q4KLinear {
     }
 }
 
+/// Row-wise native GGUF `Q6_K` (ggml type 14, 256-element super-block, 210 bytes/block) linear weight matrix.
+///
+/// Stores raw GGUF `block_q6_K` super-blocks directly without FP32 or `Q8_0` repacking (6.56 bpw, ~4.9x smaller than FP32).
+#[derive(Clone, Debug)]
+pub struct Q6KLinear {
+    /// Raw GGUF `block_q6_K` super-blocks `[out_dim * (in_dim / 256) * 210]`.
+    pub blocks: Vec<u8>,
+    /// Output feature dimension.
+    pub out_dim: usize,
+    /// Input feature dimension (must be a multiple of 256).
+    pub in_dim: usize,
+}
+
+impl Q6KLinear {
+    /// Construct a `Q6KLinear` directly from raw GGUF `block_q6_K` bytes without dequantizing or repacking.
+    pub fn from_raw_blocks(blocks: Vec<u8>, out_dim: usize, in_dim: usize) -> Result<Self, String> {
+        if in_dim % Q6K_BLOCK_SIZE != 0 {
+            return Err(format!(
+                "Q6KLinear in_dim={in_dim} must be a multiple of {Q6K_BLOCK_SIZE}"
+            ));
+        }
+        let expected = out_dim * (in_dim / Q6K_BLOCK_SIZE) * Q6K_BLOCK_BYTES;
+        if blocks.len() != expected {
+            return Err(format!(
+                "Q6KLinear byte length mismatch: expected {expected} for [{out_dim}, {in_dim}], got {}",
+                blocks.len()
+            ));
+        }
+        Ok(Self {
+            blocks,
+            out_dim,
+            in_dim,
+        })
+    }
+
+    /// Compute `out = x @ W^T` using native `Q6_K` SIMD (ARM NEON / x86 AVX2) or Metal GPU kernel.
+    pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+        if rows == 1 {
+            helium_kernels::q6k_matvec_f32(&self.blocks, x, out, self.out_dim, self.in_dim);
+        } else {
+            helium_kernels::q6k_matmul_f32(&self.blocks, x, out, rows, self.out_dim, self.in_dim);
+        }
+    }
+
+    /// Total memory footprint in bytes of raw `Q6_K` super-blocks.
+    pub fn byte_size(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
 /// Unquantized FP32 linear weight matrix `[out_dim, in_dim]` (used as fallback for mixed-quant GGUFs).
 #[derive(Clone, Debug)]
 pub struct F32Linear {
@@ -281,7 +337,7 @@ impl F32Linear {
     }
 }
 
-/// Quantized linear projection supporting `Q8_0`, `Q4_0`, native `Q4_K`, and FP32 fallback.
+/// Quantized linear projection supporting `Q8_0`, `Q4_0`, native `Q4_K`, native `Q6_K`, and FP32 fallback.
 #[derive(Clone, Debug)]
 pub enum QuantLinear {
     /// Symmetric block-32 `Q8_0` linear weight matrix.
@@ -290,6 +346,8 @@ pub enum QuantLinear {
     Q4(Q4Linear),
     /// Native GGUF `Q4_K` (256-element super-block, 144 bytes/block) linear weight matrix.
     Q4K(Q4KLinear),
+    /// Native GGUF `Q6_K` (256-element super-block, 210 bytes/block) linear weight matrix.
+    Q6K(Q6KLinear),
     /// Unquantized FP32 linear weight matrix (fallback for mixed-quant GGUFs).
     F32(F32Linear),
 }
@@ -322,12 +380,18 @@ impl QuantLinear {
         matches!(self, Self::Q4K(_))
     }
 
+    /// Returns `true` if this projection is backed by native `Q6_K` super-blocks.
+    pub fn is_q6k(&self) -> bool {
+        matches!(self, Self::Q6K(_))
+    }
+
     /// Compute `out = x @ W^T`.
     pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
         match self {
             Self::Q8(w) => w.matmul(x, rows, out),
             Self::Q4(w) => w.matmul(x, rows, out),
             Self::Q4K(w) => w.matmul(x, rows, out),
+            Self::Q6K(w) => w.matmul(x, rows, out),
             Self::F32(w) => w.matmul(x, rows, out),
         }
     }
@@ -338,6 +402,7 @@ impl QuantLinear {
             Self::Q8(w) => w.byte_size(),
             Self::Q4(w) => w.byte_size(),
             Self::Q4K(w) => w.byte_size(),
+            Self::Q6K(w) => w.byte_size(),
             Self::F32(w) => w.byte_size(),
         }
     }
@@ -548,8 +613,14 @@ impl QuantizedTransformer {
         let mut up = vec![0.0f32; seq_q * cfg.hidden_dim];
         let mut swiglu = vec![0.0f32; seq_q * cfg.hidden_dim];
 
+        let is_decode = seq_q == 1;
+
         for (layer_idx, l) in self.layers.iter().enumerate() {
-            helium_kernels::rmsnorm_fwd(&x, &l.attn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            if is_decode {
+                helium_kernels::decode_rmsnorm_f32(&x, &l.attn_norm, &mut norm_buf, 1, dim, cfg.rms_norm_eps);
+            } else {
+                helium_kernels::rmsnorm_fwd(&x, &l.attn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            }
             l.wq.matmul(&norm_buf, seq_q, &mut q);
             l.wk.matmul(&norm_buf, seq_q, &mut k);
             l.wv.matmul(&norm_buf, seq_q, &mut v);
@@ -572,44 +643,78 @@ impl QuantizedTransformer {
 
             if let Some(qn) = &l.q_norm {
                 let mut tmp = vec![0.0f32; q.len()];
-                helium_kernels::rmsnorm_fwd(&q, qn, &mut tmp, None, seq_q * cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+                if is_decode {
+                    helium_kernels::decode_rmsnorm_f32(&q, qn, &mut tmp, cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+                } else {
+                    helium_kernels::rmsnorm_fwd(&q, qn, &mut tmp, None, seq_q * cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+                }
                 q.copy_from_slice(&tmp);
             }
             if let Some(kn) = &l.k_norm {
                 let mut tmp = vec![0.0f32; k.len()];
-                helium_kernels::rmsnorm_fwd(&k, kn, &mut tmp, None, seq_q * cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+                if is_decode {
+                    helium_kernels::decode_rmsnorm_f32(&k, kn, &mut tmp, cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+                } else {
+                    helium_kernels::rmsnorm_fwd(&k, kn, &mut tmp, None, seq_q * cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+                }
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+            if is_decode {
+                helium_kernels::decode_rope_f32(&mut q, Some(&mut k), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+            } else {
+                helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+            }
 
             let cache_off = pos_offset * kv_dim;
             kv_cache.k[layer_idx][cache_off..cache_off + seq_q * kv_dim].copy_from_slice(&k);
             kv_cache.v[layer_idx][cache_off..cache_off + seq_q * kv_dim].copy_from_slice(&v);
 
-            helium_kernels::causal_gqa_fwd(
-                &q,
-                &kv_cache.k[layer_idx][..seq_kv * kv_dim],
-                &kv_cache.v[layer_idx][..seq_kv * kv_dim],
-                &mut attn_out,
-                None,
-                1,
-                seq_q,
-                seq_kv,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                pos_offset,
-                scale,
-            );
+            if is_decode {
+                helium_kernels::decode_gqa_attn_f32(
+                    &q,
+                    &kv_cache.k[layer_idx][..seq_kv * kv_dim],
+                    &kv_cache.v[layer_idx][..seq_kv * kv_dim],
+                    &mut attn_out,
+                    seq_kv,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    scale,
+                );
+            } else {
+                helium_kernels::causal_gqa_fwd(
+                    &q,
+                    &kv_cache.k[layer_idx][..seq_kv * kv_dim],
+                    &kv_cache.v[layer_idx][..seq_kv * kv_dim],
+                    &mut attn_out,
+                    None,
+                    1,
+                    seq_q,
+                    seq_kv,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    pos_offset,
+                    scale,
+                );
+            }
 
             l.wo.matmul(&attn_out, seq_q, &mut proj_out);
             helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
 
-            helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            if is_decode {
+                helium_kernels::decode_rmsnorm_f32(&x, &l.ffn_norm, &mut norm_buf, 1, dim, cfg.rms_norm_eps);
+            } else {
+                helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            }
             l.w_gate.matmul(&norm_buf, seq_q, &mut gate);
             l.w_up.matmul(&norm_buf, seq_q, &mut up);
-            gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
+            if is_decode && cfg.act_fn == ActFn::Silu {
+                helium_kernels::decode_swiglu_f32(&gate, &up, &mut swiglu);
+            } else {
+                gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
+            }
             l.w_down.matmul(&swiglu, seq_q, &mut proj_out);
             helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
         }
@@ -617,7 +722,7 @@ impl QuantizedTransformer {
         kv_cache.len = seq_kv;
         let last_x = &x[(seq_q - 1) * dim..seq_q * dim];
         let mut last_norm = vec![0.0f32; dim];
-        helium_kernels::rmsnorm_fwd(last_x, &self.norm, &mut last_norm, None, 1, dim, cfg.rms_norm_eps);
+        helium_kernels::decode_rmsnorm_f32(last_x, &self.norm, &mut last_norm, 1, dim, cfg.rms_norm_eps);
 
         let mut logits = vec![0.0f32; cfg.vocab_size];
         self.lm_head.matmul(&last_norm, 1, &mut logits);

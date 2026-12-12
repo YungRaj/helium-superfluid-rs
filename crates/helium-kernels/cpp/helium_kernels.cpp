@@ -31,6 +31,12 @@ int32_t hsf_metal_sgemm(int32_t, int32_t, int32_t, int32_t, int32_t, float, cons
 int32_t hsf_metal_sgemm_q4_0(const float*, const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
 int32_t helium_metal_q4k_matmul(const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
 int32_t helium_metal_q4k_matvec(const uint8_t*, const float*, float*, int32_t, int32_t);
+int32_t helium_metal_q6k_matmul(const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
+int32_t helium_metal_q6k_matvec(const uint8_t*, const float*, float*, int32_t, int32_t);
+int32_t helium_metal_rmsnorm(const float*, const float*, float*, int32_t, int32_t, float);
+int32_t helium_metal_rope_single(float*, float*, int32_t, int32_t, int32_t, int32_t, float);
+int32_t helium_metal_swiglu(const float*, const float*, float*, int32_t);
+int32_t helium_metal_gqa_attn_decode(const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, float);
 }
 #endif
 
@@ -262,6 +268,10 @@ extern "C" {
 
 #if !defined(HELIUM_USE_METAL)
 int32_t hsf_metal_available(void) { return 0; }
+int32_t helium_metal_rmsnorm(const float*, const float*, float*, int32_t, int32_t, float) { return 0; }
+int32_t helium_metal_rope_single(float*, float*, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t helium_metal_swiglu(const float*, const float*, float*, int32_t) { return 0; }
+int32_t helium_metal_gqa_attn_decode(const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
 #endif
 #if !defined(HELIUM_USE_CUDA)
 int32_t hsf_cuda_available(void) { return 0; }
@@ -800,6 +810,153 @@ inline float q4k_dot_superblock_f32(const uint8_t* blk, const float* x) {
     return acc;
 }
 
+#if defined(__ARM_NEON)
+inline float q6k_neon_dot16_s8_f32(int8x16_t q, const float* xp) {
+    int16x8_t q_lo = vmovl_s8(vget_low_s8(q));
+    int16x8_t q_hi = vmovl_s8(vget_high_s8(q));
+    float32x4_t acc0 = vmulq_f32(vld1q_f32(xp + 0), vcvtq_f32_s32(vmovl_s16(vget_low_s16(q_lo))));
+    float32x4_t acc1 = vmulq_f32(vld1q_f32(xp + 4), vcvtq_f32_s32(vmovl_s16(vget_high_s16(q_lo))));
+    acc0 = vfmaq_f32(acc0, vld1q_f32(xp + 8), vcvtq_f32_s32(vmovl_s16(vget_low_s16(q_hi))));
+    acc1 = vfmaq_f32(acc1, vld1q_f32(xp + 12), vcvtq_f32_s32(vmovl_s16(vget_high_s16(q_hi))));
+    return q4k_hsum_f32x4(vaddq_f32(acc0, acc1));
+}
+#endif
+
+// Exact GGUF Q6_K (ggml_type 14, 210 bytes / 256 elements) super-block dot product:
+// Layout: ql[128] + qh[64] + scales[16] (int8) + d (f16).
+inline float q6k_dot_superblock_f32(const uint8_t* blk, const float* x) {
+    const uint8_t* ql_all = blk;
+    const uint8_t* qh_all = blk + 128;
+    const int8_t* sc_all = reinterpret_cast<const int8_t*>(blk + 192);
+    uint16_t d_bits = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8);
+    float d = q4k_f16_to_f32(d_bits);
+
+    float sb_acc = 0.0f;
+#if defined(__ARM_NEON)
+    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t mask_03 = vdupq_n_u8(0x03u);
+    const int8x16_t bias32 = vdupq_n_s8(32);
+
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = ql_all + half * 64;
+        const uint8_t* qh = qh_all + half * 32;
+        const int8_t* sc = sc_all + half * 8;
+        const float* xh = x + half * 128;
+
+        for (int is = 0; is < 2; ++is) {
+            int off = is * 16;
+            uint8x16_t ql0 = vld1q_u8(ql + off);
+            uint8x16_t ql1 = vld1q_u8(ql + 32 + off);
+            uint8x16_t qhv = vld1q_u8(qh + off);
+
+            int8x16_t q1 = vsubq_s8(
+                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, mask_0f), vshlq_n_u8(vandq_u8(qhv, mask_03), 4))),
+                bias32
+            );
+            int8x16_t q2 = vsubq_s8(
+                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, mask_0f), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 2), mask_03), 4))),
+                bias32
+            );
+            int8x16_t q3 = vsubq_s8(
+                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 4), mask_03), 4))),
+                bias32
+            );
+            int8x16_t q4 = vsubq_s8(
+                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vshrq_n_u8(qhv, 6), 4))),
+                bias32
+            );
+
+            sb_acc += static_cast<float>(sc[is + 0]) * q6k_neon_dot16_s8_f32(q1, xh + off)
+                    + static_cast<float>(sc[is + 2]) * q6k_neon_dot16_s8_f32(q2, xh + 32 + off)
+                    + static_cast<float>(sc[is + 4]) * q6k_neon_dot16_s8_f32(q3, xh + 64 + off)
+                    + static_cast<float>(sc[is + 6]) * q6k_neon_dot16_s8_f32(q4, xh + 96 + off);
+        }
+    }
+#elif defined(__AVX2__)
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i mask03 = _mm_set1_epi8(0x03);
+    const __m256i v32 = _mm256_set1_epi32(32);
+
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = ql_all + half * 64;
+        const uint8_t* qh = qh_all + half * 32;
+        const int8_t* sc = sc_all + half * 8;
+        const float* xh = x + half * 128;
+
+        for (int is = 0; is < 2; ++is) {
+            __m256 acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps();
+            __m256 acc3 = _mm256_setzero_ps();
+            __m256 acc4 = _mm256_setzero_ps();
+
+            for (int k = 0; k < 2; ++k) {
+                int off = is * 16 + k * 8;
+                __m128i ql0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + off));
+                __m128i ql1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + 32 + off));
+                __m128i qhv = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh + off));
+
+                __m128i h1 = _mm_slli_epi16(_mm_and_si128(qhv, mask03), 4);
+                __m128i h2 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 2), mask03), 4);
+                __m128i h3 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 4), mask03), 4);
+                __m128i h4 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 6), mask03), 4);
+
+                __m128i u1 = _mm_or_si128(_mm_and_si128(ql0, mask0f), h1);
+                __m128i u2 = _mm_or_si128(_mm_and_si128(ql1, mask0f), h2);
+                __m128i u3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), mask0f), h3);
+                __m128i u4 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), mask0f), h4);
+
+                __m256 fq1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(u1), v32));
+                __m256 fq2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(u2), v32));
+                __m256 fq3 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(u3), v32));
+                __m256 fq4 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(u4), v32));
+
+                __m256 vx1 = _mm256_loadu_ps(xh + off);
+                __m256 vx2 = _mm256_loadu_ps(xh + 32 + off);
+                __m256 vx3 = _mm256_loadu_ps(xh + 64 + off);
+                __m256 vx4 = _mm256_loadu_ps(xh + 96 + off);
+#if defined(__FMA__)
+                acc1 = _mm256_fmadd_ps(fq1, vx1, acc1);
+                acc2 = _mm256_fmadd_ps(fq2, vx2, acc2);
+                acc3 = _mm256_fmadd_ps(fq3, vx3, acc3);
+                acc4 = _mm256_fmadd_ps(fq4, vx4, acc4);
+#else
+                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(fq1, vx1));
+                acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(fq2, vx2));
+                acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(fq3, vx3));
+                acc4 = _mm256_add_ps(acc4, _mm256_mul_ps(fq4, vx4));
+#endif
+            }
+
+            sb_acc += static_cast<float>(sc[is + 0]) * q4k_hsum_m256(acc1)
+                    + static_cast<float>(sc[is + 2]) * q4k_hsum_m256(acc2)
+                    + static_cast<float>(sc[is + 4]) * q4k_hsum_m256(acc3)
+                    + static_cast<float>(sc[is + 6]) * q4k_hsum_m256(acc4);
+        }
+    }
+#else
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = ql_all + half * 64;
+        const uint8_t* qh = qh_all + half * 32;
+        const int8_t* sc = sc_all + half * 8;
+        const float* xh = x + half * 128;
+
+        for (int l = 0; l < 32; ++l) {
+            int is = l / 16;
+            int q1 = static_cast<int>((ql[l] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            sb_acc += static_cast<float>(sc[is + 0]) * static_cast<float>(q1) * xh[l]
+                    + static_cast<float>(sc[is + 2]) * static_cast<float>(q2) * xh[l + 32]
+                    + static_cast<float>(sc[is + 4]) * static_cast<float>(q3) * xh[l + 64]
+                    + static_cast<float>(sc[is + 6]) * static_cast<float>(q4) * xh[l + 96];
+        }
+    }
+#endif
+
+    return d * sb_acc;
+}
+
 } // namespace
 
 void helium_q4k_matmul_f32(
@@ -847,6 +1004,119 @@ void helium_q4k_matvec_f32(
     int32_t in_dim
 ) {
     helium_q4k_matmul_f32(blocks, x, y, 1, out_dim, in_dim);
+}
+
+void helium_q6k_matmul_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    if (m <= 0 || out_dim <= 0) return;
+    if (in_dim <= 0 || (in_dim % 256) != 0) {
+        std::memset(y, 0, sizeof(float) * static_cast<size_t>(m) * static_cast<size_t>(out_dim));
+        return;
+    }
+
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
+        if (helium_metal_q6k_matmul(blocks, x, y, m, out_dim, in_dim)) return;
+    }
+#endif
+
+    int32_t blocks_per_row = in_dim / 256;
+    size_t row_bytes = static_cast<size_t>(blocks_per_row) * 210;
+    global_pool().parallel_for(m * out_dim, [&](int32_t idx0, int32_t idx1) {
+        for (int32_t idx = idx0; idx < idx1; ++idx) {
+            int32_t mi = idx / out_dim;
+            int32_t oi = idx % out_dim;
+            const float* x_row = x + static_cast<size_t>(mi) * in_dim;
+            const uint8_t* b_row = blocks + static_cast<size_t>(oi) * row_bytes;
+            float acc = 0.0f;
+            for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+                acc += q6k_dot_superblock_f32(b_row + static_cast<size_t>(sb) * 210, x_row + sb * 256);
+            }
+            y[static_cast<size_t>(mi) * out_dim + oi] = acc;
+        }
+    });
+}
+
+void helium_q6k_matvec_f32(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    helium_q6k_matmul_f32(blocks, x, y, 1, out_dim, in_dim);
+}
+
+void helium_decode_rmsnorm_f32(
+    const float* x,
+    const float* weight,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    float eps
+) {
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
+        if (helium_metal_rmsnorm(x, weight, out, rows, dim, eps)) return;
+    }
+#endif
+    hsf_rmsnorm_fwd(x, weight, out, nullptr, rows, dim, eps);
+}
+
+void helium_decode_rope_f32(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos,
+    float theta
+) {
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
+        if (helium_metal_rope_single(q, k, n_heads, n_kv_heads, head_dim, pos, theta)) return;
+    }
+#endif
+    hsf_rope_fwd(q, k, 1, 1, n_heads, n_kv_heads, head_dim, pos, theta);
+}
+
+void helium_decode_swiglu_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n
+) {
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
+        if (helium_metal_swiglu(gate, up, out, n)) return;
+    }
+#endif
+    hsf_swiglu_fwd(gate, up, out, n);
+}
+
+void helium_decode_gqa_attn_f32(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* out,
+    int32_t seq_kv,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    float scale
+) {
+#if defined(HELIUM_USE_METAL)
+    if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
+        if (helium_metal_gqa_attn_decode(q, k_cache, v_cache, out, seq_kv, n_heads, n_kv_heads, head_dim, scale)) return;
+    }
+#endif
+    hsf_causal_gqa_fwd(q, k_cache, v_cache, out, nullptr, 1, 1, seq_kv, n_heads, n_kv_heads, head_dim, seq_kv - 1, scale);
 }
 
 void hsf_rmsnorm_fwd(

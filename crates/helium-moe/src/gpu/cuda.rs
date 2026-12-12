@@ -503,6 +503,69 @@ impl Backend for CudaBackend {
         unsafe { dg::hsf_graph_free(g) }
     }
     // ---- end generation block ----
+
+    fn ds_sinkhorn_mhc_fwd(
+        &self, streams: DPtr, proj: DPtr, base: DPtr, scale: [f32; 3], sublayer_out: DPtr, sub_in_out: DPtr, streams_out: DPtr, h_pre_out: DPtr,
+        h_post_inout: DPtr, h_res_inout: DPtr, seq: usize, hc_mult: usize, hidden: usize, sinkhorn_iters: usize, eps: f32,
+    ) -> BResult {
+        self.t("hsf_ds_sinkhorn_mhc_fwd", || rc(
+            unsafe {
+                hk::hsf_ds_sinkhorn_mhc_fwd(
+                    p(streams), p(proj), p(base), scale[0], scale[1], scale[2], p(sublayer_out), p(sub_in_out), p(streams_out), p(h_pre_out),
+                    p(h_post_inout), p(h_res_inout), i(seq, "seq")?, i(hc_mult, "hc_mult")?, i(hidden, "hidden")?, i(sinkhorn_iters, "sinkhorn_iters")?,
+                    eps,
+                )
+            },
+            "hsf_ds_sinkhorn_mhc_fwd",
+        ))
+    }
+
+    fn ds_route_sqrtsoftplus(
+        &self, logits: DPtr, bias: DPtr, scores_out: DPtr, topk_idx: DPtr, topk_weights: DPtr, tokens: usize, n_experts: usize, top_k: usize,
+        norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult {
+        self.t("hsf_ds_route_sqrtsoftplus", || rc(
+            unsafe {
+                hk::hsf_ds_route_sqrtsoftplus(
+                    p(logits), p(bias), p(scores_out), p(topk_idx), p(topk_weights), i(tokens, "tokens")?, i(n_experts, "n_experts")?,
+                    i(top_k, "top_k")?, norm_topk_prob as i32, routed_scaling_factor,
+                )
+            },
+            "hsf_ds_route_sqrtsoftplus",
+        ))
+    }
+
+    fn ds_route_hash(
+        &self, logits: DPtr, token_ids: DPtr, tid2eid: DPtr, scores_out: DPtr, topk_idx: DPtr, topk_weights: DPtr, tokens: usize, vocab_size: usize,
+        n_experts: usize, top_k: usize, norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult {
+        self.t("hsf_ds_route_hash", || rc(
+            unsafe {
+                hk::hsf_ds_route_hash(
+                    p(logits), p(token_ids), p(tid2eid), p(scores_out), p(topk_idx), p(topk_weights), i(tokens, "tokens")?, i(vocab_size, "vocab_size")?,
+                    i(n_experts, "n_experts")?, i(top_k, "top_k")?, norm_topk_prob as i32, routed_scaling_factor,
+                )
+            },
+            "hsf_ds_route_hash",
+        ))
+    }
+
+    fn ds_csa_attn_fwd(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, sparse_idx: DPtr, sparse_len: DPtr, out: DPtr, lse_out: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
+        index_topk: usize, scale: f32,
+    ) -> BResult {
+        self.t("hsf_ds_csa_attn_fwd", || rc(
+            unsafe {
+                hk::hsf_ds_csa_attn_fwd(
+                    p(q_nope), p(q_rope), p(k_nope), p(k_pe), p(v), p(sparse_idx), p(sparse_len), p(out), p(lse_out), i(n_q, "n_q")?,
+                    i(total_kv, "total_kv")?, i(start_pos, "start_pos")?, i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?, i(nope_dim, "nope_dim")?,
+                    i(rope_dim, "rope_dim")?, i(v_dim, "v_dim")?, i(index_topk, "index_topk")?, scale,
+                )
+            },
+            "hsf_ds_csa_attn_fwd",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

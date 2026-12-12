@@ -1,13 +1,20 @@
 //! Causal language-model pretraining (single-GPU, multi-GPU DDP, and host fallback) and CUDA selftests.
 
-use crate::dataset::{BatchSource, IGNORE_INDEX};
+use crate::dataset::{restore_rng_state, BatchSource, DatasetCursor, IGNORE_INDEX};
 use crate::TrainConfig;
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
-use helium_core::{AdamW, AdamWConfig, ModelConfig, Rng, Transformer};
+use helium_core::{
+    compute_doc_ids_batch, AdamW, AdamWConfig, ModelConfig, OptimizerKind, Rng, Transformer,
+};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Run causal language-model pretraining using `CudaDeviceTrainer` (when available) or host `AdamW`.
+fn cursor_path_for(ckpt: &Path) -> PathBuf {
+    ckpt.with_extension("cursor.json")
+}
+
+/// Run causal language-model pretraining using `CudaDeviceTrainer` (when available) or host `AdamW`/`MuonAdamW`.
 pub fn train_pretrain<D: BatchSource>(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
@@ -21,6 +28,9 @@ pub fn train_pretrain<D: BatchSource>(
         warmup_steps: train_cfg.warmup_steps,
         total_steps: train_cfg.steps,
         schedule: train_cfg.schedule,
+        optimizer: train_cfg.optimizer,
+        muon_lr: train_cfg.muon_lr,
+        muon_momentum: train_cfg.muon_momentum,
         ..Default::default()
     };
 
@@ -47,7 +57,8 @@ pub fn train_pretrain<D: BatchSource>(
     };
 
     let mut cuda_trainers: Vec<helium_kernels::CudaDeviceTrainer> = Vec::new();
-    if helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
+    let allow_cuda_trainer = train_cfg.optimizer == OptimizerKind::AdamW && !train_cfg.doc_mask;
+    if allow_cuda_trainer && helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
         for &dev_id in &devices {
             match create_cuda_trainer_on_device(
                 &model,
@@ -90,30 +101,71 @@ pub fn train_pretrain<D: BatchSource>(
     };
     let tokens_per_step = train_cfg.batch_size * train_cfg.seq_len * total_micro_batches;
 
+    let opt_label = match train_cfg.optimizer {
+        OptimizerKind::AdamW => "adamw",
+        OptimizerKind::Muon => "muon",
+    };
     println!(
-        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={}",
+        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={} | opt={} | doc_mask={}",
         model.config.param_count(),
         train_cfg.steps,
         tokens_per_step,
-        train_cfg.seq_len
+        train_cfg.seq_len,
+        opt_label,
+        train_cfg.doc_mask
     );
 
     let start_step = opt.step;
     if start_step > 0 {
-        // Replay the data stream so a resumed run continues where it stopped instead of re-reading
-        // the beginning of every shard's permutation (which would silently repeat data).
-        let t_ff = Instant::now();
-        for _ in 0..start_step * total_micro_batches {
-            let _ = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+        // Prefer exact O(1) cursor restore from `<resume>.cursor.json` when available; fall back
+        // to fast-forwarding for legacy checkpoints without a cursor file.
+        let mut restored_cursor = false;
+        if let Some(ref resume) = train_cfg.resume_from {
+            let primary = cursor_path_for(resume);
+            let fallback = PathBuf::from(format!("{}.cursor.json", resume.display()));
+            let found = if primary.is_file() {
+                Some(primary)
+            } else if fallback.is_file() {
+                Some(fallback)
+            } else {
+                None
+            };
+            if let Some(cpath) = found {
+                match DatasetCursor::load(&cpath) {
+                    Ok(cursor) => {
+                        dataset.restore_cursor(&cursor);
+                        rng = restore_rng_state(cursor.rng_state);
+                        restored_cursor = true;
+                        println!(
+                            "[Helium Pretrain] resumed at step {start_step}: restored exact dataset cursor from {} (epoch={})",
+                            cpath.display(),
+                            cursor.epoch
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "[Helium Pretrain] warning: failed to load cursor {} ({e}); falling back to fast-forward",
+                            cpath.display()
+                        );
+                    }
+                }
+            }
         }
-        println!(
-            "[Helium Pretrain] resumed at step {start_step}: fast-forwarded data stream in {:.1}s",
-            t_ff.elapsed().as_secs_f32()
-        );
+        if !restored_cursor {
+            let t_ff = Instant::now();
+            for _ in 0..start_step * total_micro_batches {
+                let _ = dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+            }
+            println!(
+                "[Helium Pretrain] resumed at step {start_step}: fast-forwarded data stream in {:.1}s",
+                t_ff.elapsed().as_secs_f32()
+            );
+        }
     }
     let mut best_val_loss = f32::INFINITY;
     let metrics_path = train_cfg.checkpoint_out.with_extension("metrics.jsonl");
     let best_path = train_cfg.checkpoint_out.with_extension("best.hsf");
+    let cursor_path = cursor_path_for(&train_cfg.checkpoint_out);
 
     for step in (start_step + 1)..=train_cfg.steps {
         let t0 = Instant::now();
@@ -175,22 +227,35 @@ pub fn train_pretrain<D: BatchSource>(
             for _ in 0..train_cfg.grad_accum_steps {
                 let (inputs, targets) =
                     dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
+                let doc_ids_buf = if train_cfg.doc_mask {
+                    Some(compute_doc_ids_batch(
+                        &inputs,
+                        train_cfg.batch_size,
+                        train_cfg.seq_len,
+                        train_cfg.eos_id,
+                    ))
+                } else {
+                    None
+                };
+                let doc_ids = doc_ids_buf.as_deref();
                 let (loss, _) = if train_cfg.grad_checkpoint {
-                    model.forward_backward_checkpointed(
+                    model.forward_backward_checkpointed_masked(
                         &inputs,
                         &targets,
                         train_cfg.batch_size,
                         train_cfg.seq_len,
                         IGNORE_INDEX,
+                        doc_ids,
                         &mut grads,
                     )
                 } else {
-                    model.forward_backward(
+                    model.forward_train_masked(
                         &inputs,
                         &targets,
                         train_cfg.batch_size,
                         train_cfg.seq_len,
                         IGNORE_INDEX,
+                        doc_ids,
                         &mut grads,
                     )
                 };
@@ -273,6 +338,21 @@ pub fn train_pretrain<D: BatchSource>(
                         dataset.sample_domain_val_batch(d, train_cfg.batch_size, train_cfg.seq_len, &mut erng);
                     let (l, v) = if let Some(ct) = cuda_trainers.first() {
                         ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+                    } else if train_cfg.doc_mask {
+                        let vdoc = compute_doc_ids_batch(
+                            &vi,
+                            train_cfg.batch_size,
+                            train_cfg.seq_len,
+                            train_cfg.eos_id,
+                        );
+                        model.forward_loss_masked(
+                            &vi,
+                            &vt,
+                            train_cfg.batch_size,
+                            train_cfg.seq_len,
+                            IGNORE_INDEX,
+                            Some(&vdoc),
+                        )
                     } else {
                         model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
                     };
@@ -315,6 +395,9 @@ pub fn train_pretrain<D: BatchSource>(
                 sync_cuda_trainer(ct, &mut model, &mut opt);
             }
             save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+            if let Some(cur) = dataset.snapshot_cursor(step, &rng) {
+                let _ = cur.save(&cursor_path);
+            }
             println!("  -> saved checkpoint to {}", train_cfg.checkpoint_out.display());
         }
     }
@@ -323,6 +406,9 @@ pub fn train_pretrain<D: BatchSource>(
         sync_cuda_trainer(ct, &mut model, &mut opt);
     }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+    if let Some(cur) = dataset.snapshot_cursor(opt.step, &rng) {
+        let _ = cur.save(&cursor_path);
+    }
     Ok(model)
 }
 

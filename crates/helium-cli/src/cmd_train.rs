@@ -54,9 +54,10 @@ pub fn cmd_train(args: &[String]) -> Result<(), String> {
     let tok = Tokenizer::load_auto(&tok_path)?;
     let mut model_cfg = ModelConfig::from_preset(&preset, tok.vocab_size())?;
     apply_arch_overrides(&mut model_cfg, args)?;
-    let train_cfg = parse_train_cfg(args, "checkpoints/helium_pretrain.hsf")?;
+    let mut train_cfg = parse_train_cfg(args, "checkpoints/helium_pretrain.hsf")?;
+    train_cfg.eos_id = tok.eos_id();
 
-    let model = if let Some(bin_path) = get_arg(args, "--bin") {
+    let _model = if let Some(bin_path) = get_arg(args, "--bin") {
         let p = PathBuf::from(bin_path);
         if p.is_dir() {
             let weights = parse_mix_weights(get_arg(args, "--mix-weights").as_deref())?;
@@ -76,7 +77,6 @@ pub fn cmd_train(args: &[String]) -> Result<(), String> {
         println!("Backend: {} | Tokenized dataset: {} tokens", backend_name(), ds.tokens.len());
         train_pretrain(model_cfg, train_cfg.clone(), &ds)?
     };
-    save_checkpoint(&train_cfg.checkpoint_out, &model, None)?;
     Ok(())
 }
 

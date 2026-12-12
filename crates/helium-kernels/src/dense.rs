@@ -179,6 +179,99 @@ unsafe extern "C" {
         out_dim: i32,
         in_dim: i32,
     );
+    /// Computes native GGUF `Q6_K` (256-element super-block, 210 bytes/block) GEMV `y = W * x`.
+    pub fn helium_q6k_matvec_f32(
+        blocks: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        out_dim: i32,
+        in_dim: i32,
+    );
+    /// Computes batched native GGUF `Q6_K` GEMM `y[m, out_dim] = x[m, in_dim] * W[out_dim, in_dim]^T`.
+    pub fn helium_q6k_matmul_f32(
+        blocks: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        m: i32,
+        out_dim: i32,
+        in_dim: i32,
+    );
+    /// Apple Metal GPU fused RMSNorm (returns 1 on success, 0 if unavailable).
+    pub fn helium_metal_rmsnorm(
+        x: *const f32,
+        weight: *const f32,
+        out: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    /// Apple Metal GPU fused single-token RoPE (returns 1 on success, 0 if unavailable).
+    pub fn helium_metal_rope_single(
+        q: *mut f32,
+        k: *mut f32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos: i32,
+        theta: f32,
+    ) -> i32;
+    /// Apple Metal GPU fused SwiGLU (returns 1 on success, 0 if unavailable).
+    pub fn helium_metal_swiglu(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+    ) -> i32;
+    /// Apple Metal GPU fused GQA single-token decode attention (returns 1 on success, 0 if unavailable).
+    pub fn helium_metal_gqa_attn_decode(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        seq_kv: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+    ) -> i32;
+    /// Backend-dispatched decode RMSNorm (Metal when active, else CPU SIMD).
+    pub fn helium_decode_rmsnorm_f32(
+        x: *const f32,
+        weight: *const f32,
+        out: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    );
+    /// Backend-dispatched single-token decode RoPE (Metal when active, else CPU SIMD).
+    pub fn helium_decode_rope_f32(
+        q: *mut f32,
+        k: *mut f32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos: i32,
+        theta: f32,
+    );
+    /// Backend-dispatched decode SwiGLU (Metal when active, else CPU SIMD).
+    pub fn helium_decode_swiglu_f32(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+    );
+    /// Backend-dispatched single-token GQA decode attention (Metal when active, else CPU SIMD).
+    pub fn helium_decode_gqa_attn_f32(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out: *mut f32,
+        seq_kv: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+    );
 
     /// Row-major single-precision matrix multiplication (`C = alpha * op(A) * op(B) + beta * C`).
     pub fn hsf_sgemm(
@@ -684,6 +777,12 @@ pub const Q4_K_BLOCK_SIZE: usize = 256;
 /// Byte size of one GGUF `block_q4_K` super-block (`2 + 2 + 12 + 128 = 144` bytes = 4.50 bpw).
 pub const Q4_K_BLOCK_BYTES: usize = 144;
 
+/// Number of weights per GGUF `Q6_K` super-block (`QK_K = 256`).
+pub const Q6_K_BLOCK_SIZE: usize = 256;
+
+/// Byte size of one GGUF `block_q6_K` super-block (`128 + 64 + 16 + 2 = 210` bytes = 6.56 bpw).
+pub const Q6_K_BLOCK_BYTES: usize = 210;
+
 /// Quantizes a row-major `[rows, cols]` F32 matrix into symmetric block-32 `Q4_0` format.
 ///
 /// Each block of 32 weights stores one `f32` scale (`amax / 7.0`) and 16 packed bytes where:
@@ -782,6 +881,161 @@ pub fn q4k_matmul_f32(
             m as i32,
             out_dim as i32,
             in_dim as i32,
+        );
+    }
+}
+
+/// Computes native GGUF `Q6_K` GEMV `y[out_dim] = W[out_dim, in_dim] * x[in_dim]`.
+///
+/// Dispatches to Apple Metal GPU when the active backend is `DeviceBackend::Metal`,
+/// otherwise uses multi-threaded ARM NEON / x86 AVX2 / scalar CPU SIMD.
+pub fn q6k_matvec_f32(blocks: &[u8], x: &[f32], y: &mut [f32], out_dim: usize, in_dim: usize) {
+    assert_eq!(in_dim % Q6_K_BLOCK_SIZE, 0, "Q6_K in_dim must be a multiple of 256");
+    let blocks_per_row = in_dim / Q6_K_BLOCK_SIZE;
+    assert_eq!(blocks.len(), out_dim * blocks_per_row * Q6_K_BLOCK_BYTES);
+    assert_eq!(x.len(), in_dim);
+    assert_eq!(y.len(), out_dim);
+    unsafe {
+        helium_q6k_matvec_f32(
+            blocks.as_ptr(),
+            x.as_ptr(),
+            y.as_mut_ptr(),
+            out_dim as i32,
+            in_dim as i32,
+        );
+    }
+}
+
+/// Computes batched native GGUF `Q6_K` GEMM `y[m, out_dim] = x[m, in_dim] * W[out_dim, in_dim]^T`.
+///
+/// Dispatches to Apple Metal GPU when the active backend is `DeviceBackend::Metal`,
+/// otherwise uses multi-threaded ARM NEON / x86 AVX2 / scalar CPU SIMD.
+pub fn q6k_matmul_f32(
+    blocks: &[u8],
+    x: &[f32],
+    y: &mut [f32],
+    m: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    assert_eq!(in_dim % Q6_K_BLOCK_SIZE, 0, "Q6_K in_dim must be a multiple of 256");
+    let blocks_per_row = in_dim / Q6_K_BLOCK_SIZE;
+    assert_eq!(blocks.len(), out_dim * blocks_per_row * Q6_K_BLOCK_BYTES);
+    assert_eq!(x.len(), m * in_dim);
+    assert_eq!(y.len(), m * out_dim);
+    unsafe {
+        helium_q6k_matmul_f32(
+            blocks.as_ptr(),
+            x.as_ptr(),
+            y.as_mut_ptr(),
+            m as i32,
+            out_dim as i32,
+            in_dim as i32,
+        );
+    }
+}
+
+/// Fused decode RMSNorm across `rows` vectors of width `dim`.
+///
+/// Dispatches to Apple Metal GPU when `DeviceBackend::Metal` is active, else CPU SIMD.
+pub fn decode_rmsnorm_f32(
+    x: &[f32],
+    weight: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(out.len(), rows * dim);
+    unsafe {
+        helium_decode_rmsnorm_f32(
+            x.as_ptr(),
+            weight.as_ptr(),
+            out.as_mut_ptr(),
+            rows as i32,
+            dim as i32,
+            eps,
+        );
+    }
+}
+
+/// Fused single-token decode RoPE applied in-place to `q` (`[n_heads, head_dim]`) and optional `k` (`[n_kv_heads, head_dim]`).
+///
+/// Dispatches to Apple Metal GPU when `DeviceBackend::Metal` is active, else CPU SIMD.
+pub fn decode_rope_f32(
+    q: &mut [f32],
+    k: Option<&mut [f32]>,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    theta: f32,
+) {
+    assert_eq!(q.len(), n_heads * head_dim);
+    let k_ptr = match k {
+        Some(kb) => {
+            assert_eq!(kb.len(), n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    unsafe {
+        helium_decode_rope_f32(
+            q.as_mut_ptr(),
+            k_ptr,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos as i32,
+            theta,
+        );
+    }
+}
+
+/// Fused decode SwiGLU `out = silu(gate) * up`.
+///
+/// Dispatches to Apple Metal GPU when `DeviceBackend::Metal` is active, else CPU SIMD.
+pub fn decode_swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len();
+    assert_eq!(up.len(), n);
+    assert_eq!(out.len(), n);
+    unsafe {
+        helium_decode_swiglu_f32(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n as i32);
+    }
+}
+
+/// Fused single-token GQA decode attention over cached K/V `[seq_kv, n_kv_heads, head_dim]` with online softmax.
+///
+/// Dispatches to Apple Metal GPU when `DeviceBackend::Metal` is active, else CPU SIMD.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_gqa_attn_f32(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    out: &mut [f32],
+    seq_kv: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) {
+    assert_eq!(q.len(), n_heads * head_dim);
+    assert_eq!(k_cache.len(), seq_kv * n_kv_heads * head_dim);
+    assert_eq!(v_cache.len(), seq_kv * n_kv_heads * head_dim);
+    assert_eq!(out.len(), n_heads * head_dim);
+    unsafe {
+        helium_decode_gqa_attn_f32(
+            q.as_ptr(),
+            k_cache.as_ptr(),
+            v_cache.as_ptr(),
+            out.as_mut_ptr(),
+            seq_kv as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            scale,
         );
     }
 }
@@ -1486,6 +1740,315 @@ mod q4_tests {
             for i in 0..m * out_dim {
                 let rel = (y_metal[i] - y_cpu[i]).abs() / y_cpu[i].abs().max(1e-3);
                 assert!(rel < 1e-4, "Q4_K Metal batched mismatch at [{i}]: metal={} cpu={}", y_metal[i], y_cpu[i]);
+            }
+        }
+
+        set_backend(prev_backend);
+    }
+
+    fn ref_q6k_matvec(blocks: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+        let blocks_per_row = in_dim / Q6_K_BLOCK_SIZE;
+        let row_bytes = blocks_per_row * Q6_K_BLOCK_BYTES;
+        let mut y = vec![0.0f32; out_dim];
+        for o in 0..out_dim {
+            let mut acc = 0.0f64;
+            for sb in 0..blocks_per_row {
+                let blk = &blocks[o * row_bytes + sb * Q6_K_BLOCK_BYTES..][..Q6_K_BLOCK_BYTES];
+                let ql_all = &blk[0..128];
+                let qh_all = &blk[128..192];
+                let sc_all = &blk[192..208];
+                let d = ref_f16_to_f32(u16::from_le_bytes([blk[208], blk[209]])) as f64;
+                for half in 0..2 {
+                    let ql = &ql_all[half * 64..(half + 1) * 64];
+                    let qh = &qh_all[half * 32..(half + 1) * 32];
+                    let sc = &sc_all[half * 8..(half + 1) * 8];
+                    let base = sb * 256 + half * 128;
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = (((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) as i32) - 32;
+                        let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32) - 32;
+                        let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32) - 32;
+                        let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32) - 32;
+                        acc += d * ((sc[is] as i8) as f64) * (q1 as f64) * (x[base + l] as f64);
+                        acc += d * ((sc[is + 2] as i8) as f64) * (q2 as f64) * (x[base + l + 32] as f64);
+                        acc += d * ((sc[is + 4] as i8) as f64) * (q3 as f64) * (x[base + l + 64] as f64);
+                        acc += d * ((sc[is + 6] as i8) as f64) * (q4 as f64) * (x[base + l + 96] as f64);
+                    }
+                }
+            }
+            y[o] = acc as f32;
+        }
+        y
+    }
+
+    fn make_random_q6k_blocks(out_dim: usize, in_dim: usize, mut state: u64) -> Vec<u8> {
+        let n_blocks = out_dim * (in_dim / Q6_K_BLOCK_SIZE);
+        let mut out = vec![0u8; n_blocks * Q6_K_BLOCK_BYTES];
+        let mut next_u32 = || -> u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        let f16_pool: [u16; 8] = [0x2000, 0x2400, 0x2800, 0x2a00, 0x2c00, 0x2e00, 0x3000, 0x3200];
+        for b in 0..n_blocks {
+            let blk = &mut out[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES];
+            for byte in &mut blk[0..208] {
+                *byte = (next_u32() & 0xff) as u8;
+            }
+            let d = f16_pool[(next_u32() as usize) % f16_pool.len()];
+            blk[208..210].copy_from_slice(&d.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn test_q6k_matvec_cpu_and_metal_accuracy() {
+        let prev_backend = get_backend();
+        let in_dims = [256usize, 512, 1024];
+        let out_dims = [1usize, 17, 256];
+
+        for &in_dim in &in_dims {
+            for &out_dim in &out_dims {
+                let blocks = make_random_q6k_blocks(
+                    out_dim,
+                    in_dim,
+                    0x6606_0001 ^ ((in_dim as u64) << 16) ^ (out_dim as u64),
+                );
+                let x = lcg_vec(in_dim, 0xcafe_babe ^ (in_dim as u64));
+                let y_ref = ref_q6k_matvec(&blocks, &x, out_dim, in_dim);
+
+                // CPU SIMD (ARM NEON / x86 AVX2 / scalar)
+                let mut y_cpu = vec![0.0f32; out_dim];
+                set_backend(DeviceBackend::Cpu);
+                q6k_matvec_f32(&blocks, &x, &mut y_cpu, out_dim, in_dim);
+
+                for i in 0..out_dim {
+                    let denom = y_ref[i].abs().max(1e-3);
+                    let rel = (y_cpu[i] - y_ref[i]).abs() / denom;
+                    assert!(
+                        rel < 1e-4,
+                        "Q6_K CPU mismatch for ({out_dim}x{in_dim}) at [{i}]: cpu={} ref={} rel={rel}",
+                        y_cpu[i],
+                        y_ref[i]
+                    );
+                }
+
+                // Metal GPU on macOS
+                if metal_available() {
+                    let mut y_metal = vec![0.0f32; out_dim];
+                    set_backend(DeviceBackend::Metal);
+                    q6k_matvec_f32(&blocks, &x, &mut y_metal, out_dim, in_dim);
+
+                    for i in 0..out_dim {
+                        let denom = y_ref[i].abs().max(1e-3);
+                        let rel = (y_metal[i] - y_ref[i]).abs() / denom;
+                        assert!(
+                            rel < 1e-4,
+                            "Q6_K Metal mismatch for ({out_dim}x{in_dim}) at [{i}]: metal={} ref={} rel={rel}",
+                            y_metal[i],
+                            y_ref[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also test batched q6k_matmul_f32 (M=3, out_dim=33, in_dim=512)
+        let (m, out_dim, in_dim) = (3usize, 33usize, 512usize);
+        let blocks = make_random_q6k_blocks(out_dim, in_dim, 0x600d_5678);
+        let x = lcg_vec(m * in_dim, 0x5566_7788);
+        let mut y_cpu = vec![0.0f32; m * out_dim];
+        set_backend(DeviceBackend::Cpu);
+        q6k_matmul_f32(&blocks, &x, &mut y_cpu, m, out_dim, in_dim);
+        for row in 0..m {
+            let y_ref = ref_q6k_matvec(&blocks, &x[row * in_dim..(row + 1) * in_dim], out_dim, in_dim);
+            for o in 0..out_dim {
+                let got = y_cpu[row * out_dim + o];
+                let rel = (got - y_ref[o]).abs() / y_ref[o].abs().max(1e-3);
+                assert!(
+                    rel < 1e-4,
+                    "Q6_K CPU batched mismatch at ({row},{o}): got={got} ref={}",
+                    y_ref[o]
+                );
+            }
+        }
+        if metal_available() {
+            let mut y_metal = vec![0.0f32; m * out_dim];
+            set_backend(DeviceBackend::Metal);
+            q6k_matmul_f32(&blocks, &x, &mut y_metal, m, out_dim, in_dim);
+            for i in 0..m * out_dim {
+                let rel = (y_metal[i] - y_cpu[i]).abs() / y_cpu[i].abs().max(1e-3);
+                assert!(
+                    rel < 1e-4,
+                    "Q6_K Metal batched mismatch at [{i}]: metal={} cpu={}",
+                    y_metal[i],
+                    y_cpu[i]
+                );
+            }
+        }
+
+        set_backend(prev_backend);
+    }
+
+    #[test]
+    fn test_decode_ops_rmsnorm_swiglu_gqa_attn_accuracy() {
+        let prev_backend = get_backend();
+
+        // 1. RMSNorm (both single-row dim=512 and multi-row 8x128 QK-norm)
+        for &(rows, dim) in &[(1usize, 512usize), (8, 128), (1, 77)] {
+            let x = lcg_vec(rows * dim, 0x1001 ^ (dim as u64));
+            let w = lcg_vec(dim, 0x2002 ^ (rows as u64));
+            let eps = 1e-5f32;
+
+            let mut out_ref = vec![0.0f32; rows * dim];
+            set_backend(DeviceBackend::Cpu);
+            rmsnorm_fwd(&x, &w, &mut out_ref, None, rows, dim, eps);
+
+            let mut out_cpu = vec![0.0f32; rows * dim];
+            decode_rmsnorm_f32(&x, &w, &mut out_cpu, rows, dim, eps);
+            for i in 0..out_ref.len() {
+                assert!((out_cpu[i] - out_ref[i]).abs() < 1e-5, "rmsnorm CPU mismatch at {i}");
+            }
+
+            if metal_available() {
+                let mut out_metal = vec![0.0f32; rows * dim];
+                set_backend(DeviceBackend::Metal);
+                decode_rmsnorm_f32(&x, &w, &mut out_metal, rows, dim, eps);
+                for i in 0..out_ref.len() {
+                    let diff = (out_metal[i] - out_ref[i]).abs();
+                    assert!(
+                        diff < 1e-4,
+                        "rmsnorm Metal mismatch for ({rows}x{dim}) at {i}: metal={} ref={} diff={diff}",
+                        out_metal[i],
+                        out_ref[i]
+                    );
+                }
+            }
+        }
+
+        // 2. Single-token RoPE (with K and without K)
+        {
+            let (n_heads, n_kv_heads, head_dim, pos, theta) = (8usize, 2usize, 64usize, 17usize, 1_000_000.0f32);
+            let q_init = lcg_vec(n_heads * head_dim, 0x3003);
+            let k_init = lcg_vec(n_kv_heads * head_dim, 0x4004);
+
+            let mut q_ref = q_init.clone();
+            let mut k_ref = k_init.clone();
+            set_backend(DeviceBackend::Cpu);
+            rope_fwd(&mut q_ref, Some(&mut k_ref), 1, 1, n_heads, n_kv_heads, head_dim, pos, theta);
+
+            let mut q_cpu = q_init.clone();
+            let mut k_cpu = k_init.clone();
+            decode_rope_f32(&mut q_cpu, Some(&mut k_cpu), n_heads, n_kv_heads, head_dim, pos, theta);
+            for i in 0..q_ref.len() {
+                assert!((q_cpu[i] - q_ref[i]).abs() < 1e-5);
+            }
+            for i in 0..k_ref.len() {
+                assert!((k_cpu[i] - k_ref[i]).abs() < 1e-5);
+            }
+
+            if metal_available() {
+                let mut q_metal = q_init.clone();
+                let mut k_metal = k_init.clone();
+                set_backend(DeviceBackend::Metal);
+                decode_rope_f32(&mut q_metal, Some(&mut k_metal), n_heads, n_kv_heads, head_dim, pos, theta);
+                for i in 0..q_ref.len() {
+                    assert!(
+                        (q_metal[i] - q_ref[i]).abs() < 1e-4,
+                        "rope Q Metal mismatch at {i}: metal={} ref={}",
+                        q_metal[i],
+                        q_ref[i]
+                    );
+                }
+                for i in 0..k_ref.len() {
+                    assert!(
+                        (k_metal[i] - k_ref[i]).abs() < 1e-4,
+                        "rope K Metal mismatch at {i}: metal={} ref={}",
+                        k_metal[i],
+                        k_ref[i]
+                    );
+                }
+            }
+        }
+
+        // 3. SwiGLU
+        {
+            let n = 1024usize;
+            let gate = lcg_vec(n, 0x5005);
+            let up = lcg_vec(n, 0x6006);
+
+            let mut out_ref = vec![0.0f32; n];
+            set_backend(DeviceBackend::Cpu);
+            swiglu_fwd(&gate, &up, &mut out_ref);
+
+            let mut out_cpu = vec![0.0f32; n];
+            decode_swiglu_f32(&gate, &up, &mut out_cpu);
+            for i in 0..n {
+                assert!((out_cpu[i] - out_ref[i]).abs() < 1e-6);
+            }
+
+            if metal_available() {
+                let mut out_metal = vec![0.0f32; n];
+                set_backend(DeviceBackend::Metal);
+                decode_swiglu_f32(&gate, &up, &mut out_metal);
+                for i in 0..n {
+                    assert!(
+                        (out_metal[i] - out_ref[i]).abs() < 1e-5,
+                        "swiglu Metal mismatch at {i}: metal={} ref={}",
+                        out_metal[i],
+                        out_ref[i]
+                    );
+                }
+            }
+        }
+
+        // 4. GQA single-token decode attention (online softmax)
+        for &(seq_kv, n_heads, n_kv_heads, head_dim) in &[
+            (1usize, 4usize, 2usize, 64usize),
+            (37, 8, 2, 128),
+            (64, 12, 4, 64),
+        ] {
+            let q = lcg_vec(n_heads * head_dim, 0x7007 ^ (seq_kv as u64));
+            let k_cache = lcg_vec(seq_kv * n_kv_heads * head_dim, 0x8008 ^ (head_dim as u64));
+            let v_cache = lcg_vec(seq_kv * n_kv_heads * head_dim, 0x9009 ^ (n_heads as u64));
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+            let mut out_ref = vec![0.0f32; n_heads * head_dim];
+            set_backend(DeviceBackend::Cpu);
+            causal_gqa_fwd(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut out_ref,
+                None,
+                1,
+                1,
+                seq_kv,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                seq_kv - 1,
+                scale,
+            );
+
+            let mut out_cpu = vec![0.0f32; n_heads * head_dim];
+            decode_gqa_attn_f32(&q, &k_cache, &v_cache, &mut out_cpu, seq_kv, n_heads, n_kv_heads, head_dim, scale);
+            for i in 0..out_ref.len() {
+                assert!((out_cpu[i] - out_ref[i]).abs() < 1e-5);
+            }
+
+            if metal_available() {
+                let mut out_metal = vec![0.0f32; n_heads * head_dim];
+                set_backend(DeviceBackend::Metal);
+                decode_gqa_attn_f32(&q, &k_cache, &v_cache, &mut out_metal, seq_kv, n_heads, n_kv_heads, head_dim, scale);
+                for i in 0..out_ref.len() {
+                    let diff = (out_metal[i] - out_ref[i]).abs();
+                    assert!(
+                        diff < 1e-4,
+                        "GQA decode Metal mismatch for (seq={seq_kv}, h={n_heads}, kvh={n_kv_heads}, d={head_dim}) at {i}: metal={} ref={} diff={diff}",
+                        out_metal[i],
+                        out_ref[i]
+                    );
+                }
             }
         }
 

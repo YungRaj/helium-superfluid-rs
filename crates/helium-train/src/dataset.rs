@@ -1,6 +1,6 @@
 //! Pretraining, sharded memory-mapped, and loss-masked SFT datasets.
 
-use helium_core::Rng;
+use helium_core::{compute_doc_ids, compute_doc_ids_batch, Rng};
 use helium_tokenizer::{
     BpeTokenizer, Tokenizer, BOS_ID, EOS_ID, IM_END_ID, IM_START_ID, TOOL_RESULT_END_ID,
     TOOL_RESULT_START_ID,
@@ -9,8 +9,129 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub use helium_core::{compute_doc_ids as doc_ids_from_tokens, compute_doc_ids_batch as doc_ids_from_batch};
+
 /// Cross-entropy target sentinel indicating masked tokens excluded from loss.
 pub const IGNORE_INDEX: i32 = -100;
+
+/// Extract the exact internal 64-bit xorshift64 state of `rng` without mutating it.
+pub fn snapshot_rng_state(rng: &Rng) -> u64 {
+    let mut peek = rng.clone();
+    let y = peek.next_u64();
+    // Invert x ^= x << 17
+    let mut x = y ^ (y << 17);
+    x ^= x << 34;
+    // Invert x ^= x >> 7
+    x ^= x >> 7;
+    x ^= x >> 14;
+    x ^= x >> 28;
+    x ^= x >> 56;
+    // Invert x ^= x << 13
+    x ^= x << 13;
+    x ^= x << 26;
+    x ^= x << 52;
+    x
+}
+
+/// Reconstruct an `Rng` at the exact internal state returned by [`snapshot_rng_state`].
+pub fn restore_rng_state(state: u64) -> Rng {
+    Rng::new(state)
+}
+
+/// Serializable deterministic data-stream cursor for exact checkpoint resume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetCursor {
+    /// Completed optimizer step at the time of snapshot.
+    pub step: usize,
+    /// Exact internal 64-bit state of the batch-sampling `Rng`.
+    pub rng_state: u64,
+    /// Per-shard window cursor offsets (`ShardedMmapDataset::cursors`).
+    pub shard_offsets: Vec<usize>,
+    /// Current epoch counter across active training shards.
+    pub epoch: usize,
+}
+
+impl DatasetCursor {
+    /// Serialize this cursor as a compact JSON object (encoding `rng_state` as a string to
+    /// preserve all 64 bits with zero floating-point precision loss).
+    pub fn to_json(&self) -> String {
+        let offsets: Vec<String> = self.shard_offsets.iter().map(|o| o.to_string()).collect();
+        format!(
+            "{{\"step\":{},\"rng_state\":\"{}\",\"shard_offsets\":[{}],\"epoch\":{}}}",
+            self.step,
+            self.rng_state,
+            offsets.join(","),
+            self.epoch
+        )
+    }
+
+    /// Deserialize a [`DatasetCursor`] from JSON text produced by [`DatasetCursor::to_json`].
+    pub fn from_json(s: &str) -> Result<Self, String> {
+        let val = helium_core::json::parse_json(s)?;
+        let step = val
+            .get("step")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "DatasetCursor JSON missing numeric 'step'".to_string())?
+            as usize;
+        let rng_val = val
+            .get("rng_state")
+            .ok_or_else(|| "DatasetCursor JSON missing 'rng_state'".to_string())?;
+        let rng_state = if let Some(s) = rng_val.as_str() {
+            s.parse::<u64>()
+                .map_err(|e| format!("Invalid rng_state '{s}': {e}"))?
+        } else if let Some(n) = rng_val.as_f64() {
+            n as u64
+        } else {
+            return Err("DatasetCursor JSON 'rng_state' must be string or number".into());
+        };
+        let shard_offsets = match val.get("shard_offsets").and_then(|v| v.as_arr()) {
+            Some(arr) => arr
+                .iter()
+                .map(|v| {
+                    v.as_f64()
+                        .map(|n| n as usize)
+                        .ok_or_else(|| "DatasetCursor 'shard_offsets' must contain numbers".to_string())
+                })
+                .collect::<Result<Vec<usize>, String>>()?,
+            None => Vec::new(),
+        };
+        let epoch = val
+            .get("epoch")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as usize;
+        Ok(Self {
+            step,
+            rng_state,
+            shard_offsets,
+            epoch,
+        })
+    }
+
+    /// Write this cursor as JSON to `path`, creating parent directories if needed.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("Failed to create cursor dir: {e}"))?;
+            }
+        }
+        fs::write(path, self.to_json())
+            .map_err(|e| format!("Failed to write cursor {}: {e}", path.display()))
+    }
+
+    /// Load a [`DatasetCursor`] from a JSON file at `path`.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read cursor {}: {e}", path.display()))?;
+        Self::from_json(&raw)
+    }
+}
+
+/// Re-export [`compute_doc_ids`] and [`compute_doc_ids_batch`] for convenience.
+#[inline]
+pub fn batch_doc_ids(tokens: &[i32], batch: usize, seq_len: usize, eos_id: i32) -> Vec<u32> {
+    let _ = compute_doc_ids as fn(&[usize], usize) -> Vec<u32>;
+    compute_doc_ids_batch(tokens, batch, seq_len, eos_id)
+}
 
 /// Memory-mapped binary token dataset (`i32` little-endian tokens) for multi-GB pretraining.
 /// Zero-copy memory-mapped `i32` token dataset for large pretraining shards.
@@ -589,6 +710,17 @@ pub trait BatchSource {
     ) -> (Vec<i32>, Vec<i32>) {
         self.sample_val_batch(batch_size, seq_len, rng)
     }
+    /// Snapshot deterministic stream state for exact checkpoint resume.
+    fn snapshot_cursor(&self, step: usize, rng: &Rng) -> Option<DatasetCursor> {
+        Some(DatasetCursor {
+            step,
+            rng_state: snapshot_rng_state(rng),
+            shard_offsets: Vec::new(),
+            epoch: 0,
+        })
+    }
+    /// Restore deterministic stream state from a previously saved [`DatasetCursor`].
+    fn restore_cursor(&self, _cursor: &DatasetCursor) {}
 }
 
 fn sample_slice_range(toks: &[i32], start_lo: usize, start_hi: usize, batch_size: usize, seq_len: usize, rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
@@ -631,10 +763,17 @@ impl BatchSource for TokenDataset {
     }
 }
 
-/// Fraction of each training shard held out (at its tail) as a per-domain validation split.
+/// Fraction of each training shard held out (at its tail) as a per-domain validation split
+/// when explicit validation shard(s) are also present.
 const SHARD_HOLDOUT_FRAC: f64 = 0.01;
-/// Minimum number of held-out tokens per training shard when a holdout is taken.
+/// Minimum number of held-out tokens per training shard when explicit validation shard(s) exist.
 const SHARD_MIN_HOLDOUT: usize = 16_384;
+/// Fraction of each shard reserved as a clean tail validation slice when NO explicit `val*.bin` shard exists.
+const TAIL_VAL_FRAC: f64 = 0.02;
+/// Maximum number of tail tokens reserved per shard when NO explicit `val*.bin` shard exists.
+const TAIL_VAL_MAX: usize = 4_000_000;
+/// Minimum tail tokens reserved per shard (capped to `len / 5`) so at least 1 window is available.
+const TAIL_VAL_MIN: usize = 1024;
 
 /// A held-out validation range inside one shard.
 #[derive(Clone, Debug)]
@@ -647,11 +786,11 @@ struct ValDomain {
 
 /// Multi-shard memory-mapped dataset for terabyte-scale pretraining corpora.
 ///
-/// * Shards whose file stem ends in `_val` (or contains `_val_`) are **validation-only**. For
-///   backward compatibility, if no shard is tagged and there are several shards, the last shard
-///   (sorted by name) is validation-only.
-/// * Every training shard large enough holds out its final ~1% as a per-domain validation split,
-///   so evaluation reports loss on *every* data domain, not just one.
+/// * Shards whose file stem is `val`, starts with `val_`/`val-`, ends in `_val`, or contains
+///   `_val_` are **validation-only**.
+/// * If no explicit validation shard exists, **100% of domain shards remain active in training**,
+///   and each shard reserves a clean tail slice (2% of tokens, capped at 4M tokens, min 1 window)
+///   for strictly disjoint per-domain validation.
 /// * Training batches are drawn from shards **proportionally to their training token count**
 ///   (optionally multiplied by per-shard mixture weights), so small shards are not massively
 ///   over-sampled (repeated) relative to large ones.
@@ -668,6 +807,8 @@ pub struct ShardedMmapDataset {
     domains: Vec<ValDomain>,
     /// Per-shard count of training windows drawn so far (drives without-replacement sampling).
     cursors: Vec<std::sync::atomic::AtomicUsize>,
+    /// Highest epoch observed/restored across training shards.
+    epoch: std::sync::atomic::AtomicUsize,
 }
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -679,7 +820,11 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 fn is_val_shard_name(stem: &str) -> bool {
-    stem.ends_with("_val") || stem.contains("_val_")
+    stem == "val"
+        || stem.starts_with("val_")
+        || stem.starts_with("val-")
+        || stem.ends_with("_val")
+        || stem.contains("_val_")
 }
 
 impl ShardedMmapDataset {
@@ -719,13 +864,11 @@ impl ShardedMmapDataset {
     ) -> Result<Self, String> {
         let n = shards.len();
         let mut val_only: Vec<bool> = names.iter().map(|s| is_val_shard_name(s)).collect();
-        if n > 1 && !val_only.iter().any(|&v| v) {
-            val_only[n - 1] = true;
-        }
         if val_only.iter().all(|&v| v) {
             // Never leave zero training shards.
             val_only.iter_mut().for_each(|v| *v = false);
         }
+        let has_explicit_val = val_only.iter().any(|&v| v);
 
         let mut holdout = vec![0usize; n];
         for i in 0..n {
@@ -733,8 +876,19 @@ impl ShardedMmapDataset {
                 continue;
             }
             let len = shards[i].len;
-            if len >= 20 * SHARD_MIN_HOLDOUT {
-                holdout[i] = ((len as f64 * SHARD_HOLDOUT_FRAC) as usize).max(SHARD_MIN_HOLDOUT);
+            if has_explicit_val {
+                if len >= 20 * SHARD_MIN_HOLDOUT {
+                    holdout[i] = ((len as f64 * SHARD_HOLDOUT_FRAC) as usize).max(SHARD_MIN_HOLDOUT);
+                }
+            } else {
+                // No explicit val*.bin shard: keep 100% of domain shards active in training and
+                // reserve a clean tail slice (2%, capped at 4M tokens, min 1 window) per shard.
+                let two_pct = (len as f64 * TAIL_VAL_FRAC) as usize;
+                let h = two_pct
+                    .min(TAIL_VAL_MAX)
+                    .max(TAIL_VAL_MIN.min(len / 5))
+                    .min(len / 2);
+                holdout[i] = h;
             }
         }
 
@@ -780,7 +934,32 @@ impl ShardedMmapDataset {
             return Err("No trainable shards (all shards are validation-only or weighted to zero)".into());
         }
         let cursors = (0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
-        Ok(Self { shards, names, val_only, holdout, train_idx, cum_weights, domains, cursors })
+        let epoch = std::sync::atomic::AtomicUsize::new(0);
+        Ok(Self { shards, names, val_only, holdout, train_idx, cum_weights, domains, cursors, epoch })
+    }
+
+    /// Snapshot the exact deterministic stream cursor (step, RNG state, per-shard offsets, epoch).
+    pub fn snapshot_cursor(&self, step: usize, rng: &Rng) -> DatasetCursor {
+        let shard_offsets = self
+            .cursors
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        DatasetCursor {
+            step,
+            rng_state: snapshot_rng_state(rng),
+            shard_offsets,
+            epoch: self.epoch.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Restore per-shard window offsets and epoch from a previously saved [`DatasetCursor`].
+    pub fn restore_cursor(&self, cursor: &DatasetCursor) {
+        for (c, &off) in self.cursors.iter().zip(cursor.shard_offsets.iter()) {
+            c.store(off, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.epoch
+            .store(cursor.epoch, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Number of training tokens in shard `i` (excluding its held-out tail).
@@ -862,6 +1041,8 @@ impl BatchSource for ShardedMmapDataset {
         for _ in 0..batch_size {
             let c = self.cursors[s].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (epoch, j) = (c / n_win, c % n_win);
+            self.epoch
+                .fetch_max(epoch, std::sync::atomic::Ordering::Relaxed);
             let mut h = (s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (epoch as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
             h ^= h >> 29;
             let offset = (h % n_win as u64) as usize;
@@ -890,6 +1071,12 @@ impl BatchSource for ShardedMmapDataset {
         let toks = self.shards[d.shard].tokens();
         let lo = d.lo.min(toks.len().saturating_sub(seq_len + 2));
         sample_slice_range(toks, lo, d.hi, batch_size, seq_len, rng)
+    }
+    fn snapshot_cursor(&self, step: usize, rng: &Rng) -> Option<DatasetCursor> {
+        Some(ShardedMmapDataset::snapshot_cursor(self, step, rng))
+    }
+    fn restore_cursor(&self, cursor: &DatasetCursor) {
+        ShardedMmapDataset::restore_cursor(self, cursor);
     }
 }
 
@@ -976,5 +1163,121 @@ mod tests {
         assert!(unmasked.contains(&TOOL_CALL_START_ID), "Missing TOOL_CALL_START_ID: {decoded}");
         assert!(!decoded.contains("Cargo.toml\n<|/tool_result|>"), "Tool result leaked into loss");
         assert!(decoded.contains("Found Cargo.toml."));
+    }
+
+    #[test]
+    fn test_sharded_dataset_no_val_shard_keeps_all_domains_active_and_disjoint() {
+        let dir = std::env::temp_dir().join(format!("hsf_shard_noval_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 3 domain shards, NO explicit val*.bin shard.
+        // Mark each shard's body with (10, 20, 30) and its tail 2% (min 1024) with (100, 200, 300).
+        let specs = [
+            ("alpha.bin", 60_000usize, 10i32, 100i32),
+            ("beta.bin", 80_000usize, 20i32, 200i32),
+            ("gamma.bin", 70_000usize, 30i32, 300i32),
+        ];
+        for &(name, len, body_tok, tail_tok) in &specs {
+            let hold = ((len as f64 * TAIL_VAL_FRAC) as usize)
+                .min(TAIL_VAL_MAX)
+                .max(TAIL_VAL_MIN.min(len / 5))
+                .min(len / 2);
+            let mut toks = vec![body_tok; len];
+            for t in toks.iter_mut().skip(len - hold) {
+                *t = tail_tok;
+            }
+            TokenDataset { tokens: toks }.save_bin(&dir.join(name)).unwrap();
+        }
+
+        let ds = ShardedMmapDataset::open_dir(&dir).unwrap();
+        assert_eq!(ds.val_only, vec![false, false, false], "No domain shard should be dropped to val-only");
+        for i in 0..3 {
+            assert!(ds.train_tokens(i) > 0, "Shard {i} must remain active in training");
+            assert!(ds.sample_prob(i) > 0.1, "Shard {i} must have non-zero train sampling prob");
+        }
+        assert_eq!(ds.val_domains(), vec!["alpha", "beta", "gamma"]);
+
+        let mut rng = Rng::new(42);
+        let mut counts = [0usize; 3];
+        for _ in 0..1500 {
+            let (inp, tgt) = ds.sample_batch(1, 64, &mut rng);
+            for &t in inp.iter().chain(tgt.iter()) {
+                assert!(
+                    t != 100 && t != 200 && t != 300,
+                    "Tail validation token {t} leaked into training batch!"
+                );
+            }
+            match inp[0] {
+                10 => counts[0] += 1,
+                20 => counts[1] += 1,
+                30 => counts[2] += 1,
+                other => panic!("Unexpected train token {other}"),
+            }
+        }
+        assert!(
+            counts[0] > 100 && counts[1] > 100 && counts[2] > 100,
+            "All 3 domain shards must be actively sampled in training, got {counts:?}"
+        );
+
+        // Verify each domain's validation batches come STRICTLY from its disjoint tail slice.
+        let expected_tail = [100i32, 200, 300];
+        for (d, &exp) in expected_tail.iter().enumerate() {
+            for _ in 0..40 {
+                let (vi, vt) = ds.sample_domain_val_batch(d, 1, 64, &mut rng);
+                assert!(
+                    vi.iter().all(|&t| t == exp) && vt.iter().all(|&t| t == exp),
+                    "Val domain {d} leaked non-tail tokens"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dataset_cursor_snapshot_restore_exact_replay() {
+        let dir = std::env::temp_dir().join(format!("hsf_cursor_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        TokenDataset { tokens: (0..25_000).collect() }
+            .save_bin(&dir.join("domain_a.bin"))
+            .unwrap();
+        TokenDataset { tokens: (100_000..130_000).collect() }
+            .save_bin(&dir.join("domain_b.bin"))
+            .unwrap();
+
+        let ds1 = ShardedMmapDataset::open_dir(&dir).unwrap();
+        let mut rng1 = Rng::new(123456789);
+
+        // Advance 37 batches
+        for _ in 0..37 {
+            let _ = ds1.sample_batch(2, 32, &mut rng1);
+        }
+
+        // Snapshot cursor, roundtrip through JSON file on disk
+        let cursor = ds1.snapshot_cursor(37, &rng1);
+        let cursor_file = dir.join("run.cursor.json");
+        cursor.save(&cursor_file).unwrap();
+        let reloaded = DatasetCursor::load(&cursor_file).unwrap();
+        assert_eq!(cursor, reloaded);
+
+        // Record the next 25 batches from the uninterrupted run
+        let mut expected_batches = Vec::new();
+        for _ in 0..25 {
+            expected_batches.push(ds1.sample_batch(2, 32, &mut rng1));
+        }
+
+        // Open a fresh dataset instance, restore cursor + RNG state, and verify exact bit-for-bit match
+        let ds2 = ShardedMmapDataset::open_dir(&dir).unwrap();
+        ds2.restore_cursor(&reloaded);
+        let mut rng2 = restore_rng_state(reloaded.rng_state);
+        for (idx, exp) in expected_batches.iter().enumerate() {
+            let got = ds2.sample_batch(2, 32, &mut rng2);
+            assert_eq!(got, *exp, "Restored cursor batch {idx} diverged from uninterrupted run");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

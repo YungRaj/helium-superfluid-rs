@@ -207,6 +207,33 @@ pub trait Backend {
     }
     fn graph_free(&self, _g: u64) {}
     // ---- end generation block ----
+
+    // ---- DeepSeek-V3 / DeepSeek-V4 fused kernels (helium_deepseek_api.h) ----
+    /// Fused per-token Sinkhorn–Knopp doubly-stochastic `H_res` projection + `H_pre` stream collapse +
+    /// `H_post`/`H_res` stream scatter over `[seq, hc_mult, hidden]`. Optional device pointers may be `0`.
+    fn ds_sinkhorn_mhc_fwd(
+        &self, streams: DPtr, proj: DPtr, base: DPtr, scale: [f32; 3], sublayer_out: DPtr, sub_in_out: DPtr, streams_out: DPtr, h_pre_out: DPtr,
+        h_post_inout: DPtr, h_res_inout: DPtr, seq: usize, hc_mult: usize, hidden: usize, sinkhorn_iters: usize, eps: f32,
+    ) -> BResult;
+    /// Fused numerically-stable `sqrt(ln(1 + exp(x)))` + `e_score_correction_bias` + top-`k` selection
+    /// + optional `norm_topk_prob` + `routed_scaling_factor`. `bias` and `scores_out` may be `0`.
+    fn ds_route_sqrtsoftplus(
+        &self, logits: DPtr, bias: DPtr, scores_out: DPtr, topk_idx: DPtr, topk_weights: DPtr, tokens: usize, n_experts: usize, top_k: usize,
+        norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult;
+    /// Fused `tid2eid` (`i64`) static hash-routing lookup + `sqrtsoftplus` score gathering + optional
+    /// normalization + scaling. `scores_out` may be `0`.
+    fn ds_route_hash(
+        &self, logits: DPtr, token_ids: DPtr, tid2eid: DPtr, scores_out: DPtr, topk_idx: DPtr, topk_weights: DPtr, tokens: usize, vocab_size: usize,
+        n_experts: usize, top_k: usize, norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult;
+    /// Fused causal attention for DeepSeek-V3 MLA / DeepSeek-V4 CSA (supports single compressed KV head
+    /// + optional Lightning Indexer `sparse_idx`/`sparse_len` mask, online softmax in FP32).
+    fn ds_csa_attn_fwd(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, sparse_idx: DPtr, sparse_len: DPtr, out: DPtr, lse_out: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
+        index_topk: usize, scale: f32,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).
@@ -259,6 +286,7 @@ impl Pod for f32 {}
 impl Pod for u16 {}
 impl Pod for u8 {}
 impl Pod for i32 {}
+impl Pod for i64 {}
 impl Pod for f64 {}
 
 pub fn as_bytes<T: Pod>(v: &[T]) -> &[u8] {

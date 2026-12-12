@@ -12,11 +12,11 @@ use crate::deepseek::{
     MlaKvCache, MlaLoraLayer, MlaQProj, RouteResult, ScoringFunc,
 };
 use crate::deepseek_v4::{
-    rope_inv_freq_yarn, sigmoid, silu, sinkhorn_knopp, sqrtsoftplus, sqrtsoftplus_grad,
+    rope_inv_freq_yarn, sigmoid, silu, sinkhorn_knopp, sqrtsoftplus_grad,
     CsaKvCache, CsaLoraLayer, DeepSeekV4Config, DeepSeekV4Lora, DeepSeekV4Model, HyperConnection,
     V4ScoringFunc,
 };
-use crate::gpu::backend::{download, upload, Backend, BResult, DPtr};
+use crate::gpu::backend::{download, upload, Backend, BResult, DPtr, Pod};
 use crate::lora::LoraAdapter;
 use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd};
 use crate::mxfp4::{MxFp4Tensor, MXFP4_BLOCK};
@@ -787,6 +787,142 @@ impl DevScratch {
             self.b_cap = 0;
         }
     }
+}
+
+/// RAII temporary device buffer pool for dispatching fused DeepSeek kernels through `Backend`.
+struct DevArena<'a, B: Backend> {
+    be: &'a B,
+    ptrs: Vec<DPtr>,
+}
+
+impl<'a, B: Backend> DevArena<'a, B> {
+    fn new(be: &'a B) -> Self {
+        Self { be, ptrs: Vec::new() }
+    }
+    fn alloc_typed<T: Pod>(&mut self, n: usize) -> BResult<DPtr> {
+        let p = self.be.alloc((n * std::mem::size_of::<T>()).max(4))?;
+        self.ptrs.push(p);
+        Ok(p)
+    }
+    fn upload_slice<T: Pod>(&mut self, data: &[T]) -> BResult<DPtr> {
+        let p = self.alloc_typed::<T>(data.len())?;
+        if !data.is_empty() {
+            upload(self.be, p, data)?;
+        }
+        Ok(p)
+    }
+}
+
+impl<B: Backend> Drop for DevArena<'_, B> {
+    fn drop(&mut self) {
+        for p in self.ptrs.drain(..) {
+            self.be.free(p);
+        }
+    }
+}
+
+/// Dispatch DeepSeek-V4 mHC `pre_forward` (Sinkhorn–Knopp `H_res` + `H_pre` stream collapse) via `Backend`.
+fn hc_pre_forward_be<B: Backend>(
+    be: &B,
+    hc: &HyperConnection,
+    streams: &[f32],
+    n_tok: usize,
+) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let m = hc.hc_mult;
+    let h = hc.hidden_size;
+    let pdim = HyperConnection::param_dim(m);
+    let inv_m = 1.0 / m as f32;
+
+    let mut mean_x = vec![0.0f32; n_tok * h];
+    for t in 0..n_tok {
+        for s in 0..m {
+            let src = &streams[(t * m + s) * h..(t * m + s + 1) * h];
+            let dst = &mut mean_x[t * h..(t + 1) * h];
+            for d in 0..h {
+                dst[d] += src[d] * inv_m;
+            }
+        }
+    }
+    let ones = vec![1.0f32; h];
+    let mut norm_x = vec![0.0f32; n_tok * h];
+    let mut mean_inv = vec![0.0f32; n_tok];
+    rmsnorm_rows(&mean_x, &ones, n_tok, h, hc.hc_eps, &mut norm_x, &mut mean_inv);
+
+    let mut proj = vec![0.0f32; n_tok * pdim];
+    sgemm(false, true, n_tok, pdim, h, 1.0, &norm_x, &hc.fn_weight, 0.0, &mut proj);
+
+    let mut arena = DevArena::new(be);
+    let d_streams = arena.upload_slice(streams)?;
+    let d_proj = arena.upload_slice(&proj)?;
+    let d_base = arena.upload_slice(&hc.base)?;
+    let d_sub_in = arena.alloc_typed::<f32>(n_tok * h)?;
+    let d_h_pre = arena.alloc_typed::<f32>(n_tok * m)?;
+    let d_h_post = arena.alloc_typed::<f32>(n_tok * m)?;
+    let d_h_res = arena.alloc_typed::<f32>(n_tok * m * m)?;
+
+    be.ds_sinkhorn_mhc_fwd(
+        d_streams,
+        d_proj,
+        d_base,
+        hc.scale,
+        0,
+        d_sub_in,
+        0,
+        d_h_pre,
+        d_h_post,
+        d_h_res,
+        n_tok,
+        m,
+        h,
+        hc.hc_sinkhorn_iters,
+        hc.hc_eps,
+    )?;
+
+    let sub_in = download::<B, f32>(be, d_sub_in, n_tok * h)?;
+    let h_pre = download::<B, f32>(be, d_h_pre, n_tok * m)?;
+    let h_post = download::<B, f32>(be, d_h_post, n_tok * m)?;
+    let h_res = download::<B, f32>(be, d_h_res, n_tok * m * m)?;
+    Ok((sub_in, h_pre, h_post, h_res))
+}
+
+/// Dispatch DeepSeek-V4 mHC `post_forward` (`H_res` stream mix + `H_post` scatter) via `Backend`.
+fn hc_post_forward_be<B: Backend>(
+    be: &B,
+    hc: &HyperConnection,
+    streams: &[f32],
+    y: &[f32],
+    h_post: &[f32],
+    h_res: &[f32],
+    n_tok: usize,
+) -> BResult<Vec<f32>> {
+    let m = hc.hc_mult;
+    let h = hc.hidden_size;
+    let mut arena = DevArena::new(be);
+    let d_streams = arena.upload_slice(streams)?;
+    let d_y = arena.upload_slice(y)?;
+    let d_h_post = arena.upload_slice(h_post)?;
+    let d_h_res = arena.upload_slice(h_res)?;
+    let d_out = arena.alloc_typed::<f32>(n_tok * m * h)?;
+
+    be.ds_sinkhorn_mhc_fwd(
+        d_streams,
+        0,
+        0,
+        hc.scale,
+        d_y,
+        0,
+        d_out,
+        0,
+        d_h_post,
+        d_h_res,
+        n_tok,
+        m,
+        h,
+        hc.hc_sinkhorn_iters,
+        hc.hc_eps,
+    )?;
+
+    download::<B, f32>(be, d_out, n_tok * m * h)
 }
 
 struct DevMlp {
@@ -1731,47 +1867,47 @@ fn v3_mla_forward_infer<B: Backend>(
     let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv_all, total_kv, kvb_ad, lscale)?;
     let kv_b_stride = nope + vd;
     let attn_scale = 1.0 / (qk_d as f32).sqrt();
-    let mut ctx = vec![0.0f32; n_tok * nh * vd];
 
-    for t in 0..n_tok {
-        let max_s = start_pos + t + 1;
+    let mut k_nope = vec![0.0f32; total_kv * nh * nope];
+    let mut v_all = vec![0.0f32; total_kv * nh * vd];
+    for s in 0..total_kv {
         for head in 0..nh {
-            let qn = &q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-            let qr = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            let mut scores = vec![0.0f32; max_s];
-            let mut mx = f32::NEG_INFINITY;
-            for s in 0..max_s {
-                let kn = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head) * kv_b_stride + nope];
-                let kp = &k_pe_all[s * rd..(s + 1) * rd];
-                let mut dot = 0.0f32;
-                for d in 0..nope {
-                    dot += qn[d] * kn[d];
-                }
-                for d in 0..rd {
-                    dot += qr[d] * kp[d];
-                }
-                let sc = dot * attn_scale;
-                scores[s] = sc;
-                if sc > mx {
-                    mx = sc;
-                }
-            }
-            let mut se = 0.0f32;
-            for sc in &mut scores {
-                *sc = (*sc - mx).exp();
-                se += *sc;
-            }
-            let inv_e = 1.0 / se;
-            let dst = &mut ctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
-            for s in 0..max_s {
-                let p = scores[s] * inv_e;
-                let v = &kv_b[(s * nh + head) * kv_b_stride + nope..(s * nh + head + 1) * kv_b_stride];
-                for d in 0..vd {
-                    dst[d] += p * v[d];
-                }
-            }
+            let src = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head + 1) * kv_b_stride];
+            k_nope[(s * nh + head) * nope..(s * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
+            v_all[(s * nh + head) * vd..(s * nh + head + 1) * vd].copy_from_slice(&src[nope..]);
         }
     }
+    let ctx = {
+        let mut arena = DevArena::new(be);
+        let d_qn = arena.upload_slice(&q_nope)?;
+        let d_qr = if rd > 0 { arena.upload_slice(&q_rope)? } else { 0 };
+        let d_kn = arena.upload_slice(&k_nope)?;
+        let d_kp = if rd > 0 { arena.upload_slice(&k_pe_all)? } else { 0 };
+        let d_v = arena.upload_slice(&v_all)?;
+        let d_out = arena.alloc_typed::<f32>(n_tok * nh * vd)?;
+        be.ds_csa_attn_fwd(
+            d_qn,
+            d_qr,
+            d_kn,
+            d_kp,
+            d_v,
+            0,
+            0,
+            d_out,
+            0,
+            n_tok,
+            total_kv,
+            start_pos,
+            nh,
+            nh,
+            nope,
+            rd,
+            vd,
+            0,
+            attn_scale,
+        )?;
+        download::<B, f32>(be, d_out, n_tok * nh * vd)?
+    };
 
     let o_ad = lora.and_then(|l| l.o_proj.as_ref());
     layer.o_proj.forward_lora(be, scratch, &ctx, n_tok, o_ad, lscale)
@@ -3797,54 +3933,61 @@ fn v4_csa_forward_infer<B: Backend>(
     };
 
     let attn_scale = 1.0 / (qk_d as f32).sqrt();
-    let mut ctx = vec![0.0f32; n_tok * nh * hd];
+    let total_kv = start_pos + n_tok;
     let ih = cfg.index_n_heads;
     let id = cfg.index_head_dim;
-    for t in 0..n_tok {
-        let sel = v4_select_topk(
-            cfg,
-            &q_idx[t * ih * id..(t + 1) * ih * id],
-            &w_idx[t * ih..(t + 1) * ih],
-            &k_idx_all,
-            start_pos + t,
-        );
-        for head in 0..nh {
-            let qn = &q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            let qrv = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            let mut scores = vec![0.0f32; sel.len()];
-            let mut mx = f32::NEG_INFINITY;
-            for (idx, &s) in sel.iter().enumerate() {
-                let kv_s = &c_kv_all[s * hd..(s + 1) * hd];
-                let kp_s = &k_pe_all[s * rd..(s + 1) * rd];
-                let mut dot = 0.0f32;
-                for d in 0..hd {
-                    dot += qn[d] * kv_s[d];
-                }
-                for d in 0..rd {
-                    dot += qrv[d] * kp_s[d];
-                }
-                let sc = dot * attn_scale;
-                scores[idx] = sc;
-                if sc > mx {
-                    mx = sc;
+    let use_sparse = cfg.index_topk > 0 && total_kv > cfg.index_topk;
+    let ctx = {
+        let mut arena = DevArena::new(be);
+        let d_qn = arena.upload_slice(&q_nope)?;
+        let d_qr = if rd > 0 { arena.upload_slice(&q_rope)? } else { 0 };
+        let d_ckv = arena.upload_slice(&c_kv_all)?;
+        let d_kpe = if rd > 0 { arena.upload_slice(&k_pe_all)? } else { 0 };
+        let (d_sidx, d_slen, idx_k) = if use_sparse {
+            let k = cfg.index_topk;
+            let mut sidx = vec![-1i32; n_tok * k];
+            let mut slen = vec![0i32; n_tok];
+            for t in 0..n_tok {
+                let sel = v4_select_topk(
+                    cfg,
+                    &q_idx[t * ih * id..(t + 1) * ih * id],
+                    &w_idx[t * ih..(t + 1) * ih],
+                    &k_idx_all,
+                    start_pos + t,
+                );
+                slen[t] = sel.len() as i32;
+                for (j, &s) in sel.iter().enumerate() {
+                    sidx[t * k + j] = s as i32;
                 }
             }
-            let mut se = 0.0f32;
-            for sc in &mut scores {
-                *sc = (*sc - mx).exp();
-                se += *sc;
-            }
-            let inv_e = 1.0 / se;
-            let dst = &mut ctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            for (idx, &s) in sel.iter().enumerate() {
-                let p = scores[idx] * inv_e;
-                let kv_s = &c_kv_all[s * hd..(s + 1) * hd];
-                for d in 0..hd {
-                    dst[d] += p * kv_s[d];
-                }
-            }
-        }
-    }
+            (arena.upload_slice(&sidx)?, arena.upload_slice(&slen)?, k)
+        } else {
+            (0, 0, 0)
+        };
+        let d_out = arena.alloc_typed::<f32>(n_tok * nh * hd)?;
+        be.ds_csa_attn_fwd(
+            d_qn,
+            d_qr,
+            d_ckv,
+            d_kpe,
+            d_ckv,
+            d_sidx,
+            d_slen,
+            d_out,
+            0,
+            n_tok,
+            total_kv,
+            start_pos,
+            nh,
+            1,
+            hd,
+            rd,
+            hd,
+            idx_k,
+            attn_scale,
+        )?;
+        download::<B, f32>(be, d_out, n_tok * nh * hd)?
+    };
 
     let g = cfg.o_groups;
     let hpg = nh / g;
@@ -3883,69 +4026,113 @@ fn v4_moe_forward<B: Backend>(
     let k = cfg.num_experts_per_tok;
     let mut raw_logits = vec![0.0f32; n_tok * e];
     sgemm(false, true, n_tok, e, h, 1.0, x, &layer.gate_weight, 0.0, &mut raw_logits);
-    let mut scores = vec![0.0f32; n_tok * e];
-    for t in 0..n_tok {
-        let lr = &raw_logits[t * e..(t + 1) * e];
-        let sr = &mut scores[t * e..(t + 1) * e];
-        match cfg.scoring_func {
-            V4ScoringFunc::SqrtSoftplus => {
-                for i in 0..e {
-                    sr[i] = sqrtsoftplus(lr[i]);
-                }
-            }
-            V4ScoringFunc::Sigmoid => {
-                for i in 0..e {
-                    sr[i] = sigmoid(lr[i]);
-                }
-            }
-            V4ScoringFunc::Softmax => {
-                let mx = lr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut se = 0.0f32;
-                for i in 0..e {
-                    sr[i] = (lr[i] - mx).exp();
-                    se += sr[i];
-                }
-                let inv = 1.0 / se;
-                for v in sr.iter_mut() {
-                    *v *= inv;
-                }
-            }
-        }
-    }
-    let mut indices = vec![0usize; n_tok * k];
-    let mut weights = vec![0.0f32; n_tok * k];
-    for t in 0..n_tok {
-        let sr = &scores[t * e..(t + 1) * e];
+
+    let (scores, indices, weights) = if cfg.scoring_func == V4ScoringFunc::SqrtSoftplus {
+        let mut arena = DevArena::new(be);
+        let d_logits = arena.upload_slice(&raw_logits)?;
+        let d_scores = arena.alloc_typed::<f32>(n_tok * e)?;
+        let d_idx = arena.alloc_typed::<i32>(n_tok * k)?;
+        let d_wts = arena.alloc_typed::<f32>(n_tok * k)?;
         if let Some(ref tbl) = layer.tid2eid {
-            let tid = tokens[t] as usize;
-            for j in 0..k {
-                let eid = (tbl[tid * k + j].rem_euclid(e as i64)) as usize;
-                indices[t * k + j] = eid;
-                weights[t * k + j] = sr[eid];
-            }
+            let tids_i32: Vec<i32> = tokens[..n_tok].iter().map(|&t| t as i32).collect();
+            let d_tids = arena.upload_slice(&tids_i32)?;
+            let d_tbl = arena.upload_slice(tbl)?;
+            be.ds_route_hash(
+                d_logits,
+                d_tids,
+                d_tbl,
+                d_scores,
+                d_idx,
+                d_wts,
+                n_tok,
+                cfg.vocab_size,
+                e,
+                k,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+            )?;
         } else {
-            let mut cands: Vec<(usize, f32)> = (0..e)
-                .map(|i| (i, sr[i] + layer.e_score_correction_bias[i]))
-                .collect();
-            cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
-            for j in 0..k {
-                let eid = cands[j].0;
-                indices[t * k + j] = eid;
-                weights[t * k + j] = sr[eid];
+            let d_bias = arena.upload_slice(&layer.e_score_correction_bias)?;
+            be.ds_route_sqrtsoftplus(
+                d_logits,
+                d_bias,
+                d_scores,
+                d_idx,
+                d_wts,
+                n_tok,
+                e,
+                k,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+            )?;
+        }
+        let scores = download::<B, f32>(be, d_scores, n_tok * e)?;
+        let idx_i32 = download::<B, i32>(be, d_idx, n_tok * k)?;
+        let weights = download::<B, f32>(be, d_wts, n_tok * k)?;
+        let indices: Vec<usize> = idx_i32.into_iter().map(|v| v as usize).collect();
+        (scores, indices, weights)
+    } else {
+        let mut scores = vec![0.0f32; n_tok * e];
+        for t in 0..n_tok {
+            let lr = &raw_logits[t * e..(t + 1) * e];
+            let sr = &mut scores[t * e..(t + 1) * e];
+            match cfg.scoring_func {
+                V4ScoringFunc::Sigmoid => {
+                    for i in 0..e {
+                        sr[i] = sigmoid(lr[i]);
+                    }
+                }
+                V4ScoringFunc::Softmax => {
+                    let mx = lr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut se = 0.0f32;
+                    for i in 0..e {
+                        sr[i] = (lr[i] - mx).exp();
+                        se += sr[i];
+                    }
+                    let inv = 1.0 / se;
+                    for v in sr.iter_mut() {
+                        *v *= inv;
+                    }
+                }
+                V4ScoringFunc::SqrtSoftplus => unreachable!(),
             }
         }
-        if cfg.norm_topk_prob && k > 1 {
-            let sum: f32 = weights[t * k..(t + 1) * k].iter().sum();
-            let denom = sum + 1e-20;
-            for j in 0..k {
-                weights[t * k + j] = (weights[t * k + j] / denom) * cfg.routed_scaling_factor;
+        let mut indices = vec![0usize; n_tok * k];
+        let mut weights = vec![0.0f32; n_tok * k];
+        for t in 0..n_tok {
+            let sr = &scores[t * e..(t + 1) * e];
+            if let Some(ref tbl) = layer.tid2eid {
+                let tid = tokens[t] as usize;
+                for j in 0..k {
+                    let eid = (tbl[tid * k + j].rem_euclid(e as i64)) as usize;
+                    indices[t * k + j] = eid;
+                    weights[t * k + j] = sr[eid];
+                }
+            } else {
+                let mut cands: Vec<(usize, f32)> = (0..e)
+                    .map(|i| (i, sr[i] + layer.e_score_correction_bias[i]))
+                    .collect();
+                cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
+                for j in 0..k {
+                    let eid = cands[j].0;
+                    indices[t * k + j] = eid;
+                    weights[t * k + j] = sr[eid];
+                }
             }
-        } else {
-            for j in 0..k {
-                weights[t * k + j] *= cfg.routed_scaling_factor;
+            if cfg.norm_topk_prob && k > 1 {
+                let sum: f32 = weights[t * k..(t + 1) * k].iter().sum();
+                let denom = sum + 1e-20;
+                for j in 0..k {
+                    weights[t * k + j] = (weights[t * k + j] / denom) * cfg.routed_scaling_factor;
+                }
+            } else {
+                for j in 0..k {
+                    weights[t * k + j] *= cfg.routed_scaling_factor;
+                }
             }
         }
-    }
+        (scores, indices, weights)
+    };
 
     let mut out = if let Some(ref sh) = layer.shared_experts {
         sh.forward(be, scratch, x, n_tok)?
@@ -3985,15 +4172,15 @@ fn v4_layer_forward_infer<B: Backend>(
     let mut x_norm = vec![0.0f32; n_tok * h];
     let mut inv = vec![0.0f32; n_tok];
 
-    let (attn_in, _, h_post1, h_res1) = layer.attn_hc.pre_forward(&streams, n_tok);
+    let (attn_in, _, h_post1, h_res1) = hc_pre_forward_be(be, &layer.attn_hc, &streams, n_tok)?;
     rmsnorm_rows(&attn_in, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
     let attn_out = v4_csa_forward_infer(be, scratch, cfg, rope_inv_freq, layer, global_li, &x_norm, n_tok, lora, lscale, cache)?;
-    let streams = layer.attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
+    let streams = hc_post_forward_be(be, &layer.attn_hc, &streams, &attn_out, &h_post1, &h_res1, n_tok)?;
 
-    let (ffn_in, _, h_post2, h_res2) = layer.ffn_hc.pre_forward(&streams, n_tok);
+    let (ffn_in, _, h_post2, h_res2) = hc_pre_forward_be(be, &layer.ffn_hc, &streams, n_tok)?;
     rmsnorm_rows(&ffn_in, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
     let (ffn_out, _, _, _, _) = v4_moe_forward(be, scratch, cfg, layer, &x_norm, tokens, n_tok)?;
-    Ok(layer.ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok))
+    hc_post_forward_be(be, &layer.ffn_hc, &streams, &ffn_out, &h_post2, &h_res2, n_tok)
 }
 
 struct V4Saved {
@@ -4054,7 +4241,7 @@ fn v4_layer_forward_train<B: Backend>(
     let mut cos = vec![0.0f32; rd / 2];
     let mut sin = vec![0.0f32; rd / 2];
 
-    let (attn_in, h_pre1, h_post1, h_res1) = layer.attn_hc.pre_forward(&streams, n_tok);
+    let (attn_in, h_pre1, h_post1, h_res1) = hc_pre_forward_be(be, &layer.attn_hc, &streams, n_tok)?;
     let mut x_norm1 = vec![0.0f32; n_tok * h];
     let mut inv1 = vec![0.0f32; n_tok];
     rmsnorm_rows(&attn_in, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm1, &mut inv1);
@@ -4166,14 +4353,14 @@ fn v4_layer_forward_train<B: Backend>(
         }
     }
     let attn_out = layer.o_b_proj.forward_lora(be, scratch, &o_lat, n_tok, ob_ad, lscale)?;
-    let streams = layer.attn_hc.post_forward(&streams, &attn_out, &h_post1, &h_res1, n_tok);
+    let streams = hc_post_forward_be(be, &layer.attn_hc, &streams, &attn_out, &h_post1, &h_res1, n_tok)?;
 
-    let (ffn_in, h_pre2, h_post2, h_res2) = layer.ffn_hc.pre_forward(&streams, n_tok);
+    let (ffn_in, h_pre2, h_post2, h_res2) = hc_pre_forward_be(be, &layer.ffn_hc, &streams, n_tok)?;
     let mut x_norm2 = vec![0.0f32; n_tok * h];
     let mut inv2 = vec![0.0f32; n_tok];
     rmsnorm_rows(&ffn_in, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm2, &mut inv2);
     let (ffn_out, indices, weights, raw_logits, scores) = v4_moe_forward(be, scratch, cfg, layer, &x_norm2, tokens, n_tok)?;
-    let streams_out = layer.ffn_hc.post_forward(&streams, &ffn_out, &h_post2, &h_res2, n_tok);
+    let streams_out = hc_post_forward_be(be, &layer.ffn_hc, &streams, &ffn_out, &h_post2, &h_res2, n_tok)?;
 
     let saved = V4Saved {
         h_pre1, h_post1, h_res1, attn_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm,
@@ -6216,6 +6403,80 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(grpo_diff < 1e-4, "V4 GPipe post-GRPO logits max_diff {grpo_diff}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v3_and_v4_backend_ops_match_fp32_cpu_ref_below_1e4() {
+        let dir = std::env::temp_dir().join(format!("helium_ds_be_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. DeepSeek-V3 FP32 parity (single-device + 2-stage GPipe vs DeepSeekV3Model)
+        let v3_dir = dir.join("v3");
+        let v3_cfg = tiny_v3_cfg();
+        let v3_ref = DeepSeekV3Model::random_tiny(v3_cfg, 101);
+        v3_ref.save_hf_dir(&v3_dir, Dtype::F32).unwrap();
+
+        let v3_tokens = [3u32, 9, 14, 2, 7, 11];
+        let v3_ref_logits = v3_ref.forward(&v3_tokens, None);
+        let mut v3_single = DeepSeekV3BackendRunner::load_hf_dir(HostBackend::new(1), &v3_dir, LinearFormat::F32).unwrap();
+        let mut v3_pipe = DeepSeekV3PipeRunner::from_hf_dir_sharded(
+            &v3_dir,
+            LinearFormat::F32,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        let v3_s_logits = v3_single.forward(&v3_tokens).unwrap();
+        let v3_p_logits = v3_pipe.forward(&v3_tokens).unwrap();
+        let v3_s_err = v3_ref_logits
+            .iter()
+            .zip(v3_s_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let v3_p_err = v3_ref_logits
+            .iter()
+            .zip(v3_p_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(v3_s_err < 1e-4, "V3 single-device vs FP32 CPU ref max_err {v3_s_err}");
+        assert!(v3_p_err < 1e-4, "V3 2-stage GPipe vs FP32 CPU ref max_err {v3_p_err}");
+
+        // 2. DeepSeek-V4 FP32 parity (mHC Sinkhorn, hash + sqrtsoftplus routing, sparse CSA index_topk=3 < seq=6)
+        let v4_dir = dir.join("v4");
+        let mut v4_cfg = DeepSeekV4Config::tiny_fixture();
+        v4_cfg.index_topk = 3; // force sparse Lightning Indexer path (seq=6 > 3)
+        v4_cfg.num_hash_layers = 1; // exercise both tid2eid hash routing (layer 0) and sqrtsoftplus routing (layer 1)
+        let v4_ref = DeepSeekV4Model::init_random(v4_cfg, 202);
+        v4_ref.save_hf_dir(&v4_dir, Dtype::F32).unwrap();
+
+        let v4_tokens = [4u32, 12, 8, 19, 5, 15];
+        let v4_ref_logits = v4_ref.forward(&v4_tokens, None);
+        let mut v4_single = DeepSeekV4BackendRunner::load_hf_dir(HostBackend::new(1), &v4_dir, LinearFormat::F32).unwrap();
+        let mut v4_pipe = DeepSeekV4PipeRunner::from_hf_dir_sharded(
+            &v4_dir,
+            LinearFormat::F32,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        let v4_s_logits = v4_single.forward(&v4_tokens).unwrap();
+        let v4_p_logits = v4_pipe.forward(&v4_tokens).unwrap();
+        let v4_s_err = v4_ref_logits
+            .iter()
+            .zip(v4_s_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let v4_p_err = v4_ref_logits
+            .iter()
+            .zip(v4_p_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(v4_s_err < 1e-4, "V4 single-device vs FP32 CPU ref max_err {v4_s_err}");
+        assert!(v4_p_err < 1e-4, "V4 2-stage GPipe vs FP32 CPU ref max_err {v4_p_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

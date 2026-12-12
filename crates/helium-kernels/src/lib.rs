@@ -1,10 +1,12 @@
 //! Safe and unsafe Rust FFI bindings to Helium Superfluid's C++20 compute kernels.
 
 pub mod decode_gpu;
+pub mod deepseek_ops;
 mod dense;
 mod moe_ops;
 mod qlora;
 
+pub use deepseek_ops::*;
 pub use dense::*;
 pub use moe_ops::*;
 pub use qlora::*;

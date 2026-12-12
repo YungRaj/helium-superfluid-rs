@@ -31,8 +31,11 @@ pub mod tensor;
 
 pub use config::{ActFn, ModelConfig};
 pub use gguf::{export_gguf, load_gguf, load_gguf_tokenizer, GgufQuant, GgufTokenizer};
-pub use model::{layer_param_indices, KvCache, LayerParamIndices, Transformer};
-pub use optim::{AdamW, AdamWConfig, LrSchedule};
+pub use model::{
+    compute_doc_ids, compute_doc_ids_batch, layer_param_indices, KvCache, LayerParamIndices,
+    Transformer,
+};
+pub use optim::{newton_schulz_5, AdamW, AdamWConfig, LrSchedule, MuonAdamW, OptimizerKind};
 pub use quantized::{Q4Linear, QuantLinear, QuantScheme, QuantizedTransformer};
 pub use rag::{RagChunk, RagHit, RagIndex};
 pub use sampler::{sample_token, SamplerConfig};
@@ -811,5 +814,260 @@ mod tests {
         assert!(checkpoint::load_checkpoint(&bad_path, None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_newton_schulz_5_orthogonality_and_muon_loss_decrease() {
+        let mut rng = Rng::new(2026);
+
+        // 1. Square (16x16), wide (8x16 -> X X^T ≈ I), and tall (16x8 -> X^T X ≈ I)
+        for &(rows, cols) in &[(16usize, 16usize), (8, 16), (16, 8)] {
+            let g: Vec<f32> = (0..rows * cols).map(|_| rng.next_normal()).collect();
+            let x = newton_schulz_5(&g, rows, cols);
+            assert_eq!(x.len(), rows * cols);
+            assert!(x.iter().all(|v| v.is_finite()));
+
+            if rows <= cols {
+                // Verify X X^T ≈ c*I_rows (Muon's quintic NS5 converges singular values into
+                // ~[0.7, 1.15], so diagonals of X X^T cluster near ~0.75..1.1 and off-diagonals -> 0).
+                let mut max_off = 0.0f32;
+                let mut off_sq = 0.0f64;
+                let mut off_cnt = 0usize;
+                for i in 0..rows {
+                    for j in 0..rows {
+                        let mut dot = 0.0f32;
+                        for k in 0..cols {
+                            dot += x[i * cols + k] * x[j * cols + k];
+                        }
+                        if i == j {
+                            assert!(
+                                (0.45..=1.35).contains(&dot),
+                                "NS5 ({rows}x{cols}) diag[{i}]={dot:.4} out of expected range"
+                            );
+                        } else {
+                            max_off = max_off.max(dot.abs());
+                            off_sq += (dot as f64) * (dot as f64);
+                            off_cnt += 1;
+                        }
+                    }
+                }
+                let rms_off = (off_sq / off_cnt.max(1) as f64).sqrt();
+                assert!(
+                    rms_off < 0.15 && max_off < 0.35,
+                    "NS5 ({rows}x{cols}) X X^T off-diagonals too large: rms_off={rms_off:.4}, max_off={max_off:.4}"
+                );
+            } else {
+                // Verify X^T X ≈ c*I_cols
+                let mut max_off = 0.0f32;
+                let mut off_sq = 0.0f64;
+                let mut off_cnt = 0usize;
+                for i in 0..cols {
+                    for j in 0..cols {
+                        let mut dot = 0.0f32;
+                        for k in 0..rows {
+                            dot += x[k * cols + i] * x[k * cols + j];
+                        }
+                        if i == j {
+                            assert!(
+                                (0.45..=1.35).contains(&dot),
+                                "NS5 ({rows}x{cols}) diag[{i}]={dot:.4} out of expected range"
+                            );
+                        } else {
+                            max_off = max_off.max(dot.abs());
+                            off_sq += (dot as f64) * (dot as f64);
+                            off_cnt += 1;
+                        }
+                    }
+                }
+                let rms_off = (off_sq / off_cnt.max(1) as f64).sqrt();
+                assert!(
+                    rms_off < 0.15 && max_off < 0.35,
+                    "NS5 ({rows}x{cols}) X^T X off-diagonals too large: rms_off={rms_off:.4}, max_off={max_off:.4}"
+                );
+            }
+        }
+
+        // 2. Hybrid MuonAdamW decreases loss sharply on a tiny Transformer and applies Muon ONLY
+        //    to 2D hidden projections while keeping AdamW on embeddings, lm_head, and 1D norms.
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut model = Transformer::new(cfg.clone(), 314).unwrap();
+        let tokens = [1, 5, 12, 7, 3, 9, 14, 2];
+        let targets = [5, 12, 7, 3, 9, 14, 2, 1];
+        let mut grads = model.alloc_grads();
+        let (loss0, _) = model.forward_loss(&tokens, &targets, 1, tokens.len(), -100);
+
+        let mut opt = MuonAdamW::new(
+            &model,
+            AdamWConfig {
+                lr: 1e-2,
+                min_lr: 1e-3,
+                muon_lr: 0.02,
+                muon_momentum: 0.95,
+                weight_decay: 0.01,
+                warmup_steps: 3,
+                total_steps: 40,
+                ..Default::default()
+            },
+        );
+        let mut last_loss = loss0;
+        for _ in 0..35 {
+            for g in &mut grads {
+                g.zero_grad();
+            }
+            let (l, _) = model.forward_backward(&tokens, &targets, 1, tokens.len(), -100, &mut grads);
+            let (gn, _) = opt.step(&mut model, &grads);
+            assert!(l.is_finite() && gn.is_finite());
+            last_loss = l;
+        }
+        assert!(
+            last_loss < loss0 * 0.25,
+            "Expected MuonAdamW loss to drop sharply: {loss0:.4} -> {last_loss:.4}"
+        );
+
+        // Verify parameter routing: wq (idx 2) used Muon (m populated, v untouched == 0),
+        // while tok_embeddings (idx 0) and untied lm_head (last idx) used AdamW (v > 0).
+        let p0 = layer_param_indices(&cfg, 0);
+        assert!(opt.inner.m[p0.wq].iter().any(|&v| v != 0.0));
+        assert!(opt.inner.v[p0.wq].iter().all(|&v| v == 0.0), "Muon 2D weight should not populate AdamW v");
+        assert!(opt.inner.v[0].iter().any(|&v| v > 0.0), "tok_embeddings must use AdamW");
+        let last_idx = opt.inner.v.len() - 1;
+        assert!(opt.inner.v[last_idx].iter().any(|&v| v > 0.0), "lm_head must use AdamW");
+        assert!(opt.inner.v[p0.attn_norm].iter().any(|&v| v > 0.0), "1D norm must use AdamW");
+    }
+
+    #[test]
+    fn test_document_boundary_attention_masking_zero_leakage() {
+        let eos_usize = 2usize;
+        let eos_i32 = 2i32;
+
+        // 1. compute_doc_ids increments right after each EOS token
+        let doc_ids = compute_doc_ids(&[10, 11, eos_usize, 20, 21, 22, eos_usize, 30], eos_usize);
+        assert_eq!(doc_ids, vec![0, 0, 0, 1, 1, 1, 1, 2]);
+
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut model = Transformer::new(cfg.clone(), 777).unwrap();
+
+        // Sequence A and Sequence B differ ONLY in doc 1 (positions 0..2); doc 2 (positions 3..6) is identical.
+        let seq_a = [5i32, 6, eos_i32, 12, 13, 14];
+        let seq_b = [19i32, 23, eos_i32, 12, 13, 14];
+        let doc_ids_a = compute_doc_ids_batch(&seq_a, 1, seq_a.len(), eos_i32);
+        let doc_ids_b = compute_doc_ids_batch(&seq_b, 1, seq_b.len(), eos_i32);
+        assert_eq!(doc_ids_a, vec![0, 0, 0, 1, 1, 1]);
+        assert_eq!(doc_ids_a, doc_ids_b);
+
+        // Without doc mask, changing doc 1 changes doc 2 logits.
+        let unmasked_a = model.forward_logits_masked(&seq_a, 1, seq_a.len(), None);
+        let unmasked_b = model.forward_logits_masked(&seq_b, 1, seq_b.len(), None);
+        let unmasked_doc2_diff: f32 = unmasked_a[3 * cfg.vocab_size..]
+            .iter()
+            .zip(&unmasked_b[3 * cfg.vocab_size..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            unmasked_doc2_diff > 1e-4,
+            "Sanity check: unmasked doc 2 should attend to doc 1, got diff={unmasked_doc2_diff}"
+        );
+
+        // With doc mask, changing doc 1 produces EXACT 0.0 change in doc 2 logits!
+        let masked_a = model.forward_logits_masked(&seq_a, 1, seq_a.len(), Some(&doc_ids_a));
+        let masked_b = model.forward_logits_masked(&seq_b, 1, seq_b.len(), Some(&doc_ids_b));
+        let masked_doc2_diff: f32 = masked_a[3 * cfg.vocab_size..]
+            .iter()
+            .zip(&masked_b[3 * cfg.vocab_size..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            masked_doc2_diff, 0.0,
+            "Doc 2 logits must have ZERO leakage from doc 1 under doc-boundary mask"
+        );
+
+        // Zero gradient leakage: supervise ONLY doc 2 targets, verify doc 1 token embeddings receive 0.0 grad!
+        let targets_doc2_only = [-100i32, -100, -100, 13, 14, 15];
+        let mut grads = model.alloc_grads();
+        let (_, valid) = model.forward_train_masked(
+            &seq_a,
+            &targets_doc2_only,
+            1,
+            seq_a.len(),
+            -100,
+            Some(&doc_ids_a),
+            &mut grads,
+        );
+        assert_eq!(valid, 3);
+        for &doc1_tok in &[5usize, 6, eos_usize] {
+            let row = &grads[0].data[doc1_tok * cfg.dim..(doc1_tok + 1) * cfg.dim];
+            let max_g = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert_eq!(
+                max_g, 0.0,
+                "Doc 1 token {doc1_tok} received non-zero gradient {max_g} from doc 2 loss!"
+            );
+        }
+
+        // Numerical gradient check on layer 0 wq under doc-boundary masking
+        let targets_all = [6i32, eos_i32, -100, 13, 14, 15];
+        for g in &mut grads {
+            g.zero_grad();
+        }
+        let _ = model.forward_train_masked(
+            &seq_a,
+            &targets_all,
+            1,
+            seq_a.len(),
+            -100,
+            Some(&doc_ids_a),
+            &mut grads,
+        );
+        let p0 = layer_param_indices(&cfg, 0);
+        let eps = 1e-3f32;
+        for idx in 0..4 {
+            let orig = model.layers[0].wq.data[idx];
+            model.layers[0].wq.data[idx] = orig + eps;
+            let (lp, _) = model.forward_loss_masked(&seq_a, &targets_all, 1, seq_a.len(), -100, Some(&doc_ids_a));
+            model.layers[0].wq.data[idx] = orig - eps;
+            let (lm, _) = model.forward_loss_masked(&seq_a, &targets_all, 1, seq_a.len(), -100, Some(&doc_ids_a));
+            model.layers[0].wq.data[idx] = orig;
+            let num_g = (lp - lm) / (2.0 * eps);
+            let ana_g = grads[p0.wq].data[idx];
+            assert!(
+                (num_g - ana_g).abs() < 5e-2,
+                "doc-masked wq[{idx}] num={num_g} vs ana={ana_g}"
+            );
+        }
     }
 }

@@ -1029,6 +1029,203 @@ impl Backend for HostBackend {
         }
         self.copy_peer(dst, dst_dev, src, src_dev, bytes)
     }
+
+    fn ds_sinkhorn_mhc_fwd(
+        &self, streams: DPtr, proj: DPtr, base: DPtr, scale: [f32; 3], sublayer_out: DPtr, sub_in_out: DPtr, streams_out: DPtr, h_pre_out: DPtr,
+        h_post_inout: DPtr, h_res_inout: DPtr, seq: usize, hc_mult: usize, hidden: usize, sinkhorn_iters: usize, eps: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_sinkhorn_mhc_fwd(
+                    streams, proj, base, scale, sublayer_out, sub_in_out, streams_out, h_pre_out, h_post_inout, h_res_inout, seq, hc_mult, hidden,
+                    sinkhorn_iters, eps,
+                )
+            }));
+        }
+        let pdim = 2 * hc_mult + hc_mult * hc_mult;
+        let streams_v = self.rd::<f32>(streams, seq * hc_mult * hidden)?;
+        let proj_v = if proj != 0 { Some(self.rd::<f32>(proj, seq * pdim)?) } else { None };
+        let base_v = if base != 0 { Some(self.rd::<f32>(base, pdim)?) } else { None };
+        let sub_y_v = if sublayer_out != 0 { Some(self.rd::<f32>(sublayer_out, seq * hidden)?) } else { None };
+        let mut sub_in_v = if sub_in_out != 0 { Some(vec![0.0f32; seq * hidden]) } else { None };
+        let mut streams_out_v = if streams_out != 0 { Some(vec![0.0f32; seq * hc_mult * hidden]) } else { None };
+        let mut h_pre_v = if h_pre_out != 0 { Some(vec![0.0f32; seq * hc_mult]) } else { None };
+        let mut h_post_v = if h_post_inout != 0 {
+            if proj == 0 {
+                Some(self.rd::<f32>(h_post_inout, seq * hc_mult)?)
+            } else {
+                Some(vec![0.0f32; seq * hc_mult])
+            }
+        } else {
+            None
+        };
+        let mut h_res_v = if h_res_inout != 0 {
+            if proj == 0 {
+                Some(self.rd::<f32>(h_res_inout, seq * hc_mult * hc_mult)?)
+            } else {
+                Some(vec![0.0f32; seq * hc_mult * hc_mult])
+            }
+        } else {
+            None
+        };
+        helium_kernels::ds_sinkhorn_mhc_fwd_cpu(
+            &streams_v,
+            proj_v.as_deref(),
+            base_v.as_deref(),
+            scale,
+            sub_y_v.as_deref(),
+            sub_in_v.as_deref_mut(),
+            streams_out_v.as_deref_mut(),
+            h_pre_v.as_deref_mut(),
+            h_post_v.as_deref_mut(),
+            h_res_v.as_deref_mut(),
+            seq,
+            hc_mult,
+            hidden,
+            sinkhorn_iters,
+            eps,
+        )?;
+        if let Some(ref v) = sub_in_v {
+            self.wr(sub_in_out, v)?;
+        }
+        if let Some(ref v) = streams_out_v {
+            self.wr(streams_out, v)?;
+        }
+        if let Some(ref v) = h_pre_v {
+            self.wr(h_pre_out, v)?;
+        }
+        if proj != 0 {
+            if let Some(ref v) = h_post_v {
+                self.wr(h_post_inout, v)?;
+            }
+            if let Some(ref v) = h_res_v {
+                self.wr(h_res_inout, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ds_route_sqrtsoftplus(
+        &self, logits: DPtr, bias: DPtr, scores_out: DPtr, topk_idx: DPtr, topk_weights: DPtr, tokens: usize, n_experts: usize, top_k: usize,
+        norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_route_sqrtsoftplus(logits, bias, scores_out, topk_idx, topk_weights, tokens, n_experts, top_k, norm_topk_prob, routed_scaling_factor)
+            }));
+        }
+        let logits_v = self.rd::<f32>(logits, tokens * n_experts)?;
+        let bias_v = if bias != 0 { Some(self.rd::<f32>(bias, n_experts)?) } else { None };
+        let mut scores_v = if scores_out != 0 { Some(vec![0.0f32; tokens * n_experts]) } else { None };
+        let mut idx_v = vec![0i32; tokens * top_k];
+        let mut wts_v = vec![0.0f32; tokens * top_k];
+        helium_kernels::ds_route_sqrtsoftplus_cpu(
+            &logits_v,
+            bias_v.as_deref(),
+            scores_v.as_deref_mut(),
+            &mut idx_v,
+            &mut wts_v,
+            tokens,
+            n_experts,
+            top_k,
+            norm_topk_prob,
+            routed_scaling_factor,
+        )?;
+        if let Some(ref v) = scores_v {
+            self.wr(scores_out, v)?;
+        }
+        self.wr(topk_idx, &idx_v)?;
+        self.wr(topk_weights, &wts_v)
+    }
+
+    fn ds_route_hash(
+        &self, logits: DPtr, token_ids: DPtr, tid2eid: DPtr, scores_out: DPtr, topk_idx: DPtr, topk_weights: DPtr, tokens: usize, vocab_size: usize,
+        n_experts: usize, top_k: usize, norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_route_hash(
+                    logits, token_ids, tid2eid, scores_out, topk_idx, topk_weights, tokens, vocab_size, n_experts, top_k, norm_topk_prob,
+                    routed_scaling_factor,
+                )
+            }));
+        }
+        let logits_v = self.rd::<f32>(logits, tokens * n_experts)?;
+        let tids_v = self.rd::<i32>(token_ids, tokens)?;
+        let tbl_v = self.rd::<i64>(tid2eid, vocab_size * top_k)?;
+        let mut scores_v = if scores_out != 0 { Some(vec![0.0f32; tokens * n_experts]) } else { None };
+        let mut idx_v = vec![0i32; tokens * top_k];
+        let mut wts_v = vec![0.0f32; tokens * top_k];
+        helium_kernels::ds_route_hash_cpu(
+            &logits_v,
+            &tids_v,
+            &tbl_v,
+            scores_v.as_deref_mut(),
+            &mut idx_v,
+            &mut wts_v,
+            tokens,
+            vocab_size,
+            n_experts,
+            top_k,
+            norm_topk_prob,
+            routed_scaling_factor,
+        )?;
+        if let Some(ref v) = scores_v {
+            self.wr(scores_out, v)?;
+        }
+        self.wr(topk_idx, &idx_v)?;
+        self.wr(topk_weights, &wts_v)
+    }
+
+    fn ds_csa_attn_fwd(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, sparse_idx: DPtr, sparse_len: DPtr, out: DPtr, lse_out: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
+        index_topk: usize, scale: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_csa_attn_fwd(
+                    q_nope, q_rope, k_nope, k_pe, v, sparse_idx, sparse_len, out, lse_out, n_q, total_kv, start_pos, n_heads, n_kv_heads, nope_dim,
+                    rope_dim, v_dim, index_topk, scale,
+                )
+            }));
+        }
+        let qn_v = self.rd::<f32>(q_nope, n_q * n_heads * nope_dim)?;
+        let qr_v = if rope_dim > 0 && q_rope != 0 { Some(self.rd::<f32>(q_rope, n_q * n_heads * rope_dim)?) } else { None };
+        let kn_v = self.rd::<f32>(k_nope, total_kv * n_kv_heads * nope_dim)?;
+        let kp_v = if rope_dim > 0 && k_pe != 0 { Some(self.rd::<f32>(k_pe, total_kv * rope_dim)?) } else { None };
+        let vv = self.rd::<f32>(v, total_kv * n_kv_heads * v_dim)?;
+        let si_v = if sparse_idx != 0 { Some(self.rd::<i32>(sparse_idx, n_q * index_topk)?) } else { None };
+        let sl_v = if sparse_len != 0 { Some(self.rd::<i32>(sparse_len, n_q)?) } else { None };
+        let mut out_v = vec![0.0f32; n_q * n_heads * v_dim];
+        let mut lse_v = if lse_out != 0 { Some(vec![0.0f32; n_q * n_heads]) } else { None };
+        helium_kernels::ds_csa_attn_fwd_cpu(
+            &qn_v,
+            qr_v.as_deref(),
+            &kn_v,
+            kp_v.as_deref(),
+            &vv,
+            si_v.as_deref(),
+            sl_v.as_deref(),
+            &mut out_v,
+            lse_v.as_deref_mut(),
+            n_q,
+            total_kv,
+            start_pos,
+            n_heads,
+            n_kv_heads,
+            nope_dim,
+            rope_dim,
+            v_dim,
+            index_topk,
+            scale,
+        )?;
+        self.wr(out, &out_v)?;
+        if let Some(ref lv) = lse_v {
+            self.wr(lse_out, lv)?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

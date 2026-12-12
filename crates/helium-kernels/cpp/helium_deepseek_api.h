@@ -1,0 +1,128 @@
+/* C ABI of Helium Superfluid's native CUDA kernels for DeepSeek-V3 & DeepSeek-V4:
+ *   - hsf_ds_sinkhorn_mhc_fwd: fused per-token Sinkhorn-Knopp doubly-stochastic H_res projection +
+ *     H_pre stream collapse + H_post/H_res stream scatter over [seq, hc_mult, hidden].
+ *   - hsf_ds_route_sqrtsoftplus: fused numerically-stable sqrt(ln(1 + exp(x))) +
+ *     e_score_correction_bias + top-k selection + optional normalization + scaling.
+ *   - hsf_ds_route_hash: fused int64_t tid2eid static hash-routing lookup + sqrtsoftplus score
+ *     gathering + optional normalization + scaling.
+ *   - hsf_ds_csa_attn_fwd: fused causal attention for DeepSeek-V3 MLA and DeepSeek-V4 CSA
+ *     (single compressed KV head or multi-head KV + optional Lightning Indexer top-k sparse
+ *     selection mask, online softmax in FP32).
+ *
+ * All tensor pointers are DEVICE pointers on the CURRENT CUDA device (selected via
+ * hsf_mo_set_device). All launches execute on the calling thread's current stream
+ * (hsf_get_stream()). Return codes: 1 = ok, 0 = unsupported (no CUDA / stubs), -1 = invalid
+ * arguments or CUDA error. */
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Fused DeepSeek-V4 mHC Sinkhorn-Knopp + stream collapse / scatter.
+ *
+ * Modes:
+ *   - Pre-sublayer (proj != NULL, sub_in_out != NULL, sublayer_out == NULL): computes H_pre,
+ *     H_post, and Sinkhorn-Knopp H_res from proj + base + scale, writes optional h_pre_out /
+ *     h_post_inout / h_res_inout, and collapses streams [seq, M, H] -> sub_in_out [seq, H].
+ *   - Post-sublayer (proj == NULL, sublayer_out != NULL, streams_out != NULL): reads h_post_inout
+ *     [seq, M] and h_res_inout [seq, M, M], mixes streams and scatters sublayer_out -> streams_out.
+ *   - Full fused (proj != NULL, sublayer_out != NULL, sub_in_out != NULL, streams_out != NULL):
+ *     performs Sinkhorn-Knopp + collapse + scatter in one launch.
+ *
+ * Supports hc_mult in [1, 16]. */
+int32_t hsf_ds_sinkhorn_mhc_fwd(
+    const float* streams,
+    const float* proj,
+    const float* base,
+    float scale_pre,
+    float scale_post,
+    float scale_res,
+    const float* sublayer_out,
+    float* sub_in_out,
+    float* streams_out,
+    float* h_pre_out,
+    float* h_post_inout,
+    float* h_res_inout,
+    int32_t seq,
+    int32_t hc_mult,
+    int32_t hidden,
+    int32_t sinkhorn_iters,
+    float eps);
+
+/* Fused DeepSeek-V4 sqrtsoftplus dynamic MoE routing:
+ *   scores[t, e] = sqrt(ln(1 + exp(logits[t, e])))
+ *   select top_k experts by descending (scores[t, e] + bias[e]) (tie-break: smaller expert id)
+ *   optional norm_topk_prob (when != 0 && top_k > 1): w /= (sum(w) + 1e-20)
+ *   w *= routed_scaling_factor
+ *
+ * bias may be NULL (zero bias). scores_out [tokens, n_experts] may be NULL.
+ * Supports top_k in [1, 64]. */
+int32_t hsf_ds_route_sqrtsoftplus(
+    const float* logits,
+    const float* bias,
+    float* scores_out,
+    int32_t* topk_idx,
+    float* topk_weights,
+    int32_t tokens,
+    int32_t n_experts,
+    int32_t top_k,
+    int32_t norm_topk_prob,
+    float routed_scaling_factor);
+
+/* Fused DeepSeek-V4 static hash-routing MoE (tid2eid):
+ *   eid = rem_euclid(tid2eid[token_ids[t] * top_k + j], n_experts)
+ *   w[j] = sqrtsoftplus(logits[t, eid])
+ *   optional norm_topk_prob (when != 0 && top_k > 1): w /= (sum(w) + 1e-20)
+ *   w *= routed_scaling_factor
+ *
+ * scores_out [tokens, n_experts] may be NULL. Supports top_k in [1, 64]. */
+int32_t hsf_ds_route_hash(
+    const float* logits,
+    const int32_t* token_ids,
+    const int64_t* tid2eid,
+    float* scores_out,
+    int32_t* topk_idx,
+    float* topk_weights,
+    int32_t tokens,
+    int32_t vocab_size,
+    int32_t n_experts,
+    int32_t top_k,
+    int32_t norm_topk_prob,
+    float routed_scaling_factor);
+
+/* Fused causal attention for DeepSeek-V3 MLA and DeepSeek-V4 CSA (online softmax in FP32):
+ *   q_nope:     [n_q, n_heads, nope_dim]
+ *   q_rope:     [n_q, n_heads, rope_dim] (may be NULL if rope_dim == 0)
+ *   k_nope:     [total_kv, n_kv_heads, nope_dim]  (n_kv_heads == 1 for CSA, or n_heads for MLA)
+ *   k_pe:       [total_kv, rope_dim] shared across KV heads (may be NULL if rope_dim == 0)
+ *   v:          [total_kv, n_kv_heads, v_dim]     (may alias k_nope when v_dim == nope_dim in CSA)
+ *   sparse_idx: optional [n_q, index_topk] selected KV indices from Lightning Indexer (NULL = dense causal)
+ *   sparse_len: optional [n_q] valid count per query token (NULL = min(index_topk, start_pos + t + 1))
+ *   out:        [n_q, n_heads, v_dim]
+ *   lse_out:    optional [n_q, n_heads] log-sum-exp (may be NULL) */
+int32_t hsf_ds_csa_attn_fwd(
+    const float* q_nope,
+    const float* q_rope,
+    const float* k_nope,
+    const float* k_pe,
+    const float* v,
+    const int32_t* sparse_idx,
+    const int32_t* sparse_len,
+    float* out,
+    float* lse_out,
+    int32_t n_q,
+    int32_t total_kv,
+    int32_t start_pos,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t nope_dim,
+    int32_t rope_dim,
+    int32_t v_dim,
+    int32_t index_topk,
+    float scale);
+
+#ifdef __cplusplus
+}
+#endif

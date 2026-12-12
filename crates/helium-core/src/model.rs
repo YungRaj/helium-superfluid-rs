@@ -10,6 +10,186 @@ use crate::config::{ActFn, ModelConfig};
 use crate::moe::MoeLayer;
 use crate::tensor::{Rng, Tensor};
 
+/// Assign monotonically increasing document IDs to a flat token sequence, incrementing
+/// `doc_id` immediately after each `eos_id` token so packed documents never cross-attend.
+pub fn compute_doc_ids(tokens: &[usize], eos_id: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut doc_id = 0u32;
+    for &tok in tokens {
+        out.push(doc_id);
+        if tok == eos_id {
+            doc_id = doc_id.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// Compute per-position document IDs for a `[batch, seq_len]` packed `i32` token batch,
+/// resetting `doc_id = 0` at the start of each sequence and incrementing right after `eos_id`.
+pub fn compute_doc_ids_batch(tokens: &[i32], batch: usize, seq_len: usize, eos_id: i32) -> Vec<u32> {
+    debug_assert_eq!(tokens.len(), batch * seq_len);
+    let mut out = Vec::with_capacity(tokens.len());
+    for b in 0..batch {
+        let mut doc_id = 0u32;
+        let row = &tokens[b * seq_len..(b + 1) * seq_len];
+        for &tok in row {
+            out.push(doc_id);
+            if tok == eos_id {
+                doc_id = doc_id.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust causal GQA forward with document-boundary masking (`k <= q` AND `doc_ids[q] == doc_ids[k]`).
+#[allow(clippy::too_many_arguments)]
+fn masked_causal_gqa_fwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    mut lse: Option<&mut [f32]>,
+    doc_ids: &[u32],
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) {
+    let gqa_group = n_heads / n_kv_heads;
+    let q_stride = n_heads * head_dim;
+    let kv_stride = n_kv_heads * head_dim;
+    let mut scores = vec![0.0f32; seq_len];
+
+    for b in 0..batch {
+        let doc_row = &doc_ids[b * seq_len..(b + 1) * seq_len];
+        for h in 0..n_heads {
+            let kvh = h / gqa_group;
+            for t in 0..seq_len {
+                let q_doc = doc_row[t];
+                let q_off = (b * seq_len + t) * q_stride + h * head_dim;
+                let q_vec = &q[q_off..q_off + head_dim];
+
+                let mut max_score = f32::NEG_INFINITY;
+                for s in 0..=t {
+                    if doc_row[s] != q_doc {
+                        continue;
+                    }
+                    let k_off = (b * seq_len + s) * kv_stride + kvh * head_dim;
+                    let k_vec = &k[k_off..k_off + head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_vec[d] * k_vec[d];
+                    }
+                    let sc = dot * scale;
+                    scores[s] = sc;
+                    if sc > max_score {
+                        max_score = sc;
+                    }
+                }
+
+                let mut sum_exp = 0.0f32;
+                let out_slice = &mut out[q_off..q_off + head_dim];
+                out_slice.fill(0.0);
+
+                for s in 0..=t {
+                    if doc_row[s] != q_doc {
+                        continue;
+                    }
+                    let e = (scores[s] - max_score).exp();
+                    sum_exp += e;
+                    let v_off = (b * seq_len + s) * kv_stride + kvh * head_dim;
+                    let v_vec = &v[v_off..v_off + head_dim];
+                    for d in 0..head_dim {
+                        out_slice[d] += e * v_vec[d];
+                    }
+                }
+
+                let inv_sum = 1.0 / sum_exp;
+                for d in 0..head_dim {
+                    out_slice[d] *= inv_sum;
+                }
+                if let Some(ref mut lse_buf) = lse {
+                    lse_buf[(b * n_heads + h) * seq_len + t] = max_score + sum_exp.ln();
+                }
+            }
+        }
+    }
+}
+
+/// Pure-Rust causal GQA backward with document-boundary masking (`k <= q` AND `doc_ids[q] == doc_ids[k]`).
+#[allow(clippy::too_many_arguments)]
+fn masked_causal_gqa_bwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &[f32],
+    lse: &[f32],
+    dout: &[f32],
+    dq: &mut [f32],
+    dk: &mut [f32],
+    dv: &mut [f32],
+    doc_ids: &[u32],
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) {
+    let gqa_group = n_heads / n_kv_heads;
+    let q_stride = n_heads * head_dim;
+    let kv_stride = n_kv_heads * head_dim;
+
+    for b in 0..batch {
+        let doc_row = &doc_ids[b * seq_len..(b + 1) * seq_len];
+        for h in 0..n_heads {
+            let kvh = h / gqa_group;
+            for t in 0..seq_len {
+                let q_doc = doc_row[t];
+                let q_off = (b * seq_len + t) * q_stride + h * head_dim;
+                let q_vec = &q[q_off..q_off + head_dim];
+                let out_vec = &out[q_off..q_off + head_dim];
+                let dout_vec = &dout[q_off..q_off + head_dim];
+                let lse_val = lse[(b * n_heads + h) * seq_len + t];
+
+                let mut d_dot = 0.0f32;
+                for d in 0..head_dim {
+                    d_dot += dout_vec[d] * out_vec[d];
+                }
+
+                for s in 0..=t {
+                    if doc_row[s] != q_doc {
+                        continue;
+                    }
+                    let kv_off = (b * seq_len + s) * kv_stride + kvh * head_dim;
+                    let k_vec = &k[kv_off..kv_off + head_dim];
+                    let v_vec = &v[kv_off..kv_off + head_dim];
+
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_vec[d] * k_vec[d];
+                    }
+                    let p = (dot * scale - lse_val).exp();
+
+                    let mut dp = 0.0f32;
+                    for d in 0..head_dim {
+                        dv[kv_off + d] += p * dout_vec[d];
+                        dp += dout_vec[d] * v_vec[d];
+                    }
+                    let ds = p * (dp - d_dot) * scale;
+                    for d in 0..head_dim {
+                        dq[q_off + d] += ds * k_vec[d];
+                        dk[kv_off + d] += ds * q_vec[d];
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Flat parameter-vector indices for a single transformer layer.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerParamIndices {
@@ -600,15 +780,14 @@ impl Transformer {
         Ok(logits)
     }
 
-    /// Evaluation-only forward loss (no backward pass, low memory).
-    pub fn forward_loss(
+    /// Evaluation-only forward logits `[batch * seq_len, vocab_size]` with optional document-boundary mask.
+    pub fn forward_logits_masked(
         &self,
         tokens: &[i32],
-        targets: &[i32],
         batch: usize,
         seq_len: usize,
-        ignore_index: i32,
-    ) -> (f32, usize) {
+        doc_ids: Option<&[u32]>,
+    ) -> Vec<f32> {
         let cfg = &self.config;
         let rows = batch * seq_len;
         let dim = cfg.dim;
@@ -650,7 +829,11 @@ impl Transformer {
             }
 
             helium_kernels::rope_fwd(&mut q, Some(&mut k), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
-            helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+            if let Some(ids) = doc_ids {
+                masked_causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, ids, batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale);
+            } else {
+                helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+            }
             helium_kernels::sgemm(false, true, rows, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
             helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
 
@@ -671,7 +854,34 @@ impl Transformer {
         let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_embeddings);
         let mut logits = vec![0.0f32; rows * cfg.vocab_size];
         helium_kernels::sgemm(false, true, rows, cfg.vocab_size, dim, 1.0, &norm_buf, &head_w.data, 0.0, &mut logits);
-        helium_kernels::cross_entropy_fwd_bwd(&logits, targets, None, rows, cfg.vocab_size, ignore_index)
+        logits
+    }
+
+    /// Evaluation-only forward loss (no backward pass, low memory) with optional document-boundary mask.
+    pub fn forward_loss_masked(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        batch: usize,
+        seq_len: usize,
+        ignore_index: i32,
+        doc_ids: Option<&[u32]>,
+    ) -> (f32, usize) {
+        let rows = batch * seq_len;
+        let logits = self.forward_logits_masked(tokens, batch, seq_len, doc_ids);
+        helium_kernels::cross_entropy_fwd_bwd(&logits, targets, None, rows, self.config.vocab_size, ignore_index)
+    }
+
+    /// Evaluation-only forward loss (no backward pass, low memory).
+    pub fn forward_loss(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        batch: usize,
+        seq_len: usize,
+        ignore_index: i32,
+    ) -> (f32, usize) {
+        self.forward_loss_masked(tokens, targets, batch, seq_len, ignore_index, None)
     }
 
     /// Full Forward + Analytical Backward pass, accumulating gradients into `grads`.
@@ -683,6 +893,23 @@ impl Transformer {
         batch: usize,
         seq_len: usize,
         ignore_index: i32,
+        grads: &mut [Tensor],
+    ) -> (f32, usize) {
+        self.forward_train_masked(tokens, targets, batch, seq_len, ignore_index, None, grads)
+    }
+
+    /// Full Forward + Analytical Backward pass with optional document-boundary attention masking.
+    /// When `doc_ids` is `Some`, attention weights are blocked whenever `doc_ids[q] != doc_ids[k]`
+    /// in addition to the causal `k <= q` mask.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_train_masked(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        batch: usize,
+        seq_len: usize,
+        ignore_index: i32,
+        doc_ids: Option<&[u32]>,
         grads: &mut [Tensor],
     ) -> (f32, usize) {
         let cfg = &self.config;
@@ -698,7 +925,7 @@ impl Transformer {
         let mut acts = Vec::with_capacity(cfg.n_layers);
 
         for l in &self.layers {
-            let (next_x, act) = self.forward_single_layer(l, x, batch, seq_len);
+            let (next_x, act) = self.forward_single_layer(l, x, batch, seq_len, doc_ids);
             x = next_x;
             acts.push(act);
         }
@@ -806,25 +1033,46 @@ impl Transformer {
             dq_rope.fill(0.0);
             dk_rope.fill(0.0);
             dv.fill(0.0);
-            helium_kernels::causal_gqa_bwd(
-                &a.q_rope,
-                &a.k_rope,
-                &a.v,
-                &a.attn_out,
-                &a.lse,
-                &d_attn_out,
-                &mut dq_rope,
-                &mut dk_rope,
-                &mut dv,
-                batch,
-                seq_len,
-                seq_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                0,
-                scale,
-            );
+            if let Some(ids) = doc_ids {
+                masked_causal_gqa_bwd(
+                    &a.q_rope,
+                    &a.k_rope,
+                    &a.v,
+                    &a.attn_out,
+                    &a.lse,
+                    &d_attn_out,
+                    &mut dq_rope,
+                    &mut dk_rope,
+                    &mut dv,
+                    ids,
+                    batch,
+                    seq_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    scale,
+                );
+            } else {
+                helium_kernels::causal_gqa_bwd(
+                    &a.q_rope,
+                    &a.k_rope,
+                    &a.v,
+                    &a.attn_out,
+                    &a.lse,
+                    &d_attn_out,
+                    &mut dq_rope,
+                    &mut dk_rope,
+                    &mut dv,
+                    batch,
+                    seq_len,
+                    seq_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    0,
+                    scale,
+                );
+            }
 
             helium_kernels::rope_bwd(
                 &mut dq_rope,
@@ -915,6 +1163,7 @@ impl Transformer {
         x_in: Vec<f32>,
         batch: usize,
         seq_len: usize,
+        doc_ids: Option<&[u32]>,
     ) -> (Vec<f32>, BlockActivations) {
         let cfg = &self.config;
         let rows = batch * seq_len;
@@ -994,21 +1243,38 @@ impl Transformer {
 
         let mut attn_out = vec![0.0f32; rows * q_dim];
         let mut lse = vec![0.0f32; batch * cfg.n_heads * seq_len];
-        helium_kernels::causal_gqa_fwd(
-            &q_rope,
-            &k_rope,
-            &v,
-            &mut attn_out,
-            Some(&mut lse),
-            batch,
-            seq_len,
-            seq_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            0,
-            scale,
-        );
+        if let Some(ids) = doc_ids {
+            masked_causal_gqa_fwd(
+                &q_rope,
+                &k_rope,
+                &v,
+                &mut attn_out,
+                Some(&mut lse),
+                ids,
+                batch,
+                seq_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                scale,
+            );
+        } else {
+            helium_kernels::causal_gqa_fwd(
+                &q_rope,
+                &k_rope,
+                &v,
+                &mut attn_out,
+                Some(&mut lse),
+                batch,
+                seq_len,
+                seq_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                0,
+                scale,
+            );
+        }
 
         let mut proj_out = vec![0.0f32; rows * dim];
         helium_kernels::sgemm(false, true, rows, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
@@ -1075,6 +1341,21 @@ impl Transformer {
         ignore_index: i32,
         grads: &mut [Tensor],
     ) -> (f32, usize) {
+        self.forward_backward_checkpointed_masked(tokens, targets, batch, seq_len, ignore_index, None, grads)
+    }
+
+    /// Activation-checkpointed forward + backward pass with optional document-boundary attention masking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_checkpointed_masked(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        batch: usize,
+        seq_len: usize,
+        ignore_index: i32,
+        doc_ids: Option<&[u32]>,
+        grads: &mut [Tensor],
+    ) -> (f32, usize) {
         let cfg = &self.config;
         let rows = batch * seq_len;
         let dim = cfg.dim;
@@ -1088,7 +1369,7 @@ impl Transformer {
         let mut layer_inputs = Vec::with_capacity(cfg.n_layers);
         for l in &self.layers {
             layer_inputs.push(x.clone());
-            let (next_x, _) = self.forward_single_layer(l, x, batch, seq_len);
+            let (next_x, _) = self.forward_single_layer(l, x, batch, seq_len, doc_ids);
             x = next_x;
         }
 
@@ -1157,7 +1438,7 @@ impl Transformer {
             let l = &self.layers[layer_idx];
             // Recompute this layer's activations from its checkpointed input
             let x_in = std::mem::take(&mut layer_inputs[layer_idx]);
-            let (_, a) = self.forward_single_layer(l, x_in, batch, seq_len);
+            let (_, a) = self.forward_single_layer(l, x_in, batch, seq_len, doc_ids);
             let p_idx = layer_param_indices(cfg, layer_idx);
 
             helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, &dx, &l.w_down.data, 0.0, &mut d_swiglu);
@@ -1178,7 +1459,11 @@ impl Transformer {
             dq_rope.fill(0.0);
             dk_rope.fill(0.0);
             dv.fill(0.0);
-            helium_kernels::causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+            if let Some(ids) = doc_ids {
+                masked_causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, ids, batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale);
+            } else {
+                helium_kernels::causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+            }
             helium_kernels::rope_bwd(&mut dq_rope, Some(&mut dk_rope), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
 
             if let (Some(qn), Some(iqn)) = (&l.q_norm, p_idx.q_norm) {

@@ -6,8 +6,8 @@
 use crate::config::{ActFn, ModelConfig};
 use crate::model::{BlockWeights, Transformer};
 use crate::quantized::{
-    F32Linear, Q4KLinear, Q4Linear, Q8Linear, QuantBlock, QuantFormat, QuantLinear, QuantScheme,
-    QuantizedTransformer,
+    F32Linear, Q4KLinear, Q4Linear, Q6KLinear, Q8Linear, QuantBlock, QuantFormat, QuantLinear,
+    QuantScheme, QuantizedTransformer,
 };
 use crate::tensor::Tensor;
 use std::collections::HashMap;
@@ -2194,6 +2194,9 @@ fn read_gguf_quant_linear<R: Read + Seek>(
         GgufQuant::Q4K if in_dim % QK_K_BLOCK_SIZE == 0 => {
             Ok(QuantLinear::Q4K(Q4KLinear::from_raw_blocks(raw, out_dim, in_dim)?))
         }
+        GgufQuant::Q6K if in_dim % QK_K_BLOCK_SIZE == 0 => {
+            Ok(QuantLinear::Q6K(Q6KLinear::from_raw_blocks(raw, out_dim, in_dim)?))
+        }
         GgufQuant::Q4_0 if in_dim % QK_BLOCK_SIZE == 0 => {
             let n_blocks = (out_dim * in_dim) / QK_BLOCK_SIZE;
             let mut packed = Vec::with_capacity(n_blocks * 16);
@@ -2226,7 +2229,7 @@ fn read_gguf_quant_linear<R: Read + Seek>(
                 in_dim,
             }))
         }
-        GgufQuant::Q6K | GgufQuant::Q5K | GgufQuant::Q5_0 | GgufQuant::Q5_1 | GgufQuant::Q4_1
+        GgufQuant::Q5K | GgufQuant::Q5_0 | GgufQuant::Q5_1 | GgufQuant::Q4_1
             if in_dim % QK_BLOCK_SIZE == 0 =>
         {
             let data = decode_tensor_bytes(&raw, quant, out_dim * in_dim)
@@ -3517,5 +3520,86 @@ mod tests {
         let lc = q3_fp32.forward_infer(&[2, 9, 21], &mut kv_c).unwrap();
         let ld = q3_loaded.forward_infer(&[2, 9, 21], &mut kv_d).unwrap();
         assert!(cosine_sim(&lc, &ld) > 0.9999);
+    }
+
+    #[test]
+    fn test_gguf_native_q6_k_linear_roundtrip() {
+        // Construct a minimal valid GGUF v3 file containing a raw Q6_K [out_dim=32, in_dim=512] tensor
+        // and verify `read_gguf_quant_linear` loads it directly into `QuantLinear::Q6K` with zero repacking
+        // and matches FP32 dequantized matvec (`max_diff < 1e-4`) on both CPU and Metal.
+        let out_dim = 32usize;
+        let in_dim = 512usize;
+        let n_blocks = out_dim * (in_dim / QK_K_BLOCK_SIZE);
+        let mut raw_q6 = vec![0u8; n_blocks * Q6_K_BLOCK_BYTES];
+        let mut state: u64 = 0x0606_cafe_1234_5678;
+        let mut next_u32 = || -> u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        let f16_pool: [u16; 8] = [0x1400, 0x1600, 0x1800, 0x1a00, 0x1c00, 0x1e00, 0x2000, 0x2200];
+        for b in 0..n_blocks {
+            let blk = &mut raw_q6[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES];
+            for byte in &mut blk[0..208] {
+                *byte = (next_u32() & 0xff) as u8;
+            }
+            let d = f16_pool[(next_u32() as usize) % f16_pool.len()];
+            blk[208..210].copy_from_slice(&d.to_le_bytes());
+        }
+
+        // Write a tiny in-memory GGUF tensor section and read via `read_gguf_quant_linear`
+        let info = GgufTensorInfo {
+            name: "output.weight".to_string(),
+            gguf_dims: vec![in_dim as u64, out_dim as u64], // GGUF innermost-first: [ne0=in_dim, ne1=out_dim]
+            quant: GgufQuant::Q6K,
+            offset: 0,
+        };
+        let mut tensor_map = HashMap::new();
+        tensor_map.insert("output.weight", &info);
+        let mut cursor = std::io::Cursor::new(raw_q6.clone());
+        let qlin = read_gguf_quant_linear(&mut cursor, 0, &tensor_map, "output.weight", out_dim, in_dim)
+            .expect("read_gguf_quant_linear Q6_K");
+
+        // Verify zero repacking: loaded directly as QuantLinear::Q6K with exact raw byte count (6.56 bpw)
+        assert!(qlin.is_q6k(), "Expected QuantLinear::Q6K, got {qlin:?}");
+        assert_eq!(qlin.byte_size(), raw_q6.len());
+        if let QuantLinear::Q6K(ref q6) = qlin {
+            assert_eq!(q6.blocks, raw_q6, "Q6KLinear must store raw GGUF blocks without repacking");
+        }
+
+        // Reference FP32 matvec from dequantize_q6_k_bytes
+        let w_f32 = dequantize_q6_k_bytes(&raw_q6);
+        let f32_lin = F32Linear {
+            data: w_f32,
+            out_dim,
+            in_dim,
+        };
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+
+        let prev_backend = helium_kernels::get_backend();
+        helium_kernels::set_backend(helium_kernels::DeviceBackend::Cpu);
+        let mut y_ref = vec![0.0f32; out_dim];
+        f32_lin.matmul(&x, 1, &mut y_ref);
+
+        let mut backends = vec![helium_kernels::DeviceBackend::Cpu];
+        if helium_kernels::metal_available() {
+            backends.push(helium_kernels::DeviceBackend::Metal);
+        }
+        for backend in backends {
+            helium_kernels::set_backend(backend);
+            let mut y_q6 = vec![0.0f32; out_dim];
+            qlin.matmul(&x, 1, &mut y_q6);
+            let max_diff = y_ref
+                .iter()
+                .zip(y_q6.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "Q6KLinear ({backend:?}) mismatch vs FP32 dequant matvec: max_diff={max_diff}"
+            );
+        }
+        helium_kernels::set_backend(prev_backend);
     }
 }

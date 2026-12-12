@@ -114,7 +114,8 @@ template <int HD>
 __global__ void __launch_bounds__(MMA_THREADS) attn_fwd_mma_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     float* __restrict__ out, float* __restrict__ lse,
-    int batch, int seq, int n_heads, int n_kv_heads, float scale
+    int batch, int seq, int n_heads, int n_kv_heads, float scale,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     constexpr int LD = HD + MMA_PAD, KC = HD / 16, ND = HD / 8;
     HSF_MMA_DYN_SMEM(mma_smem);
@@ -135,6 +136,9 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_fwd_mma_kernel(
     const float* vbase = v + (static_cast<size_t>(b) * seq * n_kv_heads + kvh) * HD;
     const int q0 = qt * MMA_TILE, wr = warp * 16;
     const int row0 = q0 + wr + g, row1 = row0 + 8;
+    const int32_t* doc_b = doc_ids ? (doc_ids + static_cast<size_t>(b) * seq) : nullptr;
+    const int32_t dq0 = (doc_b && row0 < seq) ? doc_b[row0] : -1;
+    const int32_t dq1 = (doc_b && row1 < seq) ? doc_b[row1] : -1;
 
     // Stage Q through the K buffer, keep its fragments in registers.
     mma_load_tile<HD>(Ks, qbase, qstride, q0, seq);
@@ -174,30 +178,37 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_fwd_mma_kernel(
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 float x = s[nt][e] * sl2;
-                if (diag) {
-                    int key = kt * MMA_TILE + nt * 8 + 2 * t + (e & 1);
-                    if (key > ((e < 2) ? row0 : row1)) x = -INFINITY;
+                if (diag || doc_b) {
+                    const int key = kt * MMA_TILE + nt * 8 + 2 * t + (e & 1);
+                    const bool hi = e >= 2;
+                    const int qrow = hi ? row1 : row0;
+                    if ((diag && key > qrow) ||
+                        (doc_b && (key >= seq || qrow >= seq || doc_b[key] != (hi ? dq1 : dq0)))) {
+                        x = -INFINITY;
+                    }
                 }
                 s[nt][e] = x;
             }
             mx0 = fmaxf(mx0, fmaxf(s[nt][0], s[nt][1]));
             mx1 = fmaxf(mx1, fmaxf(s[nt][2], s[nt][3]));
         }
-        // Row max across the 4 threads of a quad. Always finite: key kt*64 <= row is unmasked.
+        // Row max across the 4 threads of a quad. Guard -INFINITY when an entire tile belongs to a prior doc.
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float c0 = exp2f(m0 - mx0), c1 = exp2f(m1 - mx1);
+        const bool fin0 = (mx0 > -INFINITY), fin1 = (mx1 > -INFINITY);
+        const float c0 = fin0 ? exp2f(m0 - mx0) : 1.0f;
+        const float c1 = fin1 ? exp2f(m1 - mx1) : 1.0f;
         m0 = mx0;
         m1 = mx1;
         float rs0 = 0.0f, rs1 = 0.0f;
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-            s[nt][0] = exp2f(s[nt][0] - mx0);
-            s[nt][1] = exp2f(s[nt][1] - mx0);
-            s[nt][2] = exp2f(s[nt][2] - mx1);
-            s[nt][3] = exp2f(s[nt][3] - mx1);
+            s[nt][0] = fin0 ? exp2f(s[nt][0] - mx0) : 0.0f;
+            s[nt][1] = fin0 ? exp2f(s[nt][1] - mx0) : 0.0f;
+            s[nt][2] = fin1 ? exp2f(s[nt][2] - mx1) : 0.0f;
+            s[nt][3] = fin1 ? exp2f(s[nt][3] - mx1) : 0.0f;
             rs0 += s[nt][0] + s[nt][1];
             rs1 += s[nt][2] + s[nt][3];
         }
@@ -272,7 +283,8 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dq_mma_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ lse, const float* __restrict__ dout, const float* __restrict__ Dbuf,
     float* __restrict__ dq,
-    int batch, int seq, int n_heads, int n_kv_heads, float scale
+    int batch, int seq, int n_heads, int n_kv_heads, float scale,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     constexpr int LD = HD + MMA_PAD, KC = HD / 16, ND = HD / 8;
     HSF_MMA_DYN_SMEM(mma_smem);
@@ -295,6 +307,9 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dq_mma_kernel(
     const float* vbase = v + (static_cast<size_t>(b) * seq * n_kv_heads + kvh) * HD;
     const int q0 = qt * MMA_TILE, wr = warp * 16;
     const int row0 = q0 + wr + g, row1 = row0 + 8;
+    const int32_t* doc_b = doc_ids ? (doc_ids + static_cast<size_t>(b) * seq) : nullptr;
+    const int32_t dq0 = (doc_b && row0 < seq) ? doc_b[row0] : -1;
+    const int32_t dq1 = (doc_b && row1 < seq) ? doc_b[row1] : -1;
 
     mma_load_tile<HD>(Qs, q + qoff, qstride, q0, seq);
     mma_load_tile<HD>(DOs, dout + qoff, qstride, q0, seq);
@@ -343,9 +358,13 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dq_mma_kernel(
             for (int e = 0; e < 4; ++e) {
                 const bool hi = e >= 2;
                 float p = exp2f(s[nt][e] * sl2 - (hi ? lse1 : lse0));
-                if (diag) {
-                    int key = kt * MMA_TILE + nt * 8 + 2 * t + (e & 1);
-                    if (key > (hi ? row1 : row0)) p = 0.0f;
+                if (diag || doc_b) {
+                    const int key = kt * MMA_TILE + nt * 8 + 2 * t + (e & 1);
+                    const int qrow = hi ? row1 : row0;
+                    if ((diag && key > qrow) ||
+                        (doc_b && (key >= seq || qrow >= seq || doc_b[key] != (hi ? dq1 : dq0)))) {
+                        p = 0.0f;
+                    }
                 }
                 s[nt][e] = p * (dp[nt][e] - (hi ? D1 : D0));  // dS (scale applied at the end)
             }
@@ -387,7 +406,8 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ lse, const float* __restrict__ dout, const float* __restrict__ Dbuf,
     float* __restrict__ dk, float* __restrict__ dv,
-    int batch, int seq, int n_heads, int n_kv_heads, float scale, int hsplit = 1, float* __restrict__ pk = nullptr, float* __restrict__ pv = nullptr
+    int batch, int seq, int n_heads, int n_kv_heads, float scale, int hsplit = 1, float* __restrict__ pk = nullptr, float* __restrict__ pv = nullptr,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     constexpr int LD = HD + MMA_PAD, KC = HD / 16, ND = HD / 8;
     HSF_MMA_DYN_SMEM(mma_smem);
@@ -415,6 +435,9 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
     const size_t koff = (static_cast<size_t>(b) * seq * n_kv_heads + kvh) * HD;
     const int k0 = kt * MMA_TILE, wr = warp * 16;
     const int key0 = k0 + wr + g, key1 = key0 + 8;
+    const int32_t* doc_b = doc_ids ? (doc_ids + static_cast<size_t>(b) * seq) : nullptr;
+    const int32_t dk0 = (doc_b && key0 < seq) ? doc_b[key0] : -1;
+    const int32_t dk1 = (doc_b && key1 < seq) ? doc_b[key1] : -1;
     const float sl2 = scale * MMA_LOG2E;
 
     mma_load_tile<HD>(Ks, k + koff, kstride, k0, seq);
@@ -470,8 +493,14 @@ __global__ void __launch_bounds__(MMA_THREADS) attn_bwd_dkv_mma_kernel(
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const int qi = nt * 8 + 2 * t + (e & 1);
+                    const int qrow = q0 + qi;
+                    const bool hi = e >= 2;
+                    const int krow = hi ? key1 : key0;
                     float p = exp2f(s[nt][e] * sl2 - Ls[qi]);
-                    if (diag && (q0 + qi) < ((e < 2) ? key0 : key1)) p = 0.0f;
+                    if ((diag && qrow < krow) ||
+                        (doc_b && (qrow >= seq || krow >= seq || doc_b[qrow] != (hi ? dk1 : dk0)))) {
+                        p = 0.0f;
+                    }
                     s[nt][e] = p;                          // P^T
                     dp[nt][e] = p * (dp[nt][e] - Ds[qi]);  // dS^T (scale applied at the end)
                 }
@@ -574,23 +603,25 @@ inline void attn_mma_set_smem_attrs() {
 
 template <int HD>
 inline void launch_attn_fwd_mma_t(const float* q, const float* k, const float* v, float* out, float* lse,
-                                  int batch, int seq, int n_heads, int n_kv_heads, float scale) {
+                                  int batch, int seq, int n_heads, int n_kv_heads, float scale,
+                                  const int32_t* doc_ids = nullptr) {
     attn_mma_set_smem_attrs<HD>();
     const int ntiles = (seq + MMA_TILE - 1) / MMA_TILE;
     attn_fwd_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_fwd_smem<HD>(), HSF_ATTN_STREAM>>>(
-        q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale);
+        q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale, doc_ids);
 }
 
 template <int HD>
 inline void launch_attn_bwd_mma_t(const float* q, const float* k, const float* v, const float* out, const float* lse,
                                   const float* dout, float* dq, float* dk, float* dv, float* d_buf,
-                                  int batch, int seq, int n_heads, int n_kv_heads, float scale) {
+                                  int batch, int seq, int n_heads, int n_kv_heads, float scale,
+                                  const int32_t* doc_ids = nullptr) {
     attn_mma_set_smem_attrs<HD>();
     const int ntiles = (seq + MMA_TILE - 1) / MMA_TILE;
     const int warps = batch * seq * n_heads;
     attn_rowdot_kernel<<<(warps + 7) / 8, 256, 0, HSF_ATTN_STREAM>>>(out, dout, d_buf, batch, seq, n_heads, HD);
     attn_bwd_dq_mma_kernel<HD><<<batch * n_heads * ntiles, MMA_THREADS, attn_mma_bwd_smem<HD>(), HSF_ATTN_STREAM>>>(
-        q, k, v, lse, dout, d_buf, dq, batch, seq, n_heads, n_kv_heads, scale);
+        q, k, v, lse, dout, d_buf, dq, batch, seq, n_heads, n_kv_heads, scale, doc_ids);
     // One block per (key tile, kv head) leaves most SMs idle for small batches (128 blocks for B=1, T=2048,
     // 4 kv heads): split the GQA group over blocks into per-slice partials, then sum them in a fixed order.
     const int group = n_heads / n_kv_heads;
@@ -617,23 +648,25 @@ inline void launch_attn_bwd_mma_t(const float* q, const float* k, const float* v
         if (!part) hsplit = 1;
     }
     attn_bwd_dkv_mma_kernel<HD><<<base * hsplit, MMA_THREADS, attn_mma_bwd_smem<HD>(), HSF_ATTN_STREAM>>>(
-        q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, scale, hsplit, part, part ? part + hsplit * n : nullptr);
+        q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, scale, hsplit, part, part ? part + hsplit * n : nullptr, doc_ids);
     if (hsplit > 1)
         attn_dkv_reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, HSF_ATTN_STREAM>>>(part, part + hsplit * n, dk, dv, static_cast<long long>(n), hsplit);
 }
 
 // Forward: out/lse. Caller must have checked attn_mma_supported(head_dim).
 inline void launch_attn_fwd_mma(const float* q, const float* k, const float* v, float* out, float* lse,
-                                int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale) {
-    if (head_dim == 64) launch_attn_fwd_mma_t<64>(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale);
-    else launch_attn_fwd_mma_t<128>(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale);
+                                int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale,
+                                const int32_t* doc_ids = nullptr) {
+    if (head_dim == 64) launch_attn_fwd_mma_t<64>(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale, doc_ids);
+    else launch_attn_fwd_mma_t<128>(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, scale, doc_ids);
 }
 
 // Backward: dq/dk/dv += ...; d_buf is [B, H, T] scratch for D = rowsum(dO * O).
 inline void launch_attn_bwd_mma(const float* q, const float* k, const float* v, const float* out, const float* lse,
                                 const float* dout, float* dq, float* dk, float* dv, float* d_buf,
-                                int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale) {
-    if (head_dim == 64) launch_attn_bwd_mma_t<64>(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, scale);
-    else launch_attn_bwd_mma_t<128>(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, scale);
+                                int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale,
+                                const int32_t* doc_ids = nullptr) {
+    if (head_dim == 64) launch_attn_bwd_mma_t<64>(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, scale, doc_ids);
+    else launch_attn_bwd_mma_t<128>(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, scale, doc_ids);
 }
 #endif

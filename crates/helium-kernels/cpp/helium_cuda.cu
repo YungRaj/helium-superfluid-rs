@@ -246,7 +246,8 @@ __global__ void causal_gqa_fwd_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     float* __restrict__ out, float* __restrict__ lse,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim,
-    int pos_offset, float scale
+    int pos_offset, float scale,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     int idx = blockIdx.x;
     int total_qh = batch * seq_q * n_heads;
@@ -275,7 +276,9 @@ __global__ void causal_gqa_fwd_kernel(
 
     float m = -1e30f;
     float l = 0.0f;
+    const int32_t q_doc = doc_ids ? doc_ids[b * seq_q + sq] : 0;
     for (int skv = 0; skv <= max_kv; ++skv) {
+        if (doc_ids && doc_ids[b * seq_kv + skv] != q_doc) continue;
         const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
         const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
         float partial = 0.0f;
@@ -318,7 +321,8 @@ __global__ void causal_gqa_bwd_dq_kernel(
     const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
     float* __restrict__ dq,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale,
-    float* __restrict__ d_out_buf
+    float* __restrict__ d_out_buf,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     int idx = blockIdx.x;
     int total = batch * seq_q * n_heads;
@@ -357,7 +361,9 @@ __global__ void causal_gqa_bwd_dq_kernel(
     int max_kv = min(seq_kv - 1, pos_offset + sq);
     float lse_i = lse[(b * n_heads + h) * seq_q + sq];
 
+    const int32_t q_doc = doc_ids ? doc_ids[b * seq_q + sq] : 0;
     for (int skv = 0; skv <= max_kv; ++skv) {
+        if (doc_ids && doc_ids[b * seq_kv + skv] != q_doc) continue;
         const float* k_ptr = k + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
         const float* v_ptr = v + ((b * seq_kv + skv) * n_kv_heads + kvh) * head_dim;
         float s_part = 0.0f;
@@ -396,7 +402,8 @@ __global__ void causal_gqa_bwd_dkv_kernel(
     const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
     float* __restrict__ dk, float* __restrict__ dv,
     int batch, int seq_q, int seq_kv, int n_heads, int n_kv_heads, int head_dim, int pos_offset, float scale,
-    const float* __restrict__ d_in_buf
+    const float* __restrict__ d_in_buf,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     int idx = blockIdx.x;
     int total = batch * seq_kv * n_kv_heads;
@@ -430,9 +437,11 @@ __global__ void causal_gqa_bwd_dkv_kernel(
     }
 
     int min_sq = max(0, skv - pos_offset);
+    const int32_t k_doc = doc_ids ? doc_ids[b * seq_kv + skv] : 0;
     for (int g = 0; g < group_size; ++g) {
         int h = kvh * group_size + g;
         for (int sq = min_sq; sq < seq_q; ++sq) {
+            if (doc_ids && doc_ids[b * seq_q + sq] != k_doc) continue;
             const float* do_ptr = dout + ((b * seq_q + sq) * n_heads + h) * head_dim;
             const float* q_ptr = q + ((b * seq_q + sq) * n_heads + h) * head_dim;
             float lse_i = lse[(b * n_heads + h) * seq_q + sq];
@@ -507,7 +516,8 @@ inline size_t attn_dkv_smem(int hd) {
 __global__ void attn_fwd_tiled_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     float* __restrict__ out, float* __restrict__ lse,
-    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale
+    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     extern __shared__ float smem[];
     float* Qs = smem;                          // [QB][hd]       (pre-scaled)
@@ -525,6 +535,8 @@ __global__ void attn_fwd_tiled_kernel(
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int sq = qb * ATTN_QB + warp;
     bool valid_q = sq < seq;
+    const int32_t* doc_b = doc_ids ? (doc_ids + static_cast<size_t>(b) * seq) : nullptr;
+    const int32_t q_doc = (doc_b && valid_q) ? doc_b[sq] : -1;
 
     for (int idx = threadIdx.x; idx < ATTN_QB * hd; idx += blockDim.x) {
         int w = idx / hd, d = idx % hd, s_ = qb * ATTN_QB + w;
@@ -550,17 +562,19 @@ __global__ void attn_fwd_tiled_kernel(
         __syncthreads();
         if (valid_q && k0 <= sq) {
             int sk = k0 + lane;
+            bool unmasked = (sk <= sq) && (!doc_b || (sk < seq && doc_b[sk] == q_doc));
             float s = -INFINITY;
-            if (sk <= sq) {
+            if (unmasked) {
                 float dot = 0.0f;
                 const float* qrow = Qs + warp * hd;
                 const float* krow = Ks + lane * (hd + 1);
                 for (int d = 0; d < hd; ++d) dot += qrow[d] * krow[d];
                 s = dot;
             }
-            float new_m = fmaxf(m, warp_max_bcast(s)); // finite: key k0 <= sq is always valid
-            float p = (sk <= sq) ? expf(s - new_m) : 0.0f;
-            float corr = expf(m - new_m);
+            float new_m = fmaxf(m, warp_max_bcast(s));
+            bool fin = (new_m > -INFINITY);
+            float p = (unmasked && fin) ? expf(s - new_m) : 0.0f;
+            float corr = fin ? expf(m - new_m) : 1.0f;
             l = l * corr + warp_sum_bcast(p);
             Ps[warp * ATTN_KT + lane] = p;
             __syncwarp();
@@ -597,7 +611,8 @@ __global__ void attn_bwd_dq_tiled_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ out, const float* __restrict__ lse, const float* __restrict__ dout,
     float* __restrict__ dq, float* __restrict__ d_buf,
-    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale
+    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     extern __shared__ float smem[];
     float* Qs = smem;                          // [QB][hd]
@@ -616,6 +631,8 @@ __global__ void attn_bwd_dq_tiled_kernel(
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int sq = qb * ATTN_QB + warp;
     bool valid_q = sq < seq;
+    const int32_t* doc_b = doc_ids ? (doc_ids + static_cast<size_t>(b) * seq) : nullptr;
+    const int32_t q_doc = (doc_b && valid_q) ? doc_b[sq] : -1;
 
     for (int idx = threadIdx.x; idx < ATTN_QB * hd; idx += blockDim.x) {
         int w = idx / hd, d = idx % hd, s_ = qb * ATTN_QB + w;
@@ -653,7 +670,7 @@ __global__ void attn_bwd_dq_tiled_kernel(
         if (valid_q && k0 <= sq) {
             int sk = k0 + lane;
             float ds = 0.0f;
-            if (sk <= sq) {
+            if (sk <= sq && (!doc_b || (sk < seq && doc_b[sk] == q_doc))) {
                 const float* qrow = Qs + warp * hd;
                 const float* dorow = DOs + warp * hd;
                 const float* krow = Ks + lane * (hd + 1);
@@ -698,7 +715,8 @@ __global__ void attn_bwd_dkv_tiled_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ lse, const float* __restrict__ dout, const float* __restrict__ d_buf,
     float* __restrict__ dk, float* __restrict__ dv,
-    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale
+    int batch, int seq, int n_heads, int n_kv_heads, int hd, float scale,
+    const int32_t* __restrict__ doc_ids = nullptr
 ) {
     extern __shared__ float smem[];
     float* Kb = smem;                          // [QB][hd]
@@ -721,6 +739,8 @@ __global__ void attn_bwd_dkv_tiled_kernel(
     int sk = kb * ATTN_QB + warp;
     bool valid_k = sk < seq;
     int k_first = kb * ATTN_QB;
+    const int32_t* doc_b = doc_ids ? (doc_ids + static_cast<size_t>(b) * seq) : nullptr;
+    const int32_t k_doc = (doc_b && valid_k) ? doc_b[sk] : -1;
 
     for (int idx = threadIdx.x; idx < ATTN_QB * hd; idx += blockDim.x) {
         int w = idx / hd, d = idx % hd, s_ = k_first + w;
@@ -755,7 +775,7 @@ __global__ void attn_bwd_dkv_tiled_kernel(
             if (valid_k) {
                 int sq = q0 + lane;
                 float p = 0.0f, ds = 0.0f;
-                if (sq < seq && sq >= sk) {
+                if (sq < seq && sq >= sk && (!doc_b || doc_b[sq] == k_doc)) {
                     const float* krow = Kb + warp * hd;
                     const float* vrow = Vb + warp * hd;
                     const float* qrow = Qs + lane * (hd + 1);

@@ -425,6 +425,62 @@ unsafe extern "C" {
     pub fn hsf_vec_axpy(alpha: f32, x: *const f32, y: *mut f32, n: i32);
 }
 
+#[cfg(feature = "cuda")]
+unsafe extern "C" {
+    /// Evaluates cross-entropy loss on device with optional per-token document-boundary IDs (`doc_ids`).
+    pub fn hsf_cuda_trainer_eval_loss_masked(
+        handle: *mut std::ffi::c_void,
+        tokens: *const i32,
+        targets: *const i32,
+        doc_ids: *const i32,
+        batch: i32,
+        seq_len: i32,
+        ignore_index: i32,
+        loss_out: *mut f32,
+        valid_out: *mut i32,
+    ) -> i32;
+    /// Runs device-resident forward + backward pass with optional per-token document-boundary IDs (`doc_ids`).
+    pub fn hsf_cuda_trainer_forward_backward_masked(
+        handle: *mut std::ffi::c_void,
+        tokens: *const i32,
+        targets: *const i32,
+        doc_ids: *const i32,
+        batch: i32,
+        seq_len: i32,
+        ignore_index: i32,
+        loss_out: *mut f32,
+        valid_out: *mut i32,
+    ) -> i32;
+    /// Runs GPU-native Hybrid Muon (5-step Newton–Schulz via cuBLAS for 2D hidden matrices) + AdamW
+    /// (for 1D norms, biases, embeddings, and `lm_head`) with global gradient clipping on device.
+    pub fn hsf_cuda_trainer_muon_step(
+        handle: *mut std::ffi::c_void,
+        grad_scale: f32,
+        lr: f32,
+        muon_lr: f32,
+        muon_momentum: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        step_num: i32,
+        gnorm_out: *mut f32,
+    ) -> i32;
+    /// Runs a standalone GPU Muon (Nesterov + 5-step Newton–Schulz via cuBLAS) update on a 2D `[rows, cols]` matrix.
+    pub fn hsf_cuda_muon_step(
+        param: *mut f32,
+        grad: *const f32,
+        m_buf: *mut f32,
+        rows: i32,
+        cols: i32,
+        muon_lr: f32,
+        muon_momentum: f32,
+        weight_decay: f32,
+        grad_scale: f32,
+    ) -> i32;
+}
+
 /// RAII wrapper around a device-resident CUDA transformer training context.
 pub struct CudaDeviceTrainer {
     handle: *mut std::ffi::c_void,
@@ -583,6 +639,58 @@ impl CudaDeviceTrainer {
         (loss, valid as usize)
     }
 
+    /// Evaluates cross-entropy loss on device with optional per-token document IDs (`[batch * seq_len]`)
+    /// for document-boundary attention masking, returning `(loss_sum, valid_token_count)`.
+    pub fn eval_loss_masked(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        doc_ids: Option<&[i32]>,
+        batch: usize,
+        seq_len: usize,
+        ignore_index: i32,
+    ) -> (f32, usize) {
+        #[cfg(feature = "cuda")]
+        {
+            let doc_ptr = match doc_ids {
+                Some(d) => {
+                    assert!(
+                        d.len() >= batch * seq_len,
+                        "eval_loss_masked: doc_ids len {} < {}",
+                        d.len(),
+                        batch * seq_len
+                    );
+                    d.as_ptr()
+                }
+                None => std::ptr::null(),
+            };
+            let mut loss = 0.0f32;
+            let mut valid = 0i32;
+            unsafe {
+                hsf_cuda_trainer_eval_loss_masked(
+                    self.handle,
+                    tokens.as_ptr(),
+                    targets.as_ptr(),
+                    doc_ptr,
+                    batch as i32,
+                    seq_len as i32,
+                    ignore_index,
+                    &mut loss,
+                    &mut valid,
+                );
+            }
+            (loss, valid as usize)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            if doc_ids.is_none() {
+                self.eval_loss(tokens, targets, batch, seq_len, ignore_index)
+            } else {
+                (0.0, 0)
+            }
+        }
+    }
+
     /// Runs device forward + backward pass and returns `(loss_sum, valid_token_count)`.
     pub fn forward_backward(&self, tokens: &[i32], targets: &[i32], batch: usize, seq_len: usize, ignore_index: i32) -> (f32, usize) {
         let mut loss = 0.0f32;
@@ -600,6 +708,58 @@ impl CudaDeviceTrainer {
             );
         }
         (loss, valid as usize)
+    }
+
+    /// Runs device forward + backward pass with optional per-token document IDs (`[batch * seq_len]`)
+    /// for document-boundary attention masking, returning `(loss_sum, valid_token_count)`.
+    pub fn forward_backward_masked(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        doc_ids: Option<&[i32]>,
+        batch: usize,
+        seq_len: usize,
+        ignore_index: i32,
+    ) -> (f32, usize) {
+        #[cfg(feature = "cuda")]
+        {
+            let doc_ptr = match doc_ids {
+                Some(d) => {
+                    assert!(
+                        d.len() >= batch * seq_len,
+                        "forward_backward_masked: doc_ids len {} < {}",
+                        d.len(),
+                        batch * seq_len
+                    );
+                    d.as_ptr()
+                }
+                None => std::ptr::null(),
+            };
+            let mut loss = 0.0f32;
+            let mut valid = 0i32;
+            unsafe {
+                hsf_cuda_trainer_forward_backward_masked(
+                    self.handle,
+                    tokens.as_ptr(),
+                    targets.as_ptr(),
+                    doc_ptr,
+                    batch as i32,
+                    seq_len as i32,
+                    ignore_index,
+                    &mut loss,
+                    &mut valid,
+                );
+            }
+            (loss, valid as usize)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            if doc_ids.is_none() {
+                self.forward_backward(tokens, targets, batch, seq_len, ignore_index)
+            } else {
+                (0.0, 0)
+            }
+        }
     }
 
     /// Applies an AdamW optimizer step on device with optional global gradient norm clipping, returning the pre-clip gradient norm.
@@ -633,6 +793,62 @@ impl CudaDeviceTrainer {
         gnorm
     }
 
+    /// Applies a GPU-native Hybrid Muon + AdamW optimizer step on device (5-step Newton–Schulz
+    /// orthogonalization via cuBLAS for 2D hidden projection matrices; AdamW for 1D norms,
+    /// biases, embeddings, and `lm_head`), returning the pre-clip global gradient norm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muon_step(
+        &self,
+        grad_scale: f32,
+        lr: f32,
+        muon_lr: f32,
+        muon_momentum: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        step_num: usize,
+    ) -> f32 {
+        #[cfg(feature = "cuda")]
+        {
+            let mut gnorm = 0.0f32;
+            unsafe {
+                hsf_cuda_trainer_muon_step(
+                    self.handle,
+                    grad_scale,
+                    lr,
+                    muon_lr,
+                    muon_momentum,
+                    beta1,
+                    beta2,
+                    eps,
+                    weight_decay,
+                    grad_clip,
+                    step_num as i32,
+                    &mut gnorm,
+                );
+            }
+            gnorm
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (
+                grad_scale,
+                lr,
+                muon_lr,
+                muon_momentum,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                grad_clip,
+                step_num,
+            );
+            0.0
+        }
+    }
+
     /// Copies device parameters and AdamW moment buffers back to host memory.
     ///
     /// # Safety
@@ -654,6 +870,63 @@ impl CudaDeviceTrainer {
 impl Drop for CudaDeviceTrainer {
     fn drop(&mut self) {
         unsafe { hsf_cuda_trainer_destroy(self.handle) };
+    }
+}
+
+/// Runs a standalone GPU Muon step (Nesterov momentum + 5-step Newton–Schulz via cuBLAS) on a
+/// row-major 2D matrix `[rows, cols]`. Returns `true` on success.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_muon_step(
+    param: &mut [f32],
+    grad: &[f32],
+    m_buf: &mut [f32],
+    rows: usize,
+    cols: usize,
+    muon_lr: f32,
+    muon_momentum: f32,
+    weight_decay: f32,
+    grad_scale: f32,
+) -> bool {
+    let total = rows * cols;
+    assert_eq!(param.len(), total);
+    assert_eq!(grad.len(), total);
+    assert_eq!(m_buf.len(), total);
+    unsafe {
+        hsf_cuda_muon_step(
+            param.as_mut_ptr(),
+            grad.as_ptr(),
+            m_buf.as_mut_ptr(),
+            rows as i32,
+            cols as i32,
+            muon_lr,
+            muon_momentum,
+            weight_decay,
+            grad_scale,
+        ) != 0
+    }
+}
+
+/// Returns `true` iff attention pair `(q, k)` in batch item `b` is unmasked under causal +
+/// optional document-boundary masking (matching the CUDA FlashAttention MMA / tiled / naive
+/// `doc_ids` mask semantics).
+#[inline]
+pub fn doc_mask_pair_allowed(
+    doc_ids: Option<&[i32]>,
+    batch_idx: usize,
+    seq_len: usize,
+    q: usize,
+    k: usize,
+) -> bool {
+    if k > q || q >= seq_len || k >= seq_len {
+        return false;
+    }
+    match doc_ids {
+        None => true,
+        Some(ids) => {
+            let base = batch_idx * seq_len;
+            ids[base + q] == ids[base + k]
+        }
     }
 }
 
@@ -2053,5 +2326,47 @@ mod q4_tests {
         }
 
         set_backend(prev_backend);
+    }
+
+    #[test]
+    fn test_doc_mask_pair_allowed() {
+        // Without doc_ids: pure causal masking.
+        for q in 0..4 {
+            for k in 0..4 {
+                assert_eq!(doc_mask_pair_allowed(None, 0, 4, q, k), k <= q);
+            }
+        }
+        assert!(!doc_mask_pair_allowed(None, 0, 4, 4, 0));
+
+        // With doc_ids across B = 2, T = 5:
+        //   batch 0: [0, 0, 1, 1, 2]
+        //   batch 1: [0, 1, 1, 1, 1]
+        let doc_ids = [0, 0, 1, 1, 2, 0, 1, 1, 1, 1];
+        // Batch 0:
+        assert!(doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 1, 0)); // same doc 0, k <= q
+        assert!(!doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 0, 1)); // causal masked
+        assert!(!doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 2, 1)); // doc 1 cannot attend to doc 0
+        assert!(doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 2, 2)); // self-attention always allowed
+        assert!(doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 3, 2)); // same doc 1
+        assert!(!doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 4, 3)); // doc 2 cannot attend to doc 1
+        assert!(doc_mask_pair_allowed(Some(&doc_ids), 0, 5, 4, 4)); // self-attention in doc 2
+
+        // Batch 1:
+        assert!(doc_mask_pair_allowed(Some(&doc_ids), 1, 5, 0, 0));
+        assert!(!doc_mask_pair_allowed(Some(&doc_ids), 1, 5, 1, 0)); // doc 1 vs doc 0
+        assert!(doc_mask_pair_allowed(Some(&doc_ids), 1, 5, 4, 1)); // same doc 1
+    }
+
+    #[test]
+    fn test_cuda_trainer_muon_and_masked_api_signatures() {
+        // Compile-time verification that all GPU Muon and doc-masked trainer methods exist
+        // with the expected signatures on both default and `--features cuda` builds.
+        let _eval_fn: fn(&CudaDeviceTrainer, &[i32], &[i32], Option<&[i32]>, usize, usize, i32) -> (f32, usize) =
+            CudaDeviceTrainer::eval_loss_masked;
+        let _fb_fn: fn(&CudaDeviceTrainer, &[i32], &[i32], Option<&[i32]>, usize, usize, i32) -> (f32, usize) =
+            CudaDeviceTrainer::forward_backward_masked;
+        let _muon_fn: fn(&CudaDeviceTrainer, f32, f32, f32, f32, f32, f32, f32, f32, f32, usize) -> f32 =
+            CudaDeviceTrainer::muon_step;
+        let _ = (_eval_fn, _fb_fn, _muon_fn);
     }
 }

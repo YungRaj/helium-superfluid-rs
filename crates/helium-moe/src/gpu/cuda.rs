@@ -566,6 +566,41 @@ impl Backend for CudaBackend {
             "hsf_ds_csa_attn_fwd",
         ))
     }
+
+    fn ds_sinkhorn_mhc_bwd(
+        &self, streams: DPtr, proj: DPtr, base: DPtr, norm_x: DPtr, scale: [f32; 3], sublayer_out: DPtr, dstreams_out: DPtr, dsub_in: DPtr,
+        h_pre_in: DPtr, h_post_in: DPtr, h_res_in: DPtr, dx_streams: DPtr, dsub_out: DPtr, dproj_out: DPtr, dbase: DPtr, dfn: DPtr, dscale: DPtr,
+        seq: usize, hc_mult: usize, hidden: usize, sinkhorn_iters: usize, eps: f32,
+    ) -> BResult {
+        self.t("hsf_ds_sinkhorn_mhc_bwd", || rc(
+            unsafe {
+                hk::hsf_ds_sinkhorn_mhc_bwd(
+                    p(streams), p(proj), p(base), p(norm_x), scale[0], scale[1], scale[2], p(sublayer_out), p(dstreams_out), p(dsub_in),
+                    p(h_pre_in), p(h_post_in), p(h_res_in), p(dx_streams), p(dsub_out), p(dproj_out), p(dbase), p(dfn), p(dscale),
+                    i(seq, "seq")?, i(hc_mult, "hc_mult")?, i(hidden, "hidden")?, i(sinkhorn_iters, "sinkhorn_iters")?, eps,
+                )
+            },
+            "hsf_ds_sinkhorn_mhc_bwd",
+        ))
+    }
+
+    fn ds_csa_attn_bwd(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, sparse_idx: DPtr, sparse_len: DPtr,
+        dq_nope: DPtr, dq_rope: DPtr, dk_nope: DPtr, dk_pe: DPtr, dv: DPtr, n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize,
+        n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, index_topk: usize, scale: f32,
+    ) -> BResult {
+        self.t("hsf_ds_csa_attn_bwd", || rc(
+            unsafe {
+                hk::hsf_ds_csa_attn_bwd(
+                    p(q_nope), p(q_rope), p(k_nope), p(k_pe), p(v), p(out), p(lse), p(dout), p(sparse_idx), p(sparse_len),
+                    p(dq_nope), p(dq_rope), p(dk_nope), p(dk_pe), p(dv),
+                    i(n_q, "n_q")?, i(total_kv, "total_kv")?, i(start_pos, "start_pos")?, i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?,
+                    i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?, i(v_dim, "v_dim")?, i(index_topk, "index_topk")?, scale,
+                )
+            },
+            "hsf_ds_csa_attn_bwd",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

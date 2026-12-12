@@ -28,6 +28,8 @@ pub mod safetensors;
 pub mod sampler;
 /// Contiguous FP32 tensor and deterministic xorshift64* PRNG primitives.
 pub mod tensor;
+/// Pure-Rust Vision / Multimodal (VLM) image decoder, ViT/SigLIP patch encoder, and projector.
+pub mod vision;
 
 pub use config::{ActFn, ModelConfig};
 pub use gguf::{export_gguf, load_gguf, load_gguf_tokenizer, GgufQuant, GgufTokenizer};
@@ -40,6 +42,10 @@ pub use quantized::{Q4Linear, QuantLinear, QuantScheme, QuantizedTransformer};
 pub use rag::{RagChunk, RagHit, RagIndex};
 pub use sampler::{sample_token, SamplerConfig};
 pub use tensor::{Rng, Tensor};
+pub use vision::{
+    decode_base64, encode_base64, parse_data_uri, DataUri, RgbImage, VisionBlock, VisionConfig,
+    VisionEncoder, VisionProjector,
+};
 
 /// Common inference interface for FP32 `Transformer` and `Q8_0` `QuantizedTransformer`.
 pub trait InferModel {

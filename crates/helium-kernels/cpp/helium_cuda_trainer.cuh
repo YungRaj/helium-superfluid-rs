@@ -631,37 +631,194 @@ inline int select_attn_kernel(int head_dim) {
 
 // Causal GQA attention forward for training (seq_q == seq_kv, pos_offset 0): out, lse.
 inline void attn_train_fwd(int kind, const float* q, const float* k, const float* v, float* out, float* lse,
-                           int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale) {
+                           int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale,
+                           const int32_t* doc_ids = nullptr) {
     if (kind == ATTN_KERNEL_MMA) {
-        launch_attn_fwd_mma(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+        launch_attn_fwd_mma(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
     } else if (kind == ATTN_KERNEL_TILED) {
         int qblocks = (seq + ATTN_QB - 1) / ATTN_QB;
         attn_fwd_tiled_kernel<<<batch * n_heads * qblocks, 32 * ATTN_QB, attn_fwd_smem(head_dim)>>>(
-            q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+            q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
     } else {
         causal_gqa_fwd_kernel<<<batch * seq * n_heads, 32>>>(
-            q, k, v, out, lse, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale);
+            q, k, v, out, lse, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, doc_ids);
     }
 }
 
 // Causal GQA attention backward for training: dq/dk/dv are accumulated (+=). d_buf: [B, H, T] scratch.
 inline void attn_train_bwd(int kind, const float* q, const float* k, const float* v, const float* out, const float* lse,
                            const float* dout, float* dq, float* dk, float* dv, float* d_buf,
-                           int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale) {
+                           int batch, int seq, int n_heads, int n_kv_heads, int head_dim, float scale,
+                           const int32_t* doc_ids = nullptr) {
     if (kind == ATTN_KERNEL_MMA) {
-        launch_attn_bwd_mma(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+        launch_attn_bwd_mma(q, k, v, out, lse, dout, dq, dk, dv, d_buf, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
     } else if (kind == ATTN_KERNEL_TILED) {
         int blocks = (seq + ATTN_QB - 1) / ATTN_QB;
         attn_bwd_dq_tiled_kernel<<<batch * n_heads * blocks, 32 * ATTN_QB, attn_dq_smem(head_dim)>>>(
-            q, k, v, out, lse, dout, dq, d_buf, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+            q, k, v, out, lse, dout, dq, d_buf, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
         attn_bwd_dkv_tiled_kernel<<<batch * n_kv_heads * blocks, 32 * ATTN_QB, attn_dkv_smem(head_dim)>>>(
-            q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+            q, k, v, lse, dout, d_buf, dk, dv, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
     } else {
         causal_gqa_bwd_dq_kernel<<<batch * seq * n_heads, 32>>>(
-            q, k, v, out, lse, dout, dq, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, d_buf);
+            q, k, v, out, lse, dout, dq, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, d_buf, doc_ids);
         causal_gqa_bwd_dkv_kernel<<<batch * seq * n_kv_heads, 32>>>(
-            q, k, v, out, lse, dout, dk, dv, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, d_buf);
+            q, k, v, out, lse, dout, dk, dv, batch, seq, seq, n_heads, n_kv_heads, head_dim, 0, scale, d_buf, doc_ids);
     }
+}
+
+// ------------------------------------------------------------------------------------------
+// GPU-native Muon optimizer kernels (5-step quintic Newton–Schulz orthogonalization via cuBLAS).
+// ------------------------------------------------------------------------------------------
+
+__global__ void muon_nesterov_kernel(
+    const float* __restrict__ grad,
+    float* __restrict__ m_buf,
+    float* __restrict__ nesterov,
+    float clip_scale,
+    float muon_beta,
+    size_t n
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float g = grad[idx] * clip_scale;
+        float b = muon_beta * m_buf[idx] + g;
+        m_buf[idx] = b;
+        nesterov[idx] = g + muon_beta * b;
+    }
+}
+
+__global__ void muon_prep_x_kernel(
+    const float* __restrict__ nesterov,
+    const float* __restrict__ d_sq_sum,
+    float* __restrict__ x_out,
+    int rows, int cols, int transposed
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(rows) * cols;
+    if (idx >= total) return;
+    float inv_norm = 1.0f / (sqrtf(*d_sq_sum) + 1e-7f);
+    if (transposed) {
+        int r = static_cast<int>(idx / cols);
+        int c = static_cast<int>(idx % cols);
+        x_out[static_cast<size_t>(c) * rows + r] = nesterov[idx] * inv_norm;
+    } else {
+        x_out[idx] = nesterov[idx] * inv_norm;
+    }
+}
+
+__global__ void muon_poly_b_kernel(
+    const float* __restrict__ a_mat,
+    const float* __restrict__ a2_mat,
+    float* __restrict__ b_mat,
+    float b_coeff, float c_coeff,
+    size_t n
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        b_mat[idx] = b_coeff * a_mat[idx] + c_coeff * a2_mat[idx];
+    }
+}
+
+__global__ void muon_axpy_update_kernel(
+    float* __restrict__ x_mat,
+    const float* __restrict__ bx_mat,
+    float a_coeff,
+    size_t n
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        x_mat[idx] = a_coeff * x_mat[idx] + bx_mat[idx];
+    }
+}
+
+__global__ void muon_apply_update_kernel(
+    float* __restrict__ param,
+    const float* __restrict__ x_ortho,
+    float decay_factor,
+    float step_lr,
+    int rows, int cols, int transposed
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(rows) * cols;
+    if (idx >= total) return;
+    float o;
+    if (transposed) {
+        int r = static_cast<int>(idx / cols);
+        int c = static_cast<int>(idx % cols);
+        o = x_ortho[static_cast<size_t>(c) * rows + r];
+    } else {
+        o = x_ortho[idx];
+    }
+    param[idx] = param[idx] * decay_factor - step_lr * o;
+}
+
+// Run one GPU-native Muon step on a 2D row-major matrix [rows, cols] using cuBLAS Sgemm.
+// All pointers are device pointers; scratch buffers must hold:
+//   d_nesterov, d_x, d_bx >= rows * cols floats; d_a, d_a2, d_b >= min(rows, cols)^2 floats.
+inline void launch_gpu_muon_matrix_step(
+    cublasHandle_t cublas,
+    float* d_param,
+    const float* d_grad,
+    float* d_m,
+    float* d_nesterov,
+    float* d_x,
+    float* d_bx,
+    float* d_a,
+    float* d_a2,
+    float* d_b,
+    float* d_sq_sum,
+    int rows, int cols,
+    float clip_scale,
+    float muon_lr,
+    float muon_beta,
+    float weight_decay
+) {
+    if (rows <= 0 || cols <= 0) return;
+    const size_t total = static_cast<size_t>(rows) * cols;
+    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+
+    // 1. Nesterov momentum update: buf = beta * buf + g; nesterov = g + beta * buf.
+    muon_nesterov_kernel<<<blocks, 256>>>(d_grad, d_m, d_nesterov, clip_scale, muon_beta, total);
+
+    // 2. Frobenius norm + normalize (+ auto-transpose when rows > cols so m <= n).
+    cudaMemsetAsync(d_sq_sum, 0, sizeof(float));
+    int sum_blocks = static_cast<int>(std::min<size_t>(blocks, 2048));
+    sum_sq_kernel<<<sum_blocks, 256>>>(d_nesterov, total, d_sq_sum);
+
+    const bool transposed = (rows > cols);
+    const int m = transposed ? cols : rows;
+    const int n = transposed ? rows : cols;
+    muon_prep_x_kernel<<<blocks, 256>>>(d_nesterov, d_sq_sum, d_x, rows, cols, transposed ? 1 : 0);
+
+    // 3. 5-step quintic Newton–Schulz orthogonalization via cublasSgemm:
+    //    A = X X^T, B = b A + c A^2, X = a X + B X
+    constexpr float NS_A = 3.4445f;
+    constexpr float NS_B = -4.7750f;
+    constexpr float NS_C = 2.0315f;
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    const size_t mm = static_cast<size_t>(m) * m;
+    const unsigned mm_blocks = static_cast<unsigned>((mm + 255) / 256);
+
+    for (int iter = 0; iter < 5; ++iter) {
+        // Row-major A[m, m] = X[m, n] @ X[m, n]^T
+        cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m, m, n, &one, d_x, n, d_x, n, &zero, d_a, m);
+        // Row-major A^2[m, m] = A[m, m] @ A[m, m]
+        cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, m, m, m, &one, d_a, m, d_a, m, &zero, d_a2, m);
+        // B = b*A + c*A^2
+        muon_poly_b_kernel<<<mm_blocks, 256>>>(d_a, d_a2, d_b, NS_B, NS_C, mm);
+        // Row-major BX[m, n] = B[m, m] @ X[m, n]  <=> col-major (BX)^T[n, m] = X^T[n, m] @ B^T[m, m]
+        cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, n, m, m, &one, d_x, n, d_b, m, &zero, d_bx, n);
+        // X = a*X + BX
+        muon_axpy_update_kernel<<<blocks, 256>>>(d_x, d_bx, NS_A, total);
+    }
+
+    // 4. RMS aspect scaling sqrt(max(1, rows / cols)) + decoupled weight decay + un-transpose.
+    const float aspect = sqrtf(fmaxf(1.0f, static_cast<float>(rows) / static_cast<float>(cols)));
+    const float step_lr = muon_lr * aspect;
+    const float decay_factor = 1.0f - muon_lr * weight_decay;
+    muon_apply_update_kernel<<<blocks, 256>>>(
+        d_param, d_x, decay_factor, step_lr, rows, cols, transposed ? 1 : 0);
 }
 
 struct CudaTrainerState {
@@ -689,6 +846,18 @@ struct CudaTrainerState {
     std::vector<size_t> param_sizes;
     // 1 = apply decoupled weight decay, 0 = exempt (RMSNorm gains and biases), matching the host AdamW.
     std::vector<uint8_t> decay;
+    // 2D hidden projection dimensions for GPU-native Muon (0 = non-Muon / AdamW parameter).
+    std::vector<int> param_rows;
+    std::vector<int> param_cols;
+
+    // Reusable Muon Newton–Schulz scratch buffers (allocated lazily on first Muon step).
+    float* d_muon_nesterov = nullptr;
+    float* d_muon_x = nullptr;
+    float* d_muon_bx = nullptr;
+    float* d_muon_a = nullptr;
+    float* d_muon_a2 = nullptr;
+    float* d_muon_b = nullptr;
+    bool muon_scratch_ready = false;
 
     // Reusable BF16 scratch buffers for activation/gradient casts before dev_bgemm.
     uint16_t* d_bf16_a = nullptr;
@@ -734,6 +903,7 @@ struct CudaTrainerState {
 
     int32_t* d_tokens = nullptr;
     int32_t* d_targets = nullptr;
+    int32_t* d_doc_ids = nullptr;
     float* d_norm_acc = nullptr;
     float* h_row_losses = nullptr;
     TrainerProfiler prof;
@@ -864,7 +1034,8 @@ static void trainer_fwd_gemm_prequant(
 // `w_down` GEMM and residual add since backward only needs `swiglu_out` and earlier activations.
 static void run_layer_forward(
     CudaTrainerState* st, int l, DeviceLayerActs& a,
-    float* x_in, float* x_next, int batch, int seq_len, bool profile_attn
+    float* x_in, float* x_next, int batch, int seq_len, bool profile_attn,
+    const int32_t* d_doc_ids = nullptr
 ) {
     int rows = batch * seq_len;
     int dim = st->dim;
@@ -925,7 +1096,7 @@ static void run_layer_forward(
 
     if (profile_attn) st->prof.mark_attn(st->prof.attn_f0, l);
     attn_train_fwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse,
-                   batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
+                   batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale, d_doc_ids);
     if (profile_attn) st->prof.mark_attn(st->prof.attn_f1, l);
 
     if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, rows, dim, q_dim)) {
@@ -972,7 +1143,9 @@ static void run_layer_forward(
     }
 }
 
-static void trainer_forward_to_final_norm(CudaTrainerState* st, int batch, int seq_len) {
+static void trainer_forward_to_final_norm(
+    CudaTrainerState* st, int batch, int seq_len, const int32_t* d_doc_ids = nullptr
+) {
     int rows = batch * seq_len;
     int dim = st->dim;
     size_t bias_cnt = st->qkv_bias ? 3 : 0;
@@ -985,7 +1158,7 @@ static void trainer_forward_to_final_norm(CudaTrainerState* st, int batch, int s
         DeviceLayerActs& a = st->grad_checkpoint ? st->recompute_acts : st->acts[l];
         float* x_in = st->acts[l].x_in;
         float* x_next = (l + 1 < st->n_layers) ? st->acts[l + 1].x_in : st->d_x_last;
-        run_layer_forward(st, l, a, x_in, x_next, batch, seq_len, true);
+        run_layer_forward(st, l, a, x_in, x_next, batch, seq_len, true, d_doc_ids);
     }
 
     size_t norm_idx = 1 + static_cast<size_t>(st->n_layers) * per_layer;
@@ -1105,14 +1278,22 @@ void* hsf_cuda_trainer_create_on_device(
         else cudaMemset(st->d_v[i], 0, sz * sizeof(float));
     }
 
-    // Weight-decay mask and BF16 shadow buffers mirroring Transformer::params() layout:
+    // Weight-decay mask, 2D Muon shapes, and BF16 shadow buffers mirroring Transformer::params() layout:
     // [embed] + n_layers * [attn_norm, wq, wk, wv, wo, (bq, bk, bv), (q_norm, k_norm), ffn_norm, gate, up, down] + [norm] + [(lm_head)]
     {
         st->decay.assign(static_cast<size_t>(n_params), 1);
+        st->param_rows.assign(static_cast<size_t>(n_params), 0);
+        st->param_cols.assign(static_cast<size_t>(n_params), 0);
         size_t bias_cnt = st->qkv_bias ? 3 : 0;
         size_t qk_cnt = st->qk_norm ? 2 : 0;
         size_t per_layer = 9 + bias_cnt + qk_cnt;
         auto exempt = [&](size_t idx) { if (idx < st->decay.size()) st->decay[idx] = 0; };
+        auto mark_muon = [&](size_t idx, int rows, int cols) {
+            if (idx < st->param_rows.size() && static_cast<size_t>(rows) * cols == st->param_sizes[idx]) {
+                st->param_rows[idx] = rows;
+                st->param_cols[idx] = cols;
+            }
+        };
         auto alloc_bf16_shadow = [&](size_t idx) -> bool {
             if (idx >= st->d_params_bf16.size()) return true;
             if (st->use_bf16_gemm && !st->d_params_bf16[idx]) {
@@ -1129,11 +1310,18 @@ void* hsf_cuda_trainer_create_on_device(
         for (int l = 0; l < n_layers; ++l) {
             size_t base = 1 + static_cast<size_t>(l) * per_layer;
             exempt(base + 0);                                             // attn_norm
+            mark_muon(base + 1, st->q_dim, dim);                          // wq
+            mark_muon(base + 2, st->kv_dim, dim);                         // wk
+            mark_muon(base + 3, st->kv_dim, dim);                         // wv
+            mark_muon(base + 4, dim, st->q_dim);                          // wo
             for (size_t b = 0; b < bias_cnt; ++b) exempt(base + 5 + b);   // q/k/v biases
             size_t qk_off = base + 5 + bias_cnt;
             for (size_t q = 0; q < qk_cnt; ++q) exempt(qk_off + q);       // q_norm / k_norm
             size_t ffn_off = qk_off + qk_cnt;
             exempt(ffn_off + 0);                                          // ffn_norm
+            mark_muon(ffn_off + 1, hidden_dim, dim);                      // w_gate
+            mark_muon(ffn_off + 2, hidden_dim, dim);                      // w_up
+            mark_muon(ffn_off + 3, dim, hidden_dim);                      // w_down
             if (!alloc_bf16_shadow(base + 1) || !alloc_bf16_shadow(base + 2) ||
                 !alloc_bf16_shadow(base + 3) || !alloc_bf16_shadow(base + 4) ||
                 !alloc_bf16_shadow(ffn_off + 1) || !alloc_bf16_shadow(ffn_off + 2) ||
@@ -1226,12 +1414,13 @@ void* hsf_cuda_trainer_create_on_device(
 
     cudaMalloc(&st->d_tokens, r * sizeof(int32_t));
     cudaMalloc(&st->d_targets, r * sizeof(int32_t));
+    cudaMalloc(&st->d_doc_ids, r * sizeof(int32_t));
     cudaMalloc(&st->d_norm_acc, sizeof(float));
     if (!st->d_x_last || !st->d_final_norm_out || !st->d_final_inv_rms || !st->d_logits_chunk || !st->d_row_losses ||
         !st->d_dx || !st->d_dx_mid || !st->d_dfinal_norm_out || !st->d_dswiglu || !st->d_dgate || !st->d_dup ||
         !st->d_dffn_norm_out || !st->d_dattn_out || !st->d_dq_rope || !st->d_dk_rope || !st->d_dv ||
         !st->d_dq_raw || !st->d_dk_raw || !st->d_dattn_norm_out || !st->d_attn_D ||
-        !st->d_tokens || !st->d_targets || !st->d_norm_acc) {
+        !st->d_tokens || !st->d_targets || !st->d_doc_ids || !st->d_norm_acc) {
         hsf_cuda_trainer_destroy(st);
         return nullptr;
     }
@@ -1304,7 +1493,13 @@ void hsf_cuda_trainer_destroy(void* handle) {
     dev_free(st->d_dq_raw); dev_free(st->d_dk_raw); dev_free(st->d_dattn_norm_out); dev_free(st->d_attn_D);
     dev_free(st->d_allreduce_buf);
     if (st->h_allreduce_buf) cudaFreeHost(st->h_allreduce_buf);
-    dev_free(st->d_tokens); dev_free(st->d_targets); dev_free(st->d_norm_acc);
+    dev_free(st->d_muon_nesterov);
+    dev_free(st->d_muon_x);
+    dev_free(st->d_muon_bx);
+    dev_free(st->d_muon_a);
+    dev_free(st->d_muon_a2);
+    dev_free(st->d_muon_b);
+    dev_free(st->d_tokens); dev_free(st->d_targets); dev_free(st->d_doc_ids); dev_free(st->d_norm_acc);
     delete[] st->h_row_losses;
     delete st;
 }
@@ -1317,9 +1512,9 @@ void hsf_cuda_trainer_zero_grad(void* handle) {
     }
 }
 
-int32_t hsf_cuda_trainer_eval_loss(
+int32_t hsf_cuda_trainer_eval_loss_masked(
     void* handle,
-    const int32_t* tokens, const int32_t* targets,
+    const int32_t* tokens, const int32_t* targets, const int32_t* doc_ids,
     int32_t batch, int32_t seq_len, int32_t ignore_index,
     float* loss_out, int32_t* valid_out
 ) {
@@ -1340,7 +1535,12 @@ int32_t hsf_cuda_trainer_eval_loss(
 
     cudaMemcpyAsync(st->d_tokens, tokens, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpyAsync(st->d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
-    trainer_forward_to_final_norm(st, batch, seq_len);
+    const int32_t* d_doc = nullptr;
+    if (doc_ids) {
+        cudaMemcpyAsync(st->d_doc_ids, doc_ids, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
+        d_doc = st->d_doc_ids;
+    }
+    trainer_forward_to_final_norm(st, batch, seq_len, d_doc);
 
     size_t bias_cnt = st->qkv_bias ? 3 : 0;
     size_t qk_cnt = st->qk_norm ? 2 : 0;
@@ -1375,9 +1575,19 @@ int32_t hsf_cuda_trainer_eval_loss(
     return 1;
 }
 
-int32_t hsf_cuda_trainer_forward_backward(
+int32_t hsf_cuda_trainer_eval_loss(
     void* handle,
     const int32_t* tokens, const int32_t* targets,
+    int32_t batch, int32_t seq_len, int32_t ignore_index,
+    float* loss_out, int32_t* valid_out
+) {
+    return hsf_cuda_trainer_eval_loss_masked(
+        handle, tokens, targets, nullptr, batch, seq_len, ignore_index, loss_out, valid_out);
+}
+
+int32_t hsf_cuda_trainer_forward_backward_masked(
+    void* handle,
+    const int32_t* tokens, const int32_t* targets, const int32_t* doc_ids,
     int32_t batch, int32_t seq_len, int32_t ignore_index,
     float* loss_out, int32_t* valid_out
 ) {
@@ -1398,9 +1608,14 @@ int32_t hsf_cuda_trainer_forward_backward(
 
     cudaMemcpyAsync(st->d_tokens, tokens, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpyAsync(st->d_targets, targets, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
+    const int32_t* d_doc = nullptr;
+    if (doc_ids) {
+        cudaMemcpyAsync(st->d_doc_ids, doc_ids, rows * sizeof(int32_t), cudaMemcpyHostToDevice);
+        d_doc = st->d_doc_ids;
+    }
     st->prof.active = st->prof.enabled;
     st->prof.mark(0);
-    trainer_forward_to_final_norm(st, batch, seq_len);
+    trainer_forward_to_final_norm(st, batch, seq_len, d_doc);
     st->prof.mark(1);
 
     int dim = st->dim;
@@ -1463,7 +1678,7 @@ int32_t hsf_cuda_trainer_forward_backward(
         float* x_in = st->acts[l].x_in;
         DeviceLayerActs& a = st->grad_checkpoint ? st->recompute_acts : st->acts[l];
         if (st->grad_checkpoint) {
-            run_layer_forward(st, l, a, x_in, nullptr, batch, seq_len, false);
+            run_layer_forward(st, l, a, x_in, nullptr, batch, seq_len, false, d_doc);
         }
 
         if (st->use_bf16_gemm) {
@@ -1513,7 +1728,7 @@ int32_t hsf_cuda_trainer_forward_backward(
         st->prof.mark_attn(st->prof.attn_b0, l);
         attn_train_bwd(st->attn_kernel, a.q_rope, a.k_rope, a.v, a.attn_out, a.lse, st->d_dattn_out,
                        st->d_dq_rope, st->d_dk_rope, st->d_dv, st->d_attn_D,
-                       batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale);
+                       batch, seq_len, st->n_heads, st->n_kv_heads, st->head_dim, scale, d_doc);
         st->prof.mark_attn(st->prof.attn_b1, l);
 
         dim3 rblock(32, 4);
@@ -1572,6 +1787,16 @@ int32_t hsf_cuda_trainer_forward_backward(
     return 1;
 }
 
+int32_t hsf_cuda_trainer_forward_backward(
+    void* handle,
+    const int32_t* tokens, const int32_t* targets,
+    int32_t batch, int32_t seq_len, int32_t ignore_index,
+    float* loss_out, int32_t* valid_out
+) {
+    return hsf_cuda_trainer_forward_backward_masked(
+        handle, tokens, targets, nullptr, batch, seq_len, ignore_index, loss_out, valid_out);
+}
+
 int32_t hsf_cuda_trainer_adamw_step(
     void* handle,
     float grad_scale,
@@ -1613,6 +1838,142 @@ int32_t hsf_cuda_trainer_adamw_step(
     }
     refresh_bf16_weights(st);
     refresh_fp8_weights(st);
+    return 1;
+}
+
+// GPU-native Hybrid Muon + AdamW optimizer step:
+// - 2D hidden projection matrices (wq, wk, wv, wo, w_gate, w_up, w_down): Nesterov momentum +
+//   5-step Newton–Schulz orthogonalization via cublasSgemm + RMS aspect scaling + weight decay.
+// - 1D norms/biases, embeddings, and lm_head: GPU AdamW.
+int32_t hsf_cuda_trainer_muon_step(
+    void* handle,
+    float grad_scale,
+    float lr, float muon_lr, float muon_momentum,
+    float beta1, float beta2, float eps, float weight_decay,
+    float grad_clip, int32_t step_num,
+    float* gnorm_out
+) {
+    auto* st = static_cast<CudaTrainerState*>(handle);
+    cudaSetDevice(st->device_id);
+
+    // Lazily allocate Muon Newton–Schulz scratch buffers on first Muon step.
+    if (!st->muon_scratch_ready) {
+        size_t max_elems = 0;
+        size_t max_m = 0;
+        for (size_t i = 0; i < st->param_rows.size(); ++i) {
+            int r = st->param_rows[i];
+            int c = st->param_cols[i];
+            if (r > 0 && c > 0) {
+                max_elems = std::max(max_elems, static_cast<size_t>(r) * c);
+                max_m = std::max(max_m, static_cast<size_t>(std::min(r, c)));
+            }
+        }
+        if (max_elems > 0 && max_m > 0) {
+            size_t mm = max_m * max_m;
+            st->d_muon_nesterov = dev_alloc(max_elems);
+            st->d_muon_x = dev_alloc(max_elems);
+            st->d_muon_bx = dev_alloc(max_elems);
+            st->d_muon_a = dev_alloc(mm);
+            st->d_muon_a2 = dev_alloc(mm);
+            st->d_muon_b = dev_alloc(mm);
+            if (!st->d_muon_nesterov || !st->d_muon_x || !st->d_muon_bx ||
+                !st->d_muon_a || !st->d_muon_a2 || !st->d_muon_b) {
+                return 0;
+            }
+        }
+        st->muon_scratch_ready = true;
+    }
+
+    if (grad_scale != 1.0f) {
+        for (size_t i = 0; i < st->d_grads.size(); ++i) {
+            size_t n = st->param_sizes[i];
+            scale_kernel<<<(n + 255) / 256, 256>>>(st->d_grads[i], grad_scale, n);
+        }
+    }
+
+    cudaMemsetAsync(st->d_norm_acc, 0, sizeof(float));
+    for (size_t i = 0; i < st->d_grads.size(); ++i) {
+        size_t n = st->param_sizes[i];
+        int blocks = static_cast<int>(std::min<size_t>((n + 255) / 256, 2048));
+        sum_sq_kernel<<<blocks, 256>>>(st->d_grads[i], n, st->d_norm_acc);
+    }
+    float h_norm_sq = 0.0f;
+    cudaMemcpy(&h_norm_sq, st->d_norm_acc, sizeof(float), cudaMemcpyDeviceToHost);
+    float gnorm = sqrtf(h_norm_sq);
+    if (gnorm_out) *gnorm_out = gnorm;
+
+    float clip_scale = (grad_clip > 0.0f && gnorm > grad_clip) ? (grad_clip / (gnorm + 1e-6f)) : 1.0f;
+    float bc1 = 1.0f - powf(beta1, static_cast<float>(step_num));
+    float bc2 = 1.0f - powf(beta2, static_cast<float>(step_num));
+
+    for (size_t i = 0; i < st->d_params.size(); ++i) {
+        int rows = (i < st->param_rows.size()) ? st->param_rows[i] : 0;
+        int cols = (i < st->param_cols.size()) ? st->param_cols[i] : 0;
+        if (rows > 0 && cols > 0) {
+            launch_gpu_muon_matrix_step(
+                st->cublas,
+                st->d_params[i], st->d_grads[i], st->d_m[i],
+                st->d_muon_nesterov, st->d_muon_x, st->d_muon_bx,
+                st->d_muon_a, st->d_muon_a2, st->d_muon_b,
+                st->d_norm_acc,
+                rows, cols,
+                clip_scale, muon_lr, muon_momentum, weight_decay
+            );
+        } else {
+            size_t n = st->param_sizes[i];
+            adamw_kernel<<<(n + 255) / 256, 256>>>(
+                st->d_params[i], st->d_grads[i], st->d_m[i], st->d_v[i],
+                static_cast<int32_t>(n), lr, beta1, beta2, eps,
+                (i < st->decay.size() && !st->decay[i]) ? 0.0f : weight_decay, bc1, bc2, clip_scale
+            );
+        }
+    }
+    refresh_bf16_weights(st);
+    refresh_fp8_weights(st);
+    return 1;
+}
+
+// Standalone GPU Muon update on a single host-resident 2D matrix [rows, cols].
+int32_t hsf_cuda_muon_step(
+    float* param, const float* grad, float* m_buf,
+    int32_t rows, int32_t cols,
+    float muon_lr, float muon_momentum, float weight_decay, float grad_scale
+) {
+    if (!param || !grad || !m_buf || rows <= 0 || cols <= 0) return 0;
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+    ws.init_cublas();
+
+    const size_t total = static_cast<size_t>(rows) * cols;
+    const size_t m_dim = static_cast<size_t>(std::min(rows, cols));
+    const size_t mm = m_dim * m_dim;
+
+    float* d_param = ws.get<float>(0, total);
+    float* d_grad = ws.get<float>(1, total);
+    float* d_m = ws.get<float>(2, total);
+    float* d_nesterov = ws.get<float>(3, total);
+    float* d_x = ws.get<float>(4, total);
+    float* d_bx = ws.get<float>(5, total);
+    float* d_a = ws.get<float>(6, mm);
+    float* d_a2 = ws.get<float>(7, mm);
+    float* d_b = ws.get<float>(8, mm);
+    float* d_sq = ws.get<float>(9, 1);
+    if (!d_param || !d_grad || !d_m || !d_nesterov || !d_x || !d_bx || !d_a || !d_a2 || !d_b || !d_sq) {
+        return 0;
+    }
+
+    cudaMemcpy(d_param, param, total * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_grad, grad, total * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_m, m_buf, total * sizeof(float), cudaMemcpyHostToDevice);
+
+    launch_gpu_muon_matrix_step(
+        ws.cublas, d_param, d_grad, d_m,
+        d_nesterov, d_x, d_bx, d_a, d_a2, d_b, d_sq,
+        rows, cols, grad_scale, muon_lr, muon_momentum, weight_decay
+    );
+
+    cudaMemcpy(param, d_param, total * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(m_buf, d_m, total * sizeof(float), cudaMemcpyDeviceToHost);
     return 1;
 }
 

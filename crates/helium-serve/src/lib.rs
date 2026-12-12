@@ -17,7 +17,11 @@ use std::sync::Arc;
 
 pub mod engine;
 pub mod schema;
-pub use engine::{serve_engine, serve_engine_listener, ChatEngine, ChatMessage, ChatRequest, ChatResult, Delta, GenParams};
+pub use engine::{
+    serve_engine, serve_engine_listener, ChatEngine, ChatMessage, ChatRequest, ChatResult, Delta,
+    GenParams, ImageInput,
+};
+pub use helium_core::vision;
 pub use schema::{validate_json_against_schema, JsonConstraint, JsonSchema, ResponseFormat, SchemaConst, SchemaType};
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -179,7 +183,19 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
     let mut open_tool_turn = false;
     for m in messages {
         let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("user");
-        let content = m.get("content").and_then(JsonValue::as_str).unwrap_or("");
+        let (text_content, images) = engine::extract_content_and_images(m.get("content"));
+        let content = if images.is_empty() {
+            text_content
+        } else {
+            let mut combined = String::new();
+            for _ in &images {
+                combined.push_str("<|image|>");
+            }
+            if !text_content.is_empty() {
+                combined.push_str(&text_content);
+            }
+            combined
+        };
         if role == "tool" {
             if !open_tool_turn {
                 prompt.push_str("<|im_start|>assistant\n");
@@ -197,7 +213,7 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
                 if !tcs.is_empty() {
                     prompt.push_str("<|im_start|>assistant\n");
                     if !content.is_empty() {
-                        prompt.push_str(content);
+                        prompt.push_str(&content);
                         prompt.push('\n');
                     }
                     for tc in tcs {
@@ -365,10 +381,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             .iter()
             .rev()
             .find(|m| m.get("role").and_then(JsonValue::as_str) == Some("user"))
-            .and_then(|m| m.get("content").and_then(JsonValue::as_str))
-            .unwrap_or("");
+            .map(|m| engine::extract_content_and_images(m.get("content")).0)
+            .unwrap_or_default();
         if !last_user.is_empty() {
-            let ctx = idx.format_context(last_user, state.rag_top_k.max(1), 1500);
+            let ctx = idx.format_context(&last_user, state.rag_top_k.max(1), 1500);
             if !ctx.is_empty() {
                 prompt = format!("<|im_start|>system\n{ctx}<|im_end|>\n{prompt}");
             }
@@ -975,5 +991,32 @@ mod tests {
         let raw = send_http_request(Arc::clone(&state), &req);
         let (status, _) = split_http_response(&raw);
         assert!(status.contains("400 Bad Request"), "unexpected status: {status}");
+    }
+
+    #[test]
+    fn test_dense_chat_completions_accepts_multimodal_image_url() {
+        let (tf, tok) = tiny_transformer_and_tok();
+        let state = Arc::new(ServeState {
+            model: ServeModel::Fp32(tf),
+            tok,
+            model_id: "helium-vlm-tiny".to_string(),
+            rag: None,
+            rag_top_k: 3,
+        });
+
+        let img = vision::RgbImage::new(2, 2, vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        let uri = format!("data:image/bmp;base64,{}", vision::encode_base64(&img.to_bmp()));
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"Describe:"}},{{"type":"image_url","image_url":{{"url":"{uri}","detail":"low"}}}}]}}],"max_tokens":4,"temperature":0.0}}"#
+        );
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = send_http_request(state, &req);
+        let (status, resp_body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}, body: {resp_body}");
+        let j = parse_json(resp_body).expect("valid response JSON");
+        assert!(j.get("choices").and_then(JsonValue::as_arr).is_some());
     }
 }

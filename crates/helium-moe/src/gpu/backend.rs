@@ -234,6 +234,21 @@ pub trait Backend {
         n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
         index_topk: usize, scale: f32,
     ) -> BResult;
+    /// Exact backward pass through `sinkhorn_iters` Sinkhorn–Knopp iterations and `H_pre`/`H_post`/`H_res`
+    /// stream mixing. Optional device pointers may be `0`. `dbase`, `dfn`, and `dscale` accumulate (`+=`).
+    fn ds_sinkhorn_mhc_bwd(
+        &self, streams: DPtr, proj: DPtr, base: DPtr, norm_x: DPtr, scale: [f32; 3], sublayer_out: DPtr, dstreams_out: DPtr, dsub_in: DPtr,
+        h_pre_in: DPtr, h_post_in: DPtr, h_res_in: DPtr, dx_streams: DPtr, dsub_out: DPtr, dproj_out: DPtr, dbase: DPtr, dfn: DPtr, dscale: DPtr,
+        seq: usize, hc_mult: usize, hidden: usize, sinkhorn_iters: usize, eps: f32,
+    ) -> BResult;
+    /// Exact backward pass for DeepSeek-V3 MLA / DeepSeek-V4 CSA causal attention (dense or sparse
+    /// Lightning Indexer mask). `dq_nope`/`dq_rope` are overwritten; `dk_nope`, `dk_pe`, and `dv`
+    /// accumulate (`+=`, and `dv` may alias `dk_nope` in CSA).
+    fn ds_csa_attn_bwd(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, sparse_idx: DPtr, sparse_len: DPtr,
+        dq_nope: DPtr, dq_rope: DPtr, dk_nope: DPtr, dk_pe: DPtr, dv: DPtr, n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize,
+        n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, index_topk: usize, scale: f32,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

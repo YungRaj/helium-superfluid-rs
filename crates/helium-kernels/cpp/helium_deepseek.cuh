@@ -415,4 +415,488 @@ __global__ void ds_csa_attn_fwd_kernel(
     }
 }
 
+__device__ __forceinline__ float ds_block_reduce_sum(float val, float* s_warp) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, off);
+    }
+    if (lane == 0) s_warp[warp] = val;
+    __syncthreads();
+    float out = 0.0f;
+    if (tid == 0) {
+        for (int w = 0; w < nwarps; ++w) out += s_warp[w];
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ 5. Sinkhorn-Knopp mHC Backward ----
+// One block per token (grid = seq, block = 256).
+// Dynamic shared mem: 2 * sinkhorn_iters * m * sizeof(float) when computing parameter grads, else 0.
+__global__ void ds_sinkhorn_mhc_bwd_kernel(
+    const float* __restrict__ streams,
+    const float* __restrict__ proj,
+    const float* __restrict__ base,
+    const float* __restrict__ norm_x,
+    float scale_pre,
+    float scale_post,
+    float scale_res,
+    const float* __restrict__ sublayer_out,
+    const float* __restrict__ dstreams_out,
+    const float* __restrict__ dsub_in,
+    const float* __restrict__ h_pre_in,
+    const float* __restrict__ h_post_in,
+    const float* __restrict__ h_res_in,
+    float* __restrict__ dx_streams,
+    float* __restrict__ dsub_out,
+    float* __restrict__ dproj_out,
+    float* __restrict__ dbase,
+    float* __restrict__ dfn,
+    float* __restrict__ dscale,
+    int seq,
+    int m,
+    int hidden,
+    int sinkhorn_iters,
+    float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= seq) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int pdim = 2 * m + m * m;
+    const bool need_param_grads =
+        (proj != nullptr) && (dproj_out != nullptr || dbase != nullptr || dfn != nullptr || dscale != nullptr);
+
+    extern __shared__ float smem[];
+    float* s_R = smem;
+    float* s_C = smem + sinkhorn_iters * m;
+
+    __shared__ float s_h_pre[DS_MAX_HC_MULT];
+    __shared__ float s_h_post[DS_MAX_HC_MULT];
+    __shared__ float s_h_res[DS_MAX_HC_MULT * DS_MAX_HC_MULT];
+    __shared__ float s_dh_pre[DS_MAX_HC_MULT];
+    __shared__ float s_dh_post[DS_MAX_HC_MULT];
+    __shared__ float s_dh_res[DS_MAX_HC_MULT * DS_MAX_HC_MULT];
+    __shared__ float s_dr[2 * DS_MAX_HC_MULT + DS_MAX_HC_MULT * DS_MAX_HC_MULT];
+    __shared__ float s_warp[8];
+    __shared__ int s_argmax;
+
+    if (proj != nullptr) {
+        if (tid == 0) {
+            const float* pr = proj + static_cast<int64_t>(t) * pdim;
+            for (int i = 0; i < m; ++i) {
+                s_h_pre[i] = ds_sigmoid(base[i] + scale_pre * pr[i]);
+                s_h_post[i] = 2.0f * ds_sigmoid(base[m + i] + scale_post * pr[m + i]);
+            }
+            float max_v = -INFINITY;
+            int argmax = 0;
+            for (int k = 0; k < m * m; ++k) {
+                const float r = base[2 * m + k] + scale_res * pr[2 * m + k];
+                s_h_res[k] = r;
+                if (r > max_v) {
+                    max_v = r;
+                    argmax = k;
+                }
+            }
+            s_argmax = argmax;
+            for (int k = 0; k < m * m; ++k) {
+                s_h_res[k] = expf(s_h_res[k] - max_v);
+            }
+            for (int it = 0; it < sinkhorn_iters; ++it) {
+                for (int i = 0; i < m; ++i) {
+                    float sum = 0.0f;
+                    for (int j = 0; j < m; ++j) sum += s_h_res[i * m + j];
+                    const float rsum = sum + eps;
+                    if (need_param_grads) s_R[it * m + i] = rsum;
+                    const float inv = 1.0f / rsum;
+                    for (int j = 0; j < m; ++j) s_h_res[i * m + j] *= inv;
+                }
+                for (int j = 0; j < m; ++j) {
+                    float sum = 0.0f;
+                    for (int i = 0; i < m; ++i) sum += s_h_res[i * m + j];
+                    const float csum = sum + eps;
+                    if (need_param_grads) s_C[it * m + j] = csum;
+                    const float inv = 1.0f / csum;
+                    for (int i = 0; i < m; ++i) s_h_res[i * m + j] *= inv;
+                }
+            }
+        }
+    } else {
+        if (tid < m) {
+            s_h_pre[tid] = (h_pre_in != nullptr) ? h_pre_in[static_cast<int64_t>(t) * m + tid] : 0.0f;
+            s_h_post[tid] = (h_post_in != nullptr) ? h_post_in[static_cast<int64_t>(t) * m + tid] : 0.0f;
+        }
+        if (tid < m * m) {
+            s_h_res[tid] = (h_res_in != nullptr) ? h_res_in[static_cast<int64_t>(t) * m * m + tid] : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const int64_t token_stream_base = static_cast<int64_t>(t) * m * hidden;
+
+    if (dsub_out != nullptr && dstreams_out != nullptr) {
+        float* dst = dsub_out + static_cast<int64_t>(t) * hidden;
+        for (int d = tid; d < hidden; d += static_cast<int>(blockDim.x)) {
+            float acc = 0.0f;
+            for (int i = 0; i < m; ++i) {
+                acc += s_h_post[i] * dstreams_out[token_stream_base + static_cast<int64_t>(i) * hidden + d];
+            }
+            dst[d] = acc;
+        }
+    }
+
+    if (dx_streams != nullptr) {
+        const float* dsi = (dsub_in != nullptr) ? (dsub_in + static_cast<int64_t>(t) * hidden) : nullptr;
+        for (int d = tid; d < hidden; d += static_cast<int>(blockDim.x)) {
+            const float dsi_d = (dsi != nullptr) ? dsi[d] : 0.0f;
+            for (int j = 0; j < m; ++j) {
+                float acc = (dsi != nullptr) ? (s_h_pre[j] * dsi_d) : 0.0f;
+                if (dstreams_out != nullptr) {
+                    for (int i = 0; i < m; ++i) {
+                        acc += s_h_res[i * m + j] *
+                               dstreams_out[token_stream_base + static_cast<int64_t>(i) * hidden + d];
+                    }
+                }
+                dx_streams[token_stream_base + static_cast<int64_t>(j) * hidden + d] = acc;
+            }
+        }
+    }
+
+    if (!need_param_grads) return;
+
+    // Reduce dH_pre, dH_post, dH_res across hidden.
+    for (int j = 0; j < m; ++j) {
+        float acc = 0.0f;
+        if (dsub_in != nullptr && streams != nullptr) {
+            const float* dsi = dsub_in + static_cast<int64_t>(t) * hidden;
+            const float* xj = streams + token_stream_base + static_cast<int64_t>(j) * hidden;
+            for (int d = tid; d < hidden; d += static_cast<int>(blockDim.x)) {
+                acc += dsi[d] * xj[d];
+            }
+        }
+        const float sum = ds_block_reduce_sum(acc, s_warp);
+        if (tid == 0) s_dh_pre[j] = sum;
+        __syncthreads();
+    }
+
+    for (int i = 0; i < m; ++i) {
+        float acc = 0.0f;
+        if (dstreams_out != nullptr && sublayer_out != nullptr) {
+            const float* doi = dstreams_out + token_stream_base + static_cast<int64_t>(i) * hidden;
+            const float* yrow = sublayer_out + static_cast<int64_t>(t) * hidden;
+            for (int d = tid; d < hidden; d += static_cast<int>(blockDim.x)) {
+                acc += doi[d] * yrow[d];
+            }
+        }
+        const float sum = ds_block_reduce_sum(acc, s_warp);
+        if (tid == 0) s_dh_post[i] = sum;
+        __syncthreads();
+    }
+
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < m; ++j) {
+            float acc = 0.0f;
+            if (dstreams_out != nullptr && streams != nullptr) {
+                const float* doi = dstreams_out + token_stream_base + static_cast<int64_t>(i) * hidden;
+                const float* xj = streams + token_stream_base + static_cast<int64_t>(j) * hidden;
+                for (int d = tid; d < hidden; d += static_cast<int>(blockDim.x)) {
+                    acc += doi[d] * xj[d];
+                }
+            }
+            const float sum = ds_block_reduce_sum(acc, s_warp);
+            if (tid == 0) s_dh_res[i * m + j] = sum;
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        for (int i = 0; i < m; ++i) {
+            s_dr[i] = s_dh_pre[i] * s_h_pre[i] * (1.0f - s_h_pre[i]);
+            s_dr[m + i] = s_dh_post[i] * s_h_post[i] * (1.0f - 0.5f * s_h_post[i]);
+        }
+
+        // Exact backward through sinkhorn_iters Sinkhorn-Knopp iterations.
+        for (int it = sinkhorn_iters - 1; it >= 0; --it) {
+            // Backward through column normalization and invert to recover B^{(it)}.
+            for (int j = 0; j < m; ++j) {
+                float dot = 0.0f;
+                for (int i = 0; i < m; ++i) {
+                    dot += s_h_res[i * m + j] * s_dh_res[i * m + j];
+                }
+                const float cj = s_C[it * m + j];
+                const float inv_c = 1.0f / cj;
+                for (int i = 0; i < m; ++i) {
+                    s_dh_res[i * m + j] = (s_dh_res[i * m + j] - dot) * inv_c;
+                    s_h_res[i * m + j] *= cj;
+                }
+            }
+            // Backward through row normalization and invert to recover A^{(it)}.
+            for (int i = 0; i < m; ++i) {
+                float dot = 0.0f;
+                for (int j = 0; j < m; ++j) {
+                    dot += s_h_res[i * m + j] * s_dh_res[i * m + j];
+                }
+                const float ri = s_R[it * m + i];
+                const float inv_r = 1.0f / ri;
+                for (int j = 0; j < m; ++j) {
+                    s_dh_res[i * m + j] = (s_dh_res[i * m + j] - dot) * inv_r;
+                    s_h_res[i * m + j] *= ri;
+                }
+            }
+        }
+
+        float sum_ad = 0.0f;
+        for (int k = 0; k < m * m; ++k) {
+            const float ad = s_h_res[k] * s_dh_res[k];
+            s_dr[2 * m + k] = ad;
+            sum_ad += ad;
+        }
+        s_dr[2 * m + s_argmax] -= sum_ad;
+
+        const float* pr = proj + static_cast<int64_t>(t) * pdim;
+        float ds0 = 0.0f;
+        float ds1 = 0.0f;
+        float ds2 = 0.0f;
+        for (int k = 0; k < pdim; ++k) {
+            const float drk = s_dr[k];
+            const float sc = (k < m) ? scale_pre : ((k < 2 * m) ? scale_post : scale_res);
+            if (dproj_out != nullptr) {
+                dproj_out[static_cast<int64_t>(t) * pdim + k] = sc * drk;
+            }
+            if (dbase != nullptr) {
+                atomicAdd(&dbase[k], drk);
+            }
+            if (k < m) {
+                ds0 += drk * pr[k];
+            } else if (k < 2 * m) {
+                ds1 += drk * pr[k];
+            } else {
+                ds2 += drk * pr[k];
+            }
+        }
+        if (dscale != nullptr) {
+            atomicAdd(&dscale[0], ds0);
+            atomicAdd(&dscale[1], ds1);
+            atomicAdd(&dscale[2], ds2);
+        }
+    }
+    __syncthreads();
+
+    if (dfn != nullptr && norm_x != nullptr) {
+        const float* nx = norm_x + static_cast<int64_t>(t) * hidden;
+        for (int k = 0; k < pdim; ++k) {
+            const float sc = (k < m) ? scale_pre : ((k < 2 * m) ? scale_post : scale_res);
+            const float dpk = sc * s_dr[k];
+            float* dfn_row = dfn + static_cast<int64_t>(k) * hidden;
+            for (int d = tid; d < hidden; d += static_cast<int>(blockDim.x)) {
+                atomicAdd(&dfn_row[d], dpk * nx[d]);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 6. MLA / CSA Causal Attention Backward ----
+// Grid: dim3(n_q, n_heads), Block: 128 threads, dynamic shared mem: (nope_dim + rope_dim) * sizeof(float).
+__global__ void ds_csa_attn_bwd_kernel(
+    const float* __restrict__ q_nope,
+    const float* __restrict__ q_rope,
+    const float* __restrict__ k_nope,
+    const float* __restrict__ k_pe,
+    const float* __restrict__ v,
+    const float* __restrict__ out,
+    const float* __restrict__ lse,
+    const float* __restrict__ dout,
+    const int32_t* __restrict__ sparse_idx,
+    const int32_t* __restrict__ sparse_len,
+    float* __restrict__ dq_nope,
+    float* __restrict__ dq_rope,
+    float* dk_nope,
+    float* dk_pe,
+    float* dv,
+    int n_q,
+    int total_kv,
+    int start_pos,
+    int n_heads,
+    int n_kv_heads,
+    int nope_dim,
+    int rope_dim,
+    int v_dim,
+    int index_topk,
+    float scale) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    if (t >= n_q || head >= n_heads) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+
+    const int kv_head = head / (n_heads / n_kv_heads);
+    const int causal_len = min(start_pos + t + 1, total_kv);
+    int n_keys = causal_len;
+    if (sparse_idx != nullptr) {
+        if (sparse_len != nullptr) {
+            n_keys = min(sparse_len[t], index_topk);
+        } else {
+            n_keys = min(index_topk, causal_len);
+        }
+    }
+
+    extern __shared__ float smem[];
+    float* s_dq_nope = smem;
+    float* s_dq_rope = smem + nope_dim;
+    __shared__ float s_warp[8];
+    __shared__ float s_warp2[8];
+    __shared__ float s_dsum;
+    __shared__ float s_lse;
+    __shared__ float s_score;
+    __shared__ float s_dp;
+
+    for (int d = tid; d < nope_dim; d += static_cast<int>(blockDim.x)) {
+        s_dq_nope[d] = 0.0f;
+    }
+    for (int d = tid; d < rope_dim; d += static_cast<int>(blockDim.x)) {
+        s_dq_rope[d] = 0.0f;
+    }
+
+    const float* qn = q_nope + (static_cast<int64_t>(t) * n_heads + head) * nope_dim;
+    const float* qr = (rope_dim > 0 && q_rope != nullptr)
+        ? (q_rope + (static_cast<int64_t>(t) * n_heads + head) * rope_dim)
+        : nullptr;
+    const float* o_row = out + (static_cast<int64_t>(t) * n_heads + head) * v_dim;
+    const float* do_row = dout + (static_cast<int64_t>(t) * n_heads + head) * v_dim;
+
+    // D = sum_d dout[d] * out[d]
+    float dsum_part = 0.0f;
+    for (int d = tid; d < v_dim; d += static_cast<int>(blockDim.x)) {
+        dsum_part += do_row[d] * o_row[d];
+    }
+    const float dsum_tot = ds_block_reduce_sum(dsum_part, s_warp);
+    if (tid == 0) {
+        s_dsum = dsum_tot;
+        if (lse != nullptr) {
+            s_lse = lse[static_cast<int64_t>(t) * n_heads + head];
+        }
+    }
+    __syncthreads();
+
+    if (lse == nullptr) {
+        float m = -INFINITY;
+        float l = 0.0f;
+        for (int idx = 0; idx < n_keys; ++idx) {
+            const int32_t s = (sparse_idx != nullptr)
+                ? sparse_idx[static_cast<int64_t>(t) * index_topk + idx]
+                : idx;
+            if (s < 0 || s >= total_kv) continue;
+            const float* kn = k_nope + (static_cast<int64_t>(s) * n_kv_heads + kv_head) * nope_dim;
+            const float* kp = (rope_dim > 0 && k_pe != nullptr)
+                ? (k_pe + static_cast<int64_t>(s) * rope_dim)
+                : nullptr;
+            float dot = 0.0f;
+            for (int d = tid; d < nope_dim; d += static_cast<int>(blockDim.x)) dot += qn[d] * kn[d];
+            if (qr != nullptr && kp != nullptr) {
+                for (int d = tid; d < rope_dim; d += static_cast<int>(blockDim.x)) dot += qr[d] * kp[d];
+            }
+            const float tot = ds_block_reduce_sum(dot, s_warp);
+            if (tid == 0) s_score = tot * scale;
+            __syncthreads();
+            const float sc = s_score;
+            const float m_new = fmaxf(m, sc);
+            const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+            l = l * alpha + expf(sc - m_new);
+            m = m_new;
+        }
+        if (tid == 0) {
+            s_lse = (l > 0.0f) ? (m + logf(l)) : -INFINITY;
+        }
+        __syncthreads();
+    }
+
+    const float lse_val = s_lse;
+    const float dsum_val = s_dsum;
+
+    if (isfinite(lse_val)) {
+        for (int idx = 0; idx < n_keys; ++idx) {
+            const int32_t s = (sparse_idx != nullptr)
+                ? sparse_idx[static_cast<int64_t>(t) * index_topk + idx]
+                : idx;
+            if (s < 0 || s >= total_kv) continue;
+
+            const float* kn = k_nope + (static_cast<int64_t>(s) * n_kv_heads + kv_head) * nope_dim;
+            const float* kp = (rope_dim > 0 && k_pe != nullptr)
+                ? (k_pe + static_cast<int64_t>(s) * rope_dim)
+                : nullptr;
+            const float* vs = v + (static_cast<int64_t>(s) * n_kv_heads + kv_head) * v_dim;
+
+            float dot = 0.0f;
+            for (int d = tid; d < nope_dim; d += static_cast<int>(blockDim.x)) {
+                dot += qn[d] * kn[d];
+            }
+            if (qr != nullptr && kp != nullptr) {
+                for (int d = tid; d < rope_dim; d += static_cast<int>(blockDim.x)) {
+                    dot += qr[d] * kp[d];
+                }
+            }
+            float dp = 0.0f;
+            for (int d = tid; d < v_dim; d += static_cast<int>(blockDim.x)) {
+                dp += do_row[d] * vs[d];
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_down_sync(0xffffffffu, dot, off);
+                dp += __shfl_down_sync(0xffffffffu, dp, off);
+            }
+            if (lane == 0) {
+                s_warp[warp] = dot;
+                s_warp2[warp] = dp;
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                float tot_dot = 0.0f;
+                float tot_dp = 0.0f;
+                for (int w = 0; w < nwarps; ++w) {
+                    tot_dot += s_warp[w];
+                    tot_dp += s_warp2[w];
+                }
+                s_score = tot_dot * scale;
+                s_dp = tot_dp;
+            }
+            __syncthreads();
+
+            const float p = expf(s_score - lse_val);
+            const float ds = p * (s_dp - dsum_val) * scale;
+
+            float* dkn = dk_nope + (static_cast<int64_t>(s) * n_kv_heads + kv_head) * nope_dim;
+            for (int d = tid; d < nope_dim; d += static_cast<int>(blockDim.x)) {
+                s_dq_nope[d] += ds * kn[d];
+                atomicAdd(&dkn[d], ds * qn[d]);
+            }
+            if (rope_dim > 0 && qr != nullptr && kp != nullptr) {
+                float* dkp = (dk_pe != nullptr) ? (dk_pe + static_cast<int64_t>(s) * rope_dim) : nullptr;
+                for (int d = tid; d < rope_dim; d += static_cast<int>(blockDim.x)) {
+                    s_dq_rope[d] += ds * kp[d];
+                    if (dkp != nullptr) atomicAdd(&dkp[d], ds * qr[d]);
+                }
+            }
+            float* dvs = dv + (static_cast<int64_t>(s) * n_kv_heads + kv_head) * v_dim;
+            for (int d = tid; d < v_dim; d += static_cast<int>(blockDim.x)) {
+                atomicAdd(&dvs[d], p * do_row[d]);
+            }
+            __syncthreads();
+        }
+    }
+
+    float* dqn_dst = dq_nope + (static_cast<int64_t>(t) * n_heads + head) * nope_dim;
+    for (int d = tid; d < nope_dim; d += static_cast<int>(blockDim.x)) {
+        dqn_dst[d] = s_dq_nope[d];
+    }
+    if (rope_dim > 0 && dq_rope != nullptr) {
+        float* dqr_dst = dq_rope + (static_cast<int64_t>(t) * n_heads + head) * rope_dim;
+        for (int d = tid; d < rope_dim; d += static_cast<int>(blockDim.x)) {
+            dqr_dst[d] = s_dq_rope[d];
+        }
+    }
+}
+
 }  // namespace helium_ds

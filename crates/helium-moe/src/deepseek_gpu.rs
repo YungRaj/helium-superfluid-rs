@@ -33,6 +33,287 @@ use std::path::Path;
 pub const HSFQ_DEEPSEEK_V3_FORMAT: &str = "helium-deepseek-v3-hsfq";
 pub const HSFQ_DEEPSEEK_V4_FORMAT: &str = "helium-deepseek-v4-hsfq";
 
+const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 64;
+const DEFAULT_PREFIX_CACHE_MB: usize = 256;
+
+// ----------------------------------------------------------------------------------------------- Prefix KV Cache
+
+/// Cached KV-state payload for either DeepSeek-V3 MLA (`MlaKvCache`) or DeepSeek-V4 CSA + Engram (`CsaKvCache`).
+#[derive(Clone, Debug)]
+pub enum DeepSeekPrefixState {
+    V3(MlaKvCache),
+    V4(CsaKvCache),
+}
+
+impl DeepSeekPrefixState {
+    /// Logical cached prefix length in tokens.
+    pub fn seq_len(&self) -> usize {
+        match self {
+            Self::V3(c) => c.seq_len,
+            Self::V4(c) => c.seq_len,
+        }
+    }
+
+    /// Estimated memory footprint in bytes.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::V3(c) => c.bytes_f32(),
+            Self::V4(c) => {
+                let kv_bytes: usize = c.layers.iter().map(|v| v.len() * 4).sum();
+                let engram_bytes = if c.engram_state.is_some() { 4096 } else { 0 };
+                kv_bytes + engram_bytes
+            }
+        }
+    }
+
+    /// Whether this cached state can be safely truncated to a shorter prefix length `k < seq_len`.
+    /// MLA and non-Engram CSA caches are append-only per token and support arbitrary truncation;
+    /// when V4 Engram causal conv state is active, only exact prefix matches (`k == seq_len`) are valid.
+    pub fn can_truncate(&self) -> bool {
+        match self {
+            Self::V3(_) => true,
+            Self::V4(c) => c.engram_state.is_none(),
+        }
+    }
+
+    /// Clone this state truncated to `new_len` tokens (or `None` if `new_len > seq_len` or non-truncatable).
+    pub fn truncate_clone(&self, new_len: usize) -> Option<Self> {
+        let cur = self.seq_len();
+        if new_len == cur {
+            return Some(self.clone());
+        }
+        if new_len > cur || !self.can_truncate() {
+            return None;
+        }
+        match self {
+            Self::V3(c) => {
+                let mut out = c.clone();
+                let d = out.entry_dim();
+                for layer in &mut out.layers {
+                    layer.truncate(new_len * d);
+                }
+                out.seq_len = new_len;
+                Some(Self::V3(out))
+            }
+            Self::V4(c) => {
+                let mut out = c.clone();
+                let d = out.entry_dim();
+                for layer in &mut out.layers {
+                    layer.truncate(new_len * d);
+                }
+                out.seq_len = new_len;
+                Some(Self::V4(out))
+            }
+        }
+    }
+}
+
+/// Statistics for [`DeepSeekPrefixCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeepSeekPrefixCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub saved_prefill_tokens: u64,
+    pub entries: usize,
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub max_entries: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PrefixCacheEntry {
+    tokens: Vec<u32>,
+    state: DeepSeekPrefixState,
+    last_logits: Vec<f32>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// LRU prefix KV-cache for DeepSeek-V3 MLA (`MlaKvCache`) and DeepSeek-V4 CSA + Engram (`CsaKvCache`).
+///
+/// Stores snapshots of `(prompt_tokens, kv_state, last_logits)` under a configurable entry count and
+/// byte budget, evicting the least-recently-used entries when full.
+#[derive(Clone, Debug)]
+pub struct DeepSeekPrefixCache {
+    entries: Vec<PrefixCacheEntry>,
+    max_entries: usize,
+    max_bytes: usize,
+    cur_bytes: usize,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    saved_prefill_tokens: u64,
+}
+
+impl DeepSeekPrefixCache {
+    /// Create a prefix cache with explicit `max_entries` and `max_bytes` limits.
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries,
+            max_bytes,
+            cur_bytes: 0,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            saved_prefill_tokens: 0,
+        }
+    }
+
+    /// Create a prefix cache with a memory budget specified in MiB.
+    pub fn with_budget_mb(max_entries: usize, max_mb: usize) -> Self {
+        Self::new(max_entries, max_mb.saturating_mul(1024 * 1024))
+    }
+
+    /// Update the memory budget in MiB, evicting LRU entries if needed (`0` disables caching).
+    pub fn set_budget_mb(&mut self, max_mb: usize) {
+        self.max_bytes = max_mb.saturating_mul(1024 * 1024);
+        self.evict_if_needed();
+    }
+
+    /// Update the maximum number of cached entries, evicting LRU entries if needed.
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+        self.evict_if_needed();
+    }
+
+    /// Clear all cached KV entries (preserving cumulative stats).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cur_bytes = 0;
+    }
+
+    /// Snapshot current cache statistics.
+    pub fn stats(&self) -> DeepSeekPrefixCacheStats {
+        DeepSeekPrefixCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            saved_prefill_tokens: self.saved_prefill_tokens,
+            entries: self.entries.len(),
+            bytes: self.cur_bytes,
+            max_bytes: self.max_bytes,
+            max_entries: self.max_entries,
+        }
+    }
+
+    fn evict_if_needed(&mut self) {
+        if self.max_bytes == 0 || self.max_entries == 0 {
+            self.entries.clear();
+            self.cur_bytes = 0;
+            return;
+        }
+        while self.entries.len() > self.max_entries || self.cur_bytes > self.max_bytes {
+            let Some((lru_idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) else {
+                break;
+            };
+            let removed = self.entries.swap_remove(lru_idx);
+            self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    /// Find the longest usable cached prefix for `prompt`.
+    ///
+    /// Returns `Some((matched_len, restored_state, exact_last_logits))` on a hit (updating LRU recency
+    /// and `hits` / `saved_prefill_tokens`), or `None` on a miss (incrementing `misses`).
+    pub fn longest_prefix_match(
+        &mut self,
+        prompt: &[u32],
+    ) -> Option<(usize, DeepSeekPrefixState, Option<Vec<f32>>)> {
+        if self.max_bytes == 0 || self.max_entries == 0 || prompt.is_empty() {
+            self.misses += 1;
+            return None;
+        }
+
+        let mut best: Option<(usize, usize, bool, u64)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            let lcp = e
+                .tokens
+                .iter()
+                .zip(prompt.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp == 0 {
+                continue;
+            }
+            let (usable_len, exact_logits) = if lcp == e.tokens.len() {
+                (lcp, lcp == prompt.len() && !e.last_logits.is_empty())
+            } else {
+                if !e.state.can_truncate() {
+                    continue;
+                }
+                if lcp == prompt.len() {
+                    if lcp <= 1 {
+                        continue;
+                    }
+                    (lcp - 1, false)
+                } else {
+                    (lcp, false)
+                }
+            };
+            let cand = (idx, usable_len, exact_logits, e.last_used);
+            let better = match best {
+                None => true,
+                Some((_, b_len, b_exact, b_used)) => {
+                    usable_len > b_len
+                        || (usable_len == b_len && exact_logits && !b_exact)
+                        || (usable_len == b_len && exact_logits == b_exact && e.last_used > b_used)
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
+        }
+
+        if let Some((best_idx, usable_len, exact_logits, _)) = best {
+            self.tick += 1;
+            self.entries[best_idx].last_used = self.tick;
+            let state = self.entries[best_idx].state.truncate_clone(usable_len)?;
+            let logits = if exact_logits {
+                Some(self.entries[best_idx].last_logits.clone())
+            } else {
+                None
+            };
+            self.hits += 1;
+            self.saved_prefill_tokens += usable_len as u64;
+            Some((usable_len, state, logits))
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    /// Insert (or refresh) a cached prefix snapshot under the configured LRU budget.
+    pub fn insert(&mut self, tokens: Vec<u32>, state: DeepSeekPrefixState, last_logits: Vec<f32>) {
+        if self.max_bytes == 0 || self.max_entries == 0 || tokens.is_empty() {
+            return;
+        }
+        debug_assert_eq!(tokens.len(), state.seq_len());
+        let bytes = state.bytes() + last_logits.len() * 4 + tokens.len() * 4;
+        if bytes > self.max_bytes {
+            return;
+        }
+        self.tick += 1;
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
+            self.cur_bytes = self.cur_bytes.saturating_sub(existing.bytes);
+            existing.state = state;
+            existing.last_logits = last_logits;
+            existing.bytes = bytes;
+            existing.last_used = self.tick;
+            self.cur_bytes += bytes;
+        } else {
+            self.entries.push(PrefixCacheEntry {
+                tokens,
+                state,
+                last_logits,
+                bytes,
+                last_used: self.tick,
+            });
+            self.cur_bytes += bytes;
+        }
+        self.evict_if_needed();
+    }
+}
+
 // ----------------------------------------------------------------------------------------------- Inspection
 
 /// Architecture parsed from a DeepSeek `.hsfq` file header.
@@ -804,6 +1085,13 @@ impl<'a, B: Backend> DevArena<'a, B> {
         self.ptrs.push(p);
         Ok(p)
     }
+    fn alloc_zeroed<T: Pod>(&mut self, n: usize) -> BResult<DPtr> {
+        let bytes = (n * std::mem::size_of::<T>()).max(4);
+        let p = self.be.alloc(bytes)?;
+        self.ptrs.push(p);
+        self.be.memset0(p, bytes)?;
+        Ok(p)
+    }
     fn upload_slice<T: Pod>(&mut self, data: &[T]) -> BResult<DPtr> {
         let p = self.alloc_typed::<T>(data.len())?;
         if !data.is_empty() {
@@ -923,6 +1211,96 @@ fn hc_post_forward_be<B: Backend>(
     )?;
 
     download::<B, f32>(be, d_out, n_tok * m * h)
+}
+
+/// Dispatch DeepSeek-V4 mHC backward `dsub_out` (`sum_i H_post[t, i] * dstreams[t, i]`) via `Backend`.
+fn hc_post_backward_dsub_be<B: Backend>(
+    be: &B,
+    hc: &HyperConnection,
+    dstreams: &[f32],
+    h_post: &[f32],
+    n_tok: usize,
+) -> BResult<Vec<f32>> {
+    let m = hc.hc_mult;
+    let h = hc.hidden_size;
+    let mut arena = DevArena::new(be);
+    let d_dstreams = arena.upload_slice(dstreams)?;
+    let d_h_post = arena.upload_slice(h_post)?;
+    let d_dsub_out = arena.alloc_typed::<f32>(n_tok * h)?;
+
+    be.ds_sinkhorn_mhc_bwd(
+        0,
+        0,
+        0,
+        0,
+        hc.scale,
+        0,
+        d_dstreams,
+        0,
+        0,
+        d_h_post,
+        0,
+        0,
+        d_dsub_out,
+        0,
+        0,
+        0,
+        0,
+        n_tok,
+        m,
+        h,
+        hc.hc_sinkhorn_iters,
+        hc.hc_eps,
+    )?;
+
+    download::<B, f32>(be, d_dsub_out, n_tok * h)
+}
+
+/// Dispatch DeepSeek-V4 mHC backward `dx_streams` (`H_pre * dsub_in + H_res^T * dstreams`) via `Backend`.
+fn hc_stream_backward_dx_be<B: Backend>(
+    be: &B,
+    hc: &HyperConnection,
+    dstreams: &[f32],
+    dsub_in: &[f32],
+    h_pre: &[f32],
+    h_res: &[f32],
+    n_tok: usize,
+) -> BResult<Vec<f32>> {
+    let m = hc.hc_mult;
+    let h = hc.hidden_size;
+    let mut arena = DevArena::new(be);
+    let d_dstreams = arena.upload_slice(dstreams)?;
+    let d_dsub_in = arena.upload_slice(dsub_in)?;
+    let d_h_pre = arena.upload_slice(h_pre)?;
+    let d_h_res = arena.upload_slice(h_res)?;
+    let d_dx = arena.alloc_typed::<f32>(n_tok * m * h)?;
+
+    be.ds_sinkhorn_mhc_bwd(
+        0,
+        0,
+        0,
+        0,
+        hc.scale,
+        0,
+        d_dstreams,
+        d_dsub_in,
+        d_h_pre,
+        0,
+        d_h_res,
+        d_dx,
+        0,
+        0,
+        0,
+        0,
+        0,
+        n_tok,
+        m,
+        h,
+        hc.hc_sinkhorn_iters,
+        hc.hc_eps,
+    )?;
+
+    download::<B, f32>(be, d_dx, n_tok * m * h)
 }
 
 struct DevMlp {
@@ -1764,8 +2142,9 @@ struct V3Saved {
     c_kv_inv: Vec<f32>,
     c_kv: Vec<f32>,
     k_pe: Vec<f32>,
-    kv_b: Vec<f32>,
-    probs: Vec<f32>,
+    k_nope: Vec<f32>,
+    v_all: Vec<f32>,
+    lse: Vec<f32>,
     ctx: Vec<f32>,
     h_mid: Vec<f32>,
     inv2: Vec<f32>,
@@ -2068,46 +2447,33 @@ fn v3_layer_forward_train<B: Backend>(
     let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
     let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv, n_tok, kvb_ad, lscale)?;
     let kv_b_stride = nope + vd;
-    let attn_scale = 1.0 / (qk_d as f32).sqrt();
-    let mut probs = vec![0.0f32; nh * n_tok * n_tok];
-    let mut ctx = vec![0.0f32; n_tok * nh * vd];
-    for head in 0..nh {
-        for t in 0..n_tok {
-            let qn = &q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-            let qr = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            let pr = &mut probs[(head * n_tok + t) * n_tok..(head * n_tok + t + 1) * n_tok];
-            let mut mx = f32::NEG_INFINITY;
-            for s in 0..=t {
-                let kn = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head) * kv_b_stride + nope];
-                let kp = &k_pe[s * rd..(s + 1) * rd];
-                let mut dot = 0.0f32;
-                for d in 0..nope {
-                    dot += qn[d] * kn[d];
-                }
-                for d in 0..rd {
-                    dot += qr[d] * kp[d];
-                }
-                pr[s] = dot * attn_scale;
-                if pr[s] > mx {
-                    mx = pr[s];
-                }
-            }
-            let mut se = 0.0f32;
-            for s in 0..=t {
-                pr[s] = (pr[s] - mx).exp();
-                se += pr[s];
-            }
-            let inv_e = 1.0 / se;
-            let dst = &mut ctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
-            for s in 0..=t {
-                pr[s] *= inv_e;
-                let v_s = &kv_b[(s * nh + head) * kv_b_stride + nope..(s * nh + head + 1) * kv_b_stride];
-                for d in 0..vd {
-                    dst[d] += pr[s] * v_s[d];
-                }
-            }
+    let mut k_nope = vec![0.0f32; n_tok * nh * nope];
+    let mut v_all = vec![0.0f32; n_tok * nh * vd];
+    for s in 0..n_tok {
+        for head in 0..nh {
+            let src = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head + 1) * kv_b_stride];
+            k_nope[(s * nh + head) * nope..(s * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
+            v_all[(s * nh + head) * vd..(s * nh + head + 1) * vd].copy_from_slice(&src[nope..]);
         }
     }
+    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let (ctx, lse) = {
+        let mut arena = DevArena::new(be);
+        let d_qn = arena.upload_slice(&q_nope)?;
+        let d_qr = if rd > 0 { arena.upload_slice(&q_rope)? } else { 0 };
+        let d_kn = arena.upload_slice(&k_nope)?;
+        let d_kp = if rd > 0 { arena.upload_slice(&k_pe)? } else { 0 };
+        let d_v = arena.upload_slice(&v_all)?;
+        let d_out = arena.alloc_typed::<f32>(n_tok * nh * vd)?;
+        let d_lse = arena.alloc_typed::<f32>(n_tok * nh)?;
+        be.ds_csa_attn_fwd(
+            d_qn, d_qr, d_kn, d_kp, d_v, 0, 0, d_out, d_lse, n_tok, n_tok, 0, nh, nh, nope, rd, vd, 0, attn_scale,
+        )?;
+        (
+            download::<B, f32>(be, d_out, n_tok * nh * vd)?,
+            download::<B, f32>(be, d_lse, n_tok * nh)?,
+        )
+    };
     let o_ad = lora.and_then(|l| l.o_proj.as_ref());
     let attn_out = layer.o_proj.forward_lora(be, scratch, &ctx, n_tok, o_ad, lscale)?;
     for i in 0..n_tok * h {
@@ -2123,7 +2489,7 @@ fn v3_layer_forward_train<B: Backend>(
     }
     Ok(V3Saved {
         h_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm, q_nope, q_rope,
-        c_kv_raw, c_kv_inv, c_kv, k_pe, kv_b, probs, ctx, h_mid, inv2, x_norm2, route,
+        c_kv_raw, c_kv_inv, c_kv, k_pe, k_nope, v_all, lse, ctx, h_mid, inv2, x_norm2, route,
     })
 }
 
@@ -2238,45 +2604,40 @@ fn v3_layer_backward_train<B: Backend>(
         &mut dctx,
     )?;
 
-    let mut dq_nope = vec![0.0f32; n_tok * nh * nope];
-    let mut dq_rope = vec![0.0f32; n_tok * nh * rd];
+    let (dq_nope, mut dq_rope, dk_nope, mut dk_pe, dv) = {
+        let mut arena = DevArena::new(be);
+        let d_qn = arena.upload_slice(&s.q_nope)?;
+        let d_qr = if rd > 0 { arena.upload_slice(&s.q_rope)? } else { 0 };
+        let d_kn = arena.upload_slice(&s.k_nope)?;
+        let d_kp = if rd > 0 { arena.upload_slice(&s.k_pe)? } else { 0 };
+        let d_v = arena.upload_slice(&s.v_all)?;
+        let d_out = arena.upload_slice(&s.ctx)?;
+        let d_lse = arena.upload_slice(&s.lse)?;
+        let d_dout = arena.upload_slice(&dctx)?;
+        let d_dqn = arena.alloc_typed::<f32>(n_tok * nh * nope)?;
+        let d_dqr = if rd > 0 { arena.alloc_typed::<f32>(n_tok * nh * rd)? } else { 0 };
+        let d_dkn = arena.alloc_zeroed::<f32>(n_tok * nh * nope)?;
+        let d_dkp = if rd > 0 { arena.alloc_zeroed::<f32>(n_tok * rd)? } else { 0 };
+        let d_dv = arena.alloc_zeroed::<f32>(n_tok * nh * vd)?;
+        be.ds_csa_attn_bwd(
+            d_qn, d_qr, d_kn, d_kp, d_v, d_out, d_lse, d_dout, 0, 0,
+            d_dqn, d_dqr, d_dkn, d_dkp, d_dv,
+            n_tok, n_tok, 0, nh, nh, nope, rd, vd, 0, attn_scale,
+        )?;
+        (
+            download::<B, f32>(be, d_dqn, n_tok * nh * nope)?,
+            if rd > 0 { download::<B, f32>(be, d_dqr, n_tok * nh * rd)? } else { Vec::new() },
+            download::<B, f32>(be, d_dkn, n_tok * nh * nope)?,
+            if rd > 0 { download::<B, f32>(be, d_dkp, n_tok * rd)? } else { Vec::new() },
+            download::<B, f32>(be, d_dv, n_tok * nh * vd)?,
+        )
+    };
     let mut dkv_b = vec![0.0f32; n_tok * nh * kv_b_stride];
-    let mut dk_pe = vec![0.0f32; n_tok * rd];
-    for head in 0..nh {
-        for t in 0..n_tok {
-            let pr = &s.probs[(head * n_tok + t) * n_tok..(head * n_tok + t + 1) * n_tok];
-            let dctx_h = &dctx[(t * nh + head) * vd..(t * nh + head + 1) * vd];
-            let mut dprobs = vec![0.0f32; t + 1];
-            let mut dot_pd = 0.0f32;
-            for ss in 0..=t {
-                let v_s = &s.kv_b[(ss * nh + head) * kv_b_stride + nope..(ss * nh + head + 1) * kv_b_stride];
-                let dv_s = &mut dkv_b[(ss * nh + head) * kv_b_stride + nope..(ss * nh + head + 1) * kv_b_stride];
-                let mut dp = 0.0f32;
-                for d in 0..vd {
-                    dp += dctx_h[d] * v_s[d];
-                    dv_s[d] += pr[ss] * dctx_h[d];
-                }
-                dprobs[ss] = dp;
-                dot_pd += pr[ss] * dp;
-            }
-            let qn = &s.q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-            let qr = &s.q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            let dqn = &mut dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope];
-            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            for ss in 0..=t {
-                let ds = pr[ss] * (dprobs[ss] - dot_pd) * attn_scale;
-                let kn = &s.kv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head) * kv_b_stride + nope];
-                let dkn = &mut dkv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head) * kv_b_stride + nope];
-                let kp = &s.k_pe[ss * rd..(ss + 1) * rd];
-                for d in 0..nope {
-                    dqn[d] += ds * kn[d];
-                    dkn[d] += ds * qn[d];
-                }
-                for d in 0..rd {
-                    dqr[d] += ds * kp[d];
-                    dk_pe[ss * rd + d] += ds * qr[d];
-                }
-            }
+    for ss in 0..n_tok {
+        for head in 0..nh {
+            let dst = &mut dkv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head + 1) * kv_b_stride];
+            dst[..nope].copy_from_slice(&dk_nope[(ss * nh + head) * nope..(ss * nh + head + 1) * nope]);
+            dst[nope..].copy_from_slice(&dv[(ss * nh + head) * vd..(ss * nh + head + 1) * vd]);
         }
     }
 
@@ -2389,6 +2750,7 @@ pub struct DeepSeekV3BackendRunner<B: Backend> {
     pub lora: Option<DeepSeekLoraSet>,
     lora_enabled: bool,
     adam: Option<AdamState>,
+    prefix_cache: DeepSeekPrefixCache,
 }
 
 impl<B: Backend> Drop for DeepSeekV3BackendRunner<B> {
@@ -2440,6 +2802,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             lora: None,
             lora_enabled: true,
             adam: None,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
     }
 
@@ -2468,6 +2831,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             lora: None,
             lora_enabled: true,
             adam: None,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
     }
 
@@ -2484,11 +2848,30 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         self.lora = Some(set);
         self.lora_enabled = true;
         self.adam = Some(AdamState::new(total));
+        self.prefix_cache.clear();
     }
 
     /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
     pub fn set_lora_enabled(&mut self, enabled: bool) {
+        if self.lora_enabled != enabled {
+            self.prefix_cache.clear();
+        }
         self.lora_enabled = enabled;
+    }
+
+    /// Configure the LRU prefix KV-cache memory budget in MiB (`0` disables caching).
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) {
+        self.prefix_cache.set_budget_mb(max_mb);
+    }
+
+    /// Snapshot current prefix KV-cache statistics (`hits`, `misses`, `saved_prefill_tokens`).
+    pub fn prefix_cache_stats(&self) -> DeepSeekPrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    /// Clear all cached prefix KV states.
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_cache.clear();
     }
 
     /// Save LoRA adapters to a safetensors file.
@@ -2504,6 +2887,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         self.lora = Some(set);
         self.lora_enabled = true;
         self.adam = Some(AdamState::new(total));
+        self.prefix_cache.clear();
         Ok(())
     }
 
@@ -2643,6 +3027,88 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             if step + 1 < max_new {
                 logits = self.forward_with_cache(&[next], &mut cache)?;
             }
+        }
+        Ok(generated)
+    }
+
+    /// Autoregressive quantized generation with LRU prefix KV-cache reuse: restores the longest
+    /// matching cached `MlaKvCache` prefix and only prefills new suffix tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err("deepseek_v3 runner: empty prompt".into());
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+            Some((matched_len, DeepSeekPrefixState::V3(mut cached), exact_logits)) => {
+                if matched_len == prompt.len() {
+                    if let Some(last_l) = exact_logits {
+                        (cached, last_l)
+                    } else {
+                        let l = self.forward_with_cache(&prompt[matched_len - 1..], &mut cached)?;
+                        (cached, l)
+                    }
+                } else {
+                    let l = self.forward_with_cache(&prompt[matched_len..], &mut cached)?;
+                    (cached, l)
+                }
+            }
+            _ => {
+                let mut fresh = MlaKvCache::new(&self.cfg);
+                let l = self.forward_with_cache(prompt, &mut fresh)?;
+                (fresh, l)
+            }
+        };
+        let prompt_last_logits = logits[logits.len() - v..].to_vec();
+        self.prefix_cache.insert(
+            prompt.to_vec(),
+            DeepSeekPrefixState::V3(cache.clone()),
+            prompt_last_logits,
+        );
+
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache)?;
+            }
+        }
+        if cache.seq_len > prompt.len() {
+            let extra = cache.seq_len - prompt.len();
+            let mut full_tokens = Vec::with_capacity(cache.seq_len);
+            full_tokens.extend_from_slice(prompt);
+            full_tokens.extend_from_slice(&generated[..extra]);
+            let end_last_logits = logits[logits.len() - v..].to_vec();
+            self.prefix_cache.insert(
+                full_tokens,
+                DeepSeekPrefixState::V3(cache),
+                end_last_logits,
+            );
         }
         Ok(generated)
     }
@@ -2964,6 +3430,7 @@ pub struct DeepSeekV3PipeRunner<B: Backend> {
     lora_r: usize,
     lora_alpha: f32,
     lora_enabled: bool,
+    prefix_cache: DeepSeekPrefixCache,
 }
 
 impl<B: Backend> DeepSeekV3PipeRunner<B> {
@@ -3043,6 +3510,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
             runner.init_lora(lora_r, lora_alpha, seed);
@@ -3117,6 +3585,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
             runner.init_lora(lora_r, lora_alpha, seed);
@@ -3127,6 +3596,21 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
     /// Return the layer range owned by each pipeline stage.
     pub fn stage_ranges(&self) -> Vec<Range<usize>> {
         self.stages.iter().map(|s| s.range.clone()).collect()
+    }
+
+    /// Configure the LRU prefix KV-cache memory budget in MiB (`0` disables caching).
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) {
+        self.prefix_cache.set_budget_mb(max_mb);
+    }
+
+    /// Snapshot current prefix KV-cache statistics (`hits`, `misses`, `saved_prefill_tokens`).
+    pub fn prefix_cache_stats(&self) -> DeepSeekPrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    /// Clear all cached prefix KV states.
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_cache.clear();
     }
 
     /// Total quantized linear layers across all stages.
@@ -3341,6 +3825,87 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             if step + 1 < max_new {
                 logits = self.forward_with_cache(&[next], &mut cache)?;
             }
+        }
+        Ok(generated)
+    }
+
+    /// Autoregressive multi-stage generation with LRU prefix KV-cache reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err("deepseek_v3 pipe runner: empty prompt".into());
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+            Some((matched_len, DeepSeekPrefixState::V3(mut cached), exact_logits)) => {
+                if matched_len == prompt.len() {
+                    if let Some(last_l) = exact_logits {
+                        (cached, last_l)
+                    } else {
+                        let l = self.forward_with_cache(&prompt[matched_len - 1..], &mut cached)?;
+                        (cached, l)
+                    }
+                } else {
+                    let l = self.forward_with_cache(&prompt[matched_len..], &mut cached)?;
+                    (cached, l)
+                }
+            }
+            _ => {
+                let mut fresh = MlaKvCache::new(&self.cfg);
+                let l = self.forward_with_cache(prompt, &mut fresh)?;
+                (fresh, l)
+            }
+        };
+        let prompt_last_logits = logits[logits.len() - v..].to_vec();
+        self.prefix_cache.insert(
+            prompt.to_vec(),
+            DeepSeekPrefixState::V3(cache.clone()),
+            prompt_last_logits,
+        );
+
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache)?;
+            }
+        }
+        if cache.seq_len > prompt.len() {
+            let extra = cache.seq_len - prompt.len();
+            let mut full_tokens = Vec::with_capacity(cache.seq_len);
+            full_tokens.extend_from_slice(prompt);
+            full_tokens.extend_from_slice(&generated[..extra]);
+            let end_last_logits = logits[logits.len() - v..].to_vec();
+            self.prefix_cache.insert(
+                full_tokens,
+                DeepSeekPrefixState::V3(cache),
+                end_last_logits,
+            );
         }
         Ok(generated)
     }
@@ -4199,8 +4764,11 @@ struct V4Saved {
     c_kv_inv: Vec<f32>,
     c_kv: Vec<f32>,
     k_pe: Vec<f32>,
-    selected: Vec<Vec<usize>>,
-    probs: Vec<Vec<f32>>,
+    sparse_idx: Vec<i32>,
+    sparse_len: Vec<i32>,
+    index_topk: usize,
+    ctx: Vec<f32>,
+    lse: Vec<f32>,
     o_lat: Vec<f32>,
     h_pre2: Vec<f32>,
     h_post2: Vec<f32>,
@@ -4289,54 +4857,38 @@ fn v4_layer_forward_train<B: Backend>(
     let k_idx = layer.idx_wk.forward(be, scratch, &x_norm1, n_tok)?;
     let w_idx = layer.idx_weights.forward(be, scratch, &x_norm1, n_tok)?;
 
-    let mut ctx = vec![0.0f32; n_tok * nh * hd];
-    let mut selected = Vec::with_capacity(n_tok);
-    let mut probs = Vec::with_capacity(n_tok * nh);
     let ih = cfg.index_n_heads;
     let id = cfg.index_head_dim;
+    let index_topk = cfg.index_topk.min(n_tok).max(1);
+    let mut sparse_idx = vec![-1i32; n_tok * index_topk];
+    let mut sparse_len = vec![0i32; n_tok];
     for t in 0..n_tok {
         let sel = v4_select_topk(cfg, &q_idx[t * ih * id..(t + 1) * ih * id], &w_idx[t * ih..(t + 1) * ih], &k_idx, t);
-        for head in 0..nh {
-            let qn = &q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            let qrv = &q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            let mut scs = vec![0.0f32; sel.len()];
-            let mut mx = f32::NEG_INFINITY;
-            for (idx, &ss) in sel.iter().enumerate() {
-                let kv_s = &c_kv[ss * hd..(ss + 1) * hd];
-                let kp_s = &k_pe[ss * rd..(ss + 1) * rd];
-                let mut dot = 0.0f32;
-                for d in 0..hd {
-                    dot += qn[d] * kv_s[d];
-                }
-                for d in 0..rd {
-                    dot += qrv[d] * kp_s[d];
-                }
-                scs[idx] = dot * attn_scale;
-                if scs[idx] > mx {
-                    mx = scs[idx];
-                }
-            }
-            let mut se = 0.0f32;
-            for sc in &mut scs {
-                *sc = (*sc - mx).exp();
-                se += *sc;
-            }
-            let inv_e = 1.0 / se;
-            for sc in &mut scs {
-                *sc *= inv_e;
-            }
-            let dst = &mut ctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            for (idx, &ss) in sel.iter().enumerate() {
-                let p = scs[idx];
-                let kv_s = &c_kv[ss * hd..(ss + 1) * hd];
-                for d in 0..hd {
-                    dst[d] += p * kv_s[d];
-                }
-            }
-            probs.push(scs);
+        let len = sel.len().min(index_topk);
+        sparse_len[t] = len as i32;
+        for (idx, &ss) in sel.iter().take(len).enumerate() {
+            sparse_idx[t * index_topk + idx] = ss as i32;
         }
-        selected.push(sel);
     }
+    let (ctx, lse) = {
+        let mut arena = DevArena::new(be);
+        let d_qn = arena.upload_slice(&q_nope)?;
+        let d_qr = if rd > 0 { arena.upload_slice(&q_rope)? } else { 0 };
+        let d_ckv = arena.upload_slice(&c_kv)?;
+        let d_kp = if rd > 0 { arena.upload_slice(&k_pe)? } else { 0 };
+        let d_si = arena.upload_slice(&sparse_idx)?;
+        let d_sl = arena.upload_slice(&sparse_len)?;
+        let d_out = arena.alloc_typed::<f32>(n_tok * nh * hd)?;
+        let d_lse = arena.alloc_typed::<f32>(n_tok * nh)?;
+        be.ds_csa_attn_fwd(
+            d_qn, d_qr, d_ckv, d_kp, d_ckv, d_si, d_sl, d_out, d_lse,
+            n_tok, n_tok, 0, nh, 1, hd, rd, hd, index_topk, attn_scale,
+        )?;
+        (
+            download::<B, f32>(be, d_out, n_tok * nh * hd)?,
+            download::<B, f32>(be, d_lse, n_tok * nh)?,
+        )
+    };
 
     let mut o_lat = vec![0.0f32; n_tok * cfg.o_lora_rank];
     for grp in 0..g {
@@ -4364,7 +4916,7 @@ fn v4_layer_forward_train<B: Backend>(
 
     let saved = V4Saved {
         h_pre1, h_post1, h_res1, attn_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm,
-        q_nope, q_rope, c_kv_raw, c_kv_inv, c_kv, k_pe, selected, probs, o_lat,
+        q_nope, q_rope, c_kv_raw, c_kv_inv, c_kv, k_pe, sparse_idx, sparse_len, index_topk, ctx, lse, o_lat,
         h_pre2, h_post2, h_res2, ffn_in, inv2, x_norm2, indices, weights, raw_logits, scores,
     };
     Ok((streams_out, saved))
@@ -4401,16 +4953,7 @@ fn v4_layer_backward_train<B: Backend>(
     let mut cos = vec![0.0f32; rd / 2];
     let mut sin = vec![0.0f32; rd / 2];
 
-    let mut dffn_out = vec![0.0f32; n_tok * h];
-    for t in 0..n_tok {
-        for i in 0..m {
-            let wp = s.h_post2[t * m + i];
-            let dso = &dstreams[(t * m + i) * h..(t * m + i + 1) * h];
-            for d in 0..h {
-                dffn_out[t * h + d] += wp * dso[d];
-            }
-        }
-    }
+    let dffn_out = hc_post_backward_dsub_be(be, &layer.ffn_hc, dstreams, &s.h_post2, n_tok)?;
     let mut dx_norm2 = vec![0.0f32; n_tok * h];
     if let Some(ref sh) = layer.shared_experts {
         sh.backward(be, scratch, &s.x_norm2, &dffn_out, n_tok, &mut dx_norm2)?;
@@ -4482,34 +5025,8 @@ fn v4_layer_backward_train<B: Backend>(
     let mut dffn_in = vec![0.0f32; n_tok * h];
     rmsnorm_rows_bwd(&s.ffn_in, &layer.post_attention_layernorm, &s.inv2, &dx_norm2, n_tok, h, &mut dffn_in);
 
-    let mut dstreams_mid = vec![0.0f32; n_tok * m * h];
-    for t in 0..n_tok {
-        for j in 0..m {
-            let dst = &mut dstreams_mid[(t * m + j) * h..(t * m + j + 1) * h];
-            let wp = s.h_pre2[t * m + j];
-            for d in 0..h {
-                dst[d] = wp * dffn_in[t * h + d];
-            }
-            for i in 0..m {
-                let wr = s.h_res2[t * m * m + i * m + j];
-                let dso = &dstreams[(t * m + i) * h..(t * m + i + 1) * h];
-                for d in 0..h {
-                    dst[d] += wr * dso[d];
-                }
-            }
-        }
-    }
-
-    let mut dattn_out = vec![0.0f32; n_tok * h];
-    for t in 0..n_tok {
-        for i in 0..m {
-            let wp = s.h_post1[t * m + i];
-            let dso = &dstreams_mid[(t * m + i) * h..(t * m + i + 1) * h];
-            for d in 0..h {
-                dattn_out[t * h + d] += wp * dso[d];
-            }
-        }
-    }
+    let dstreams_mid = hc_stream_backward_dx_be(be, &layer.ffn_hc, dstreams, &dffn_in, &s.h_pre2, &s.h_res2, n_tok)?;
+    let dattn_out = hc_post_backward_dsub_be(be, &layer.attn_hc, &dstreams_mid, &s.h_post1, n_tok)?;
 
     let mut do_lat = vec![0.0f32; n_tok * cfg.o_lora_rank];
     layer.o_b_proj.backward_lora(
@@ -4539,46 +5056,33 @@ fn v4_layer_backward_train<B: Backend>(
         }
     }
 
-    let mut dq_nope = vec![0.0f32; n_tok * nh * hd];
-    let mut dq_rope = vec![0.0f32; n_tok * nh * rd];
-    let mut dc_kv = vec![0.0f32; n_tok * hd];
-    let mut dk_pe = vec![0.0f32; n_tok * rd];
-    for t in 0..n_tok {
-        let sel = &s.selected[t];
-        for head in 0..nh {
-            let pr = &s.probs[t * nh + head];
-            let dctx_h = &dctx[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            let mut dprobs = vec![0.0f32; sel.len()];
-            let mut dot_pd = 0.0f32;
-            for (idx, &ss) in sel.iter().enumerate() {
-                let kv_s = &s.c_kv[ss * hd..(ss + 1) * hd];
-                let mut dp = 0.0f32;
-                for d in 0..hd {
-                    dp += dctx_h[d] * kv_s[d];
-                    dc_kv[ss * hd + d] += pr[idx] * dctx_h[d];
-                }
-                dprobs[idx] = dp;
-                dot_pd += pr[idx] * dp;
-            }
-            let qn = &s.q_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            let qrv = &s.q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            let dqn = &mut dq_nope[(t * nh + head) * hd..(t * nh + head + 1) * hd];
-            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            for (idx, &ss) in sel.iter().enumerate() {
-                let ds = pr[idx] * (dprobs[idx] - dot_pd) * attn_scale;
-                let kv_s = &s.c_kv[ss * hd..(ss + 1) * hd];
-                let kp_s = &s.k_pe[ss * rd..(ss + 1) * rd];
-                for d in 0..hd {
-                    dqn[d] += ds * kv_s[d];
-                    dc_kv[ss * hd + d] += ds * qn[d];
-                }
-                for d in 0..rd {
-                    dqr[d] += ds * kp_s[d];
-                    dk_pe[ss * rd + d] += ds * qrv[d];
-                }
-            }
-        }
-    }
+    let (dq_nope, mut dq_rope, dc_kv, mut dk_pe) = {
+        let mut arena = DevArena::new(be);
+        let d_qn = arena.upload_slice(&s.q_nope)?;
+        let d_qr = if rd > 0 { arena.upload_slice(&s.q_rope)? } else { 0 };
+        let d_ckv = arena.upload_slice(&s.c_kv)?;
+        let d_kp = if rd > 0 { arena.upload_slice(&s.k_pe)? } else { 0 };
+        let d_out = arena.upload_slice(&s.ctx)?;
+        let d_lse = arena.upload_slice(&s.lse)?;
+        let d_dout = arena.upload_slice(&dctx)?;
+        let d_si = arena.upload_slice(&s.sparse_idx)?;
+        let d_sl = arena.upload_slice(&s.sparse_len)?;
+        let d_dqn = arena.alloc_typed::<f32>(n_tok * nh * hd)?;
+        let d_dqr = if rd > 0 { arena.alloc_typed::<f32>(n_tok * nh * rd)? } else { 0 };
+        let d_dckv = arena.alloc_zeroed::<f32>(n_tok * hd)?;
+        let d_dkp = if rd > 0 { arena.alloc_zeroed::<f32>(n_tok * rd)? } else { 0 };
+        be.ds_csa_attn_bwd(
+            d_qn, d_qr, d_ckv, d_kp, d_ckv, d_out, d_lse, d_dout, d_si, d_sl,
+            d_dqn, d_dqr, d_dckv, d_dkp, d_dckv,
+            n_tok, n_tok, 0, nh, 1, hd, rd, hd, s.index_topk, attn_scale,
+        )?;
+        (
+            download::<B, f32>(be, d_dqn, n_tok * nh * hd)?,
+            if rd > 0 { download::<B, f32>(be, d_dqr, n_tok * nh * rd)? } else { Vec::new() },
+            download::<B, f32>(be, d_dckv, n_tok * hd)?,
+            if rd > 0 { download::<B, f32>(be, d_dkp, n_tok * rd)? } else { Vec::new() },
+        )
+    };
 
     let mut dc_kv_raw = vec![0.0f32; n_tok * hd];
     rmsnorm_rows_bwd(&s.c_kv_raw, &layer.kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, hd, &mut dc_kv_raw);
@@ -4644,24 +5148,8 @@ fn v4_layer_backward_train<B: Backend>(
     let mut dattn_in = vec![0.0f32; n_tok * h];
     rmsnorm_rows_bwd(&s.attn_in, &layer.input_layernorm, &s.inv1, &dx_norm1, n_tok, h, &mut dattn_in);
 
-    let mut dstreams_prev = vec![0.0f32; n_tok * m * h];
-    for t in 0..n_tok {
-        for j in 0..m {
-            let dst = &mut dstreams_prev[(t * m + j) * h..(t * m + j + 1) * h];
-            let wp = s.h_pre1[t * m + j];
-            for d in 0..h {
-                dst[d] = wp * dattn_in[t * h + d];
-            }
-            for i in 0..m {
-                let wr = s.h_res1[t * m * m + i * m + j];
-                let dso = &dstreams_mid[(t * m + i) * h..(t * m + i + 1) * h];
-                for d in 0..h {
-                    dst[d] += wr * dso[d];
-                }
-            }
-        }
-    }
-    let _ = sinkhorn_knopp; // keep import clean
+    let dstreams_prev = hc_stream_backward_dx_be(be, &layer.attn_hc, &dstreams_mid, &dattn_in, &s.h_pre1, &s.h_res1, n_tok)?;
+    let _ = (m, sinkhorn_knopp); // keep import clean
     Ok(dstreams_prev)
 }
 
@@ -4680,6 +5168,7 @@ pub struct DeepSeekV4BackendRunner<B: Backend> {
     pub lora: Option<DeepSeekV4Lora>,
     lora_enabled: bool,
     adam: Option<AdamState>,
+    prefix_cache: DeepSeekPrefixCache,
 }
 
 impl<B: Backend> Drop for DeepSeekV4BackendRunner<B> {
@@ -4736,6 +5225,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             lora: None,
             lora_enabled: true,
             adam: None,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
     }
 
@@ -4769,6 +5259,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             lora: None,
             lora_enabled: true,
             adam: None,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
     }
 
@@ -4785,11 +5276,30 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         self.lora = Some(set);
         self.lora_enabled = true;
         self.adam = Some(AdamState::new(total));
+        self.prefix_cache.clear();
     }
 
     /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
     pub fn set_lora_enabled(&mut self, enabled: bool) {
+        if self.lora_enabled != enabled {
+            self.prefix_cache.clear();
+        }
         self.lora_enabled = enabled;
+    }
+
+    /// Configure the LRU prefix KV-cache memory budget in MiB (`0` disables caching).
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) {
+        self.prefix_cache.set_budget_mb(max_mb);
+    }
+
+    /// Snapshot current prefix KV-cache statistics (`hits`, `misses`, `saved_prefill_tokens`).
+    pub fn prefix_cache_stats(&self) -> DeepSeekPrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    /// Clear all cached prefix KV states.
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_cache.clear();
     }
 
     /// Save LoRA adapters to a safetensors file.
@@ -4805,6 +5315,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         self.lora = Some(set);
         self.lora_enabled = true;
         self.adam = Some(AdamState::new(total));
+        self.prefix_cache.clear();
         Ok(())
     }
 
@@ -4968,6 +5479,88 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             if step + 1 < max_new {
                 logits = self.forward_with_cache(&[next], &mut cache)?;
             }
+        }
+        Ok(generated)
+    }
+
+    /// Autoregressive quantized generation with LRU prefix KV-cache reuse: restores the longest
+    /// matching cached `CsaKvCache` (+ Engram decode state) prefix and only prefills new suffix tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err("deepseek_v4 runner: empty prompt".into());
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+            Some((matched_len, DeepSeekPrefixState::V4(mut cached), exact_logits)) => {
+                if matched_len == prompt.len() {
+                    if let Some(last_l) = exact_logits {
+                        (cached, last_l)
+                    } else {
+                        let l = self.forward_with_cache(&prompt[matched_len - 1..], &mut cached)?;
+                        (cached, l)
+                    }
+                } else {
+                    let l = self.forward_with_cache(&prompt[matched_len..], &mut cached)?;
+                    (cached, l)
+                }
+            }
+            _ => {
+                let mut fresh = CsaKvCache::new(&self.cfg);
+                let l = self.forward_with_cache(prompt, &mut fresh)?;
+                (fresh, l)
+            }
+        };
+        let prompt_last_logits = logits[logits.len() - v..].to_vec();
+        self.prefix_cache.insert(
+            prompt.to_vec(),
+            DeepSeekPrefixState::V4(cache.clone()),
+            prompt_last_logits,
+        );
+
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache)?;
+            }
+        }
+        if cache.seq_len > prompt.len() {
+            let extra = cache.seq_len - prompt.len();
+            let mut full_tokens = Vec::with_capacity(cache.seq_len);
+            full_tokens.extend_from_slice(prompt);
+            full_tokens.extend_from_slice(&generated[..extra]);
+            let end_last_logits = logits[logits.len() - v..].to_vec();
+            self.prefix_cache.insert(
+                full_tokens,
+                DeepSeekPrefixState::V4(cache),
+                end_last_logits,
+            );
         }
         Ok(generated)
     }
@@ -5302,6 +5895,7 @@ pub struct DeepSeekV4PipeRunner<B: Backend> {
     lora_r: usize,
     lora_alpha: f32,
     lora_enabled: bool,
+    prefix_cache: DeepSeekPrefixCache,
 }
 
 impl<B: Backend> DeepSeekV4PipeRunner<B> {
@@ -5386,6 +5980,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
             runner.init_lora(lora_r, lora_alpha, seed);
@@ -5465,6 +6060,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
             runner.init_lora(lora_r, lora_alpha, seed);
@@ -5475,6 +6071,21 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
     /// Return the layer range owned by each pipeline stage.
     pub fn stage_ranges(&self) -> Vec<Range<usize>> {
         self.stages.iter().map(|s| s.range.clone()).collect()
+    }
+
+    /// Configure the LRU prefix KV-cache memory budget in MiB (`0` disables caching).
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) {
+        self.prefix_cache.set_budget_mb(max_mb);
+    }
+
+    /// Snapshot current prefix KV-cache statistics (`hits`, `misses`, `saved_prefill_tokens`).
+    pub fn prefix_cache_stats(&self) -> DeepSeekPrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    /// Clear all cached prefix KV states.
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_cache.clear();
     }
 
     /// Total quantized linear layers across all stages.
@@ -5713,6 +6324,87 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             if step + 1 < max_new {
                 logits = self.forward_with_cache(&[next], &mut cache)?;
             }
+        }
+        Ok(generated)
+    }
+
+    /// Autoregressive multi-stage generation with LRU prefix KV-cache reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err("deepseek_v4 pipe runner: empty prompt".into());
+        }
+        if max_new == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+            Some((matched_len, DeepSeekPrefixState::V4(mut cached), exact_logits)) => {
+                if matched_len == prompt.len() {
+                    if let Some(last_l) = exact_logits {
+                        (cached, last_l)
+                    } else {
+                        let l = self.forward_with_cache(&prompt[matched_len - 1..], &mut cached)?;
+                        (cached, l)
+                    }
+                } else {
+                    let l = self.forward_with_cache(&prompt[matched_len..], &mut cached)?;
+                    (cached, l)
+                }
+            }
+            _ => {
+                let mut fresh = CsaKvCache::new(&self.cfg);
+                let l = self.forward_with_cache(prompt, &mut fresh)?;
+                (fresh, l)
+            }
+        };
+        let prompt_last_logits = logits[logits.len() - v..].to_vec();
+        self.prefix_cache.insert(
+            prompt.to_vec(),
+            DeepSeekPrefixState::V4(cache.clone()),
+            prompt_last_logits,
+        );
+
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let start = logits.len() - v;
+            let last = &mut logits[start..];
+            if let Some(ref mut proc_fn) = on_logits {
+                proc_fn(last);
+            }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache(&[next], &mut cache)?;
+            }
+        }
+        if cache.seq_len > prompt.len() {
+            let extra = cache.seq_len - prompt.len();
+            let mut full_tokens = Vec::with_capacity(cache.seq_len);
+            full_tokens.extend_from_slice(prompt);
+            full_tokens.extend_from_slice(&generated[..extra]);
+            let end_last_logits = logits[logits.len() - v..].to_vec();
+            self.prefix_cache.insert(
+                full_tokens,
+                DeepSeekPrefixState::V4(cache),
+                end_last_logits,
+            );
         }
         Ok(generated)
     }
@@ -6477,6 +7169,143 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(v4_s_err < 1e-4, "V4 single-device vs FP32 CPU ref max_err {v4_s_err}");
         assert!(v4_p_err < 1e-4, "V4 2-stage GPipe vs FP32 CPU ref max_err {v4_p_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v3_and_v4_prefix_cache_multiturn_bit_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("helium_ds_prefix_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+        };
+
+        // 1. DeepSeek-V3 multi-turn + sibling-branch + exact-repeat prefix cache parity
+        let v3_dir = dir.join("v3");
+        let v3_cfg = tiny_v3_cfg();
+        let v3_ref = DeepSeekV3Model::random_tiny(v3_cfg, 303);
+        v3_ref.save_hf_dir(&v3_dir, Dtype::F32).unwrap();
+        let mut v3 = DeepSeekV3BackendRunner::load_hf_dir(HostBackend::new(1), &v3_dir, LinearFormat::F32).unwrap();
+        v3.set_prefix_cache_mb(32);
+
+        let turn1 = vec![2u32, 5, 9, 13];
+        let mut t1_cold_logits = Vec::new();
+        let t1_cold = v3
+            .generate_with_sampler(&turn1, 4, &greedy, 7, &[], Some(&mut |l| t1_cold_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        let mut t1_cached_logits = Vec::new();
+        let t1_cached = v3
+            .generate_with_prefix_cache(&turn1, 4, &greedy, 7, &[], Some(&mut |l| t1_cached_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(t1_cold, t1_cached);
+        assert_eq!(t1_cold_logits, t1_cached_logits);
+        let st1 = v3.prefix_cache_stats();
+        assert_eq!(st1.misses, 1);
+        assert_eq!(st1.hits, 0);
+
+        // Turn 2: multi-turn continuation (turn1 + turn1's generated tokens + new user suffix)
+        let mut turn2 = turn1.clone();
+        turn2.extend_from_slice(&t1_cached);
+        turn2.extend_from_slice(&[4, 8]);
+        let mut t2_cold_logits = Vec::new();
+        let t2_cold = v3
+            .generate_with_sampler(&turn2, 3, &greedy, 11, &[], Some(&mut |l| t2_cold_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        let mut t2_cached_logits = Vec::new();
+        let t2_cached = v3
+            .generate_with_prefix_cache(&turn2, 3, &greedy, 11, &[], Some(&mut |l| t2_cached_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(t2_cold, t2_cached, "V3 multi-turn tokens mismatch");
+        let v3_t2_diff = t2_cold_logits
+            .iter()
+            .zip(t2_cached_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(v3_t2_diff < 1e-5, "V3 multi-turn logits diff {v3_t2_diff}");
+        let st2 = v3.prefix_cache_stats();
+        assert_eq!(st2.hits, 1);
+        assert!(st2.saved_prefill_tokens >= turn1.len() as u64, "expected saved_prefill_tokens >= {}, got {}", turn1.len(), st2.saved_prefill_tokens);
+
+        // Turn 3: exact repeat of turn1 -> hits cached prompt with exact logits (0 prefill tokens)
+        let mut t3_cached_logits = Vec::new();
+        let t3_cached = v3
+            .generate_with_prefix_cache(&turn1, 4, &greedy, 7, &[], Some(&mut |l| t3_cached_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(t1_cold, t3_cached);
+        assert_eq!(t1_cold_logits, t3_cached_logits);
+        let st3 = v3.prefix_cache_stats();
+        assert_eq!(st3.hits, 2);
+        assert!(st3.saved_prefill_tokens >= st2.saved_prefill_tokens + turn1.len() as u64);
+
+        // 2. DeepSeek-V4 multi-turn prefix cache parity (CSA + mHC + hash/sqrtsoftplus routing)
+        let v4_dir = dir.join("v4");
+        let mut v4_cfg = DeepSeekV4Config::tiny_fixture();
+        v4_cfg.num_hash_layers = 1;
+        let v4_ref = DeepSeekV4Model::init_random(v4_cfg, 404);
+        v4_ref.save_hf_dir(&v4_dir, Dtype::F32).unwrap();
+        let mut v4 = DeepSeekV4BackendRunner::load_hf_dir(HostBackend::new(1), &v4_dir, LinearFormat::F32).unwrap();
+        v4.set_prefix_cache_mb(32);
+
+        let v4_t1 = vec![3u32, 7, 11, 15];
+        let mut v4_t1_cold_logits = Vec::new();
+        let v4_t1_cold = v4
+            .generate_with_sampler(&v4_t1, 4, &greedy, 19, &[], Some(&mut |l| v4_t1_cold_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        let mut v4_t1_cached_logits = Vec::new();
+        let v4_t1_cached = v4
+            .generate_with_prefix_cache(&v4_t1, 4, &greedy, 19, &[], Some(&mut |l| v4_t1_cached_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(v4_t1_cold, v4_t1_cached);
+        assert_eq!(v4_t1_cold_logits, v4_t1_cached_logits);
+
+        // Multi-turn continuation on V4
+        let mut v4_t2 = v4_t1.clone();
+        v4_t2.extend_from_slice(&v4_t1_cached);
+        v4_t2.extend_from_slice(&[6, 10]);
+        let mut v4_t2_cold_logits = Vec::new();
+        let v4_t2_cold = v4
+            .generate_with_sampler(&v4_t2, 3, &greedy, 23, &[], Some(&mut |l| v4_t2_cold_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        let mut v4_t2_cached_logits = Vec::new();
+        let v4_t2_cached = v4
+            .generate_with_prefix_cache(&v4_t2, 3, &greedy, 23, &[], Some(&mut |l| v4_t2_cached_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(v4_t2_cold, v4_t2_cached, "V4 multi-turn tokens mismatch");
+        let v4_t2_diff = v4_t2_cold_logits
+            .iter()
+            .zip(v4_t2_cached_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(v4_t2_diff < 1e-5, "V4 multi-turn logits diff {v4_t2_diff}");
+        let v4_st = v4.prefix_cache_stats();
+        assert!(v4_st.hits >= 1);
+        assert!(v4_st.saved_prefill_tokens >= v4_t1.len() as u64);
+
+        // 3. Direct LRU eviction test on DeepSeekPrefixCache
+        let mut lru = DeepSeekPrefixCache::new(2, 1024 * 1024);
+        let mk_v3 = |len: usize| {
+            let mut c = MlaKvCache::new(&tiny_v3_cfg());
+            let d = c.entry_dim();
+            for l in &mut c.layers {
+                l.resize(len * d, 0.0);
+            }
+            c.seq_len = len;
+            DeepSeekPrefixState::V3(c)
+        };
+        lru.insert(vec![1, 2], mk_v3(2), vec![0.0; 4]);
+        lru.insert(vec![3, 4], mk_v3(2), vec![0.0; 4]);
+        // Touch [1, 2] so [3, 4] becomes LRU
+        assert!(lru.longest_prefix_match(&[1, 2, 9]).is_some());
+        // Insert [5, 6] -> must evict [3, 4], keeping [1, 2] and [5, 6]
+        lru.insert(vec![5, 6], mk_v3(2), vec![0.0; 4]);
+        assert_eq!(lru.stats().entries, 2);
+        assert!(lru.longest_prefix_match(&[3, 4, 9]).is_none());
+        assert!(lru.longest_prefix_match(&[1, 2, 9]).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

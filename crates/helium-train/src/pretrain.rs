@@ -14,6 +14,13 @@ fn cursor_path_for(ckpt: &Path) -> PathBuf {
     ckpt.with_extension("cursor.json")
 }
 
+fn compute_doc_ids_i32(inputs: &[i32], batch_size: usize, seq_len: usize, eos_id: i32) -> Vec<i32> {
+    compute_doc_ids_batch(inputs, batch_size, seq_len, eos_id)
+        .into_iter()
+        .map(|d| d as i32)
+        .collect()
+}
+
 /// Run causal language-model pretraining using `CudaDeviceTrainer` (when available) or host `AdamW`/`MuonAdamW`.
 pub fn train_pretrain<D: BatchSource>(
     model_cfg: ModelConfig,
@@ -57,8 +64,7 @@ pub fn train_pretrain<D: BatchSource>(
     };
 
     let mut cuda_trainers: Vec<helium_kernels::CudaDeviceTrainer> = Vec::new();
-    let allow_cuda_trainer = train_cfg.optimizer == OptimizerKind::AdamW && !train_cfg.doc_mask;
-    if allow_cuda_trainer && helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
+    if helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
         for &dev_id in &devices {
             match create_cuda_trainer_on_device(
                 &model,
@@ -177,9 +183,20 @@ pub fn train_pretrain<D: BatchSource>(
             for _ in 0..train_cfg.grad_accum_steps {
                 let (inputs, targets) =
                     dataset.sample_batch(train_cfg.batch_size, train_cfg.seq_len, &mut rng);
-                let (loss, _) = ct.forward_backward(
+                let doc_ids_buf = if train_cfg.doc_mask {
+                    Some(compute_doc_ids_i32(
+                        &inputs,
+                        train_cfg.batch_size,
+                        train_cfg.seq_len,
+                        train_cfg.eos_id,
+                    ))
+                } else {
+                    None
+                };
+                let (loss, _) = ct.forward_backward_masked(
                     &inputs,
                     &targets,
+                    doc_ids_buf.as_deref(),
                     train_cfg.batch_size,
                     train_cfg.seq_len,
                     IGNORE_INDEX,
@@ -199,6 +216,8 @@ pub fn train_pretrain<D: BatchSource>(
             let mut dev_losses = vec![0.0f32; n_dev];
             let bs = train_cfg.batch_size;
             let sl = train_cfg.seq_len;
+            let use_doc_mask = train_cfg.doc_mask;
+            let eos_id = train_cfg.eos_id;
             std::thread::scope(|s| {
                 for ((ct, batches), loss_slot) in cuda_trainers
                     .iter()
@@ -209,7 +228,19 @@ pub fn train_pretrain<D: BatchSource>(
                         ct.zero_grad();
                         let mut acc = 0.0f32;
                         for (inputs, targets) in batches {
-                            let (loss, _) = ct.forward_backward(inputs, targets, bs, sl, IGNORE_INDEX);
+                            let doc_ids_buf = if use_doc_mask {
+                                Some(compute_doc_ids_i32(inputs, bs, sl, eos_id))
+                            } else {
+                                None
+                            };
+                            let (loss, _) = ct.forward_backward_masked(
+                                inputs,
+                                targets,
+                                doc_ids_buf.as_deref(),
+                                bs,
+                                sl,
+                                IGNORE_INDEX,
+                            );
                             acc += loss / per_dev_accum as f32;
                         }
                         *loss_slot = acc;
@@ -275,22 +306,39 @@ pub fn train_pretrain<D: BatchSource>(
             opt.step += 1;
             let lr = opt.current_lr();
             let inv = 1.0 / train_cfg.grad_accum_steps as f32;
-            let gn = cuda_trainers[0].adamw_step(
-                inv,
-                lr,
-                opt.config.beta1,
-                opt.config.beta2,
-                opt.config.eps,
-                opt.config.weight_decay,
-                opt.config.grad_clip,
-                opt.step,
-            );
+            let gn = match train_cfg.optimizer {
+                OptimizerKind::Muon => cuda_trainers[0].muon_step(
+                    inv,
+                    lr,
+                    opt.current_muon_lr(),
+                    opt.config.muon_momentum,
+                    opt.config.beta1,
+                    opt.config.beta2,
+                    opt.config.eps,
+                    opt.config.weight_decay,
+                    opt.config.grad_clip,
+                    opt.step,
+                ),
+                OptimizerKind::AdamW => cuda_trainers[0].adamw_step(
+                    inv,
+                    lr,
+                    opt.config.beta1,
+                    opt.config.beta2,
+                    opt.config.eps,
+                    opt.config.weight_decay,
+                    opt.config.grad_clip,
+                    opt.step,
+                ),
+            };
             (gn, lr)
         } else if cuda_trainers.len() > 1 {
             opt.step += 1;
             let lr = opt.current_lr();
+            let muon_lr = opt.current_muon_lr();
             let inv = 1.0 / per_dev_accum as f32;
-            let (b1, b2, eps, wd, clip, step_num) = (
+            let opt_kind = train_cfg.optimizer;
+            let (muon_mom, b1, b2, eps, wd, clip, step_num) = (
+                opt.config.muon_momentum,
                 opt.config.beta1,
                 opt.config.beta2,
                 opt.config.eps,
@@ -302,7 +350,14 @@ pub fn train_pretrain<D: BatchSource>(
             std::thread::scope(|s| {
                 for (ct, gn_slot) in cuda_trainers.iter().zip(gnorms.iter_mut()) {
                     s.spawn(move || {
-                        *gn_slot = ct.adamw_step(inv, lr, b1, b2, eps, wd, clip, step_num);
+                        *gn_slot = match opt_kind {
+                            OptimizerKind::Muon => ct.muon_step(
+                                inv, lr, muon_lr, muon_mom, b1, b2, eps, wd, clip, step_num,
+                            ),
+                            OptimizerKind::AdamW => {
+                                ct.adamw_step(inv, lr, b1, b2, eps, wd, clip, step_num)
+                            }
+                        };
                     });
                 }
             });
@@ -337,7 +392,24 @@ pub fn train_pretrain<D: BatchSource>(
                     let (vi, vt) =
                         dataset.sample_domain_val_batch(d, train_cfg.batch_size, train_cfg.seq_len, &mut erng);
                     let (l, v) = if let Some(ct) = cuda_trainers.first() {
-                        ct.eval_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+                        let vdoc = if train_cfg.doc_mask {
+                            Some(compute_doc_ids_i32(
+                                &vi,
+                                train_cfg.batch_size,
+                                train_cfg.seq_len,
+                                train_cfg.eos_id,
+                            ))
+                        } else {
+                            None
+                        };
+                        ct.eval_loss_masked(
+                            &vi,
+                            &vt,
+                            vdoc.as_deref(),
+                            train_cfg.batch_size,
+                            train_cfg.seq_len,
+                            IGNORE_INDEX,
+                        )
                     } else if train_cfg.doc_mask {
                         let vdoc = compute_doc_ids_batch(
                             &vi,
@@ -680,4 +752,81 @@ fn cuda_selftest_inner(cfg: ModelConfig) -> Result<String, String> {
     }
     report.push_str(&format!("PASS (max |cpu-gpu| loss difference {worst:.4})\n"));
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PackedDocSource {
+        eos_id: i32,
+    }
+
+    impl BatchSource for PackedDocSource {
+        fn sample_batch(&self, batch_size: usize, seq_len: usize, _rng: &mut Rng) -> (Vec<i32>, Vec<i32>) {
+            let mut inputs = Vec::with_capacity(batch_size * seq_len);
+            let mut targets = Vec::with_capacity(batch_size * seq_len);
+            for b in 0..batch_size {
+                for t in 0..seq_len {
+                    // Place an EOS boundary halfway through each sequence to exercise doc_mask.
+                    let tok = if t == seq_len / 2 {
+                        self.eos_id
+                    } else {
+                        ((b * 13 + t * 3 + 5) % 60 + 2) as i32
+                    };
+                    let nxt = ((b * 13 + (t + 1) * 3 + 5) % 60 + 2) as i32;
+                    inputs.push(tok);
+                    targets.push(nxt);
+                }
+            }
+            (inputs, targets)
+        }
+    }
+
+    #[test]
+    fn test_pretrain_muon_with_doc_mask_runs_cleanly() {
+        let mut model_cfg = ModelConfig::nano(64);
+        model_cfg.dim = 32;
+        model_cfg.hidden_dim = 64;
+        model_cfg.n_layers = 1;
+        model_cfg.n_heads = 2;
+        model_cfg.n_kv_heads = 1;
+        model_cfg.head_dim = 16;
+        model_cfg.max_seq_len = 16;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "helium_muon_docmask_test_{}.hsf",
+            std::process::id()
+        ));
+        let train_cfg = TrainConfig {
+            steps: 3,
+            batch_size: 2,
+            seq_len: 12,
+            grad_accum_steps: 1,
+            lr: 1e-3,
+            min_lr: 1e-4,
+            warmup_steps: 1,
+            optimizer: OptimizerKind::Muon,
+            muon_lr: 0.02,
+            muon_momentum: 0.95,
+            doc_mask: true,
+            eos_id: 1,
+            eval_every: 3,
+            eval_batches: 1,
+            save_every: 0,
+            log_every: 10,
+            checkpoint_out: tmp.clone(),
+            ..Default::default()
+        };
+
+        let src = PackedDocSource { eos_id: 1 };
+        let model = train_pretrain(model_cfg, train_cfg, &src).expect("muon + doc_mask pretrain");
+        for p in model.params() {
+            assert!(p.data.iter().all(|x| x.is_finite()), "non-finite weight after muon + doc_mask step");
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("metrics.jsonl"));
+        let _ = std::fs::remove_file(tmp.with_extension("best.hsf"));
+        let _ = std::fs::remove_file(tmp.with_extension("cursor.json"));
+    }
 }

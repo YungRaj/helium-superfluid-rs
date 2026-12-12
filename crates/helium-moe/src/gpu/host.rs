@@ -1226,6 +1226,166 @@ impl Backend for HostBackend {
         }
         Ok(())
     }
+
+    fn ds_sinkhorn_mhc_bwd(
+        &self, streams: DPtr, proj: DPtr, base: DPtr, norm_x: DPtr, scale: [f32; 3], sublayer_out: DPtr, dstreams_out: DPtr, dsub_in: DPtr,
+        h_pre_in: DPtr, h_post_in: DPtr, h_res_in: DPtr, dx_streams: DPtr, dsub_out: DPtr, dproj_out: DPtr, dbase: DPtr, dfn: DPtr, dscale: DPtr,
+        seq: usize, hc_mult: usize, hidden: usize, sinkhorn_iters: usize, eps: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_sinkhorn_mhc_bwd(
+                    streams, proj, base, norm_x, scale, sublayer_out, dstreams_out, dsub_in, h_pre_in, h_post_in, h_res_in, dx_streams, dsub_out,
+                    dproj_out, dbase, dfn, dscale, seq, hc_mult, hidden, sinkhorn_iters, eps,
+                )
+            }));
+        }
+        let pdim = 2 * hc_mult + hc_mult * hc_mult;
+        let streams_v = if streams != 0 { Some(self.rd::<f32>(streams, seq * hc_mult * hidden)?) } else { None };
+        let proj_v = if proj != 0 { Some(self.rd::<f32>(proj, seq * pdim)?) } else { None };
+        let base_v = if base != 0 { Some(self.rd::<f32>(base, pdim)?) } else { None };
+        let norm_x_v = if norm_x != 0 { Some(self.rd::<f32>(norm_x, seq * hidden)?) } else { None };
+        let sub_v = if sublayer_out != 0 { Some(self.rd::<f32>(sublayer_out, seq * hidden)?) } else { None };
+        let dstreams_v = if dstreams_out != 0 { Some(self.rd::<f32>(dstreams_out, seq * hc_mult * hidden)?) } else { None };
+        let dsub_in_v = if dsub_in != 0 { Some(self.rd::<f32>(dsub_in, seq * hidden)?) } else { None };
+        let hp_v = if h_pre_in != 0 { Some(self.rd::<f32>(h_pre_in, seq * hc_mult)?) } else { None };
+        let hpo_v = if h_post_in != 0 { Some(self.rd::<f32>(h_post_in, seq * hc_mult)?) } else { None };
+        let hr_v = if h_res_in != 0 { Some(self.rd::<f32>(h_res_in, seq * hc_mult * hc_mult)?) } else { None };
+
+        let mut dx_v = if dx_streams != 0 { Some(vec![0.0f32; seq * hc_mult * hidden]) } else { None };
+        let mut dy_v = if dsub_out != 0 { Some(vec![0.0f32; seq * hidden]) } else { None };
+        let mut dp_v = if dproj_out != 0 { Some(vec![0.0f32; seq * pdim]) } else { None };
+        let mut db_v = if dbase != 0 { Some(self.rd::<f32>(dbase, pdim)?) } else { None };
+        let mut df_v = if dfn != 0 { Some(self.rd::<f32>(dfn, pdim * hidden)?) } else { None };
+        let mut ds_v = if dscale != 0 { Some(self.rd::<f32>(dscale, 3)?) } else { None };
+
+        helium_kernels::ds_sinkhorn_mhc_bwd_cpu(
+            streams_v.as_deref(),
+            proj_v.as_deref(),
+            base_v.as_deref(),
+            norm_x_v.as_deref(),
+            scale,
+            sub_v.as_deref(),
+            dstreams_v.as_deref(),
+            dsub_in_v.as_deref(),
+            hp_v.as_deref(),
+            hpo_v.as_deref(),
+            hr_v.as_deref(),
+            dx_v.as_deref_mut(),
+            dy_v.as_deref_mut(),
+            dp_v.as_deref_mut(),
+            db_v.as_deref_mut(),
+            df_v.as_deref_mut(),
+            ds_v.as_deref_mut(),
+            seq,
+            hc_mult,
+            hidden,
+            sinkhorn_iters,
+            eps,
+        )?;
+
+        if let Some(ref v) = dx_v {
+            self.wr(dx_streams, v)?;
+        }
+        if let Some(ref v) = dy_v {
+            self.wr(dsub_out, v)?;
+        }
+        if let Some(ref v) = dp_v {
+            self.wr(dproj_out, v)?;
+        }
+        if let Some(ref v) = db_v {
+            self.wr(dbase, v)?;
+        }
+        if let Some(ref v) = df_v {
+            self.wr(dfn, v)?;
+        }
+        if let Some(ref v) = ds_v {
+            self.wr(dscale, v)?;
+        }
+        Ok(())
+    }
+
+    fn ds_csa_attn_bwd(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, sparse_idx: DPtr, sparse_len: DPtr,
+        dq_nope: DPtr, dq_rope: DPtr, dk_nope: DPtr, dk_pe: DPtr, dv: DPtr, n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize,
+        n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, index_topk: usize, scale: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_csa_attn_bwd(
+                    q_nope, q_rope, k_nope, k_pe, v, out, lse, dout, sparse_idx, sparse_len, dq_nope, dq_rope, dk_nope, dk_pe, dv, n_q, total_kv,
+                    start_pos, n_heads, n_kv_heads, nope_dim, rope_dim, v_dim, index_topk, scale,
+                )
+            }));
+        }
+        let qn_v = self.rd::<f32>(q_nope, n_q * n_heads * nope_dim)?;
+        let qr_v = if rope_dim > 0 && q_rope != 0 { Some(self.rd::<f32>(q_rope, n_q * n_heads * rope_dim)?) } else { None };
+        let kn_v = self.rd::<f32>(k_nope, total_kv * n_kv_heads * nope_dim)?;
+        let kp_v = if rope_dim > 0 && k_pe != 0 { Some(self.rd::<f32>(k_pe, total_kv * rope_dim)?) } else { None };
+        let vv = self.rd::<f32>(v, total_kv * n_kv_heads * v_dim)?;
+        let ov = self.rd::<f32>(out, n_q * n_heads * v_dim)?;
+        let lv = if lse != 0 { Some(self.rd::<f32>(lse, n_q * n_heads)?) } else { None };
+        let dov = self.rd::<f32>(dout, n_q * n_heads * v_dim)?;
+        let si_v = if sparse_idx != 0 { Some(self.rd::<i32>(sparse_idx, n_q * index_topk)?) } else { None };
+        let sl_v = if sparse_len != 0 { Some(self.rd::<i32>(sparse_len, n_q)?) } else { None };
+
+        let mut dqn_v = vec![0.0f32; n_q * n_heads * nope_dim];
+        let mut dqr_v = if rope_dim > 0 && dq_rope != 0 { Some(vec![0.0f32; n_q * n_heads * rope_dim]) } else { None };
+        let mut dkn_v = self.rd::<f32>(dk_nope, total_kv * n_kv_heads * nope_dim)?;
+        let mut dkp_v = if rope_dim > 0 && dk_pe != 0 { Some(self.rd::<f32>(dk_pe, total_kv * rope_dim)?) } else { None };
+        let aliased = dk_nope == dv;
+        let mut dv_v = if aliased {
+            vec![0.0f32; total_kv * n_kv_heads * v_dim]
+        } else {
+            self.rd::<f32>(dv, total_kv * n_kv_heads * v_dim)?
+        };
+
+        helium_kernels::ds_csa_attn_bwd_cpu(
+            &qn_v,
+            qr_v.as_deref(),
+            &kn_v,
+            kp_v.as_deref(),
+            &vv,
+            &ov,
+            lv.as_deref(),
+            &dov,
+            si_v.as_deref(),
+            sl_v.as_deref(),
+            &mut dqn_v,
+            dqr_v.as_deref_mut(),
+            &mut dkn_v,
+            dkp_v.as_deref_mut(),
+            &mut dv_v,
+            n_q,
+            total_kv,
+            start_pos,
+            n_heads,
+            n_kv_heads,
+            nope_dim,
+            rope_dim,
+            v_dim,
+            index_topk,
+            scale,
+        )?;
+
+        self.wr(dq_nope, &dqn_v)?;
+        if let Some(ref v) = dqr_v {
+            self.wr(dq_rope, v)?;
+        }
+        if aliased {
+            for (a, b) in dkn_v.iter_mut().zip(dv_v.iter()) {
+                *a += b;
+            }
+            self.wr(dk_nope, &dkn_v)?;
+        } else {
+            self.wr(dk_nope, &dkn_v)?;
+            self.wr(dv, &dv_v)?;
+        }
+        if let Some(ref v) = dkp_v {
+            self.wr(dk_pe, v)?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

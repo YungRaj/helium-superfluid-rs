@@ -123,6 +123,80 @@ int32_t hsf_ds_csa_attn_fwd(
     int32_t index_topk,
     float scale);
 
+/* Exact backward pass for DeepSeek-V4 mHC Sinkhorn-Knopp + H_pre/H_post/H_res stream mixing.
+ *
+ * Modes:
+ *   - Full (proj != NULL && base != NULL): recomputes H_pre, H_post, and Sinkhorn-Knopp H_res,
+ *     writes dx_streams / dsub_out / dproj_out (all optional, overwritten), and accumulates (+=)
+ *     parameter gradients into dbase [pdim], dfn [pdim, hidden] (requires norm_x != NULL), and
+ *     dscale [3] via atomicAdd.
+ *   - Stream-only (proj == NULL): reads precomputed h_pre_in [seq, M], h_post_in [seq, M],
+ *     h_res_in [seq, M, M] and writes dx_streams [seq, M, hidden] and/or dsub_out [seq, hidden].
+ *
+ * Supports hc_mult in [1, 16]. */
+int32_t hsf_ds_sinkhorn_mhc_bwd(
+    const float* streams,
+    const float* proj,
+    const float* base,
+    const float* norm_x,
+    float scale_pre,
+    float scale_post,
+    float scale_res,
+    const float* sublayer_out,
+    const float* dstreams_out,
+    const float* dsub_in,
+    const float* h_pre_in,
+    const float* h_post_in,
+    const float* h_res_in,
+    float* dx_streams,
+    float* dsub_out,
+    float* dproj_out,
+    float* dbase,
+    float* dfn,
+    float* dscale,
+    int32_t seq,
+    int32_t hc_mult,
+    int32_t hidden,
+    int32_t sinkhorn_iters,
+    float eps);
+
+/* Exact backward pass for DeepSeek-V3 MLA / DeepSeek-V4 CSA causal attention (dense or sparse
+ * Lightning Indexer mask).
+ *   out:        [n_q, n_heads, v_dim] forward attention output
+ *   lse:        optional [n_q, n_heads] log-sum-exp from forward (recomputed on the fly if NULL)
+ *   dout:       [n_q, n_heads, v_dim] upstream gradient
+ *   dq_nope:    [n_q, n_heads, nope_dim] (overwritten)
+ *   dq_rope:    [n_q, n_heads, rope_dim] (overwritten; may be NULL if rope_dim == 0)
+ *   dk_nope:    [total_kv, n_kv_heads, nope_dim] (accumulated via atomicAdd; caller must zero)
+ *   dk_pe:      [total_kv, rope_dim] (accumulated via atomicAdd; may be NULL if rope_dim == 0)
+ *   dv:         [total_kv, n_kv_heads, v_dim] (accumulated via atomicAdd; may alias dk_nope in CSA) */
+int32_t hsf_ds_csa_attn_bwd(
+    const float* q_nope,
+    const float* q_rope,
+    const float* k_nope,
+    const float* k_pe,
+    const float* v,
+    const float* out,
+    const float* lse,
+    const float* dout,
+    const int32_t* sparse_idx,
+    const int32_t* sparse_len,
+    float* dq_nope,
+    float* dq_rope,
+    float* dk_nope,
+    float* dk_pe,
+    float* dv,
+    int32_t n_q,
+    int32_t total_kv,
+    int32_t start_pos,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t nope_dim,
+    int32_t rope_dim,
+    int32_t v_dim,
+    int32_t index_topk,
+    float scale);
+
 #ifdef __cplusplus
 }
 #endif

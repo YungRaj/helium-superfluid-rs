@@ -10,7 +10,246 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub mod client;
-pub use client::{http_post_json, openai_tool_definitions, run_agent_remote, RemoteAgentConfig};
+pub mod session;
+pub use client::{
+    http_post_json, http_post_json_sse, openai_tool_definitions, run_agent_remote,
+    run_agent_remote_with_hooks, RemoteAgentConfig, SseResponse,
+};
+pub use session::{AgentMessage, AgentSession, AgentToolCall, SESSION_VERSION};
+
+/// Controls whether mutating tools (`write_file`, `edit_file`, `run_command`) require user confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ApprovalMode {
+    /// Execute all tools without prompting (default for non-interactive / CI usage).
+    #[default]
+    AutoApprove,
+    /// Show a unified diff or command preview and ask `[y/N/a(ll)]` before mutating tools.
+    Prompt,
+}
+
+/// Decision returned by an approval callback for a mutating tool invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// Allow this single tool invocation.
+    Approve,
+    /// Deny this tool invocation and return a `"denied by user"` tool result to the model.
+    Deny,
+    /// Allow this invocation and switch the session to [`ApprovalMode::AutoApprove`].
+    ApproveAll,
+}
+
+/// Preview payload passed to an [`ApproveFn`] before executing a mutating tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub tool_name: String,
+    pub summary: String,
+    pub preview: String,
+}
+
+/// Injectable callback type for approving or denying mutating tool calls.
+pub type ApproveFn<'a> = dyn FnMut(&ApprovalRequest) -> ApprovalDecision + 'a;
+
+/// Interactive terminal prompt `[y/N/a(ll)]` for [`ApprovalMode::Prompt`].
+pub fn prompt_terminal_approval(req: &ApprovalRequest) -> ApprovalDecision {
+    println!("\n[approval required] {}", req.summary);
+    if !req.preview.is_empty() {
+        println!("{}", req.preview);
+    }
+    print!("Approve {}? [y/N/a(ll)]: ", req.tool_name);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return ApprovalDecision::Deny;
+    }
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => ApprovalDecision::Approve,
+        "a" | "all" => ApprovalDecision::ApproveAll,
+        _ => ApprovalDecision::Deny,
+    }
+}
+
+/// Produce a clean pure-Rust unified diff preview between `old` and `new` for `path`.
+pub fn preview_edit_diff(old: &str, new: &str, path: &str) -> String {
+    let old_lines: Vec<&str> = if old.is_empty() {
+        Vec::new()
+    } else {
+        old.lines().collect()
+    };
+    let new_lines: Vec<&str> = if new.is_empty() {
+        Vec::new()
+    } else {
+        new.lines().collect()
+    };
+
+    if old_lines == new_lines {
+        return format!("--- a/{path}\n+++ b/{path}\n(no changes)");
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DiffOp<'a> {
+        Equal(&'a str),
+        Delete(&'a str),
+        Insert(&'a str),
+    }
+
+    let ops: Vec<DiffOp<'_>> = if old_lines.len().saturating_mul(new_lines.len()) <= 250_000 {
+        let m = old_lines.len();
+        let n = new_lines.len();
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_lines[i] == new_lines[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(m + n);
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old_lines[i] == new_lines[j] {
+                out.push(DiffOp::Equal(old_lines[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                out.push(DiffOp::Delete(old_lines[i]));
+                i += 1;
+            } else {
+                out.push(DiffOp::Insert(new_lines[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            out.push(DiffOp::Delete(old_lines[i]));
+            i += 1;
+        }
+        while j < n {
+            out.push(DiffOp::Insert(new_lines[j]));
+            j += 1;
+        }
+        out
+    } else {
+        // Fallback for very large files: trim shared prefix/suffix and emit one hunk.
+        let mut prefix = 0;
+        while prefix < old_lines.len()
+            && prefix < new_lines.len()
+            && old_lines[prefix] == new_lines[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < (old_lines.len() - prefix)
+            && suffix < (new_lines.len() - prefix)
+            && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let mut out = Vec::new();
+        for &l in &old_lines[..prefix] {
+            out.push(DiffOp::Equal(l));
+        }
+        for &l in &old_lines[prefix..old_lines.len() - suffix] {
+            out.push(DiffOp::Delete(l));
+        }
+        for &l in &new_lines[prefix..new_lines.len() - suffix] {
+            out.push(DiffOp::Insert(l));
+        }
+        for &l in &old_lines[old_lines.len() - suffix..] {
+            out.push(DiffOp::Equal(l));
+        }
+        out
+    };
+
+    // Track 1-based line numbers before each op.
+    let mut old_ln = 1usize;
+    let mut new_ln = 1usize;
+    let mut annotated: Vec<(DiffOp<'_>, usize, usize)> = Vec::with_capacity(ops.len());
+    for op in ops {
+        annotated.push((op, old_ln, new_ln));
+        match op {
+            DiffOp::Equal(_) => {
+                old_ln += 1;
+                new_ln += 1;
+            }
+            DiffOp::Delete(_) => old_ln += 1,
+            DiffOp::Insert(_) => new_ln += 1,
+        }
+    }
+
+    // Group changed ops with 3 lines of surrounding context.
+    let context = 3usize;
+    let change_indices: Vec<usize> = annotated
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (op, _, _))| (!matches!(op, DiffOp::Equal(_))).then_some(idx))
+        .collect();
+
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(context);
+        let end = (idx + context + 1).min(annotated.len());
+        if let Some(last) = hunks.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        hunks.push((start, end));
+    }
+
+    let mut out = format!("--- a/{path}\n+++ b/{path}");
+    for (start, end) in hunks {
+        let slice = &annotated[start..end];
+        let old_count = slice
+            .iter()
+            .filter(|(op, _, _)| matches!(op, DiffOp::Equal(_) | DiffOp::Delete(_)))
+            .count();
+        let new_count = slice
+            .iter()
+            .filter(|(op, _, _)| matches!(op, DiffOp::Equal(_) | DiffOp::Insert(_)))
+            .count();
+        let old_start = if old_count == 0 {
+            slice[0].1.saturating_sub(1)
+        } else {
+            slice[0].1
+        };
+        let new_start = if new_count == 0 {
+            slice[0].2.saturating_sub(1)
+        } else {
+            slice[0].2
+        };
+        out.push_str(&format!(
+            "\n@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        ));
+        for (op, _, _) in slice {
+            match op {
+                DiffOp::Equal(l) => {
+                    out.push_str("\n ");
+                    out.push_str(l);
+                }
+                DiffOp::Delete(l) => {
+                    out.push_str("\n-");
+                    out.push_str(l);
+                }
+                DiffOp::Insert(l) => {
+                    out.push_str("\n+");
+                    out.push_str(l);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if the tool only reads workspace state and is safe to run in parallel.
+pub(crate) fn is_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_dir" | "list_files" | "find_files" | "grep_search" | "rag_search"
+    )
+}
 
 /// Runtime configuration for autonomous agent loops and interactive REPL sessions.
 #[derive(Clone, Debug)]
@@ -31,6 +270,8 @@ pub struct AgentConfig {
     pub rag_index: Option<PathBuf>,
     /// Number of top RAG chunks to inject into the prompt.
     pub rag_top_k: usize,
+    /// Approval policy for mutating tools (`write_file`, `edit_file`, `run_command`).
+    pub approval_mode: ApprovalMode,
 }
 
 impl Default for AgentConfig {
@@ -44,6 +285,7 @@ impl Default for AgentConfig {
             skills_dir: None,
             rag_index: None,
             rag_top_k: 3,
+            approval_mode: ApprovalMode::AutoApprove,
         }
     }
 }
@@ -266,6 +508,74 @@ fn find_recursive(dir: &Path, root: &Path, pat: &str, out: &mut Vec<String>) {
     }
 }
 
+pub(crate) fn build_approval_request(workspace: &Path, call: &ToolCall) -> Option<ApprovalRequest> {
+    match call.name.as_str() {
+        "write_file" => {
+            let (Some(rel), Some(content)) = (&call.path, &call.content) else {
+                return None;
+            };
+            let resolved = resolve_safe_path(workspace, rel).ok()?;
+            let old = fs::read_to_string(&resolved).unwrap_or_default();
+            Some(ApprovalRequest {
+                tool_name: "write_file".to_string(),
+                summary: format!("write_file {rel} ({} bytes)", content.len()),
+                preview: preview_edit_diff(&old, content, rel),
+            })
+        }
+        "edit_file" => {
+            let (Some(rel), Some(target), Some(replacement)) =
+                (&call.path, &call.target, &call.replacement)
+            else {
+                return None;
+            };
+            let resolved = resolve_safe_path(workspace, rel).ok()?;
+            let old = fs::read_to_string(&resolved).ok()?;
+            if !old.contains(target.as_str()) {
+                return None;
+            }
+            let new = old.replacen(target.as_str(), replacement.as_str(), 1);
+            Some(ApprovalRequest {
+                tool_name: "edit_file".to_string(),
+                summary: format!("edit_file {rel}"),
+                preview: preview_edit_diff(&old, &new, rel),
+            })
+        }
+        "run_command" => {
+            let cmd = call.command.as_ref()?;
+            Some(ApprovalRequest {
+                tool_name: "run_command".to_string(),
+                summary: format!("run_command: {cmd}"),
+                preview: format!("$ {cmd}"),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn execute_tool_with_approval(
+    workspace: &Path,
+    call: &ToolCall,
+    rag: Option<&RagIndex>,
+    rag_top_k: usize,
+    approval_mode: &mut ApprovalMode,
+    approver: &mut ApproveFn<'_>,
+) -> String {
+    if *approval_mode == ApprovalMode::Prompt {
+        if let Some(req) = build_approval_request(workspace, call) {
+            match approver(&req) {
+                ApprovalDecision::Approve => {}
+                ApprovalDecision::ApproveAll => {
+                    *approval_mode = ApprovalMode::AutoApprove;
+                }
+                ApprovalDecision::Deny => {
+                    return format!("denied by user: {}", req.summary);
+                }
+            }
+        }
+    }
+    execute_tool(workspace, call, rag, rag_top_k)
+}
+
 pub(crate) fn execute_tool(workspace: &Path, call: &ToolCall, rag: Option<&RagIndex>, rag_top_k: usize) -> String {
     match call.name.as_str() {
         "rag_search" => {
@@ -438,6 +748,8 @@ pub fn run_agent<M: InferModel>(
     let mut rng = Rng::new(cfg.seed);
     let mut logits = model.forward_infer(&history, &mut kv)?;
     let mut full_assistant_output = String::new();
+    let mut approval_mode = cfg.approval_mode;
+    let mut approver = prompt_terminal_approval;
     let eos = tok.eos_id();
     let im_end = tok.im_end_id();
 
@@ -475,7 +787,14 @@ pub fn run_agent<M: InferModel>(
         if turn_text.contains("<|tool_call|>") {
             let obs = match parse_tool_call(&turn_text) {
                 Ok(Some(call)) => {
-                    let result = execute_tool(&cfg.workspace, &call, rag.as_ref(), cfg.rag_top_k);
+                    let result = execute_tool_with_approval(
+                        &cfg.workspace,
+                        &call,
+                        rag.as_ref(),
+                        cfg.rag_top_k,
+                        &mut approval_mode,
+                        &mut approver,
+                    );
                     format!("\n<|tool_result|>\n{result}\n<|/tool_result|>\n")
                 }
                 Ok(None) => String::new(),

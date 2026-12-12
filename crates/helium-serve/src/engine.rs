@@ -23,7 +23,33 @@ pub struct ParsedToolCall {
     pub arguments: String,
 }
 
-/// One chat message (OpenAI schema subset).
+/// One multimodal image attachment parsed from an OpenAI `image_url` content part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageInput {
+    /// Image URL or `data:image/<fmt>;base64,...` data URI.
+    pub url: String,
+    /// Optional OpenAI detail hint (`"auto"`, `"low"`, `"high"`).
+    pub detail: Option<String>,
+}
+
+impl ImageInput {
+    /// Decode a `data:image/<fmt>;base64,...` URI into an `RgbImage`.
+    pub fn decode_rgb(&self) -> Result<helium_core::vision::RgbImage, String> {
+        helium_core::vision::RgbImage::decode_data_uri(&self.url)
+    }
+
+    /// Decode this image attachment and encode it into visual token embeddings
+    /// `[num_visual_tokens, lm_hidden_size]` via `encoder`.
+    pub fn encode_with(
+        &self,
+        encoder: &helium_core::vision::VisionEncoder,
+    ) -> Result<helium_core::Tensor, String> {
+        let img = self.decode_rgb()?;
+        encoder.encode_image(&img)
+    }
+}
+
+/// One chat message (OpenAI schema subset, including multimodal `image_url` parts).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatMessage {
     pub role: String,
@@ -34,6 +60,19 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     /// `tool_calls` on previous `role: "assistant"` turns.
     pub tool_calls: Vec<ParsedToolCall>,
+    /// Multimodal image attachments extracted from OpenAI `content` arrays.
+    pub images: Vec<ImageInput>,
+}
+
+impl ChatMessage {
+    /// Decode and encode all attached images in this message into visual token embeddings
+    /// (`[num_visual_tokens, lm_hidden_size]` per image) using `encoder`.
+    pub fn encode_images(
+        &self,
+        encoder: &helium_core::vision::VisionEncoder,
+    ) -> Result<Vec<helium_core::Tensor>, String> {
+        self.images.iter().map(|img| img.encode_with(encoder)).collect()
+    }
 }
 
 /// Sampling / length parameters of a request.
@@ -209,6 +248,53 @@ pub fn extract_qwen_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
     }
 }
 
+/// Extract plain text and any `image_url` attachments from an OpenAI message `"content"` field
+/// (supports both legacy `"content": "..."` strings and multimodal content part arrays).
+pub(crate) fn extract_content_and_images(content_val: Option<&JsonValue>) -> (String, Vec<ImageInput>) {
+    match content_val {
+        Some(JsonValue::Str(s)) => (s.clone(), Vec::new()),
+        Some(JsonValue::Array(parts)) => {
+            let mut text = String::new();
+            let mut images = Vec::new();
+            for p in parts {
+                let ptype = p.get("type").and_then(JsonValue::as_str);
+                match ptype {
+                    Some("image_url") => {
+                        if let Some(img_val) = p.get("image_url") {
+                            match img_val {
+                                JsonValue::Str(u) => images.push(ImageInput {
+                                    url: u.clone(),
+                                    detail: None,
+                                }),
+                                JsonValue::Object(_) => {
+                                    if let Some(u) = img_val.get("url").and_then(JsonValue::as_str) {
+                                        let detail = img_val
+                                            .get("detail")
+                                            .and_then(JsonValue::as_str)
+                                            .map(|s| s.to_string());
+                                        images.push(ImageInput {
+                                            url: u.to_string(),
+                                            detail,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = p.get("text").and_then(JsonValue::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                }
+            }
+            (text, images)
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
 /// Parse an OpenAI chat request body.
 pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
     let json = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -216,16 +302,7 @@ pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
     let mut messages = Vec::new();
     for m in msgs {
         let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("user").to_string();
-        // content may be a string or an array of {type:"text", text}
-        let content = match m.get("content") {
-            Some(JsonValue::Str(s)) => s.clone(),
-            Some(JsonValue::Array(parts)) => parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(JsonValue::as_str))
-                .collect::<Vec<_>>()
-                .join(""),
-            _ => String::new(),
-        };
+        let (content, images) = extract_content_and_images(m.get("content"));
         let reasoning = m.get("reasoning_content").and_then(JsonValue::as_str).map(|s| s.to_string());
         let tool_call_id = m.get("tool_call_id").and_then(JsonValue::as_str).map(|s| s.to_string());
         let mut tool_calls = Vec::new();
@@ -248,7 +325,7 @@ pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
                 tool_calls.push(ParsedToolCall { id, name: name.to_string(), arguments });
             }
         }
-        messages.push(ChatMessage { role, content, reasoning, tool_call_id, tool_calls });
+        messages.push(ChatMessage { role, content, reasoning, tool_call_id, tool_calls, images });
     }
     let enable_thinking = json
         .get("chat_template_kwargs")
@@ -841,5 +918,79 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"invalid"}}"#,
         );
         assert!(r_bad.is_err());
+    }
+
+    #[test]
+    fn parses_and_serves_multimodal_image_url_requests() {
+        use helium_core::vision::{encode_base64, RgbImage, VisionConfig, VisionEncoder};
+
+        // Create a 4x4 BMP image and wrap in a data URI
+        let mut pixels = Vec::with_capacity(4 * 4 * 3);
+        for y in 0..4 {
+            for x in 0..4 {
+                pixels.push((x * 60) as u8);
+                pixels.push((y * 60) as u8);
+                pixels.push(128u8);
+            }
+        }
+        let img = RgbImage::new(4, 4, pixels).unwrap();
+        let data_uri = format!("data:image/bmp;base64,{}", encode_base64(&img.to_bmp()));
+
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"What is in this image?"}},{{"type":"image_url","image_url":{{"url":"{data_uri}","detail":"auto"}}}}]}}]}}"#
+        );
+
+        // 1. Parse request & verify text + image attachment + VisionEncoder encoding
+        let req = parse_chat_request(&body).unwrap();
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].content, "What is in this image?");
+        assert_eq!(req.messages[0].images.len(), 1);
+        assert_eq!(req.messages[0].images[0].detail.as_deref(), Some("auto"));
+        let decoded = req.messages[0].images[0].decode_rgb().unwrap();
+        assert_eq!(decoded, img);
+
+        let vcfg = VisionConfig::tiny_fixture();
+        let encoder = VisionEncoder::new(vcfg.clone(), 99).unwrap();
+        let embs = req.messages[0].encode_images(&encoder).unwrap();
+        assert_eq!(embs.len(), 1);
+        assert_eq!(embs[0].shape, vec![vcfg.num_visual_tokens(), vcfg.lm_hidden_size]);
+        assert!(embs[0].data.iter().all(|v| v.is_finite()));
+
+        // 2. End-to-end HTTP 200 through serve_engine_listener with a multimodal engine
+        struct VisionMock(VisionEncoder);
+        impl ChatEngine for VisionMock {
+            fn model_id(&self) -> String {
+                "helium-vlm".into()
+            }
+            fn chat(&self, req: &ChatRequest, _on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+                let msg = req.messages.last().ok_or("no messages")?;
+                let vis = msg.encode_images(&self.0)?;
+                Ok(ChatResult {
+                    content: format!("saw {} image(s), tokens={}, text={}", vis.len(), vis[0].shape[0], msg.content),
+                    reasoning: None,
+                    prompt_tokens: 12,
+                    completion_tokens: 6,
+                    finish_reason: "stop".into(),
+                })
+            }
+            fn complete(&self, _: &str, _: &GenParams, _: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+                Ok(ChatResult::default())
+            }
+        }
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let th = std::thread::spawn(move || serve_engine_listener(l, Arc::new(VisionMock(encoder)), Some(1)).unwrap());
+
+        let resp = post(&addr, "/v1/chat/completions", &body);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let j = parse_json(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let content = j.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert_eq!(content, "saw 1 image(s), tokens=4, text=What is in this image?");
+        th.join().unwrap();
     }
 }

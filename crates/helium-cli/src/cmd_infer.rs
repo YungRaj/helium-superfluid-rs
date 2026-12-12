@@ -1,8 +1,11 @@
 //! Inference, agent, chat, serving, evaluation, inspection, export, and benchmark commands.
 
-use crate::args::{get_arg, load_model_from_args, load_tokenizer_from_args, parse_quantize_arg};
+use crate::args::{get_arg, has_flag, load_model_from_args, load_tokenizer_from_args, parse_quantize_arg};
 use crate::bench;
-use helium_agent::{generate_text, run_agent, run_agent_remote, run_repl, AgentConfig, RemoteAgentConfig};
+use helium_agent::{
+    generate_text, run_agent, run_agent_remote, run_repl, AgentConfig, ApprovalMode,
+    RemoteAgentConfig,
+};
 use helium_core::gguf::{export_gguf, GgufQuant, GgufTokenizer};
 use helium_core::safetensors::save_hf_dir;
 use helium_core::{ModelConfig, RagIndex, SamplerConfig, Transformer};
@@ -403,6 +406,15 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let max_turns: usize = get_arg(args, "--max-turns")
         .and_then(|v| v.parse().ok())
         .unwrap_or(12);
+    let session_path = get_arg(args, "--session").map(PathBuf::from);
+    let approval_mode = if has_flag(args, "--yes") {
+        ApprovalMode::AutoApprove
+    } else if has_flag(args, "--approve") {
+        ApprovalMode::Prompt
+    } else {
+        ApprovalMode::AutoApprove
+    };
+    let stream = !has_flag(args, "--no-stream") || has_flag(args, "--stream");
 
     let mut cfg = AgentConfig {
         max_new_tokens,
@@ -411,6 +423,7 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         skills_dir,
         rag_index,
         rag_top_k,
+        approval_mode,
         ..Default::default()
     };
     cfg.sampler.temperature = temp;
@@ -418,17 +431,30 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     if let Some(server_url) = get_arg(args, "--server") {
         let model = get_arg(args, "--model").unwrap_or_else(|| "helium-superfluid".into());
         let api_key = get_arg(args, "--api-key");
+        let approve_label = match approval_mode {
+            ApprovalMode::Prompt => "prompt",
+            ApprovalMode::AutoApprove => "auto",
+        };
+        let session_label = session_path
+            .as_ref()
+            .map(|p| format!(" | session={}", p.display()))
+            .unwrap_or_default();
         println!(
-            "[Helium Agent] server={} | model={} | temp={} | workspace={}",
+            "[Helium Agent] server={} | model={} | temp={} | stream={} | approve={}{} | workspace={}",
             server_url,
             model,
             temp,
+            stream,
+            approve_label,
+            session_label,
             workspace.display()
         );
         let remote_cfg = RemoteAgentConfig {
             server_url,
             model,
             api_key,
+            stream,
+            session_path,
             agent: cfg,
         };
         run_agent_remote(&prompt, &remote_cfg)?;

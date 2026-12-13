@@ -335,13 +335,18 @@ pub fn train_pretrain<D: BatchSource>(
 
     let mut cuda_trainers: Vec<helium_kernels::CudaDeviceTrainer> = Vec::new();
     if helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
-        for &dev_id in &devices {
-            match create_cuda_trainer_on_device(
+        let use_zero1_gpu = train_cfg.zero_stage == 1 && devices.len() > 1;
+        let zero_world_size = if use_zero1_gpu { devices.len() } else { 1 };
+        for (rank, &dev_id) in devices.iter().enumerate() {
+            let zero_rank = if use_zero1_gpu { rank } else { 0 };
+            match create_cuda_trainer_zero1(
                 &model,
                 &opt,
                 train_cfg.batch_size * train_cfg.seq_len,
                 dev_id as i32,
                 train_cfg.grad_checkpoint,
+                zero_rank,
+                zero_world_size,
             ) {
                 Some(ct) => cuda_trainers.push(ct),
                 None => {
@@ -362,23 +367,33 @@ pub fn train_pretrain<D: BatchSource>(
             train_cfg.zero_stage
         );
         if train_cfg.zero_stage == 1 {
-            let params = model.params();
-            let owners = partition_params(&params, &opt.config, cuda_trainers.len());
-            let mut per_rank_bytes = vec![0usize; cuda_trainers.len()];
-            let use_muon = opt.config.optimizer == OptimizerKind::Muon;
-            let n_params = params.len();
-            for (i, p) in params.iter().enumerate() {
-                let is_h2d = p.shape.len() == 2 && i > 0 && i + 1 < n_params;
-                let mult = if use_muon && is_h2d { 1 } else { 2 };
-                per_rank_bytes[owners[i]] += p.numel() * mult * std::mem::size_of::<f32>();
-            }
-            let total_b: usize = per_rank_bytes.iter().sum();
-            let max_b: usize = per_rank_bytes.iter().copied().max().unwrap_or(1);
+            let gpu_per_rank: Vec<usize> = cuda_trainers.iter().map(|ct| ct.opt_bytes()).collect();
+            let gpu_total_b: usize = gpu_per_rank.iter().sum();
+            let (total_b, max_b) = if gpu_total_b > 0 {
+                let gpu_max_b = gpu_per_rank.iter().copied().max().unwrap_or(1);
+                (gpu_total_b, gpu_max_b)
+            } else {
+                let params = model.params();
+                let owners = partition_params(&params, &opt.config, cuda_trainers.len());
+                let mut per_rank_bytes = vec![0usize; cuda_trainers.len()];
+                let use_muon = opt.config.optimizer == OptimizerKind::Muon;
+                let n_params = params.len();
+                for (i, p) in params.iter().enumerate() {
+                    let is_h2d = p.shape.len() == 2 && i > 0 && i + 1 < n_params;
+                    let mult = if use_muon && is_h2d { 1 } else { 2 };
+                    per_rank_bytes[owners[i]] += p.numel() * mult * std::mem::size_of::<f32>();
+                }
+                let tb: usize = per_rank_bytes.iter().sum();
+                let mb: usize = per_rank_bytes.iter().copied().max().unwrap_or(1);
+                (tb, mb)
+            };
+            let avg_b = total_b as f64 / cuda_trainers.len() as f64;
             let factor = total_b as f64 / max_b.max(1) as f64;
             println!(
-                "[Helium Pretrain] ZeRO-1 across {} ranks: {:.1}x smaller optimizer state per device ({:.2} MB/rank peak vs {:.2} MB ZeRO-0)",
+                "[Helium Pretrain] GPU-resident ZeRO-1 across {} GPUs: {:.2}x smaller optimizer VRAM per GPU ({:.2} MB/GPU avg, {:.2} MB/GPU peak vs {:.2} MB ZeRO-0)",
                 cuda_trainers.len(),
                 factor,
+                avg_b / (1024.0 * 1024.0),
                 max_b as f64 / (1024.0 * 1024.0),
                 total_b as f64 / (1024.0 * 1024.0),
             );
@@ -687,6 +702,11 @@ pub fn train_pretrain<D: BatchSource>(
                     });
                 }
             });
+            if train_cfg.zero_stage == 1
+                && !helium_kernels::CudaDeviceTrainer::ddp_allgather_weights(&mut cuda_trainers)
+            {
+                return Err("Multi-GPU ZeRO-1 parameter all-gather failed".into());
+            }
             (gnorms[0], lr)
         } else {
             opt.step(&mut model, &grads)
@@ -787,8 +807,8 @@ pub fn train_pretrain<D: BatchSource>(
                     let gathered = coord.gather_full_optimizer();
                     let _ = save_checkpoint(&best_path, &coord.models[0], Some(&gathered));
                 } else {
-                    if let Some(ct) = cuda_trainers.first() {
-                        sync_cuda_trainer(ct, &mut model, &mut opt);
+                    if !cuda_trainers.is_empty() {
+                        sync_cuda_trainers(&cuda_trainers, &mut model, &mut opt, train_cfg.zero_stage);
                     }
                     let _ = save_checkpoint(&best_path, &model, Some(&opt));
                 }
@@ -800,8 +820,8 @@ pub fn train_pretrain<D: BatchSource>(
                 let gathered = coord.gather_full_optimizer();
                 save_checkpoint(&train_cfg.checkpoint_out, &coord.models[0], Some(&gathered))?;
             } else {
-                if let Some(ct) = cuda_trainers.first() {
-                    sync_cuda_trainer(ct, &mut model, &mut opt);
+                if !cuda_trainers.is_empty() {
+                    sync_cuda_trainers(&cuda_trainers, &mut model, &mut opt, train_cfg.zero_stage);
                 }
                 save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
             }
@@ -816,8 +836,8 @@ pub fn train_pretrain<D: BatchSource>(
         let gathered = coord.gather_full_optimizer();
         model = coord.models.into_iter().next().unwrap();
         opt = gathered;
-    } else if let Some(ct) = cuda_trainers.first() {
-        sync_cuda_trainer(ct, &mut model, &mut opt);
+    } else if !cuda_trainers.is_empty() {
+        sync_cuda_trainers(&cuda_trainers, &mut model, &mut opt, train_cfg.zero_stage);
     }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
     if let Some(cur) = dataset.snapshot_cursor(opt.step, &rng) {
@@ -826,12 +846,14 @@ pub fn train_pretrain<D: BatchSource>(
     Ok(model)
 }
 
-pub(crate) fn create_cuda_trainer_on_device(
+pub(crate) fn create_cuda_trainer_zero1(
     model: &Transformer,
     opt: &AdamW,
     max_rows: usize,
     device_id: i32,
     grad_checkpoint: bool,
+    zero_rank: usize,
+    zero_world_size: usize,
 ) -> Option<helium_kernels::CudaDeviceTrainer> {
     if !helium_kernels::cuda_available() || !model.config.is_cuda_trainer_compatible() {
         return None;
@@ -851,7 +873,7 @@ pub(crate) fn create_cuda_trainer_on_device(
         .collect();
     let c = &model.config;
     unsafe {
-        helium_kernels::CudaDeviceTrainer::new_on_device(
+        helium_kernels::CudaDeviceTrainer::new_zero1(
             c.vocab_size,
             c.dim,
             c.hidden_dim,
@@ -871,8 +893,20 @@ pub(crate) fn create_cuda_trainer_on_device(
             &v_ptrs,
             device_id,
             grad_checkpoint,
+            zero_rank,
+            zero_world_size,
         )
     }
+}
+
+pub(crate) fn create_cuda_trainer_on_device(
+    model: &Transformer,
+    opt: &AdamW,
+    max_rows: usize,
+    device_id: i32,
+    grad_checkpoint: bool,
+) -> Option<helium_kernels::CudaDeviceTrainer> {
+    create_cuda_trainer_zero1(model, opt, max_rows, device_id, grad_checkpoint, 0, 1)
 }
 
 pub(crate) fn create_cuda_trainer(
@@ -898,6 +932,39 @@ pub(crate) fn sync_cuda_trainer(ct: &helium_kernels::CudaDeviceTrainer, model: &
         .collect();
     unsafe {
         ct.sync_to_host(&mut param_ptrs, &mut m_ptrs, &mut v_ptrs);
+    }
+}
+
+/// Syncs weights (from rank 0) and optimizer moments (from rank 0 in ZeRO-0, or gathered across
+/// every rank's owned shard in ZeRO-1) back to host `model` and `opt`.
+pub(crate) fn sync_cuda_trainers(
+    trainers: &[helium_kernels::CudaDeviceTrainer],
+    model: &mut Transformer,
+    opt: &mut AdamW,
+    zero_stage: u8,
+) {
+    let Some(first) = trainers.first() else {
+        return;
+    };
+    sync_cuda_trainer(first, model, opt);
+    if zero_stage == 1 && trainers.len() > 1 {
+        let n_params = opt.m.len();
+        let mut null_params: Vec<*mut f32> = vec![std::ptr::null_mut(); n_params];
+        let mut m_ptrs: Vec<*mut f32> = opt
+            .m
+            .iter_mut()
+            .map(|v| if v.is_empty() { std::ptr::null_mut() } else { v.as_mut_ptr() })
+            .collect();
+        let mut v_ptrs: Vec<*mut f32> = opt
+            .v
+            .iter_mut()
+            .map(|v| if v.is_empty() { std::ptr::null_mut() } else { v.as_mut_ptr() })
+            .collect();
+        for ct in &trainers[1..] {
+            unsafe {
+                ct.sync_to_host(&mut null_params, &mut m_ptrs, &mut v_ptrs);
+            }
+        }
     }
 }
 

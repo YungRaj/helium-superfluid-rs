@@ -2,11 +2,13 @@
 
 use crate::args::{get_arg, has_flag, load_tokenizer_from_args};
 use crate::bench;
+use helium_core::json::{parse_json, JsonValue};
 use helium_core::RagIndex;
 use helium_tokenizer::{BpeTokenizer, Tokenizer};
 use helium_train::{collect_corpus_text, pack_cpt_corpus, CptPackConfig, TokenDataset};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -103,6 +105,105 @@ pub fn cmd_pack_cpt(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_embed_server_url(url: &str) -> Result<(String, String), String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") {
+        return Err("HTTPS is not supported for --embed-server (use http://host:port)".into());
+    }
+    let without_scheme = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+    if without_scheme.is_empty() {
+        return Err("Empty --embed-server URL".into());
+    }
+    let (host_port, path) = match without_scheme.find('/') {
+        Some(idx) => {
+            let hp = &without_scheme[..idx];
+            let p = &without_scheme[idx..];
+            let target = if p.ends_with("/v1/embeddings") {
+                p.to_string()
+            } else {
+                format!("{p}/v1/embeddings")
+            };
+            (hp.to_string(), target)
+        }
+        None => (without_scheme.to_string(), "/v1/embeddings".to_string()),
+    };
+    if host_port.is_empty() {
+        return Err(format!("Invalid --embed-server host in '{url}'"));
+    }
+    Ok((host_port, path))
+}
+
+pub(crate) fn fetch_embedding_http(server_url: &str, input: &str) -> Result<Vec<f32>, String> {
+    let (host_port, path) = parse_embed_server_url(server_url)?;
+    let mut stream = TcpStream::connect(&host_port)
+        .map_err(|e| format!("Failed to connect to embed server {host_port}: {e}"))?;
+
+    let body = format!(
+        "{{\"model\":\"helium\",\"input\":\"{}\"}}",
+        json_escape_str(input)
+    );
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Failed to send request to {host_port}: {e}"))?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read response from {host_port}: {e}"))?;
+
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("Malformed HTTP response from {host_port}"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(format!(
+            "Embed server returned {status_line}: {}",
+            resp_body.trim()
+        ));
+    }
+
+    let j = parse_json(resp_body).map_err(|e| format!("Invalid JSON from embed server: {e}"))?;
+    let emb_arr = j
+        .get("data")
+        .and_then(JsonValue::as_arr)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("embedding"))
+        .and_then(JsonValue::as_arr)
+        .ok_or("Missing data[0].embedding in /v1/embeddings response")?;
+    if emb_arr.is_empty() {
+        return Err("Empty embedding vector returned by embed server".into());
+    }
+    let mut vec = Vec::with_capacity(emb_arr.len());
+    for v in emb_arr {
+        let f = v
+            .as_f64()
+            .ok_or("Non-numeric element in /v1/embeddings vector")? as f32;
+        vec.push(f);
+    }
+    Ok(vec)
+}
+
 pub fn cmd_rag(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
     match sub {
@@ -112,16 +213,34 @@ pub fn cmd_rag(args: &[String]) -> Result<(), String> {
             let max_chars: usize = get_arg(&args[1..], "--chunk-chars")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1600);
+            let embed_server = get_arg(&args[1..], "--embed-server");
             let t0 = Instant::now();
-            let idx = RagIndex::build_from_path(&data, max_chars)?;
+            let idx = if let Some(ref server_url) = embed_server {
+                RagIndex::build_from_path_with_embedder(&data, max_chars, |text| {
+                    fetch_embedding_http(server_url, text)
+                })?
+            } else {
+                RagIndex::build_from_path(&data, max_chars)?
+            };
             idx.save(&out)?;
-            println!(
-                "[Helium RAG] indexed {} chunks from {} -> {} in {:.2}s",
-                idx.chunks.len(),
-                data.display(),
-                out.display(),
-                t0.elapsed().as_secs_f32()
-            );
+            if idx.has_neural_embeddings() {
+                println!(
+                    "[Helium RAG] indexed {} chunks (neural embed_dim={}) from {} -> {} in {:.2}s",
+                    idx.chunks.len(),
+                    idx.embed_dim(),
+                    data.display(),
+                    out.display(),
+                    t0.elapsed().as_secs_f32()
+                );
+            } else {
+                println!(
+                    "[Helium RAG] indexed {} chunks from {} -> {} in {:.2}s",
+                    idx.chunks.len(),
+                    data.display(),
+                    out.display(),
+                    t0.elapsed().as_secs_f32()
+                );
+            }
             Ok(())
         }
         "query" => {
@@ -134,8 +253,17 @@ pub fn cmd_rag(args: &[String]) -> Result<(), String> {
             let top_k: usize = get_arg(&args[1..], "--top-k")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5);
+            let embed_server = get_arg(&args[1..], "--embed-server");
             let idx = RagIndex::load(&idx_path)?;
-            let hits = idx.search(&query, top_k);
+            let hits = if let Some(ref server_url) = embed_server {
+                idx.search_with_embedder(
+                    &query,
+                    |q| fetch_embedding_http(server_url, q),
+                    top_k,
+                )?
+            } else {
+                idx.search(&query, top_k)
+            };
             println!(
                 "[Helium RAG] {} hits (out of {} indexed chunks):",
                 hits.len(),
@@ -157,7 +285,7 @@ pub fn cmd_rag(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("Usage: `helium rag index --data <path> --out <idx.hsfrag>` or `helium rag query --index <idx.hsfrag> --query <text>`".into()),
+        _ => Err("Usage: `helium rag index --data <path> --out <idx.hsfrag> [--embed-server http://host:port]` or `helium rag query --index <idx.hsfrag> --query <text> [--embed-server http://host:port]`".into()),
     }
 }
 
@@ -574,5 +702,42 @@ mod tests {
             select_best_gguf(&files).as_deref(),
             Some("model-q4_k_m.gguf")
         );
+    }
+
+    #[test]
+    fn test_embed_server_url_and_http_client() {
+        assert_eq!(
+            parse_embed_server_url("http://127.0.0.1:8080").unwrap(),
+            ("127.0.0.1:8080".to_string(), "/v1/embeddings".to_string())
+        );
+        assert_eq!(
+            parse_embed_server_url("http://127.0.0.1:8080/v1/embeddings").unwrap(),
+            ("127.0.0.1:8080".to_string(), "/v1/embeddings".to_string())
+        );
+        assert!(parse_embed_server_url("https://example.com").is_err());
+
+        // End-to-end pure-Rust TcpStream client against an ephemeral local mock server
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let th = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /v1/embeddings HTTP/1.1"));
+            assert!(req.contains("\"input\":\"hello world\""));
+            let body = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.6,0.8]}],"model":"helium","usage":{"prompt_tokens":2,"total_tokens":2}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let vec = fetch_embedding_http(&format!("http://{addr}"), "hello world").unwrap();
+        assert_eq!(vec.len(), 2);
+        assert!((vec[0] - 0.6).abs() < 1e-5);
+        assert!((vec[1] - 0.8).abs() < 1e-5);
+        th.join().unwrap();
     }
 }

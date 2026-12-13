@@ -11,12 +11,19 @@ use std::process::Command;
 
 pub mod client;
 pub mod mcp;
+pub mod repl;
 pub mod session;
 pub use client::{
     http_post_json, http_post_json_sse, openai_tool_definitions, openai_tool_definitions_with_mcp,
-    run_agent_remote, run_agent_remote_with_hooks, RemoteAgentConfig, SseResponse,
+    openai_tool_definitions_with_options, run_agent_remote, run_agent_remote_with_hooks,
+    RemoteAgentConfig, SseResponse,
 };
 pub use mcp::{McpClient, McpManager, McpServerConfig, McpToolDef};
+pub use repl::{
+    compact_messages, estimate_messages_chars, estimate_messages_tokens, handle_slash_command,
+    parse_slash_command, run_agent_repl, run_agent_repl_with_approver, SlashAction, SlashOutcome,
+    UndoStack, DEFAULT_AUTO_COMPACT_CHARS, DEFAULT_COMPACT_KEEP_RECENT,
+};
 pub use session::{AgentMessage, AgentSession, AgentToolCall, SESSION_VERSION};
 
 /// Controls whether mutating tools (`write_file`, `edit_file`, `run_command`) require user confirmation.
@@ -249,7 +256,13 @@ pub fn preview_edit_diff(old: &str, new: &str, path: &str) -> String {
 pub(crate) fn is_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "list_dir" | "list_files" | "find_files" | "grep_search" | "rag_search"
+        "read_file"
+            | "list_dir"
+            | "list_files"
+            | "find_files"
+            | "grep_search"
+            | "rag_search"
+            | "spawn_subagent"
     )
 }
 
@@ -431,7 +444,7 @@ fn parse_tool_call(raw: &str) -> Result<Option<ToolCall>, String> {
     }))
 }
 
-fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel_p = Path::new(rel);
     if rel_p.is_absolute()
         || rel_p

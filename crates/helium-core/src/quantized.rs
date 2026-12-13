@@ -788,4 +788,132 @@ impl QuantizedTransformer {
         self.lm_head.matmul(&last_norm, 1, &mut logits);
         Ok(logits)
     }
+
+    /// Run quantized Transformer layers + final RMSNorm (skipping `lm_head`), mean-pool across all
+    /// sequence positions, and L2-normalize to a unit-norm `[dim]` embedding vector.
+    pub fn forward_hidden_pooled(&self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        let seq_q = tokens.len();
+        if seq_q == 0 {
+            return Err("Empty token slice".into());
+        }
+        let cfg = &self.config;
+        if seq_q > cfg.max_seq_len {
+            return Err(format!(
+                "Sequence length {seq_q} exceeds max_seq_len {}",
+                cfg.max_seq_len
+            ));
+        }
+
+        let dim = cfg.dim;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+
+        let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let mut x = self.embed_tokens(&i32_tokens);
+
+        let mut norm_buf = vec![0.0f32; seq_q * dim];
+        let mut q = vec![0.0f32; seq_q * q_dim];
+        let mut k = vec![0.0f32; seq_q * kv_dim];
+        let mut v = vec![0.0f32; seq_q * kv_dim];
+        let mut attn_out = vec![0.0f32; seq_q * q_dim];
+        let mut proj_out = vec![0.0f32; seq_q * dim];
+        let mut gate = vec![0.0f32; seq_q * cfg.hidden_dim];
+        let mut up = vec![0.0f32; seq_q * cfg.hidden_dim];
+        let mut swiglu = vec![0.0f32; seq_q * cfg.hidden_dim];
+
+        for l in &self.layers {
+            helium_kernels::rmsnorm_fwd(&x, &l.attn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            l.wq.matmul(&norm_buf, seq_q, &mut q);
+            l.wk.matmul(&norm_buf, seq_q, &mut k);
+            l.wv.matmul(&norm_buf, seq_q, &mut v);
+
+            if let Some(bq) = &l.bq {
+                for s in 0..seq_q {
+                    for d in 0..q_dim {
+                        q[s * q_dim + d] += bq[d];
+                    }
+                }
+            }
+            if let Some(bk) = &l.bk {
+                for s in 0..seq_q {
+                    for d in 0..kv_dim {
+                        k[s * kv_dim + d] += bk[d];
+                    }
+                }
+            }
+            if let Some(bv) = &l.bv {
+                for s in 0..seq_q {
+                    for d in 0..kv_dim {
+                        v[s * kv_dim + d] += bv[d];
+                    }
+                }
+            }
+
+            if let Some(qn) = &l.q_norm {
+                let mut tmp = vec![0.0f32; q.len()];
+                helium_kernels::rmsnorm_fwd(&q, qn, &mut tmp, None, seq_q * cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+                q.copy_from_slice(&tmp);
+            }
+            if let Some(kn) = &l.k_norm {
+                let mut tmp = vec![0.0f32; k.len()];
+                helium_kernels::rmsnorm_fwd(&k, kn, &mut tmp, None, seq_q * cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+                k.copy_from_slice(&tmp);
+            }
+
+            helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            helium_kernels::causal_gqa_fwd(
+                &q,
+                &k,
+                &v,
+                &mut attn_out,
+                None,
+                1,
+                seq_q,
+                seq_q,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                0,
+                scale,
+            );
+
+            l.wo.matmul(&attn_out, seq_q, &mut proj_out);
+            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+
+            helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            l.w_gate.matmul(&norm_buf, seq_q, &mut gate);
+            l.w_up.matmul(&norm_buf, seq_q, &mut up);
+            gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
+            l.w_down.matmul(&swiglu, seq_q, &mut proj_out);
+            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+        }
+
+        // Final RMSNorm over all sequence positions (skipping lm_head)
+        helium_kernels::rmsnorm_fwd(&x, &self.norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+
+        // Mean-pool over sequence positions
+        let mut pooled = vec![0.0f32; dim];
+        let inv_seq = 1.0 / (seq_q as f32);
+        for s in 0..seq_q {
+            let row = &norm_buf[s * dim..(s + 1) * dim];
+            for d in 0..dim {
+                pooled[d] += row[d];
+            }
+        }
+        for v in &mut pooled {
+            *v *= inv_seq;
+        }
+
+        // L2-normalize to unit norm
+        let norm = pooled.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-12 {
+            let inv_norm = 1.0 / norm;
+            for v in &mut pooled {
+                *v *= inv_norm;
+            }
+        }
+
+        Ok(pooled)
+    }
 }

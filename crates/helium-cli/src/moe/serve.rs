@@ -10,13 +10,14 @@ use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, Th
 use super::data::augment_with_rag;
 use super::engine::Engine;
 use helium_core::json::{parse_json, JsonValue};
+use helium_core::vision::{decode_base64, RgbImage, VisionConfig, VisionEncoder};
 use helium_core::{RagIndex, Rng, SamplerConfig};
 use helium_moe::deepseek::DeepSeekV3Model;
 use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner};
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gpu::{Backend, HostBackend, Input};
-use helium_moe::LoraSet;
-use helium_serve::engine::{extract_qwen_tool_calls, parse_chat_request, parse_gen_params};
+use helium_moe::{LinearFormat, LoraSet};
+use helium_serve::engine::{extract_qwen_tool_calls, parse_chat_request, parse_gen_params, ImageInput};
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams, JsonConstraint, ResponseFormat};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -432,10 +433,12 @@ pub struct MoeChat {
     pub adapters: Vec<String>,
     pub backend: String,
     pub max_ctx: usize,
+    pub hidden_size: usize,
     pub default_think: bool,
     pub rag: Option<RagIndex>,
     pub rag_top_k: usize,
     pub system: Option<String>,
+    pub vision: Option<Arc<VisionEncoder>>,
     pub prefix_stats: Arc<PrefixCacheCounters>,
 }
 
@@ -592,6 +595,71 @@ impl MoeChat {
     }
 }
 
+fn decode_image_input(img: &ImageInput) -> Result<RgbImage, String> {
+    let url = img.url.trim();
+    if url.starts_with("data:") {
+        RgbImage::decode_data_uri(url)
+    } else if std::path::Path::new(url).is_file() {
+        let bytes = std::fs::read(url).map_err(|e| format!("read image '{url}': {e}"))?;
+        RgbImage::decode(&bytes)
+    } else {
+        let bytes = decode_base64(url).map_err(|e| format!("image_url decode failed: {e}"))?;
+        RgbImage::decode(&bytes)
+    }
+}
+
+fn encode_images_context(
+    images: &[ImageInput],
+    vision: Option<&VisionEncoder>,
+    lm_hidden_size: usize,
+) -> Result<String, String> {
+    if images.is_empty() {
+        return Ok(String::new());
+    }
+    let fallback_enc = if vision.is_none() {
+        let mut vcfg = VisionConfig::tiny_fixture();
+        vcfg.lm_hidden_size = lm_hidden_size.max(8);
+        Some(VisionEncoder::new(vcfg, 42)?)
+    } else {
+        None
+    };
+    let enc = vision.or(fallback_enc.as_ref()).expect("vision encoder");
+    let mut lines = Vec::with_capacity(images.len());
+    for (idx, img) in images.iter().enumerate() {
+        let rgb = decode_image_input(img)?;
+        let emb = enc.encode_image(&rgb)?;
+        let n_vis = emb.shape.first().copied().unwrap_or(0);
+        let dim = emb.shape.get(1).copied().unwrap_or(0);
+        let emb_norm = emb
+            .data
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            .sqrt();
+        let n_pix = (rgb.width * rgb.height).max(1) as f64;
+        let (mut r_sum, mut g_sum, mut b_sum) = (0.0f64, 0.0f64, 0.0f64);
+        for chunk in rgb.data.chunks_exact(3) {
+            r_sum += chunk[0] as f64 / 255.0;
+            g_sum += chunk[1] as f64 / 255.0;
+            b_sum += chunk[2] as f64 / 255.0;
+        }
+        lines.push(format!(
+            "[image#{}: {}x{}, visual_tokens={}, dim={}, emb_norm={:.3}, avg_rgb=({:.2},{:.2},{:.2})]",
+            idx + 1,
+            rgb.width,
+            rgb.height,
+            n_vis,
+            dim,
+            emb_norm,
+            r_sum / n_pix,
+            g_sum / n_pix,
+            b_sum / n_pix
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_chat_prompt(
     req: &ChatRequest,
     system: Option<&str>,
@@ -599,35 +667,43 @@ fn build_chat_prompt(
     rag_top_k: usize,
     tmpl: &ChatTemplate,
     default_think: bool,
-) -> String {
-    let mut msgs: Vec<Msg> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let mut content = m.content.clone();
-            if m.role == "assistant" && !m.tool_calls.is_empty() {
-                for tc in &m.tool_calls {
-                    if !content.is_empty() {
-                        content.push('\n');
-                    }
-                    let args_val = if helium_core::json::parse_json(&tc.arguments).is_ok() {
-                        tc.arguments.clone()
-                    } else {
-                        format!(
-                            "\"{}\"",
-                            tc.arguments.replace('\\', "\\\\").replace('"', "\\\"")
-                        )
-                    };
-                    content.push_str(&format!(
-                        "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
-                        tc.name.replace('\\', "\\\\").replace('"', "\\\""),
-                        args_val
-                    ));
+    vision: Option<&VisionEncoder>,
+    lm_hidden_size: usize,
+) -> Result<String, String> {
+    let mut msgs: Vec<Msg> = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        let mut content = m.content.clone();
+        if !m.images.is_empty() {
+            let vis_ctx = encode_images_context(&m.images, vision, lm_hidden_size)?;
+            if !vis_ctx.is_empty() {
+                if !content.is_empty() {
+                    content.push('\n');
                 }
+                content.push_str(&vis_ctx);
             }
-            Msg { role: m.role.clone(), content, reasoning: m.reasoning.clone() }
-        })
-        .collect();
+        }
+        if m.role == "assistant" && !m.tool_calls.is_empty() {
+            for tc in &m.tool_calls {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                let args_val = if helium_core::json::parse_json(&tc.arguments).is_ok() {
+                    tc.arguments.clone()
+                } else {
+                    format!(
+                        "\"{}\"",
+                        tc.arguments.replace('\\', "\\\\").replace('"', "\\\"")
+                    )
+                };
+                content.push_str(&format!(
+                    "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
+                    tc.name.replace('\\', "\\\\").replace('"', "\\\""),
+                    args_val
+                ));
+            }
+        }
+        msgs.push(Msg { role: m.role.clone(), content, reasoning: m.reasoning.clone() });
+    }
     if let Some(s) = system {
         if msgs.first().is_none_or(|m| m.role != "system") {
             msgs.insert(0, Msg::new("system", s));
@@ -662,7 +738,7 @@ fn build_chat_prompt(
     } else {
         false
     };
-    tmpl.prompt(&msgs, think)
+    Ok(tmpl.prompt(&msgs, think))
 }
 
 impl MoeChat {
@@ -672,7 +748,16 @@ impl MoeChat {
         req: &ChatRequest,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
-        let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
+        let prompt = build_chat_prompt(
+            req,
+            self.system.as_deref(),
+            self.rag.as_ref(),
+            self.rag_top_k,
+            &self.tmpl,
+            self.default_think,
+            self.vision.as_deref(),
+            self.hidden_size,
+        )?;
         let ids = self.tok.encode(&prompt);
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
         let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
@@ -705,9 +790,10 @@ impl ChatEngine for MoeChat {
             let items: Vec<String> = self.adapters.iter().map(|a| format!("\"{}\"", json_escape(a))).collect();
             format!(",\"adapters\":[{}]", items.join(","))
         };
+        let vision_json = if self.vision.is_some() { ",\"vision\":true" } else { "" };
         format!(
-            "\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{},\"prefix_cache_hits\":{},\"prefix_cache_misses\":{},\"saved_prefill_tokens\":{}{}",
-            self.backend, self.max_ctx, hits, misses, saved, adapters_json
+            "\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{},\"prefix_cache_hits\":{},\"prefix_cache_misses\":{},\"saved_prefill_tokens\":{}{}{}",
+            self.backend, self.max_ctx, hits, misses, saved, adapters_json, vision_json
         )
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
@@ -715,6 +801,51 @@ impl ChatEngine for MoeChat {
     }
     fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
         self.complete_with_adapter(None, prompt, params, on_delta)
+    }
+}
+
+/// Shared trait for OpenAI-compatible HTTP serving with per-request Multi-LoRA adapter routing.
+trait MultiLoraChatEngine: ChatEngine + Send + Sync {
+    fn list_models(&self) -> Vec<String>;
+    fn resolve_model(&self, req_model: Option<&str>) -> Result<(Option<String>, String), String>;
+    fn chat_with_adapter(
+        &self,
+        adapter: Option<String>,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String>;
+    fn complete_with_adapter(
+        &self,
+        adapter: Option<String>,
+        prompt: &str,
+        params: &GenParams,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String>;
+}
+
+impl MultiLoraChatEngine for MoeChat {
+    fn list_models(&self) -> Vec<String> {
+        MoeChat::list_models(self)
+    }
+    fn resolve_model(&self, req_model: Option<&str>) -> Result<(Option<String>, String), String> {
+        MoeChat::resolve_model(self, req_model)
+    }
+    fn chat_with_adapter(
+        &self,
+        adapter: Option<String>,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        MoeChat::chat_with_adapter(self, adapter, req, on_delta)
+    }
+    fn complete_with_adapter(
+        &self,
+        adapter: Option<String>,
+        prompt: &str,
+        params: &GenParams,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        MoeChat::complete_with_adapter(self, adapter, prompt, params, on_delta)
     }
 }
 
@@ -827,7 +958,7 @@ fn usage_json(r: &ChatResult) -> String {
     )
 }
 
-fn handle_moe_chat(stream: &mut TcpStream, engine: &MoeChat, body: &str) {
+fn handle_moe_chat<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine: &E, body: &str) {
     let req = match parse_chat_request(body) {
         Ok(r) => r,
         Err(e) => {
@@ -1012,7 +1143,7 @@ fn handle_moe_chat(stream: &mut TcpStream, engine: &MoeChat, body: &str) {
     }
 }
 
-fn handle_moe_completion(stream: &mut TcpStream, engine: &MoeChat, body: &str) {
+fn handle_moe_completion<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine: &E, body: &str) {
     let Ok(json) = parse_json(body) else {
         write_http_json(stream, "400 Bad Request", "{\"error\":\"invalid JSON\"}");
         return;
@@ -1048,7 +1179,7 @@ fn handle_moe_completion(stream: &mut TcpStream, engine: &MoeChat, body: &str) {
     }
 }
 
-fn handle_moe_client(mut stream: TcpStream, engine: Arc<MoeChat>) {
+fn handle_moe_client<E: MultiLoraChatEngine>(mut stream: TcpStream, engine: Arc<E>) {
     let Some((method, path, body)) = read_http_request(&mut stream) else {
         return;
     };
@@ -1073,10 +1204,9 @@ fn handle_moe_client(mut stream: TcpStream, engine: Arc<MoeChat>) {
     }
 }
 
-/// Serve a [`MoeChat`] engine with multi-LoRA per-request adapter routing on an already-bound listener.
-pub fn serve_moe_engine_listener(
+fn serve_multi_lora_listener<E: MultiLoraChatEngine + 'static>(
     listener: TcpListener,
-    engine: Arc<MoeChat>,
+    engine: Arc<E>,
     max_requests: Option<usize>,
 ) -> Result<(), String> {
     let mut handles = Vec::new();
@@ -1097,6 +1227,15 @@ pub fn serve_moe_engine_listener(
     Ok(())
 }
 
+/// Serve a [`MoeChat`] engine with multi-LoRA per-request adapter routing on an already-bound listener.
+pub fn serve_moe_engine_listener(
+    listener: TcpListener,
+    engine: Arc<MoeChat>,
+    max_requests: Option<usize>,
+) -> Result<(), String> {
+    serve_multi_lora_listener(listener, engine, max_requests)
+}
+
 /// Bind `addr` (e.g. `127.0.0.1:8080`) and serve `engine` with multi-LoRA routing forever.
 pub fn serve_moe_engine(addr: &str, engine: Arc<MoeChat>) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
@@ -1113,6 +1252,31 @@ pub fn serve_moe_engine(addr: &str, engine: Arc<MoeChat>) -> Result<(), String> 
     serve_moe_engine_listener(listener, engine, None)
 }
 
+/// Serve a [`DeepSeekChat`] engine with multi-LoRA per-request adapter routing and vision support on an already-bound listener.
+pub fn serve_deepseek_engine_listener(
+    listener: TcpListener,
+    engine: Arc<DeepSeekChat>,
+    max_requests: Option<usize>,
+) -> Result<(), String> {
+    serve_multi_lora_listener(listener, engine, max_requests)
+}
+
+/// Bind `addr` (e.g. `127.0.0.1:8080`) and serve `engine` (DeepSeek-V2/V3/V4) with multi-LoRA routing forever.
+pub fn serve_deepseek_engine(addr: &str, engine: Arc<DeepSeekChat>) -> Result<(), String> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    if engine.adapters.is_empty() {
+        println!("[Helium Serve] Listening on http://{addr} (model={})", engine.model_id);
+    } else {
+        println!(
+            "[Helium Serve] Listening on http://{addr} (model={}, adapters=[{}])",
+            engine.model_id,
+            engine.adapters.join(", ")
+        );
+    }
+    println!("  OpenAI Base URL: http://{addr}/v1");
+    serve_deepseek_engine_listener(listener, engine, None)
+}
+
 struct DsQuantReq {
     prompt: Vec<u32>,
     max_new: usize,
@@ -1121,6 +1285,7 @@ struct DsQuantReq {
     stops: Vec<u32>,
     response_format: ResponseFormat,
     vocab: Vec<String>,
+    adapter: Option<String>,
     tx: Sender<Result<Option<u32>, String>>,
 }
 
@@ -1128,76 +1293,63 @@ struct DsQuantReq {
 pub struct DsQuantHandle {
     tx: Mutex<Sender<DsQuantReq>>,
     vocab_size: usize,
+    hidden_size: usize,
     model_type: String,
     kv_compression: f64,
     max_pos: usize,
+    adapters: Vec<String>,
 }
 
 impl DsQuantHandle {
+    #[allow(dead_code)]
     pub fn spawn_v3(path: std::path::PathBuf) -> Result<Self, String> {
-        let (rtx, rrx) = channel();
-        let (jtx, jrx) = channel::<DsQuantReq>();
-        std::thread::spawn(move || {
-            let mut runner = match DeepSeekV3BackendRunner::load_hsfq(HostBackend::new(1), &path) {
-                Ok(r) => {
-                    let _ = rtx.send(Ok((
-                        r.cfg.vocab_size,
-                        r.cfg.model_type.clone(),
-                        r.cfg.kv_compression_ratio(),
-                        r.cfg.max_position_embeddings,
-                    )));
-                    r
-                }
-                Err(e) => {
-                    let _ = rtx.send(Err(e));
-                    return;
-                }
-            };
-            while let Ok(req) = jrx.recv() {
-                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
-                let vocab = &req.vocab;
-                let mut mask_fn = |logits: &mut [f32]| {
-                    if let Some(ref c) = *constraint_cell.borrow() {
-                        c.mask_logits(vocab, logits);
-                    }
-                };
-                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
-                let mut done_delim = false;
-                let res = runner.generate_with_sampler(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
-                    if done_delim {
-                        return;
-                    }
-                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
-                        if let Some(ts) = vocab.get(tok as usize) {
-                            c.advance(ts);
-                        }
-                        if c.is_finished_delimited() {
-                            done_delim = true;
-                        }
-                    }
-                    let _ = req.tx.send(Ok(Some(tok)));
-                });
-                match res {
-                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
-                    Err(e) => { let _ = req.tx.send(Err(e)); }
-                }
-            }
-        });
-        let (vocab_size, model_type, kv_compression, max_pos) = rrx.recv().map_err(|_| "deepseek-v3 worker exited")??;
-        Ok(Self { tx: Mutex::new(jtx), vocab_size, model_type, kv_compression, max_pos })
+        Self::spawn_v3_with_options(path, Vec::new(), 256)
     }
 
-    pub fn spawn_v4(path: std::path::PathBuf) -> Result<Self, String> {
+    pub fn spawn_v3_with_options(
+        path: std::path::PathBuf,
+        adapters: Vec<(String, std::path::PathBuf)>,
+        prefix_cache_mb: usize,
+    ) -> Result<Self, String> {
         let (rtx, rrx) = channel();
         let (jtx, jrx) = channel::<DsQuantReq>();
         std::thread::spawn(move || {
-            let mut runner = match DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &path) {
-                Ok(r) => {
+            let loaded = if path.is_dir() {
+                DeepSeekV3BackendRunner::load_hf_dir(HostBackend::new(1), &path, LinearFormat::F32)
+            } else {
+                DeepSeekV3BackendRunner::load_hsfq(HostBackend::new(1), &path)
+            };
+            let mut runner = match loaded {
+                Ok(mut r) => {
+                    r.set_prefix_cache_mb(prefix_cache_mb);
+                    for (name, apath) in &adapters {
+                        match r.register_lora_adapter(name, apath) {
+                            Ok(id) => {
+                                eprintln!(
+                                    "[moe serve] registered DeepSeek-V3 LoRA adapter '{name}' (id={id}) from {}",
+                                    apath.display()
+                                );
+                            }
+                            Err(e) => {
+                                let _ = rtx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    if !adapters.is_empty() {
+                        if let Err(e) = r.select_lora_adapter(None) {
+                            let _ = rtx.send(Err(e));
+                            return;
+                        }
+                    }
+                    let registered = r.registered_adapters();
                     let _ = rtx.send(Ok((
                         r.cfg.vocab_size,
+                        r.cfg.hidden_size,
                         r.cfg.model_type.clone(),
                         r.cfg.kv_compression_ratio(),
                         r.cfg.max_position_embeddings,
+                        registered,
                     )));
                     r
                 }
@@ -1207,6 +1359,12 @@ impl DsQuantHandle {
                 }
             };
             while let Ok(req) = jrx.recv() {
+                if !runner.registered_adapters().is_empty() || req.adapter.is_some() {
+                    if let Err(e) = runner.select_lora_adapter(req.adapter.as_deref()) {
+                        let _ = req.tx.send(Err(e));
+                        continue;
+                    }
+                }
                 let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
                 let vocab = &req.vocab;
                 let mut mask_fn = |logits: &mut [f32]| {
@@ -1216,7 +1374,7 @@ impl DsQuantHandle {
                 };
                 let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
                 let mut done_delim = false;
-                let res = runner.generate_with_sampler(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
+                let res = runner.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
                     if done_delim {
                         return;
                     }
@@ -1236,8 +1394,111 @@ impl DsQuantHandle {
                 }
             }
         });
-        let (vocab_size, model_type, kv_compression, max_pos) = rrx.recv().map_err(|_| "deepseek-v4 worker exited")??;
-        Ok(Self { tx: Mutex::new(jtx), vocab_size, model_type, kv_compression, max_pos })
+        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) =
+            rrx.recv().map_err(|_| "deepseek-v3 worker exited")??;
+        Ok(Self { tx: Mutex::new(jtx), vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters })
+    }
+
+    #[allow(dead_code)]
+    pub fn spawn_v4(path: std::path::PathBuf) -> Result<Self, String> {
+        Self::spawn_v4_with_options(path, Vec::new(), 256)
+    }
+
+    pub fn spawn_v4_with_options(
+        path: std::path::PathBuf,
+        adapters: Vec<(String, std::path::PathBuf)>,
+        prefix_cache_mb: usize,
+    ) -> Result<Self, String> {
+        let (rtx, rrx) = channel();
+        let (jtx, jrx) = channel::<DsQuantReq>();
+        std::thread::spawn(move || {
+            let loaded = if path.is_dir() {
+                DeepSeekV4BackendRunner::load_hf_dir(HostBackend::new(1), &path, LinearFormat::F32)
+            } else {
+                DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &path)
+            };
+            let mut runner = match loaded {
+                Ok(mut r) => {
+                    r.set_prefix_cache_mb(prefix_cache_mb);
+                    for (name, apath) in &adapters {
+                        match r.register_lora_adapter(name, apath) {
+                            Ok(id) => {
+                                eprintln!(
+                                    "[moe serve] registered DeepSeek-V4 LoRA adapter '{name}' (id={id}) from {}",
+                                    apath.display()
+                                );
+                            }
+                            Err(e) => {
+                                let _ = rtx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    if !adapters.is_empty() {
+                        if let Err(e) = r.select_lora_adapter(None) {
+                            let _ = rtx.send(Err(e));
+                            return;
+                        }
+                    }
+                    let registered = r.registered_adapters();
+                    let _ = rtx.send(Ok((
+                        r.cfg.vocab_size,
+                        r.cfg.hidden_size,
+                        r.cfg.model_type.clone(),
+                        r.cfg.kv_compression_ratio(),
+                        r.cfg.max_position_embeddings,
+                        registered,
+                    )));
+                    r
+                }
+                Err(e) => {
+                    let _ = rtx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok(req) = jrx.recv() {
+                if !runner.registered_adapters().is_empty() || req.adapter.is_some() {
+                    if let Err(e) = runner.select_lora_adapter(req.adapter.as_deref()) {
+                        let _ = req.tx.send(Err(e));
+                        continue;
+                    }
+                }
+                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
+                let vocab = &req.vocab;
+                let mut mask_fn = |logits: &mut [f32]| {
+                    if let Some(ref c) = *constraint_cell.borrow() {
+                        c.mask_logits(vocab, logits);
+                    }
+                };
+                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
+                let mut done_delim = false;
+                let res = runner.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
+                    if done_delim {
+                        return;
+                    }
+                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
+                        if let Some(ts) = vocab.get(tok as usize) {
+                            c.advance(ts);
+                        }
+                        if c.is_finished_delimited() {
+                            done_delim = true;
+                        }
+                    }
+                    let _ = req.tx.send(Ok(Some(tok)));
+                });
+                match res {
+                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
+                    Err(e) => { let _ = req.tx.send(Err(e)); }
+                }
+            }
+        });
+        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) =
+            rrx.recv().map_err(|_| "deepseek-v4 worker exited")??;
+        Ok(Self { tx: Mutex::new(jtx), vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters })
+    }
+
+    pub fn registered_adapters(&self) -> Vec<String> {
+        self.adapters.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1250,6 +1511,7 @@ impl DsQuantHandle {
         stops: &[u32],
         response_format: &ResponseFormat,
         vocab: &[String],
+        adapter: Option<String>,
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>, String> {
         let (tx, rx) = channel();
@@ -1264,6 +1526,7 @@ impl DsQuantHandle {
                 stops: stops.to_vec(),
                 response_format: response_format.clone(),
                 vocab: vocab.to_vec(),
+                adapter,
                 tx,
             })
             .map_err(|_| "deepseek worker stopped")?;
@@ -1294,6 +1557,21 @@ impl DeepSeekServeModel {
             Self::V3Fp32(m) => m.cfg.vocab_size,
             Self::V4Fp32(m) => m.cfg.vocab_size,
             Self::Quant(q) => q.vocab_size,
+        }
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        match self {
+            Self::V3Fp32(m) => m.cfg.hidden_size,
+            Self::V4Fp32(m) => m.cfg.hidden_size,
+            Self::Quant(q) => q.hidden_size,
+        }
+    }
+
+    pub fn registered_adapters(&self) -> Vec<String> {
+        match self {
+            Self::Quant(q) => q.registered_adapters(),
+            Self::V3Fp32(_) | Self::V4Fp32(_) => Vec::new(),
         }
     }
 
@@ -1331,11 +1609,30 @@ impl DeepSeekServeModel {
         stops: &[u32],
         response_format: &ResponseFormat,
         vocab: &[String],
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, String> {
+        self.generate_with_format_and_adapter(prompt, max_new, sampler, seed, stops, response_format, vocab, None, on_token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_format_and_adapter(
+        &self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stops: &[u32],
+        response_format: &ResponseFormat,
+        vocab: &[String],
+        adapter: Option<String>,
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>, String> {
         match self {
-            Self::Quant(q) => q.generate(prompt, max_new, sampler, seed, stops, response_format, vocab, on_token),
+            Self::Quant(q) => q.generate(prompt, max_new, sampler, seed, stops, response_format, vocab, adapter, on_token),
             Self::V3Fp32(_) | Self::V4Fp32(_) => {
+                if let Some(a) = adapter.as_deref().filter(|a| *a != "base") {
+                    return Err(format!("adapter '{a}' requires quantized/runner DeepSeek backend"));
+                }
                 let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(response_format));
                 let mut mask_fn = |logits: &mut [f32]| {
                     if let Some(ref c) = *constraint_cell.borrow() {
@@ -1375,20 +1672,75 @@ pub struct DeepSeekChat {
     pub tmpl: ChatTemplate,
     pub stops: Vec<i32>,
     pub model_id: String,
+    /// Registered named LoRA adapters available for per-request hot-swapping.
+    pub adapters: Vec<String>,
     pub max_ctx: usize,
     pub default_think: bool,
     pub rag: Option<RagIndex>,
     pub rag_top_k: usize,
     pub system: Option<String>,
+    pub vision: Option<Arc<VisionEncoder>>,
 }
 
 impl DeepSeekChat {
+    /// Return all model IDs advertised by `GET /v1/models`: base `model_id` plus `<model_id>:<name>` and `<name>`
+    /// for every registered LoRA adapter.
+    pub fn list_models(&self) -> Vec<String> {
+        let mut out = vec![self.model_id.clone()];
+        for name in &self.adapters {
+            let qualified = format!("{}:{name}", self.model_id);
+            if !out.contains(&qualified) {
+                out.push(qualified);
+            }
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// Resolve a requested OpenAI `"model"` field into `(job_adapter, response_model_id)`.
+    pub fn resolve_model(&self, req_model: Option<&str>) -> Result<(Option<String>, String), String> {
+        let Some(m) = req_model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok((None, self.model_id.clone()));
+        };
+        if m == "base" {
+            return Ok((Some("base".to_string()), "base".to_string()));
+        }
+        if m == self.model_id {
+            return Ok((None, self.model_id.clone()));
+        }
+        let prefixed = m
+            .strip_prefix(&format!("{}:", self.model_id))
+            .or_else(|| m.strip_prefix("base:"));
+        if let Some(name) = prefixed {
+            if self.adapters.iter().any(|a| a == name) {
+                return Ok((Some(name.to_string()), m.to_string()));
+            }
+            return Err(format!(
+                "unknown adapter '{name}' in model '{m}' (available: {})",
+                self.list_models().join(", ")
+            ));
+        }
+        if self.adapters.iter().any(|a| a == m) {
+            return Ok((Some(m.to_string()), m.to_string()));
+        }
+        if !self.adapters.is_empty() {
+            return Err(format!(
+                "unknown model '{m}' (available: {})",
+                self.list_models().join(", ")
+            ));
+        }
+        Ok((None, self.model_id.clone()))
+    }
+
     fn run(
         &self,
         prompt_ids: Vec<i32>,
         p: &GenParams,
         think: Option<(bool, bool)>,
         response_format: &ResponseFormat,
+        adapter: Option<String>,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
         if prompt_ids.is_empty() {
@@ -1469,27 +1821,37 @@ impl DeepSeekChat {
             Vec::new()
         };
 
-        self.model.generate_with_format(&prompt_u32, max_new, &sampler, p.seed, &stops_u32, response_format, &vocab_table, |tok| {
-            if stop_hit || !alive {
-                return;
-            }
-            let ti = tok as i32;
-            toks.push(ti);
-            if self.stops.contains(&ti) {
-                finished_by_stop_tok = true;
-                return;
-            }
-            let text = self.tok.decode(&toks);
-            let mut safe = text.len();
-            if text.ends_with('\u{FFFD}') {
-                safe = text.trim_end_matches('\u{FFFD}').len();
-            }
-            if safe > emitted && text.is_char_boundary(emitted) {
-                let pieces = split.feed(&text[emitted..safe]);
-                emitted = safe;
-                emit(pieces, false, &mut content, &mut reasoning, &mut pending, &mut stop_hit, &mut alive);
-            }
-        })?;
+        self.model.generate_with_format_and_adapter(
+            &prompt_u32,
+            max_new,
+            &sampler,
+            p.seed,
+            &stops_u32,
+            response_format,
+            &vocab_table,
+            adapter,
+            |tok| {
+                if stop_hit || !alive {
+                    return;
+                }
+                let ti = tok as i32;
+                toks.push(ti);
+                if self.stops.contains(&ti) {
+                    finished_by_stop_tok = true;
+                    return;
+                }
+                let text = self.tok.decode(&toks);
+                let mut safe = text.len();
+                if text.ends_with('\u{FFFD}') {
+                    safe = text.trim_end_matches('\u{FFFD}').len();
+                }
+                if safe > emitted && text.is_char_boundary(emitted) {
+                    let pieces = split.feed(&text[emitted..safe]);
+                    emitted = safe;
+                    emit(pieces, false, &mut content, &mut reasoning, &mut pending, &mut stop_hit, &mut alive);
+                }
+            },
+        )?;
 
         if !stop_hit {
             let pieces = split.finish();
@@ -1513,6 +1875,39 @@ impl DeepSeekChat {
             finish_reason: finish,
         })
     }
+
+    pub fn chat_with_adapter(
+        &self,
+        adapter: Option<String>,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        let prompt = build_chat_prompt(
+            req,
+            self.system.as_deref(),
+            self.rag.as_ref(),
+            self.rag_top_k,
+            &self.tmpl,
+            self.default_think,
+            self.vision.as_deref(),
+            self.model.hidden_size(),
+        )?;
+        let ids = self.tok.encode(&prompt);
+        let constrained = !matches!(req.response_format, ResponseFormat::Text);
+        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
+        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        self.run(ids, &req.params, think, &req.response_format, adapter, on_delta)
+    }
+
+    pub fn complete_with_adapter(
+        &self,
+        adapter: Option<String>,
+        prompt: &str,
+        params: &GenParams,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        self.run(self.tok.encode(prompt), params, None, &ResponseFormat::Text, adapter, on_delta)
+    }
 }
 
 impl ChatEngine for DeepSeekChat {
@@ -1520,22 +1915,52 @@ impl ChatEngine for DeepSeekChat {
         self.model_id.clone()
     }
     fn health_fields(&self) -> String {
+        let adapters_json = if self.adapters.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = self.adapters.iter().map(|a| format!("\"{}\"", json_escape(a))).collect();
+            format!(",\"adapters\":[{}]", items.join(","))
+        };
+        let vision_json = if self.vision.is_some() { ",\"vision\":true" } else { "" };
         format!(
-            "\"backend\":\"cpu\",\"family\":\"{}\",\"max_context\":{},\"mla_kv_compression\":{:.2}",
+            "\"backend\":\"cpu\",\"family\":\"{}\",\"max_context\":{},\"mla_kv_compression\":{:.2}{}{}",
             self.model.model_type(),
             self.max_ctx,
-            self.model.kv_compression_ratio()
+            self.model.kv_compression_ratio(),
+            adapters_json,
+            vision_json
         )
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
-        let ids = self.tok.encode(&prompt);
-        let constrained = !matches!(req.response_format, ResponseFormat::Text);
-        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
-        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
-        self.run(ids, &req.params, think, &req.response_format, on_delta)
+        self.chat_with_adapter(None, req, on_delta)
     }
     fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        self.run(self.tok.encode(prompt), params, None, &ResponseFormat::Text, on_delta)
+        self.complete_with_adapter(None, prompt, params, on_delta)
+    }
+}
+
+impl MultiLoraChatEngine for DeepSeekChat {
+    fn list_models(&self) -> Vec<String> {
+        DeepSeekChat::list_models(self)
+    }
+    fn resolve_model(&self, req_model: Option<&str>) -> Result<(Option<String>, String), String> {
+        DeepSeekChat::resolve_model(self, req_model)
+    }
+    fn chat_with_adapter(
+        &self,
+        adapter: Option<String>,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        DeepSeekChat::chat_with_adapter(self, adapter, req, on_delta)
+    }
+    fn complete_with_adapter(
+        &self,
+        adapter: Option<String>,
+        prompt: &str,
+        params: &GenParams,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        DeepSeekChat::complete_with_adapter(self, adapter, prompt, params, on_delta)
     }
 }

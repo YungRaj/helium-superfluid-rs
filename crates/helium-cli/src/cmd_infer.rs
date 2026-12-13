@@ -3,8 +3,8 @@
 use crate::args::{get_arg, has_flag, load_model_from_args, load_tokenizer_from_args, parse_quantize_arg};
 use crate::bench;
 use helium_agent::{
-    generate_text, run_agent, run_agent_remote, run_repl, AgentConfig, ApprovalMode,
-    McpServerConfig, RemoteAgentConfig,
+    generate_text, run_agent, run_agent_remote, run_agent_repl, run_repl, AgentConfig,
+    ApprovalMode, McpServerConfig, RemoteAgentConfig, DEFAULT_AUTO_COMPACT_CHARS,
 };
 use helium_core::gguf::{export_gguf, GgufQuant, GgufTokenizer};
 use helium_core::safetensors::save_hf_dir;
@@ -490,7 +490,7 @@ fn get_all_args(args: &[String], flag: &str) -> Vec<String> {
 }
 
 pub fn cmd_agent(args: &[String]) -> Result<(), String> {
-    let prompt = get_arg(args, "--prompt").ok_or("Missing --prompt")?;
+    let prompt = get_arg(args, "--prompt");
     let workspace = PathBuf::from(get_arg(args, "--workspace").unwrap_or_else(|| ".".into()));
     let temp: f32 = get_arg(args, "--temp")
         .unwrap_or_else(|| "0.3".into())
@@ -507,6 +507,9 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let max_turns: usize = get_arg(args, "--max-turns")
         .and_then(|v| v.parse().ok())
         .unwrap_or(12);
+    let auto_compact_chars: usize = get_arg(args, "--auto-compact-chars")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_AUTO_COMPACT_CHARS);
     let session_path = get_arg(args, "--session").map(PathBuf::from);
     let approval_mode = if has_flag(args, "--yes") {
         ApprovalMode::AutoApprove
@@ -516,6 +519,7 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         ApprovalMode::AutoApprove
     };
     let stream = !has_flag(args, "--no-stream") || has_flag(args, "--stream");
+    let allow_subagents = !has_flag(args, "--no-subagents");
     let mcp_servers: Vec<McpServerConfig> = get_all_args(args, "--mcp-server")
         .into_iter()
         .map(|spec| McpServerConfig::parse(&spec))
@@ -549,29 +553,40 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         } else {
             format!(" | mcp={}", mcp_servers.len())
         };
-        println!(
-            "[Helium Agent] server={} | model={} | temp={} | stream={} | approve={}{}{} | workspace={}",
-            server_url,
-            model,
-            temp,
-            stream,
-            approve_label,
-            session_label,
-            mcp_label,
-            workspace.display()
-        );
         let remote_cfg = RemoteAgentConfig {
-            server_url,
-            model,
+            server_url: server_url.clone(),
+            model: model.clone(),
             api_key,
             stream,
             session_path,
             mcp_servers,
+            allow_subagents,
+            auto_compact_chars,
             agent: cfg,
+            ..Default::default()
         };
-        run_agent_remote(&prompt, &remote_cfg)?;
+        if let Some(prompt) = prompt {
+            println!(
+                "[Helium Agent] server={} | model={} | temp={} | stream={} | approve={}{}{} | workspace={}",
+                server_url,
+                model,
+                temp,
+                stream,
+                approve_label,
+                session_label,
+                mcp_label,
+                workspace.display()
+            );
+            run_agent_remote(&prompt, &remote_cfg)?;
+        } else {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut writer = std::io::stdout();
+            run_agent_repl(&remote_cfg, &mut reader, &mut writer)?;
+        }
         return Ok(());
     }
+    let prompt = prompt.ok_or("Missing --prompt")?;
     cfg.mcp_servers = mcp_servers;
 
     if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {

@@ -60,6 +60,9 @@ pub trait InferModel {
         seq_len: usize,
         kv_cache: &mut KvCache,
     ) -> Result<Vec<f32>, String>;
+    /// Run Transformer layers + final RMSNorm (skipping `lm_head`), mean-pool across all sequence
+    /// positions, and L2-normalize to a unit-norm `[dim]` embedding vector.
+    fn forward_hidden_pooled(&self, tokens: &[usize]) -> Result<Vec<f32>, String>;
 }
 
 impl InferModel for Transformer {
@@ -79,6 +82,10 @@ impl InferModel for Transformer {
     ) -> Result<Vec<f32>, String> {
         Transformer::forward_infer_embeddings(self, hidden_embeds, seq_len, kv_cache)
     }
+
+    fn forward_hidden_pooled(&self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        Transformer::forward_hidden_pooled(self, tokens)
+    }
 }
 
 impl InferModel for QuantizedTransformer {
@@ -97,6 +104,10 @@ impl InferModel for QuantizedTransformer {
         kv_cache: &mut KvCache,
     ) -> Result<Vec<f32>, String> {
         QuantizedTransformer::forward_infer_embeddings(self, hidden_embeds, seq_len, kv_cache)
+    }
+
+    fn forward_hidden_pooled(&self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        QuantizedTransformer::forward_hidden_pooled(self, tokens)
     }
 }
 

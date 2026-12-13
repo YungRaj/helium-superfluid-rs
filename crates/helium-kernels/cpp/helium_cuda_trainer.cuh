@@ -850,6 +850,14 @@ struct CudaTrainerState {
     std::vector<int> param_rows;
     std::vector<int> param_cols;
 
+    // GPU-resident ZeRO-1 optimizer state sharding metadata.
+    // When zero_world_size > 1, d_m[i] and d_v[i] are ONLY allocated on GPU for parameters
+    // where owner_rank[i] == zero_rank (non-owned parameters hold nullptr = 0 bytes VRAM).
+    int zero_rank = 0;
+    int zero_world_size = 1;
+    std::vector<int> owner_rank;
+    size_t zero_opt_bytes = 0;
+
     // Reusable Muon Newton–Schulz scratch buffers (allocated lazily on first Muon step).
     float* d_muon_nesterov = nullptr;
     float* d_muon_x = nullptr;
@@ -977,6 +985,49 @@ static void free_layer_acts(DeviceLayerActs& a) {
     dev_free(a.x_mid); dev_free(a.ffn_norm_out); dev_free(a.ffn_inv_rms);
     dev_free(a.gate); dev_free(a.up); dev_free(a.swiglu_out);
     a = DeviceLayerActs{};
+}
+
+// Deterministically partition parameters across `world_size` ranks using greedy LPT
+// load balancing weighted by each parameter's optimizer state size (1x for Muon 2D hidden
+// matrices when v_ptrs[i] == nullptr, 2x for AdamW parameters), matching
+// `helium_core::optim::partition_params` identically.
+static std::vector<int> compute_zero1_owners(
+    const std::vector<size_t>& param_sizes,
+    const std::vector<int>& param_rows,
+    const std::vector<int>& param_cols,
+    const float* const* v_ptrs,
+    int world_size
+) {
+    size_t n = param_sizes.size();
+    std::vector<int> owners(n, 0);
+    if (world_size <= 1 || n == 0) return owners;
+
+    std::vector<std::pair<size_t, size_t>> indexed;
+    indexed.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        bool muon_only = (v_ptrs && !v_ptrs[i] && param_rows[i] > 0 && param_cols[i] > 0);
+        size_t mult = muon_only ? 1ULL : 2ULL;
+        indexed.push_back({i, param_sizes[i] * mult});
+    }
+    std::sort(indexed.begin(), indexed.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+
+    std::vector<size_t> rank_loads(static_cast<size_t>(world_size), 0);
+    for (const auto& item : indexed) {
+        int best_rank = 0;
+        size_t best_load = rank_loads[0];
+        for (int r = 1; r < world_size; ++r) {
+            if (rank_loads[static_cast<size_t>(r)] < best_load) {
+                best_load = rank_loads[static_cast<size_t>(r)];
+                best_rank = r;
+            }
+        }
+        owners[item.first] = best_rank;
+        rank_loads[static_cast<size_t>(best_rank)] += item.second;
+    }
+    return owners;
 }
 
 static void refresh_bf16_weights(CudaTrainerState* st) {
@@ -1174,7 +1225,7 @@ extern "C" {
 
 void hsf_cuda_trainer_destroy(void* handle);
 
-void* hsf_cuda_trainer_create_on_device(
+void* hsf_cuda_trainer_create_zero1(
     int32_t vocab_size, int32_t dim, int32_t hidden_dim, int32_t n_layers,
     int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
     float rope_theta, float rms_norm_eps,
@@ -1184,12 +1235,19 @@ void* hsf_cuda_trainer_create_on_device(
     const float* const* m_ptrs, const float* const* v_ptrs,
     int32_t n_params,
     int32_t device_id,
-    int32_t grad_checkpoint
+    int32_t grad_checkpoint,
+    int32_t zero_rank,
+    int32_t zero_world_size
 ) {
+    if (zero_world_size < 1) zero_world_size = 1;
+    if (zero_rank < 0 || zero_rank >= zero_world_size) return nullptr;
     if (cudaSetDevice(device_id) != cudaSuccess) return nullptr;
 
     auto* st = new CudaTrainerState();
     st->device_id = device_id;
+    st->zero_rank = zero_rank;
+    st->zero_world_size = zero_world_size;
+    st->zero_opt_bytes = 0;
     st->vocab_size = vocab_size;
     st->dim = dim;
     st->hidden_dim = hidden_dim;
@@ -1260,25 +1318,10 @@ void* hsf_cuda_trainer_create_on_device(
     st->d_v.resize(n_params, nullptr);
     st->param_sizes.resize(n_params, 0);
     for (int i = 0; i < n_params; ++i) {
-        size_t sz = static_cast<size_t>(param_sizes[i]);
-        st->param_sizes[i] = sz;
-        st->d_params[i] = dev_alloc(sz);
-        st->d_grads[i] = dev_alloc(sz);
-        st->d_m[i] = dev_alloc(sz);
-        st->d_v[i] = dev_alloc(sz);
-        if (!st->d_params[i] || !st->d_grads[i] || !st->d_m[i] || !st->d_v[i]) {
-            hsf_cuda_trainer_destroy(st);
-            return nullptr;
-        }
-        cudaMemcpy(st->d_params[i], param_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
-        cudaMemset(st->d_grads[i], 0, sz * sizeof(float));
-        if (m_ptrs && m_ptrs[i]) cudaMemcpy(st->d_m[i], m_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
-        else cudaMemset(st->d_m[i], 0, sz * sizeof(float));
-        if (v_ptrs && v_ptrs[i]) cudaMemcpy(st->d_v[i], v_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
-        else cudaMemset(st->d_v[i], 0, sz * sizeof(float));
+        st->param_sizes[i] = static_cast<size_t>(param_sizes[i]);
     }
 
-    // Weight-decay mask, 2D Muon shapes, and BF16 shadow buffers mirroring Transformer::params() layout:
+    // Weight-decay mask, 2D Muon shapes, and BF16/FP8 shadow buffers mirroring Transformer::params() layout:
     // [embed] + n_layers * [attn_norm, wq, wk, wv, wo, (bq, bk, bv), (q_norm, k_norm), ffn_norm, gate, up, down] + [norm] + [(lm_head)]
     {
         st->decay.assign(static_cast<size_t>(n_params), 1);
@@ -1336,6 +1379,52 @@ void* hsf_cuda_trainer_create_on_device(
         if (!alloc_bf16_shadow(head_idx)) {
             hsf_cuda_trainer_destroy(st);
             return nullptr;
+        }
+    }
+
+    // Compute deterministic LPT ZeRO-1 parameter ownership across zero_world_size GPUs.
+    st->owner_rank = compute_zero1_owners(
+        st->param_sizes, st->param_rows, st->param_cols, v_ptrs, st->zero_world_size
+    );
+
+    // Allocate weights & gradients on all ranks; allocate optimizer state (d_m, d_v) ONLY on
+    // the owning rank (real GPU VRAM reduction: non-owned params hold nullptr = 0 bytes!).
+    for (int i = 0; i < n_params; ++i) {
+        size_t sz = st->param_sizes[i];
+        st->d_params[i] = dev_alloc(sz);
+        st->d_grads[i] = dev_alloc(sz);
+        if (!st->d_params[i] || !st->d_grads[i]) {
+            hsf_cuda_trainer_destroy(st);
+            return nullptr;
+        }
+        cudaMemcpy(st->d_params[i], param_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(st->d_grads[i], 0, sz * sizeof(float));
+
+        bool owned = (st->zero_world_size <= 1) || (st->owner_rank[i] == st->zero_rank);
+        if (owned) {
+            st->d_m[i] = dev_alloc(sz);
+            if (!st->d_m[i]) {
+                hsf_cuda_trainer_destroy(st);
+                return nullptr;
+            }
+            st->zero_opt_bytes += sz * sizeof(float);
+            if (m_ptrs && m_ptrs[i]) cudaMemcpy(st->d_m[i], m_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
+            else cudaMemset(st->d_m[i], 0, sz * sizeof(float));
+
+            // For Muon 2D hidden matrices where host passed v_ptrs[i] == nullptr, skip d_v allocation
+            // (Muon only needs first moment m); for all AdamW params allocate d_v as well.
+            bool skip_v_for_muon = (v_ptrs != nullptr && v_ptrs[i] == nullptr &&
+                                    st->param_rows[i] > 0 && st->param_cols[i] > 0);
+            if (!skip_v_for_muon) {
+                st->d_v[i] = dev_alloc(sz);
+                if (!st->d_v[i]) {
+                    hsf_cuda_trainer_destroy(st);
+                    return nullptr;
+                }
+                st->zero_opt_bytes += sz * sizeof(float);
+                if (v_ptrs && v_ptrs[i]) cudaMemcpy(st->d_v[i], v_ptrs[i], sz * sizeof(float), cudaMemcpyHostToDevice);
+                else cudaMemset(st->d_v[i], 0, sz * sizeof(float));
+            }
         }
     }
 
@@ -1434,14 +1523,42 @@ void* hsf_cuda_trainer_create_on_device(
     }
     st->prof.attn_name = attn_kernel_name(st->attn_kernel);
     std::printf(
-        "[cuda-trainer dev=%d] attention: %s | gemm: %s | lm_chunk: %d | grad_ckpt: %s\n",
+        "[cuda-trainer dev=%d] attention: %s | gemm: %s | lm_chunk: %d | grad_ckpt: %s | zero1: rank %d/%d (opt_vram=%.2f MB)\n",
         device_id,
         attn_kernel_name(st->attn_kernel),
         st->use_fp8_gemm ? "fp8 (cublasLt E4M3)" : (st->use_bf16_gemm ? "bf16" : "fp32"),
         st->lm_chunk,
-        st->grad_checkpoint ? "on" : "off"
+        st->grad_checkpoint ? "on" : "off",
+        st->zero_rank,
+        st->zero_world_size,
+        static_cast<double>(st->zero_opt_bytes) / (1024.0 * 1024.0)
     );
     return st;
+}
+
+void* hsf_cuda_trainer_create_on_device(
+    int32_t vocab_size, int32_t dim, int32_t hidden_dim, int32_t n_layers,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+    float rope_theta, float rms_norm_eps,
+    int32_t qk_norm, int32_t qkv_bias, int32_t tie_word_embeddings,
+    int32_t max_rows,
+    const float* const* param_ptrs, const int64_t* param_sizes,
+    const float* const* m_ptrs, const float* const* v_ptrs,
+    int32_t n_params,
+    int32_t device_id,
+    int32_t grad_checkpoint
+) {
+    return hsf_cuda_trainer_create_zero1(
+        vocab_size, dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim,
+        rope_theta, rms_norm_eps, qk_norm, qkv_bias, tie_word_embeddings, max_rows,
+        param_ptrs, param_sizes, m_ptrs, v_ptrs, n_params, device_id, grad_checkpoint, 0, 1
+    );
+}
+
+size_t hsf_cuda_trainer_opt_bytes(void* handle) {
+    if (!handle) return 0;
+    auto* st = static_cast<CudaTrainerState*>(handle);
+    return st->zero_opt_bytes;
 }
 
 void* hsf_cuda_trainer_create(
@@ -1829,15 +1946,28 @@ int32_t hsf_cuda_trainer_adamw_step(
     float bc2 = 1.0f - powf(beta2, static_cast<float>(step_num));
 
     for (size_t i = 0; i < st->d_params.size(); ++i) {
+        if (st->zero_world_size > 1 && i < st->owner_rank.size() && st->owner_rank[i] != st->zero_rank) {
+            continue;
+        }
         size_t n = st->param_sizes[i];
+        if (!st->d_v[i]) {
+            st->d_v[i] = dev_alloc(n);
+            if (!st->d_v[i]) return 0;
+            cudaMemsetAsync(st->d_v[i], 0, n * sizeof(float));
+            st->zero_opt_bytes += n * sizeof(float);
+        }
         adamw_kernel<<<(n + 255) / 256, 256>>>(
             st->d_params[i], st->d_grads[i], st->d_m[i], st->d_v[i],
             static_cast<int32_t>(n), lr, beta1, beta2, eps,
             (i < st->decay.size() && !st->decay[i]) ? 0.0f : weight_decay, bc1, bc2, clip_scale
         );
     }
-    refresh_bf16_weights(st);
-    refresh_fp8_weights(st);
+    // Under ZeRO-1 (zero_world_size > 1), hsf_cuda_ddp_allgather_weights refreshes BF16/FP8 shadows
+    // after gathering all updated parameter shards onto every GPU.
+    if (st->zero_world_size <= 1) {
+        refresh_bf16_weights(st);
+        refresh_fp8_weights(st);
+    }
     return 1;
 }
 
@@ -1861,6 +1991,9 @@ int32_t hsf_cuda_trainer_muon_step(
         size_t max_elems = 0;
         size_t max_m = 0;
         for (size_t i = 0; i < st->param_rows.size(); ++i) {
+            if (st->zero_world_size > 1 && i < st->owner_rank.size() && st->owner_rank[i] != st->zero_rank) {
+                continue;
+            }
             int r = st->param_rows[i];
             int c = st->param_cols[i];
             if (r > 0 && c > 0) {
@@ -1907,6 +2040,9 @@ int32_t hsf_cuda_trainer_muon_step(
     float bc2 = 1.0f - powf(beta2, static_cast<float>(step_num));
 
     for (size_t i = 0; i < st->d_params.size(); ++i) {
+        if (st->zero_world_size > 1 && i < st->owner_rank.size() && st->owner_rank[i] != st->zero_rank) {
+            continue;
+        }
         int rows = (i < st->param_rows.size()) ? st->param_rows[i] : 0;
         int cols = (i < st->param_cols.size()) ? st->param_cols[i] : 0;
         if (rows > 0 && cols > 0) {
@@ -1921,6 +2057,12 @@ int32_t hsf_cuda_trainer_muon_step(
             );
         } else {
             size_t n = st->param_sizes[i];
+            if (!st->d_v[i]) {
+                st->d_v[i] = dev_alloc(n);
+                if (!st->d_v[i]) return 0;
+                cudaMemsetAsync(st->d_v[i], 0, n * sizeof(float));
+                st->zero_opt_bytes += n * sizeof(float);
+            }
             adamw_kernel<<<(n + 255) / 256, 256>>>(
                 st->d_params[i], st->d_grads[i], st->d_m[i], st->d_v[i],
                 static_cast<int32_t>(n), lr, beta1, beta2, eps,
@@ -1928,8 +2070,10 @@ int32_t hsf_cuda_trainer_muon_step(
             );
         }
     }
-    refresh_bf16_weights(st);
-    refresh_fp8_weights(st);
+    if (st->zero_world_size <= 1) {
+        refresh_bf16_weights(st);
+        refresh_fp8_weights(st);
+    }
     return 1;
 }
 
@@ -1989,9 +2133,9 @@ void hsf_cuda_trainer_sync_to_host(
     cudaDeviceSynchronize();
     for (int i = 0; i < n_params && i < static_cast<int32_t>(st->d_params.size()); ++i) {
         size_t bytes = st->param_sizes[i] * sizeof(float);
-        if (param_ptrs && param_ptrs[i]) cudaMemcpy(param_ptrs[i], st->d_params[i], bytes, cudaMemcpyDeviceToHost);
-        if (m_ptrs && m_ptrs[i]) cudaMemcpy(m_ptrs[i], st->d_m[i], bytes, cudaMemcpyDeviceToHost);
-        if (v_ptrs && v_ptrs[i]) cudaMemcpy(v_ptrs[i], st->d_v[i], bytes, cudaMemcpyDeviceToHost);
+        if (param_ptrs && param_ptrs[i] && st->d_params[i]) cudaMemcpy(param_ptrs[i], st->d_params[i], bytes, cudaMemcpyDeviceToHost);
+        if (m_ptrs && m_ptrs[i] && st->d_m[i]) cudaMemcpy(m_ptrs[i], st->d_m[i], bytes, cudaMemcpyDeviceToHost);
+        if (v_ptrs && v_ptrs[i] && st->d_v[i]) cudaMemcpy(v_ptrs[i], st->d_v[i], bytes, cudaMemcpyDeviceToHost);
     }
 }
 
@@ -2111,6 +2255,134 @@ int32_t hsf_cuda_trainer_allreduce_grads(void* const* handles, int32_t n_devices
     }
 
     for (int d = 0; d < n_devices; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        cudaDeviceSynchronize();
+    }
+    return 1;
+}
+
+// ZeRO-1 Parameter All-Gather across `num_gpus` CUDA trainers:
+// For each parameter `i`, copies the updated FP32 weight `d_params[i]` from its owner rank
+// `handles[owner_rank[i]]` to all other GPUs via P2P `cudaMemcpyPeerAsync` (when enabled) or
+// pinned-host staging fallback, then refreshes every GPU's BF16/FP8 weight shadows.
+// Returns 1 on success, 0 on failure.
+int32_t hsf_cuda_ddp_allgather_weights(void* const* handles, int32_t num_gpus) {
+    if (num_gpus <= 0) return 1;
+    if (!handles) return 0;
+    if (num_gpus == 1) {
+        if (!handles[0]) return 0;
+        auto* st0 = static_cast<CudaTrainerState*>(handles[0]);
+        cudaSetDevice(st0->device_id);
+        refresh_bf16_weights(st0);
+        refresh_fp8_weights(st0);
+        return 1;
+    }
+
+    std::vector<CudaTrainerState*> sts(static_cast<size_t>(num_gpus), nullptr);
+    for (int d = 0; d < num_gpus; ++d) {
+        if (!handles[d]) return 0;
+        sts[d] = static_cast<CudaTrainerState*>(handles[d]);
+    }
+    CudaTrainerState* st0 = sts[0];
+    size_t n_params = st0->d_params.size();
+    for (int d = 1; d < num_gpus; ++d) {
+        if (sts[d]->d_params.size() != n_params) return 0;
+    }
+
+    // Ensure all ranks have finished their sharded optimizer step before reading updated weights.
+    for (int d = 0; d < num_gpus; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        cudaDeviceSynchronize();
+    }
+
+    size_t max_elems = 0;
+    for (size_t i = 0; i < n_params; ++i) {
+        if (st0->param_sizes[i] > max_elems) max_elems = st0->param_sizes[i];
+    }
+    if (max_elems == 0) return 1;
+
+    // Check/enable P2P access for every ordered (src, dst) pair.
+    std::vector<uint8_t> p2p(static_cast<size_t>(num_gpus) * static_cast<size_t>(num_gpus), 0);
+    bool need_host_fallback = false;
+    for (int src = 0; src < num_gpus; ++src) {
+        for (int dst = 0; dst < num_gpus; ++dst) {
+            if (src == dst) continue;
+            int src_dev = sts[src]->device_id;
+            int dst_dev = sts[dst]->device_id;
+            if (src_dev == dst_dev) {
+                p2p[static_cast<size_t>(src) * num_gpus + dst] = 1;
+                continue;
+            }
+            int can = 0;
+            cudaDeviceCanAccessPeer(&can, dst_dev, src_dev);
+            if (can) {
+                cudaSetDevice(dst_dev);
+                cudaError_t err = cudaDeviceEnablePeerAccess(src_dev, 0);
+                if (err == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled) {
+                    p2p[static_cast<size_t>(src) * num_gpus + dst] = 1;
+                    continue;
+                }
+            }
+            need_host_fallback = true;
+        }
+    }
+
+    if (need_host_fallback && st0->h_allreduce_buf_elems < max_elems) {
+        cudaSetDevice(st0->device_id);
+        if (st0->h_allreduce_buf) {
+            cudaFreeHost(st0->h_allreduce_buf);
+            st0->h_allreduce_buf = nullptr;
+            st0->h_allreduce_buf_elems = 0;
+        }
+        if (cudaHostAlloc(reinterpret_cast<void**>(&st0->h_allreduce_buf), max_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            st0->h_allreduce_buf = nullptr;
+            return 0;
+        }
+        st0->h_allreduce_buf_elems = max_elems;
+    }
+
+    // Broadcast each parameter from its owner GPU to all non-owner GPUs.
+    for (size_t i = 0; i < n_params; ++i) {
+        int owner = (i < st0->owner_rank.size()) ? st0->owner_rank[i] : 0;
+        if (owner < 0 || owner >= num_gpus) return 0;
+        size_t bytes = st0->param_sizes[i] * sizeof(float);
+        if (bytes == 0) continue;
+
+        bool staged_on_host = false;
+        int owner_dev = sts[owner]->device_id;
+        const float* src_ptr = sts[owner]->d_params[i];
+
+        for (int r = 0; r < num_gpus; ++r) {
+            if (r == owner) continue;
+            int dst_dev = sts[r]->device_id;
+            float* dst_ptr = sts[r]->d_params[i];
+            if (dst_dev == owner_dev) {
+                cudaSetDevice(dst_dev);
+                cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, 0);
+            } else if (p2p[static_cast<size_t>(owner) * num_gpus + r]) {
+                cudaSetDevice(dst_dev);
+                cudaMemcpyPeerAsync(dst_ptr, dst_dev, src_ptr, owner_dev, bytes, 0);
+            } else {
+                if (!staged_on_host) {
+                    cudaSetDevice(owner_dev);
+                    cudaMemcpy(st0->h_allreduce_buf, src_ptr, bytes, cudaMemcpyDeviceToHost);
+                    staged_on_host = true;
+                }
+                cudaSetDevice(dst_dev);
+                cudaMemcpy(dst_ptr, st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice);
+            }
+        }
+    }
+
+    // Synchronize all weight copies, then refresh each GPU's BF16/FP8 weight shadows.
+    for (int d = 0; d < num_gpus; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        cudaDeviceSynchronize();
+        refresh_bf16_weights(sts[d]);
+        refresh_fp8_weights(sts[d]);
+    }
+    for (int d = 0; d < num_gpus; ++d) {
         cudaSetDevice(sts[d]->device_id);
         cudaDeviceSynchronize();
     }

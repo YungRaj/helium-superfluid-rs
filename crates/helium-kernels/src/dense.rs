@@ -427,6 +427,40 @@ unsafe extern "C" {
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
+    /// Allocates and initializes a resident CUDA full-model trainer handle on a specific GPU device
+    /// with optional activation checkpointing and ZeRO-1 optimizer state sharding (`zero_rank` of `zero_world_size`).
+    pub fn hsf_cuda_trainer_create_zero1(
+        vocab_size: i32,
+        dim: i32,
+        hidden_dim: i32,
+        n_layers: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: i32,
+        qkv_bias: i32,
+        tie_word_embeddings: i32,
+        max_rows: i32,
+        param_ptrs: *const *const f32,
+        param_sizes: *const i64,
+        m_ptrs: *const *const f32,
+        v_ptrs: *const *const f32,
+        n_params: i32,
+        device_id: i32,
+        grad_checkpoint: i32,
+        zero_rank: i32,
+        zero_world_size: i32,
+    ) -> *mut std::ffi::c_void;
+    /// Returns the exact GPU VRAM bytes allocated for optimizer moments (`d_m`, `d_v`) on `handle`.
+    pub fn hsf_cuda_trainer_opt_bytes(handle: *mut std::ffi::c_void) -> usize;
+    /// All-gathers updated FP32 weights across ZeRO-1 CUDA trainers from each parameter's owner GPU
+    /// via P2P `cudaMemcpyPeerAsync` (or pinned-host fallback) and refreshes BF16/FP8 weight shadows.
+    pub fn hsf_cuda_ddp_allgather_weights(
+        handles: *const *mut std::ffi::c_void,
+        num_gpus: i32,
+    ) -> i32;
     /// Evaluates cross-entropy loss on device with optional per-token document-boundary IDs (`doc_ids`).
     pub fn hsf_cuda_trainer_eval_loss_masked(
         handle: *mut std::ffi::c_void,
@@ -493,6 +527,102 @@ unsafe impl Send for CudaDeviceTrainer {}
 unsafe impl Sync for CudaDeviceTrainer {}
 
 impl CudaDeviceTrainer {
+    /// Creates a new CUDA-resident trainer on `device_id` with optional activation checkpointing
+    /// and GPU-resident ZeRO-1 optimizer state sharding (`zero_rank` of `zero_world_size`).
+    ///
+    /// When `zero_world_size > 1`, only parameters owned by `zero_rank` allocate GPU optimizer
+    /// state (`d_m`, `d_v`); non-owned parameters use 0 bytes of optimizer VRAM.
+    ///
+    /// # Safety
+    /// All pointer slices must point to valid contiguous buffers matching `param_sizes` for the
+    /// duration of initialization.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_zero1(
+        vocab_size: usize,
+        dim: usize,
+        hidden_dim: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        rms_norm_eps: f32,
+        qk_norm: bool,
+        qkv_bias: bool,
+        tie_word_embeddings: bool,
+        max_rows: usize,
+        param_ptrs: &[*const f32],
+        param_sizes: &[i64],
+        m_ptrs: &[*const f32],
+        v_ptrs: &[*const f32],
+        device_id: i32,
+        grad_checkpoint: bool,
+        zero_rank: usize,
+        zero_world_size: usize,
+    ) -> Option<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            let handle = unsafe {
+                hsf_cuda_trainer_create_zero1(
+                    vocab_size as i32,
+                    dim as i32,
+                    hidden_dim as i32,
+                    n_layers as i32,
+                    n_heads as i32,
+                    n_kv_heads as i32,
+                    head_dim as i32,
+                    rope_theta,
+                    rms_norm_eps,
+                    qk_norm as i32,
+                    qkv_bias as i32,
+                    tie_word_embeddings as i32,
+                    max_rows as i32,
+                    param_ptrs.as_ptr(),
+                    param_sizes.as_ptr(),
+                    m_ptrs.as_ptr(),
+                    v_ptrs.as_ptr(),
+                    param_ptrs.len() as i32,
+                    device_id,
+                    grad_checkpoint as i32,
+                    zero_rank as i32,
+                    zero_world_size.max(1) as i32,
+                )
+            };
+            if handle.is_null() {
+                None
+            } else {
+                Some(Self { handle, device_id })
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (zero_rank, zero_world_size);
+            unsafe {
+                Self::new_on_device(
+                    vocab_size,
+                    dim,
+                    hidden_dim,
+                    n_layers,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    rope_theta,
+                    rms_norm_eps,
+                    qk_norm,
+                    qkv_bias,
+                    tie_word_embeddings,
+                    max_rows,
+                    param_ptrs,
+                    param_sizes,
+                    m_ptrs,
+                    v_ptrs,
+                    device_id,
+                    grad_checkpoint,
+                )
+            }
+        }
+    }
+
     /// Creates a new CUDA-resident trainer on `device_id` with optional activation checkpointing.
     ///
     /// # Safety
@@ -606,6 +736,18 @@ impl CudaDeviceTrainer {
         self.device_id
     }
 
+    /// Returns the exact GPU VRAM bytes allocated for optimizer state (`d_m`, `d_v`) on this device.
+    pub fn opt_bytes(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            unsafe { hsf_cuda_trainer_opt_bytes(self.handle) }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            0
+        }
+    }
+
     /// Averages FP32 gradients across all `trainers` (sum into device 0, scale by `1/N`, broadcast).
     pub fn allreduce_grads(trainers: &[Self]) -> bool {
         if trainers.len() <= 1 {
@@ -613,6 +755,24 @@ impl CudaDeviceTrainer {
         }
         let handles: Vec<*mut std::ffi::c_void> = trainers.iter().map(|t| t.handle).collect();
         unsafe { hsf_cuda_trainer_allreduce_grads(handles.as_ptr(), handles.len() as i32) != 0 }
+    }
+
+    /// All-gathers updated FP32 weights across ZeRO-1 `trainers` from each parameter's owner GPU
+    /// via P2P `cudaMemcpyPeerAsync` (or pinned-host fallback) and refreshes BF16/FP8 weight shadows.
+    pub fn ddp_allgather_weights(trainers: &mut [Self]) -> bool {
+        if trainers.len() <= 1 {
+            return true;
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let handles: Vec<*mut std::ffi::c_void> = trainers.iter().map(|t| t.handle).collect();
+            unsafe { hsf_cuda_ddp_allgather_weights(handles.as_ptr(), handles.len() as i32) != 0 }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = trainers;
+            true
+        }
     }
 
     /// Zeros all device-resident gradient buffers.
@@ -2367,6 +2527,13 @@ mod q4_tests {
             CudaDeviceTrainer::forward_backward_masked;
         let _muon_fn: fn(&CudaDeviceTrainer, f32, f32, f32, f32, f32, f32, f32, f32, f32, usize) -> f32 =
             CudaDeviceTrainer::muon_step;
-        let _ = (_eval_fn, _fb_fn, _muon_fn);
+        let _opt_bytes_fn: fn(&CudaDeviceTrainer) -> usize = CudaDeviceTrainer::opt_bytes;
+        let _allgather_fn: fn(&mut [CudaDeviceTrainer]) -> bool =
+            CudaDeviceTrainer::ddp_allgather_weights;
+        let _ = (_eval_fn, _fb_fn, _muon_fn, _opt_bytes_fn, _allgather_fn);
+
+        // Empty slice all-gather is a safe no-op returning true on all backends.
+        let mut empty: Vec<CudaDeviceTrainer> = Vec::new();
+        assert!(CudaDeviceTrainer::ddp_allgather_weights(&mut empty));
     }
 }

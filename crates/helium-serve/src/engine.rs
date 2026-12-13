@@ -137,6 +137,10 @@ pub trait ChatEngine: Send + Sync {
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String>;
     /// Raw text completion (no chat template).
     fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String>;
+    /// Compute an L2-normalized embedding vector and token count for `input`.
+    fn embed(&self, _input: &str) -> Result<(Vec<f32>, usize), String> {
+        Err("embeddings not supported".into())
+    }
 }
 
 fn now_secs() -> u64 {
@@ -568,6 +572,49 @@ fn handle_completion(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str
     }
 }
 
+fn handle_embeddings(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str) {
+    let inputs = match crate::parse_embedding_inputs(body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+            );
+            return;
+        }
+    };
+    let mut vectors = Vec::with_capacity(inputs.len());
+    let mut total_tokens = 0usize;
+    for text in &inputs {
+        if text.is_empty() {
+            write_http_json(stream, "400 Bad Request", "{\"error\":\"empty input\"}");
+            return;
+        }
+        match engine.embed(text) {
+            Ok((vec, n_toks)) => {
+                vectors.push(vec);
+                total_tokens += n_toks;
+            }
+            Err(e) => {
+                let status = if e.contains("not supported") {
+                    "501 Not Implemented"
+                } else {
+                    "500 Internal Server Error"
+                };
+                write_http_json(
+                    stream,
+                    status,
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                );
+                return;
+            }
+        }
+    }
+    let resp = crate::format_embeddings_response(&engine.model_id(), &vectors, total_tokens);
+    write_http_json(stream, "200 OK", &resp);
+}
+
 fn handle_engine_client(mut stream: TcpStream, engine: Arc<dyn ChatEngine>) {
     let Some((method, path, body)) = read_http_request(&mut stream) else {
         return;
@@ -587,6 +634,7 @@ fn handle_engine_client(mut stream: TcpStream, engine: Arc<dyn ChatEngine>) {
         }
         ("POST", "/v1/chat/completions") => handle_chat(&mut stream, engine.as_ref(), &body),
         ("POST", "/v1/completions") => handle_completion(&mut stream, engine.as_ref(), &body),
+        ("POST", "/v1/embeddings") => handle_embeddings(&mut stream, engine.as_ref(), &body),
         _ => write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}"),
     }
 }
@@ -991,6 +1039,75 @@ mod tests {
             .and_then(JsonValue::as_str)
             .unwrap();
         assert_eq!(content, "saw 1 image(s), tokens=4, text=What is in this image?");
+        th.join().unwrap();
+    }
+
+    #[test]
+    fn serves_embeddings_single_and_batch_and_default_unsupported() {
+        struct EmbedMock;
+        impl ChatEngine for EmbedMock {
+            fn model_id(&self) -> String {
+                "embed-mock".into()
+            }
+            fn chat(&self, _: &ChatRequest, _: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+                Ok(ChatResult::default())
+            }
+            fn complete(&self, _: &str, _: &GenParams, _: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+                Ok(ChatResult::default())
+            }
+            fn embed(&self, input: &str) -> Result<(Vec<f32>, usize), String> {
+                let mut v = vec![input.len() as f32, 1.0, 2.0, 3.0];
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                for x in &mut v {
+                    *x /= norm;
+                }
+                Ok((v, input.split_whitespace().count().max(1)))
+            }
+        }
+
+        // 1. Engine with embed() override serves single & batch inputs with HTTP 200 and unit-norm vectors
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let th = std::thread::spawn(move || serve_engine_listener(l, Arc::new(EmbedMock), Some(2)).unwrap());
+
+        let r1 = post(&addr, "/v1/embeddings", r#"{"model":"embed-mock","input":"hello world"}"#);
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        let j1 = parse_json(&r1[r1.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(j1.get("object").and_then(JsonValue::as_str), Some("list"));
+        assert_eq!(j1.get("model").and_then(JsonValue::as_str), Some("embed-mock"));
+        let d1 = j1.get("data").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].get("object").and_then(JsonValue::as_str), Some("embedding"));
+        assert_eq!(d1[0].get("index").and_then(JsonValue::as_usize), Some(0));
+        let e1: Vec<f32> = d1[0]
+            .get("embedding")
+            .and_then(JsonValue::as_arr)
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(e1.len(), 4);
+        assert!((e1.iter().map(|x| x * x).sum::<f32>().sqrt() - 1.0).abs() < 1e-4);
+        assert_eq!(j1.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(JsonValue::as_usize), Some(2));
+        assert_eq!(j1.get("usage").and_then(|u| u.get("total_tokens")).and_then(JsonValue::as_usize), Some(2));
+
+        let r2 = post(&addr, "/v1/embeddings", r#"{"model":"embed-mock","input":["one","two three four"]}"#);
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        let j2 = parse_json(&r2[r2.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let d2 = j2.get("data").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(d2.len(), 2);
+        assert_eq!(d2[0].get("index").and_then(JsonValue::as_usize), Some(0));
+        assert_eq!(d2[1].get("index").and_then(JsonValue::as_usize), Some(1));
+        assert_eq!(j2.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(JsonValue::as_usize), Some(4));
+        assert_eq!(j2.get("usage").and_then(|u| u.get("total_tokens")).and_then(JsonValue::as_usize), Some(4));
+        th.join().unwrap();
+
+        // 2. Engine using default embed() returns 501 Not Implemented
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let th = std::thread::spawn(move || serve_engine_listener(l, Arc::new(Echo), Some(1)).unwrap());
+        let r3 = post(&addr, "/v1/embeddings", r#"{"input":"hello"}"#);
+        assert!(r3.starts_with("HTTP/1.1 501 Not Implemented"), "{r3}");
         th.join().unwrap();
     }
 }

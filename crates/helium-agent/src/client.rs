@@ -7,11 +7,15 @@
 //! approval, OpenAI `tools` / `tool_calls`, and fallback `<tool_call>` / `<|tool_call|>` XML parsing.
 
 use crate::mcp::{McpManager, McpServerConfig, McpToolDef};
+use crate::repl::{
+    compact_messages, estimate_messages_chars, UndoStack, DEFAULT_AUTO_COMPACT_CHARS,
+    DEFAULT_COMPACT_KEEP_RECENT,
+};
 use crate::session::{json_escape, json_to_compact_string, AgentMessage, AgentSession, AgentToolCall};
 use crate::{
     execute_tool, execute_tool_with_approval, is_readonly_tool, load_skills,
-    prompt_terminal_approval, AgentConfig, ApprovalDecision, ApprovalMode, ApprovalRequest,
-    ApproveFn, ToolCall,
+    prompt_terminal_approval, resolve_safe_path, AgentConfig, ApprovalDecision, ApprovalMode,
+    ApprovalRequest, ApproveFn, ToolCall,
 };
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::RagIndex;
@@ -36,6 +40,14 @@ pub struct RemoteAgentConfig {
     pub session_path: Option<PathBuf>,
     /// Optional stdio MCP servers to connect on startup and expose as OpenAI tools.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Allow the model to invoke the built-in read-only `spawn_subagent` tool.
+    /// Defaults to `true` for top-level agents and `false` for child subagents.
+    pub allow_subagents: bool,
+    /// Character budget threshold for automatic conversation compaction (`0` disables auto-compaction).
+    /// Defaults to [`DEFAULT_AUTO_COMPACT_CHARS`] (64,000 chars ≈ 16k tokens).
+    pub auto_compact_chars: usize,
+    /// Restrict tool definitions and execution to read-only workspace tools (used by child subagents).
+    pub readonly_only: bool,
     /// Shared agent loop & workspace configuration.
     pub agent: AgentConfig,
 }
@@ -49,6 +61,9 @@ impl Default for RemoteAgentConfig {
             stream: true,
             session_path: None,
             mcp_servers: Vec::new(),
+            allow_subagents: true,
+            auto_compact_chars: DEFAULT_AUTO_COMPACT_CHARS,
+            readonly_only: false,
             agent: AgentConfig::default(),
         }
     }
@@ -505,24 +520,50 @@ pub fn openai_tool_definitions(include_rag: bool) -> String {
 }
 
 /// Build the OpenAI `tools` JSON array including both built-in workspace tools and any
-/// discovered MCP server tools.
+/// discovered MCP server tools (with `spawn_subagent` enabled).
 pub fn openai_tool_definitions_with_mcp(include_rag: bool, mcp_tools: &[McpToolDef]) -> String {
+    openai_tool_definitions_with_options(include_rag, mcp_tools, true, false)
+}
+
+/// Build the OpenAI `tools` JSON array with explicit control over RAG, MCP tools,
+/// `spawn_subagent`, and read-only subagent mode.
+pub fn openai_tool_definitions_with_options(
+    include_rag: bool,
+    mcp_tools: &[McpToolDef],
+    allow_subagents: bool,
+    readonly_only: bool,
+) -> String {
     let mut defs: Vec<String> = vec![
         r#"{"type":"function","function":{"name":"read_file","description":"Read a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"}},"required":["path"],"additionalProperties":false}}}"#.to_string(),
-        r#"{"type":"function","function":{"name":"write_file","description":"Write or overwrite a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"content":{"type":"string","description":"Full file contents"}},"required":["path","content"],"additionalProperties":false}}}"#.to_string(),
-        r#"{"type":"function","function":{"name":"edit_file","description":"Replace the first occurrence of target text in a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"}},"required":["path","target","replacement"],"additionalProperties":false}}}"#.to_string(),
         r#"{"type":"function","function":{"name":"list_dir","description":"List entries in a directory relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative directory path (default '.')"}},"additionalProperties":false}}}"#.to_string(),
         r#"{"type":"function","function":{"name":"find_files","description":"Recursively list workspace files, optionally filtered by substring.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Optional substring filter"}},"additionalProperties":false}}}"#.to_string(),
         r#"{"type":"function","function":{"name":"grep_search","description":"Search files in the workspace for a literal pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Literal search pattern"},"path":{"type":"string","description":"Optional relative directory to search"}},"required":["pattern"],"additionalProperties":false}}}"#.to_string(),
-        r#"{"type":"function","function":{"name":"run_command","description":"Execute a shell command inside the workspace directory.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"}},"required":["command"],"additionalProperties":false}}}"#.to_string(),
     ];
+    if !readonly_only {
+        defs.push(
+            r#"{"type":"function","function":{"name":"write_file","description":"Write or overwrite a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"content":{"type":"string","description":"Full file contents"}},"required":["path","content"],"additionalProperties":false}}}"#.to_string(),
+        );
+        defs.push(
+            r#"{"type":"function","function":{"name":"edit_file","description":"Replace the first occurrence of target text in a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"}},"required":["path","target","replacement"],"additionalProperties":false}}}"#.to_string(),
+        );
+        defs.push(
+            r#"{"type":"function","function":{"name":"run_command","description":"Execute a shell command inside the workspace directory.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"}},"required":["command"],"additionalProperties":false}}}"#.to_string(),
+        );
+    }
     if include_rag {
         defs.push(
             r#"{"type":"function","function":{"name":"rag_search","description":"Search the configured RAG index for relevant code or documentation.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Search query"}},"required":["pattern"],"additionalProperties":false}}}"#.to_string(),
         );
     }
-    for tool in mcp_tools {
-        defs.push(tool.to_openai_tool_json());
+    if allow_subagents && !readonly_only {
+        defs.push(
+            r#"{"type":"function","function":{"name":"spawn_subagent","description":"Spawn an isolated read-only child subagent to investigate a focused task in the workspace and return a concise summary.","parameters":{"type":"object","properties":{"task":{"type":"string","description":"Clear research or inspection task for the subagent"},"role":{"type":"string","description":"Optional specialist role label (e.g. 'Codebase Researcher')"}},"required":["task"],"additionalProperties":false}}}"#.to_string(),
+        );
+    }
+    if !readonly_only {
+        for tool in mcp_tools {
+            defs.push(tool.to_openai_tool_json());
+        }
     }
     format!("[{}]", defs.join(","))
 }
@@ -641,28 +682,102 @@ fn remote_call_to_tool_call(rc: &AgentToolCall) -> ToolCall {
     }
 }
 
+fn execute_spawn_subagent(cfg: &RemoteAgentConfig, rc: &AgentToolCall) -> String {
+    if !cfg.allow_subagents || cfg.readonly_only {
+        return "error: nested spawn_subagent is disabled".to_string();
+    }
+    let parsed = parse_json(&rc.arguments).ok();
+    let args_obj = parsed.as_ref().and_then(|v| {
+        v.get("arguments")
+            .filter(|a| a.as_obj().is_some())
+            .or(Some(v))
+    });
+    let get_str = |key: &str| -> Option<String> {
+        args_obj
+            .and_then(|o| o.get(key))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.to_string())
+    };
+
+    let Some(task) = get_str("task").filter(|t| !t.trim().is_empty()) else {
+        return "error: missing 'task' argument for spawn_subagent".to_string();
+    };
+    let role = get_str("role");
+
+    let mut child_agent = cfg.agent.clone();
+    child_agent.max_turns = cfg.agent.max_turns.clamp(1, 6);
+    child_agent.approval_mode = ApprovalMode::AutoApprove;
+    child_agent.mcp_servers.clear();
+
+    let child_cfg = RemoteAgentConfig {
+        server_url: cfg.server_url.clone(),
+        model: cfg.model.clone(),
+        api_key: cfg.api_key.clone(),
+        stream: false,
+        session_path: None,
+        mcp_servers: Vec::new(),
+        allow_subagents: false,
+        auto_compact_chars: cfg.auto_compact_chars,
+        readonly_only: true,
+        agent: child_agent,
+    };
+
+    let child_prompt = match role {
+        Some(ref r) if !r.trim().is_empty() => format!(
+            "[Subagent Role: {}]\n{}\n\nInspect the workspace using read-only tools and return a concise summary.",
+            r.trim(),
+            task
+        ),
+        _ => format!(
+            "{task}\n\nInspect the workspace using read-only tools and return a concise summary."
+        ),
+    };
+
+    let mut deny_approver = |_: &ApprovalRequest| ApprovalDecision::Deny;
+    match run_agent_remote_with_hooks(&child_prompt, &child_cfg, &mut |_| {}, &mut deny_approver) {
+        Ok(summary) if !summary.trim().is_empty() => summary,
+        Ok(_) => "(subagent completed with empty summary)".to_string(),
+        Err(err) => format!("error: subagent failed: {err}"),
+    }
+}
+
+fn execute_readonly_call(
+    cfg: &RemoteAgentConfig,
+    rc: &AgentToolCall,
+    parsed: &ToolCall,
+    rag: Option<&RagIndex>,
+) -> String {
+    if rc.name == "spawn_subagent" {
+        execute_spawn_subagent(cfg, rc)
+    } else {
+        execute_tool(&cfg.agent.workspace, parsed, rag, cfg.agent.rag_top_k)
+    }
+}
+
 /// Execute a batch of tool calls from one assistant turn.
 ///
 /// Consecutive built-in read-only tools (`read_file`, `list_dir`, `list_files`, `find_files`,
-/// `grep_search`, `rag_search`) run concurrently via `std::thread::scope`, while mutating
-/// tools (`write_file`, `edit_file`, `run_command`) and external MCP tools run serially with
-/// interactive approval when [`ApprovalMode::Prompt`] is active.
+/// `grep_search`, `rag_search`, `spawn_subagent`) run concurrently via `std::thread::scope`,
+/// while mutating tools (`write_file`, `edit_file`, `run_command`) and external MCP tools run
+/// serially with interactive approval when [`ApprovalMode::Prompt`] is active.
 /// Returned results always match the exact original `tool_calls` order.
 fn execute_tool_batch(
-    workspace: &std::path::Path,
+    cfg: &RemoteAgentConfig,
     tool_calls: &[AgentToolCall],
     rag: Option<&RagIndex>,
-    rag_top_k: usize,
     mcp: &mut McpManager,
     approval_mode: &mut ApprovalMode,
     approver: &mut ApproveFn<'_>,
+    mut undo_stack: Option<&mut UndoStack>,
 ) -> Vec<String> {
+    let workspace = cfg.agent.workspace.as_path();
+    let rag_top_k = cfg.agent.rag_top_k;
     let parsed_calls: Vec<ToolCall> = tool_calls.iter().map(remote_call_to_tool_call).collect();
     let mut results = Vec::with_capacity(tool_calls.len());
     let mut i = 0;
 
     while i < tool_calls.len() {
-        if mcp.has_tool(&tool_calls[i].name) {
+        if !cfg.readonly_only && mcp.has_tool(&tool_calls[i].name) {
             let rc = &tool_calls[i];
             if *approval_mode == ApprovalMode::Prompt {
                 let req = ApprovalRequest {
@@ -691,20 +806,23 @@ fn execute_tool_batch(
         } else if is_readonly_tool(&parsed_calls[i].name) {
             let start = i;
             while i < tool_calls.len()
-                && !mcp.has_tool(&tool_calls[i].name)
+                && (cfg.readonly_only || !mcp.has_tool(&tool_calls[i].name))
                 && is_readonly_tool(&parsed_calls[i].name)
             {
                 i += 1;
             }
             let batch_len = i - start;
             if batch_len == 1 {
-                let res = execute_tool(workspace, &parsed_calls[start], rag, rag_top_k);
+                let res = execute_readonly_call(cfg, &tool_calls[start], &parsed_calls[start], rag);
                 results.push(res);
             } else {
                 let batch_results: Vec<String> = std::thread::scope(|s| {
-                    let handles: Vec<_> = parsed_calls[start..i]
+                    let handles: Vec<_> = tool_calls[start..i]
                         .iter()
-                        .map(|call| s.spawn(move || execute_tool(workspace, call, rag, rag_top_k)))
+                        .zip(parsed_calls[start..i].iter())
+                        .map(|(rc, call)| {
+                            s.spawn(move || execute_readonly_call(cfg, rc, call, rag))
+                        })
                         .collect();
                     handles
                         .into_iter()
@@ -716,7 +834,23 @@ fn execute_tool_batch(
                 });
                 results.extend(batch_results);
             }
+        } else if cfg.readonly_only {
+            results.push(format!(
+                "error: tool '{}' is disabled in read-only subagent mode",
+                parsed_calls[i].name
+            ));
+            i += 1;
         } else {
+            let mut recorded_undo = false;
+            if matches!(parsed_calls[i].name.as_str(), "write_file" | "edit_file") {
+                if let (Some(stack), Some(rel)) = (undo_stack.as_deref_mut(), &parsed_calls[i].path)
+                {
+                    if let Ok(resolved) = resolve_safe_path(workspace, rel) {
+                        stack.record_before_write(&resolved);
+                        recorded_undo = true;
+                    }
+                }
+            }
             let res = execute_tool_with_approval(
                 workspace,
                 &parsed_calls[i],
@@ -725,6 +859,11 @@ fn execute_tool_batch(
                 approval_mode,
                 approver,
             );
+            if recorded_undo && !res.starts_with("ok:") {
+                if let Some(stack) = undo_stack.as_deref_mut() {
+                    stack.discard_last();
+                }
+            }
             results.push(res);
             i += 1;
         }
@@ -733,92 +872,33 @@ fn execute_tool_batch(
     results
 }
 
-/// Run the autonomous multi-turn coding agent against a remote OpenAI-compatible HTTP server,
-/// streaming tokens to stdout and prompting on stdin when [`ApprovalMode::Prompt`] is active.
-pub fn run_agent_remote(user_prompt: &str, cfg: &RemoteAgentConfig) -> Result<String, String> {
-    let mut printed_any = false;
-    let mut on_token = |piece: &str| {
-        print!("{piece}");
-        let _ = io::stdout().flush();
-        printed_any = true;
-    };
-    let mut approver = prompt_terminal_approval;
-    let res = run_agent_remote_with_hooks(user_prompt, cfg, &mut on_token, &mut approver);
-    if printed_any {
-        println!();
-    }
-    res
-}
-
-/// Run the remote agent loop with injectable streaming token and approval callbacks.
-pub fn run_agent_remote_with_hooks(
-    user_prompt: &str,
+/// Run the multi-turn ReAct tool-calling loop for a single user turn on an existing [`AgentSession`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_remote_session_turn(
     cfg: &RemoteAgentConfig,
-    on_token: &mut dyn FnMut(&str),
+    session: &mut AgentSession,
+    rag: Option<&RagIndex>,
+    mcp: &mut McpManager,
+    approval_mode: &mut ApprovalMode,
     approver: &mut ApproveFn<'_>,
+    mut undo_stack: Option<&mut UndoStack>,
+    on_token: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
-    let skills_ctx = load_skills(cfg.agent.skills_dir.as_deref());
-    let rag = match &cfg.agent.rag_index {
-        Some(p) => Some(RagIndex::load(p)?),
-        None => None,
-    };
-    let rag_ctx = rag
-        .as_ref()
-        .map(|idx| idx.format_context(user_prompt, cfg.agent.rag_top_k, 1400))
-        .unwrap_or_default();
-
-    let mut mcp_configs = cfg.mcp_servers.clone();
-    mcp_configs.extend(cfg.agent.mcp_servers.iter().cloned());
-    let mut mcp = if mcp_configs.is_empty() {
-        McpManager::empty()
-    } else {
-        McpManager::connect_all(&mcp_configs)?
-    };
-
-    let system_prompt = format!(
-        "You are Helium Superfluid, an autonomous coding AI. Use the provided tools to inspect, edit, and verify files in the workspace before answering.{skills_ctx}{rag_ctx}"
+    let tools_json = openai_tool_definitions_with_options(
+        rag.is_some(),
+        mcp.all_tools(),
+        cfg.allow_subagents,
+        cfg.readonly_only,
     );
-    let tools_json = openai_tool_definitions_with_mcp(rag.is_some(), mcp.all_tools());
-    let ws_display = cfg.agent.workspace.display().to_string();
-
-    let mut session = match &cfg.session_path {
-        Some(path) if path.exists() => {
-            let mut loaded = AgentSession::load(path)?;
-            loaded.model = cfg.model.clone();
-            loaded.server = cfg.server_url.clone();
-            loaded.workspace = ws_display;
-            loaded.messages.push(AgentMessage {
-                role: "user".to_string(),
-                content: Some(user_prompt.to_string()),
-                tool_call_id: None,
-                tool_calls: Vec::new(),
-            });
-            loaded
-        }
-        _ => {
-            let mut fresh = AgentSession::new(&cfg.model, &cfg.server_url, ws_display);
-            fresh.messages = vec![
-                AgentMessage {
-                    role: "system".to_string(),
-                    content: Some(system_prompt),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                },
-                AgentMessage {
-                    role: "user".to_string(),
-                    content: Some(user_prompt.to_string()),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                },
-            ];
-            fresh
-        }
-    };
-
-    let mut approval_mode = cfg.agent.approval_mode;
     let mut final_output = String::new();
 
     for _turn in 0..cfg.agent.max_turns {
+        if cfg.auto_compact_chars > 0
+            && estimate_messages_chars(&session.messages) > cfg.auto_compact_chars
+        {
+            compact_messages(&mut session.messages, DEFAULT_COMPACT_KEEP_RECENT);
+        }
+
         let msgs_json: Vec<String> = session.messages.iter().map(AgentMessage::to_json).collect();
         let req_body = format!(
             "{{\"model\":\"{}\",\"messages\":[{}],\"tools\":{},\"max_tokens\":{},\"temperature\":{},\"top_p\":{},\"stream\":{}}}",
@@ -887,13 +967,13 @@ pub fn run_agent_remote_with_hooks(
         let _ = io::stdout().flush();
 
         let results = execute_tool_batch(
-            &cfg.agent.workspace,
+            cfg,
             &tool_calls,
-            rag.as_ref(),
-            cfg.agent.rag_top_k,
-            &mut mcp,
-            &mut approval_mode,
+            rag,
+            mcp,
+            approval_mode,
             approver,
+            undo_stack.as_deref_mut(),
         );
 
         for (rc, result) in tool_calls.iter().zip(results.into_iter()) {
@@ -913,6 +993,112 @@ pub fn run_agent_remote_with_hooks(
     }
 
     Ok(final_output)
+}
+
+/// Run the autonomous multi-turn coding agent against a remote OpenAI-compatible HTTP server,
+/// streaming tokens to stdout and prompting on stdin when [`ApprovalMode::Prompt`] is active.
+pub fn run_agent_remote(user_prompt: &str, cfg: &RemoteAgentConfig) -> Result<String, String> {
+    let mut printed_any = false;
+    let mut on_token = |piece: &str| {
+        print!("{piece}");
+        let _ = io::stdout().flush();
+        printed_any = true;
+    };
+    let mut approver = prompt_terminal_approval;
+    let res = run_agent_remote_with_hooks(user_prompt, cfg, &mut on_token, &mut approver);
+    if printed_any {
+        println!();
+    }
+    res
+}
+
+/// Run the remote agent loop with injectable streaming token and approval callbacks.
+pub fn run_agent_remote_with_hooks(
+    user_prompt: &str,
+    cfg: &RemoteAgentConfig,
+    on_token: &mut dyn FnMut(&str),
+    approver: &mut ApproveFn<'_>,
+) -> Result<String, String> {
+    let skills_ctx = load_skills(cfg.agent.skills_dir.as_deref());
+    let rag = match &cfg.agent.rag_index {
+        Some(p) => Some(RagIndex::load(p)?),
+        None => None,
+    };
+    let rag_ctx = rag
+        .as_ref()
+        .map(|idx| idx.format_context(user_prompt, cfg.agent.rag_top_k, 1400))
+        .unwrap_or_default();
+
+    let mut mcp_configs = if cfg.readonly_only {
+        Vec::new()
+    } else {
+        let mut cfgs = cfg.mcp_servers.clone();
+        cfgs.extend(cfg.agent.mcp_servers.iter().cloned());
+        cfgs
+    };
+    let mut mcp = if mcp_configs.is_empty() {
+        McpManager::empty()
+    } else {
+        McpManager::connect_all(&mcp_configs)?
+    };
+    mcp_configs.clear();
+
+    let system_prompt = if cfg.readonly_only {
+        format!(
+            "You are a focused read-only research subagent for Helium Superfluid. Use the provided read-only tools to inspect the workspace and return a concise summary.{skills_ctx}{rag_ctx}"
+        )
+    } else {
+        format!(
+            "You are Helium Superfluid, an autonomous coding AI. Use the provided tools to inspect, edit, and verify files in the workspace before answering.{skills_ctx}{rag_ctx}"
+        )
+    };
+    let ws_display = cfg.agent.workspace.display().to_string();
+
+    let mut session = match &cfg.session_path {
+        Some(path) if path.exists() => {
+            let mut loaded = AgentSession::load(path)?;
+            loaded.model = cfg.model.clone();
+            loaded.server = cfg.server_url.clone();
+            loaded.workspace = ws_display;
+            loaded.messages.push(AgentMessage {
+                role: "user".to_string(),
+                content: Some(user_prompt.to_string()),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            });
+            loaded
+        }
+        _ => {
+            let mut fresh = AgentSession::new(&cfg.model, &cfg.server_url, ws_display);
+            fresh.messages = vec![
+                AgentMessage {
+                    role: "system".to_string(),
+                    content: Some(system_prompt),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                },
+                AgentMessage {
+                    role: "user".to_string(),
+                    content: Some(user_prompt.to_string()),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                },
+            ];
+            fresh
+        }
+    };
+
+    let mut approval_mode = cfg.agent.approval_mode;
+    run_remote_session_turn(
+        cfg,
+        &mut session,
+        rag.as_ref(),
+        &mut mcp,
+        &mut approval_mode,
+        approver,
+        None,
+        on_token,
+    )
 }
 
 #[cfg(test)]
@@ -1053,6 +1239,7 @@ mod tests {
                 max_turns: 4,
                 ..Default::default()
             },
+            ..Default::default()
         };
 
         let result = run_agent_remote("Read hello.txt and report its contents.", &cfg)
@@ -1587,5 +1774,273 @@ mod tests {
             .and_then(JsonValue::as_str)
             .unwrap()
             .contains("denied by user"));
+    }
+
+    #[test]
+    fn test_spawn_subagent_parallel_readonly_e2e() {
+        let ws = TempDirGuard::new("spawn_subagent_parallel");
+        fs::write(ws.0.join("alpha.rs"), "pub const ALPHA: u32 = 111;").unwrap();
+        fs::write(ws.0.join("beta.rs"), "pub const BETA: u32 = 222;").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let captured_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reqs_clone = Arc::clone(&captured_reqs);
+
+        // Expect 6 total HTTP requests:
+        // - Parent turn 0 -> invokes 2 parallel spawn_subagent calls
+        // - Child A turn 0 -> read_file("alpha.rs"), Child A turn 1 -> summary
+        // - Child B turn 0 -> read_file("beta.rs"), Child B turn 1 -> summary
+        // - Parent turn 1 -> final synthesized answer
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let reqs_ref = Arc::clone(&reqs_clone);
+                handlers.push(std::thread::spawn(move || {
+                    let (_, body) = read_mock_http_request(&stream);
+                    reqs_ref.lock().unwrap().push(body.clone());
+
+                    let req = parse_json(&body).unwrap();
+                    let msgs = req.get("messages").and_then(JsonValue::as_arr).unwrap();
+                    let user_text = msgs
+                        .get(1)
+                        .and_then(|m| m.get("content"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let has_tool_result = msgs
+                        .iter()
+                        .any(|m| m.get("role").and_then(JsonValue::as_str) == Some("tool"));
+
+                    let resp_body = if user_text.contains("Investigate alpha.rs") {
+                        if !has_tool_result {
+                            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_alpha","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"alpha.rs\"}"}}]}}]}"#
+                        } else {
+                            r#"{"choices":[{"message":{"role":"assistant","content":"Summary A: ALPHA=111"}}]}"#
+                        }
+                    } else if user_text.contains("Investigate beta.rs") {
+                        if !has_tool_result {
+                            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_beta","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"beta.rs\"}"}}]}}]}"#
+                        } else {
+                            r#"{"choices":[{"message":{"role":"assistant","content":"Summary B: BETA=222"}}]}"#
+                        }
+                    } else if !has_tool_result {
+                        // Parent turn 0: invoke 2 parallel spawn_subagent calls
+                        r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"sub_1","type":"function","function":{"name":"spawn_subagent","arguments":"{\"task\":\"Investigate alpha.rs\",\"role\":\"Alpha Researcher\"}"}},{"id":"sub_2","type":"function","function":{"name":"spawn_subagent","arguments":"{\"task\":\"Investigate beta.rs\",\"role\":\"Beta Researcher\"}"}}]}}]}"#
+                    } else {
+                        r#"{"choices":[{"message":{"role":"assistant","content":"Combined findings: ALPHA=111 and BETA=222."}}]}"#
+                    };
+
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    stream.write_all(http.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+        });
+
+        let cfg = RemoteAgentConfig {
+            server_url: format!("http://{addr}"),
+            model: "mock-subagent".to_string(),
+            stream: false,
+            allow_subagents: true,
+            agent: AgentConfig {
+                workspace: ws.0.clone(),
+                max_turns: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut approver = |_: &ApprovalRequest| ApprovalDecision::Approve;
+        let out = run_agent_remote_with_hooks(
+            "Analyze alpha.rs and beta.rs using subagents.",
+            &cfg,
+            &mut |_| {},
+            &mut approver,
+        )
+        .expect("spawn_subagent E2E failed");
+        server.join().unwrap();
+
+        assert_eq!(out, "Combined findings: ALPHA=111 and BETA=222.");
+
+        let reqs = captured_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 6);
+
+        // Verify child requests only received read-only tools (no write_file/edit_file/run_command/spawn_subagent)
+        let mut child_req_count = 0usize;
+        let mut saw_parent_final = false;
+        for raw in reqs.iter() {
+            let v = parse_json(raw).unwrap();
+            let msgs = v.get("messages").and_then(JsonValue::as_arr).unwrap();
+            let user_text = msgs
+                .get(1)
+                .and_then(|m| m.get("content"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let tools = v.get("tools").and_then(JsonValue::as_arr).unwrap();
+            let tool_names: Vec<&str> = tools
+                .iter()
+                .filter_map(|t| t.get("function")?.get("name")?.as_str())
+                .collect();
+
+            if user_text.contains("Investigate alpha.rs") || user_text.contains("Investigate beta.rs")
+            {
+                child_req_count += 1;
+                assert!(tool_names.contains(&"read_file"));
+                assert!(tool_names.contains(&"grep_search"));
+                assert!(!tool_names.contains(&"write_file"));
+                assert!(!tool_names.contains(&"edit_file"));
+                assert!(!tool_names.contains(&"run_command"));
+                assert!(!tool_names.contains(&"spawn_subagent"));
+            } else {
+                assert!(tool_names.contains(&"spawn_subagent"));
+                if msgs.len() == 5 {
+                    saw_parent_final = true;
+                    assert_eq!(
+                        msgs[3].get("tool_call_id").and_then(JsonValue::as_str),
+                        Some("sub_1")
+                    );
+                    assert_eq!(
+                        msgs[3].get("content").and_then(JsonValue::as_str),
+                        Some("Summary A: ALPHA=111")
+                    );
+                    assert_eq!(
+                        msgs[4].get("tool_call_id").and_then(JsonValue::as_str),
+                        Some("sub_2")
+                    );
+                    assert_eq!(
+                        msgs[4].get("content").and_then(JsonValue::as_str),
+                        Some("Summary B: BETA=222")
+                    );
+                }
+            }
+        }
+        assert_eq!(child_req_count, 4);
+        assert!(saw_parent_final);
+    }
+
+    #[test]
+    fn test_auto_compaction_triggers_when_history_exceeds_threshold() {
+        let ws = TempDirGuard::new("auto_compact");
+        let session_file = ws.0.join("long_session.json");
+
+        // Pre-populate a session whose message footprint exceeds auto_compact_chars (400)
+        let mut seed_session =
+            AgentSession::new("mock-compact", "http://127.0.0.1:0", ws.0.display().to_string());
+        seed_session.messages = vec![
+            AgentMessage {
+                role: "system".into(),
+                content: Some("System prompt preserved.".into()),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            AgentMessage {
+                role: "user".into(),
+                content: Some(format!("Early user message 1: {}", "A".repeat(160))),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            AgentMessage {
+                role: "assistant".into(),
+                content: Some(format!("Early assistant reply 1: {}", "B".repeat(160))),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            AgentMessage {
+                role: "user".into(),
+                content: Some("Recent user 2".into()),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            AgentMessage {
+                role: "assistant".into(),
+                content: Some("Recent assistant 2".into()),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            AgentMessage {
+                role: "user".into(),
+                content: Some("Recent user 3".into()),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            AgentMessage {
+                role: "assistant".into(),
+                content: Some("Recent assistant 3".into()),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        seed_session.save(&session_file).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let (_, body) = read_mock_http_request(&stream);
+            cap_clone.lock().unwrap().push(body);
+            let resp_body =
+                r#"{"choices":[{"message":{"role":"assistant","content":"Compacted OK."}}]}"#;
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let cfg = RemoteAgentConfig {
+            server_url: format!("http://{addr}"),
+            model: "mock-compact".to_string(),
+            stream: false,
+            session_path: Some(session_file),
+            auto_compact_chars: 300,
+            agent: AgentConfig {
+                workspace: ws.0.clone(),
+                max_turns: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut approver = |_: &ApprovalRequest| ApprovalDecision::Approve;
+        let out = run_agent_remote_with_hooks("Latest question", &cfg, &mut |_| {}, &mut approver)
+            .expect("auto-compaction run failed");
+        server.join().unwrap();
+        assert_eq!(out, "Compacted OK.");
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let req0 = parse_json(&reqs[0]).unwrap();
+        let msgs = req0.get("messages").and_then(JsonValue::as_arr).unwrap();
+        // Leading system prompt preserved
+        assert_eq!(
+            msgs[0].get("content").and_then(JsonValue::as_str),
+            Some("System prompt preserved.")
+        );
+        // Second message is the compacted summary
+        assert!(msgs[1]
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .contains("[Compacted Conversation Summary]"));
+        // Latest user question preserved at the end
+        assert_eq!(
+            msgs.last().unwrap().get("content").and_then(JsonValue::as_str),
+            Some("Latest question")
+        );
+        // Total messages compacted from 8 down to 6 (system + summary + 4 recent)
+        assert_eq!(msgs.len(), 6);
     }
 }

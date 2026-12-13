@@ -14,9 +14,11 @@ use std::path::{Component, Path};
 /// Dimensionality of the signed feature-hashed dense embedding vector.
 pub const EMBED_DIM: usize = 256;
 const RAG_MAGIC: &[u8; 8] = b"HSFRAG01";
+const RAG_MAGIC_V2: &[u8; 8] = b"HSFRAG02";
 const MAX_RAG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RAG_CHUNKS: usize = 50_000;
 const MAX_DESERIALIZE_STR: usize = 4 * 1024 * 1024;
+const MAX_NEURAL_EMBED_DIM: usize = 65_536;
 
 /// A single indexed source chunk extracted from a file or symbol definition.
 #[derive(Clone, Debug)]
@@ -55,6 +57,9 @@ pub struct RagIndex {
     /// All indexed chunks ordered by `id`.
     pub chunks: Vec<RagChunk>,
     doc_vectors: Vec<[f32; EMBED_DIM]>,
+    /// Arbitrary-dimension L2-normalized neural embeddings (`0` when using hashed vectors only).
+    embed_dim: usize,
+    neural_vectors: Vec<Vec<f32>>,
     doc_lens: Vec<usize>,
     avg_doc_len: f32,
     /// term -> list of (chunk_id, term_freq)
@@ -156,6 +161,29 @@ pub fn embed_code_text(text: &str) -> [f32; EMBED_DIM] {
 pub fn cosine_sim(a: &[f32; EMBED_DIM], b: &[f32; EMBED_DIM]) -> f32 {
     let mut dot = 0.0f32;
     for i in 0..EMBED_DIM {
+        dot += a[i] * b[i];
+    }
+    dot
+}
+
+/// L2-normalize an arbitrary-dimension vector in place (no-op if norm is near zero).
+#[inline]
+pub fn l2_normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        let inv = 1.0 / norm;
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+/// Computes the dot product (cosine similarity for unit-normalized vectors) between two slices.
+#[inline]
+pub fn cosine_sim_slice(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut dot = 0.0f32;
+    for i in 0..n {
         dot += a[i] * b[i];
     }
     dot
@@ -399,14 +427,65 @@ impl RagIndex {
         Self {
             chunks,
             doc_vectors,
+            embed_dim: 0,
+            neural_vectors: Vec::new(),
             doc_lens,
             avg_doc_len,
             postings,
         }
     }
 
-    /// Recursively walks `path`, chunks supported source/doc files, and builds a [`RagIndex`].
-    pub fn build_from_path(path: &Path, max_chunk_chars: usize) -> Result<Self, String> {
+    /// Return the dimensionality of stored neural embeddings, or `0` if using hashed vectors only.
+    pub fn embed_dim(&self) -> usize {
+        self.embed_dim
+    }
+
+    /// Returns `true` if this index contains L2-normalized neural embeddings for all chunks.
+    pub fn has_neural_embeddings(&self) -> bool {
+        self.embed_dim > 0 && self.neural_vectors.len() == self.chunks.len()
+    }
+
+    /// Builds a hybrid BM25 + neural dense vector index by invoking `embed_fn` on each chunk.
+    /// Returned vectors are L2-normalized and verified to share a consistent non-zero `embed_dim`.
+    pub fn build_with_embedder<F>(chunks: Vec<RagChunk>, mut embed_fn: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<f32>, String>,
+    {
+        let mut idx = Self::from_chunks(chunks);
+        if idx.chunks.is_empty() {
+            return Ok(idx);
+        }
+        let mut neural_vectors = Vec::with_capacity(idx.chunks.len());
+        let mut embed_dim = 0usize;
+        for c in &idx.chunks {
+            let header_boosted = format!("{} {} {}", c.source, c.symbol, c.text);
+            let mut vec = embed_fn(&header_boosted)?;
+            if vec.is_empty() {
+                return Err("Embedder returned empty vector".into());
+            }
+            if vec.len() > MAX_NEURAL_EMBED_DIM {
+                return Err(format!(
+                    "Embedding dim {} exceeds limit {MAX_NEURAL_EMBED_DIM}",
+                    vec.len()
+                ));
+            }
+            if embed_dim == 0 {
+                embed_dim = vec.len();
+            } else if vec.len() != embed_dim {
+                return Err(format!(
+                    "Inconsistent embedding dim: expected {embed_dim}, got {}",
+                    vec.len()
+                ));
+            }
+            l2_normalize(&mut vec);
+            neural_vectors.push(vec);
+        }
+        idx.embed_dim = embed_dim;
+        idx.neural_vectors = neural_vectors;
+        Ok(idx)
+    }
+
+    fn collect_chunks_from_path(path: &Path, max_chunk_chars: usize) -> Result<Vec<RagChunk>, String> {
         let canon_root = fs::canonicalize(path).map_err(|e| format!("Invalid RAG path {}: {e}", path.display()))?;
         let mut chunks = Vec::new();
         let mut next_id = 0usize;
@@ -434,7 +513,27 @@ impl RagIndex {
         if chunks.is_empty() {
             return Err(format!("No indexable chunks found in {}", path.display()));
         }
+        Ok(chunks)
+    }
+
+    /// Recursively walks `path`, chunks supported source/doc files, and builds a [`RagIndex`].
+    pub fn build_from_path(path: &Path, max_chunk_chars: usize) -> Result<Self, String> {
+        let chunks = Self::collect_chunks_from_path(path, max_chunk_chars)?;
         Ok(Self::from_chunks(chunks))
+    }
+
+    /// Recursively walks `path`, chunks supported files, and builds a neural hybrid [`RagIndex`]
+    /// using `embed_fn` to compute dense embeddings for each chunk.
+    pub fn build_from_path_with_embedder<F>(
+        path: &Path,
+        max_chunk_chars: usize,
+        embed_fn: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<f32>, String>,
+    {
+        let chunks = Self::collect_chunks_from_path(path, max_chunk_chars)?;
+        Self::build_with_embedder(chunks, embed_fn)
     }
 
     fn walk_dir(
@@ -489,15 +588,9 @@ impl RagIndex {
         Ok(())
     }
 
-    /// Hybrid search combining Okapi BM25 + code n-gram vector cosine similarity.
-    pub fn search(&self, query: &str, top_k: usize) -> Vec<RagHit> {
-        if self.chunks.is_empty() || top_k == 0 {
-            return Vec::new();
-        }
+    fn compute_bm25_scores(&self, query: &str) -> Vec<f32> {
         let n_docs = self.chunks.len() as f32;
         let q_terms = tokenize_code_terms(query);
-        let q_vec = embed_code_text(query);
-
         let mut bm25_scores = vec![0.0f32; self.chunks.len()];
         let k1 = 1.5f32;
         let b = 0.75f32;
@@ -515,6 +608,16 @@ impl RagIndex {
                 }
             }
         }
+        bm25_scores
+    }
+
+    /// Hybrid search combining Okapi BM25 + code n-gram vector cosine similarity.
+    pub fn search(&self, query: &str, top_k: usize) -> Vec<RagHit> {
+        if self.chunks.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let q_vec = embed_code_text(query);
+        let bm25_scores = self.compute_bm25_scores(query);
 
         let max_bm25 = bm25_scores.iter().copied().fold(0.0f32, f32::max);
         let mut scored: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(self.chunks.len());
@@ -545,6 +648,64 @@ impl RagIndex {
             .collect()
     }
 
+    /// Neural hybrid search combining Okapi BM25 + cosine similarity over stored neural embeddings.
+    /// Falls back to [`RagIndex::search`] if the index has no neural embeddings.
+    pub fn search_with_embedder<F>(
+        &self,
+        query: &str,
+        mut embed_fn: F,
+        top_k: usize,
+    ) -> Result<Vec<RagHit>, String>
+    where
+        F: FnMut(&str) -> Result<Vec<f32>, String>,
+    {
+        if self.chunks.is_empty() || top_k == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.has_neural_embeddings() {
+            return Ok(self.search(query, top_k));
+        }
+
+        let mut q_vec = embed_fn(query)?;
+        if q_vec.len() != self.embed_dim {
+            return Err(format!(
+                "Query embedding dim {} does not match index embed_dim {}",
+                q_vec.len(),
+                self.embed_dim
+            ));
+        }
+        l2_normalize(&mut q_vec);
+
+        let bm25_scores = self.compute_bm25_scores(query);
+        let max_bm25 = bm25_scores.iter().copied().fold(0.0f32, f32::max);
+        let mut scored: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(self.chunks.len());
+
+        for i in 0..self.chunks.len() {
+            let norm_bm25 = if max_bm25 > 1e-6 {
+                bm25_scores[i] / max_bm25
+            } else {
+                0.0
+            };
+            let dense = cosine_sim_slice(&q_vec, &self.neural_vectors[i]).max(0.0);
+            let hybrid = 0.45 * norm_bm25 + 0.55 * dense;
+            if hybrid > 0.01 {
+                scored.push((i, hybrid, bm25_scores[i], dense));
+            }
+        }
+
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(scored
+            .into_iter()
+            .take(top_k)
+            .map(|(i, score, bm25_score, dense_score)| RagHit {
+                chunk: self.chunks[i].clone(),
+                score,
+                bm25_score,
+                dense_score,
+            })
+            .collect())
+    }
+
     /// Format top-k retrieved chunks into a compact context block for prompt augmentation.
     pub fn format_context(&self, query: &str, top_k: usize, max_total_chars: usize) -> String {
         let hits = self.search(query, top_k);
@@ -573,7 +734,7 @@ impl RagIndex {
         out
     }
 
-    /// Serializes the index chunks to a binary `HSFRAG01` file at `path`.
+    /// Serializes the index to a binary `HSFRAG01` (hashed-only) or `HSFRAG02` (neural embeddings) file.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -582,8 +743,15 @@ impl RagIndex {
         }
         let f = File::create(path).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(f);
-        w.write_all(RAG_MAGIC).map_err(|e| e.to_string())?;
-        write_u32(&mut w, self.chunks.len() as u32)?;
+        let has_neural = self.has_neural_embeddings();
+        if has_neural {
+            w.write_all(RAG_MAGIC_V2).map_err(|e| e.to_string())?;
+            write_u32(&mut w, self.chunks.len() as u32)?;
+            write_u32(&mut w, self.embed_dim as u32)?;
+        } else {
+            w.write_all(RAG_MAGIC).map_err(|e| e.to_string())?;
+            write_u32(&mut w, self.chunks.len() as u32)?;
+        }
         for c in &self.chunks {
             write_str(&mut w, &c.source)?;
             write_str(&mut w, &c.kind)?;
@@ -592,22 +760,42 @@ impl RagIndex {
             write_u32(&mut w, c.end_line as u32)?;
             write_str(&mut w, &c.text)?;
         }
+        if has_neural {
+            for vec in &self.neural_vectors {
+                for &v in vec {
+                    w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
         w.flush().map_err(|e| e.to_string())
     }
 
-    /// Loads an `HSFRAG01` index file from `path` and rebuilds its in-memory postings and vectors.
+    /// Loads an `HSFRAG01` or `HSFRAG02` index file from `path` and rebuilds its in-memory postings and vectors.
     pub fn load(path: &Path) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("Failed to open RAG index {}: {e}", path.display()))?;
         let mut r = BufReader::new(f);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-        if &magic != RAG_MAGIC {
-            return Err("Invalid RAG index header (expected HSFRAG01)".into());
-        }
+        let is_v2 = if &magic == RAG_MAGIC {
+            false
+        } else if &magic == RAG_MAGIC_V2 {
+            true
+        } else {
+            return Err("Invalid RAG index header (expected HSFRAG01 or HSFRAG02)".into());
+        };
         let count = read_u32(&mut r)? as usize;
         if count > MAX_RAG_CHUNKS {
             return Err(format!("RAG index chunk count {count} exceeds limit"));
         }
+        let embed_dim = if is_v2 {
+            let d = read_u32(&mut r)? as usize;
+            if d > MAX_NEURAL_EMBED_DIM {
+                return Err(format!("RAG index embed_dim {d} exceeds limit"));
+            }
+            d
+        } else {
+            0
+        };
         let mut chunks = Vec::with_capacity(count);
         for id in 0..count {
             let source = read_str(&mut r)?;
@@ -626,7 +814,22 @@ impl RagIndex {
                 text,
             });
         }
-        Ok(Self::from_chunks(chunks))
+        let mut idx = Self::from_chunks(chunks);
+        if is_v2 && embed_dim > 0 {
+            let mut neural_vectors = Vec::with_capacity(count);
+            let mut buf = [0u8; 4];
+            for _ in 0..count {
+                let mut vec = Vec::with_capacity(embed_dim);
+                for _ in 0..embed_dim {
+                    r.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                    vec.push(f32::from_le_bytes(buf));
+                }
+                neural_vectors.push(vec);
+            }
+            idx.embed_dim = embed_dim;
+            idx.neural_vectors = neural_vectors;
+        }
+        Ok(idx)
     }
 }
 
@@ -692,4 +895,88 @@ fn read_str<R: Read>(r: &mut R) -> Result<String, String> {
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).map_err(|e| e.to_string())?;
     String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_neural_rag_roundtrip_and_semantic_beats_lexical_mismatch() {
+        // Chunk 0: shares lexical keyword "lock" with the query, but is about an unrelated topic (door latch).
+        // Chunk 1: zero lexical overlap with query "mutex lock", but semantically matches concurrency synchronization.
+        let chunks = vec![
+            RagChunk {
+                id: 0,
+                source: "hardware.md".into(),
+                kind: "doc".into(),
+                symbol: "door_latch".into(),
+                start_line: 1,
+                end_line: 3,
+                text: "Mechanical lock cylinder with brass pins and deadbolt keyway.".into(),
+            },
+            RagChunk {
+                id: 1,
+                source: "sync.rs".into(),
+                kind: "code".into(),
+                symbol: "critical_section".into(),
+                start_line: 10,
+                end_line: 15,
+                text: "Atomic spin guard preventing concurrent thread data races.".into(),
+            },
+        ];
+
+        // Deterministic mock neural embedder mapping concurrency concepts to axis 0 and hardware to axis 1.
+        let embed_fn = |text: &str| -> Result<Vec<f32>, String> {
+            let low = text.to_lowercase();
+            if low.contains("atomic") || low.contains("thread") || low.contains("mutex") || low.contains("synchroniz") {
+                Ok(vec![0.99, 0.05, 0.0, 0.0])
+            } else {
+                Ok(vec![0.0, 0.99, 0.05, 0.0])
+            }
+        };
+
+        let idx = RagIndex::build_with_embedder(chunks, embed_fn).expect("build_with_embedder");
+        assert!(idx.has_neural_embeddings());
+        assert_eq!(idx.embed_dim(), 4);
+
+        // Save -> Load round-trip (HSFRAG02)
+        let tmp = std::env::temp_dir().join(format!(
+            "helium_neural_rag_test_{}.hsfrag",
+            std::process::id()
+        ));
+        idx.save(&tmp).expect("save neural rag");
+        let loaded = RagIndex::load(&tmp).expect("load neural rag");
+        let _ = fs::remove_file(&tmp);
+
+        assert!(loaded.has_neural_embeddings());
+        assert_eq!(loaded.embed_dim(), 4);
+        assert_eq!(loaded.chunks.len(), 2);
+
+        // Query has lexical overlap with chunk 0 ("lock") but semantic match with chunk 1 ("mutex").
+        let hits = loaded
+            .search_with_embedder("mutex lock", embed_fn, 2)
+            .expect("search_with_embedder");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].chunk.source, "sync.rs",
+            "expected semantic match (sync.rs) to beat lexical-only mismatch (hardware.md), got: {:?}",
+            hits.iter().map(|h| (&h.chunk.source, h.score, h.bm25_score, h.dense_score)).collect::<Vec<_>>()
+        );
+        assert!(hits[0].dense_score > 0.95);
+
+        // Backwards compatibility: hashed-only index saves as HSFRAG01 and still loads cleanly.
+        let v1_idx = RagIndex::from_chunks(loaded.chunks.clone());
+        assert!(!v1_idx.has_neural_embeddings());
+        assert_eq!(v1_idx.embed_dim(), 0);
+        let tmp_v1 = std::env::temp_dir().join(format!(
+            "helium_v1_rag_test_{}.hsfrag",
+            std::process::id()
+        ));
+        v1_idx.save(&tmp_v1).expect("save v1 rag");
+        let loaded_v1 = RagIndex::load(&tmp_v1).expect("load v1 rag");
+        let _ = fs::remove_file(&tmp_v1);
+        assert!(!loaded_v1.has_neural_embeddings());
+        assert_eq!(loaded_v1.chunks.len(), 2);
+    }
 }

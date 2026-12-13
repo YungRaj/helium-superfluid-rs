@@ -1497,3 +1497,192 @@ fn serve_multi_lora_hot_swap_http_e2e() {
     th.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn deepseek_v4_serve_multi_lora_and_vision_image_url_e2e() {
+    use helium_core::vision::{encode_base64, RgbImage, VisionConfig, VisionEncoder};
+    use helium_moe::deepseek_gpu::DeepSeekV4BackendRunner;
+    use helium_moe::gpu::HostBackend;
+
+    let dir = tmp("deepseek_v4_multi_lora_vision_serve");
+    let hf_dir = dir.join("v4_hf");
+    let hsfq = dir.join("v4_mxfp4.hsfq");
+    let path_a = dir.join("adapter_a.safetensors");
+    let path_b = dir.join("adapter_b.safetensors");
+    let vision_path = dir.join("vision.safetensors");
+
+    // 1. Create tiny DeepSeek-V4 fixture + MXFP4 .hsfq
+    super::write_deepseek_v4_fixture(&hf_dir, 41).unwrap();
+    super::cmd_moe(&[
+        "convert".into(),
+        "--model".into(),
+        hf_dir.display().to_string(),
+        "--out".into(),
+        hsfq.display().to_string(),
+        "--quant".into(),
+        "mxfp4".into(),
+    ])
+    .unwrap();
+    assert!(hsfq.is_file());
+
+    // 2. Create 2 distinct non-zero DeepSeek-V4 LoRA adapters
+    let mut runner = DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &hsfq).unwrap();
+    let lm_dim = runner.cfg.hidden_size;
+    let save_v4_adapter = |runner: &mut DeepSeekV4BackendRunner<HostBackend>, seed: u64, scale: f32, out: &std::path::Path| {
+        runner.init_lora(4, 8.0, seed);
+        let mut rng = helium_core::Rng::new(seed ^ 0x5A5A_A5A5);
+        if let Some(ref mut lora) = runner.lora {
+            for l in &mut lora.layers {
+                for opt in [&mut l.q_a, &mut l.q_b, &mut l.kv_a, &mut l.o_b] {
+                    if let Some(ad) = opt.as_mut() {
+                        for x in &mut ad.b {
+                            *x = (rng.next_f32() * 2.0 - 1.0) * scale;
+                        }
+                    }
+                }
+            }
+        }
+        runner.save_lora(out).unwrap();
+    };
+    save_v4_adapter(&mut runner, 101, 0.55, &path_a);
+    save_v4_adapter(&mut runner, 202, 0.55, &path_b);
+    drop(runner);
+
+    // 3. Save a tiny VisionEncoder safetensors file matching lm_dim
+    let mut vcfg = VisionConfig::tiny_fixture();
+    vcfg.lm_hidden_size = lm_dim;
+    let venc = VisionEncoder::new(vcfg, 77).unwrap();
+    venc.save_safetensors(&vision_path).unwrap();
+
+    // 4. Spin up `start_deepseek_serve_engine` + `serve_deepseek_engine_listener`
+    let adapters_arg = format!("a={},b={}", path_a.display(), path_b.display());
+    let a = Args(vec![
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--tokenizer".into(),
+        hf_dir.display().to_string(),
+        "--model-id".into(),
+        "ds-v4-mxfp4".into(),
+        "--max-ctx".into(),
+        "256".into(),
+        "--adapters".into(),
+        adapters_arg,
+        "--vision-weights".into(),
+        vision_path.display().to_string(),
+    ]);
+    let engine = super::start_deepseek_serve_engine(&a).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    // 9 HTTP requests: /v1/models, /health, base, a, b, ds-v4-mxfp4:a, base:b, bad-model, vision image_url
+    let th = std::thread::spawn(move || super::serve::serve_deepseek_engine_listener(l, engine, Some(9)).unwrap());
+
+    let get = |path: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+    let post = |path: &str, body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+
+    // 5. GET /v1/models lists base + both adapters
+    let r_models = get("/v1/models");
+    assert!(r_models.starts_with("HTTP/1.1 200 OK"), "{r_models}");
+    let jm = parse_json(&r_models[r_models.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let model_ids: Vec<String> = jm
+        .get("data")
+        .and_then(JsonValue::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("id").and_then(JsonValue::as_str).map(|s| s.to_string()))
+        .collect();
+    for expected in ["ds-v4-mxfp4", "ds-v4-mxfp4:a", "a", "ds-v4-mxfp4:b", "b"] {
+        assert!(model_ids.iter().any(|id| id == expected), "missing '{expected}' in /v1/models: {model_ids:?}");
+    }
+
+    // 6. GET /health reports adapters + vision=true
+    let r_health = get("/health");
+    assert!(r_health.starts_with("HTTP/1.1 200 OK"), "{r_health}");
+    let jh = parse_json(&r_health[r_health.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(jh.get("vision").and_then(JsonValue::as_bool), Some(true));
+
+    // 7. Per-request adapter routing across base, a, b, ds-v4-mxfp4:a, base:b
+    let chat_content = |model: &str| -> String {
+        let body = format!(
+            r#"{{"model":"{model}","messages":[{{"role":"user","content":"deepseek v4 multi lora routing"}}],"max_tokens":10,"temperature":0,"chat_template_kwargs":{{"enable_thinking":false}}}}"#
+        );
+        let r = post("/v1/chat/completions", &body);
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "model={model}: {r}");
+        let j = parse_json(&r[r.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(j.get("model").and_then(JsonValue::as_str), Some(model));
+        j.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string()
+    };
+
+    let out_base = chat_content("base");
+    let out_a_1 = chat_content("a");
+    let out_b_1 = chat_content("b");
+    let out_a_2 = chat_content("ds-v4-mxfp4:a");
+    let out_b_2 = chat_content("base:b");
+    assert_eq!(out_a_1, out_a_2, "DeepSeek-V4 adapter 'a' must be deterministic");
+    assert_eq!(out_b_1, out_b_2, "DeepSeek-V4 adapter 'b' must be deterministic");
+    assert_ne!(out_a_1, out_b_1, "DeepSeek-V4 adapter 'a' and 'b' must produce distinct outputs");
+    assert_ne!(out_a_1, out_base, "DeepSeek-V4 adapter 'a' and base must produce distinct outputs");
+    assert_ne!(out_b_1, out_base, "DeepSeek-V4 adapter 'b' and base must produce distinct outputs");
+
+    // 8. Unknown model returns 400
+    let r_bad = post(
+        "/v1/chat/completions",
+        r#"{"model":"nonexistent-adapter","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}"#,
+    );
+    assert!(r_bad.starts_with("HTTP/1.1 400 Bad Request"), "{r_bad}");
+
+    // 9. OpenAI multimodal `image_url` (BMP data-URI) request returns HTTP 200
+    let mut pixels = Vec::with_capacity(4 * 4 * 3);
+    for y in 0..4 {
+        for x in 0..4 {
+            pixels.push((x * 60) as u8);
+            pixels.push((y * 60) as u8);
+            pixels.push(180u8);
+        }
+    }
+    let img = RgbImage::new(4, 4, pixels).unwrap();
+    let data_uri = format!("data:image/bmp;base64,{}", encode_base64(&img.to_bmp()));
+    let vis_body = format!(
+        r#"{{"model":"a","messages":[{{"role":"user","content":[{{"type":"text","text":"Describe this image."}},{{"type":"image_url","image_url":{{"url":"{data_uri}","detail":"auto"}}}}]}}],"max_tokens":8,"temperature":0,"chat_template_kwargs":{{"enable_thinking":false}}}}"#
+    );
+    let r_vis = post("/v1/chat/completions", &vis_body);
+    assert!(r_vis.starts_with("HTTP/1.1 200 OK"), "vision request failed: {r_vis}");
+    let jv = parse_json(&r_vis[r_vis.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(jv.get("model").and_then(JsonValue::as_str), Some("a"));
+    assert!(
+        jv.get("choices")
+            .and_then(JsonValue::as_arr)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .is_some(),
+        "missing assistant content in vision response: {r_vis}"
+    );
+
+    th.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

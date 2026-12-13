@@ -57,8 +57,9 @@ COMMANDS
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
             [--prefix-cache-mb 256] [--no-prefix-cache]
             [--adapters name=path[,name2=path2]] (repeatable; multi-LoRA hot-swapping via OpenAI "model" field)
+            [--vision-weights <vision.safetensors>] (optional ViT/SigLIP weights for OpenAI multimodal image_url)
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
-            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
+            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 / deepseek_v4 dirs & .hsfq)
 
 MODEL FLAGS (all commands except fixture/convert/plan)
   --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)   --quant nf4|mxfp4
@@ -729,8 +730,43 @@ fn decode_completion_tokens(tok: &chat::MoeTokenizer, stops: &[i32], toks: &[i32
     tok.decode(&toks[..end])
 }
 
+fn load_moe_vision_encoder(
+    a: &Args,
+    lm_dim: usize,
+) -> Result<Option<Arc<helium_core::vision::VisionEncoder>>, String> {
+    let Some(vw) = a.get("--vision-weights") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&vw);
+    let mut vcfg = helium_core::vision::VisionConfig::qwen2_5_vl_tiny();
+    vcfg.lm_hidden_size = lm_dim.max(8);
+    let enc = match helium_core::vision::VisionEncoder::load_safetensors(&path, vcfg) {
+        Ok(e) => e,
+        Err(_) => {
+            let mut tiny = helium_core::vision::VisionConfig::tiny_fixture();
+            tiny.lm_hidden_size = lm_dim.max(8);
+            helium_core::vision::VisionEncoder::load_safetensors(&path, tiny)?
+        }
+    };
+    eprintln!(
+        "[moe serve] loaded VisionEncoder weights from {} (visual_tokens={}, lm_dim={})",
+        path.display(),
+        enc.config.num_visual_tokens(),
+        enc.config.lm_hidden_size
+    );
+    Ok(Some(Arc::new(enc)))
+}
+
 fn load_deepseek_bundle(
     o: &ModelOpts,
+) -> Result<(serve::DeepSeekServeModel, chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String> {
+    load_deepseek_bundle_with_options(o, Vec::new(), 256)
+}
+
+fn load_deepseek_bundle_with_options(
+    o: &ModelOpts,
+    adapters: Vec<(String, PathBuf)>,
+    prefix_cache_mb: usize,
 ) -> Result<(serve::DeepSeekServeModel, chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String> {
     let t0 = Instant::now();
     let tok = chat::MoeTokenizer::load(&o.tokenizer)?;
@@ -745,16 +781,25 @@ fn load_deepseek_bundle(
         .unwrap_or_default();
     let kind = detect_deepseek_kind(&o.model).ok_or_else(|| format!("{} is not a DeepSeek checkpoint", o.model.display()))?;
     let is_v4 = matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
-    let model = if o.model.is_dir() {
+    let use_runner = !o.model.is_dir() || !adapters.is_empty();
+    let model = if !use_runner {
         if is_v4 {
             serve::DeepSeekServeModel::V4Fp32(helium_moe::deepseek_v4::DeepSeekV4Model::load_hf_dir(&o.model)?)
         } else {
             serve::DeepSeekServeModel::V3Fp32(helium_moe::deepseek::DeepSeekV3Model::load_hf_dir(&o.model)?)
         }
     } else if is_v4 {
-        serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v4(o.model.clone())?)
+        serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v4_with_options(
+            o.model.clone(),
+            adapters,
+            prefix_cache_mb,
+        )?)
     } else {
-        serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v3(o.model.clone())?)
+        serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v3_with_options(
+            o.model.clone(),
+            adapters,
+            prefix_cache_mb,
+        )?)
     };
 
     if tok.vocab_size() > model.vocab_size() {
@@ -1650,6 +1695,7 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
     });
     let (tok, tmpl, stops, registered_adapters) = rrx.recv().map_err(|_| "model worker exited during load")??;
     let cfg = o.config()?;
+    let vision = load_moe_vision_encoder(a, cfg.hidden_size)?;
     let engine = serve::MoeChat {
         tx: std::sync::Mutex::new(jtx),
         tok,
@@ -1659,10 +1705,12 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
         adapters: registered_adapters,
         backend: o.backend.clone(),
         max_ctx: a.num("--max-ctx", cfg.max_position_embeddings.min(32768))?,
+        hidden_size: cfg.hidden_size,
         default_think: !a.has("--no-think"),
         rag: load_rag(a)?,
         rag_top_k: a.num("--rag-top-k", 3)?,
         system: a.get("--system"),
+        vision,
         prefix_stats,
     };
     Ok((Arc::new(engine), h))
@@ -1671,19 +1719,25 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
 /// Load a DeepSeek-V2 / V3 / V4 model (HF dir or `.hsfq`) and build the HTTP-side engine handle.
 pub fn start_deepseek_serve_engine(a: &Args) -> Result<Arc<serve::DeepSeekChat>, String> {
     let o = ModelOpts::parse(a)?;
-    let (model, tok, tmpl, stops) = load_deepseek_bundle(&o)?;
+    let adapters = parse_adapters(a)?;
+    let prefix_cache_mb: usize = if a.has("--no-prefix-cache") { 0 } else { a.num("--prefix-cache-mb", 256)? };
+    let (model, tok, tmpl, stops) = load_deepseek_bundle_with_options(&o, adapters, prefix_cache_mb)?;
     let max_ctx = a.num("--max-ctx", model.max_position_embeddings().min(32768))?;
+    let registered_adapters = model.registered_adapters();
+    let vision = load_moe_vision_encoder(a, model.hidden_size())?;
     let engine = serve::DeepSeekChat {
         model,
         tok,
         tmpl,
         stops,
         model_id: a.get("--model-id").unwrap_or_else(|| o.base_model_name()),
+        adapters: registered_adapters,
         max_ctx,
         default_think: !a.has("--no-think"),
         rag: load_rag(a)?,
         rag_top_k: a.num("--rag-top-k", 3)?,
         system: a.get("--system"),
+        vision,
     };
     Ok(Arc::new(engine))
 }
@@ -1693,7 +1747,7 @@ fn cmd_serve(a: &Args) -> Result<(), String> {
     let addr = format!("{}:{}", a.get("--host").unwrap_or_else(|| "127.0.0.1".into()), a.num("--port", 8080u16)?);
     if is_deepseek_dir(&o.model) {
         let engine = start_deepseek_serve_engine(a)?;
-        return helium_serve::serve_engine(&addr, engine);
+        return serve::serve_deepseek_engine(&addr, engine);
     }
     let (engine, _h) = start_serve_engine(a)?;
     serve::serve_moe_engine(&addr, engine)

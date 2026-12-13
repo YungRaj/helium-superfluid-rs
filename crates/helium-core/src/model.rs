@@ -869,6 +869,108 @@ impl Transformer {
         Ok(logits)
     }
 
+    /// Run Transformer layers + final RMSNorm (skipping `lm_head`), mean-pool across all sequence
+    /// positions, and L2-normalize to a unit-norm `[dim]` embedding vector.
+    pub fn forward_hidden_pooled(&self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        let seq_q = tokens.len();
+        if seq_q == 0 {
+            return Err("Empty token slice".into());
+        }
+        let cfg = &self.config;
+        if seq_q > cfg.max_seq_len {
+            return Err(format!(
+                "Sequence length {seq_q} exceeds max_seq_len {}",
+                cfg.max_seq_len
+            ));
+        }
+
+        let dim = cfg.dim;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+
+        let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let mut x = self.embed_tokens(&i32_tokens);
+
+        let mut norm_buf = vec![0.0f32; seq_q * dim];
+        let mut q = vec![0.0f32; seq_q * q_dim];
+        let mut k = vec![0.0f32; seq_q * kv_dim];
+        let mut v = vec![0.0f32; seq_q * kv_dim];
+        let mut attn_out = vec![0.0f32; seq_q * q_dim];
+        let mut proj_out = vec![0.0f32; seq_q * dim];
+        let mut gate = vec![0.0f32; seq_q * cfg.hidden_dim];
+        let mut up = vec![0.0f32; seq_q * cfg.hidden_dim];
+        let mut swiglu = vec![0.0f32; seq_q * cfg.hidden_dim];
+
+        for l in &self.layers {
+            helium_kernels::rmsnorm_fwd(&x, &l.attn_norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+
+            helium_kernels::sgemm(false, true, seq_q, q_dim, dim, 1.0, &norm_buf, &l.wq.data, 0.0, &mut q);
+            helium_kernels::sgemm(false, true, seq_q, kv_dim, dim, 1.0, &norm_buf, &l.wk.data, 0.0, &mut k);
+            helium_kernels::sgemm(false, true, seq_q, kv_dim, dim, 1.0, &norm_buf, &l.wv.data, 0.0, &mut v);
+
+            add_bias_rows(&mut q, l.bq.as_ref(), seq_q, q_dim);
+            add_bias_rows(&mut k, l.bk.as_ref(), seq_q, kv_dim);
+            add_bias_rows(&mut v, l.bv.as_ref(), seq_q, kv_dim);
+
+            if let Some(qn) = &l.q_norm {
+                let mut tmp = vec![0.0f32; q.len()];
+                helium_kernels::rmsnorm_fwd(&q, &qn.data, &mut tmp, None, seq_q * cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+                q.copy_from_slice(&tmp);
+            }
+            if let Some(kn) = &l.k_norm {
+                let mut tmp = vec![0.0f32; k.len()];
+                helium_kernels::rmsnorm_fwd(&k, &kn.data, &mut tmp, None, seq_q * cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+                k.copy_from_slice(&tmp);
+            }
+
+            helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, 1, seq_q, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+
+            helium_kernels::sgemm(false, true, seq_q, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
+            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+
+            helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+            if let Some(moe) = &l.moe {
+                let (moe_out, _) = moe.forward(&norm_buf, seq_q, dim, cfg.hidden_dim);
+                helium_kernels::vec_axpy(1.0, &moe_out, &mut x);
+            } else {
+                helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_gate.data, 0.0, &mut gate);
+                helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
+                gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
+                helium_kernels::sgemm(false, true, seq_q, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
+        }
+
+        // Final RMSNorm over all sequence positions (skipping lm_head)
+        helium_kernels::rmsnorm_fwd(&x, &self.norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+
+        // Mean-pool over sequence positions
+        let mut pooled = vec![0.0f32; dim];
+        let inv_seq = 1.0 / (seq_q as f32);
+        for s in 0..seq_q {
+            let row = &norm_buf[s * dim..(s + 1) * dim];
+            for d in 0..dim {
+                pooled[d] += row[d];
+            }
+        }
+        for v in &mut pooled {
+            *v *= inv_seq;
+        }
+
+        // L2-normalize to unit norm
+        let norm = pooled.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-12 {
+            let inv_norm = 1.0 / norm;
+            for v in &mut pooled {
+                *v *= inv_norm;
+            }
+        }
+
+        Ok(pooled)
+    }
+
     /// Evaluation-only forward logits `[batch * seq_len, vocab_size]` with optional document-boundary mask.
     pub fn forward_logits_masked(
         &self,
@@ -1592,5 +1694,70 @@ impl Transformer {
         embed_scatter_grad(tokens, &dx, &mut grads[0].data, cfg.vocab_size, dim, cfg.embed_scale);
 
         (loss, valid_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quantized::QuantizedTransformer;
+    use crate::InferModel;
+
+    #[test]
+    fn test_forward_hidden_pooled_unit_norm_fp32_and_quantized() {
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let tf = Transformer::new(cfg.clone(), 77).expect("init transformer");
+        let q8 = QuantizedTransformer::from_transformer(&tf);
+        let q4 = QuantizedTransformer::from_transformer_q4(&tf);
+
+        let tokens = [3usize, 11, 27, 5, 42];
+        let v_fp32 = tf.forward_hidden_pooled(&tokens).expect("fp32 pooled");
+        let v_q8 = q8.forward_hidden_pooled(&tokens).expect("q8 pooled");
+        let v_q4 = q4.forward_hidden_pooled(&tokens).expect("q4 pooled");
+
+        for (label, v) in [("fp32", &v_fp32), ("q8", &v_q8), ("q4", &v_q4)] {
+            assert_eq!(v.len(), cfg.dim, "{label} embedding dim mismatch");
+            assert!(v.iter().all(|x| x.is_finite()), "{label} non-finite values");
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(
+                (norm - 1.0).abs() < 1e-5,
+                "{label} expected unit norm, got {norm}"
+            );
+        }
+
+        // Q8_0 embedding should closely align with FP32 embedding (high cosine similarity)
+        let cos_fp32_q8: f32 = v_fp32.iter().zip(v_q8.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            cos_fp32_q8 > 0.95,
+            "expected FP32 vs Q8_0 pooled embedding cosine > 0.95, got {cos_fp32_q8}"
+        );
+
+        // Verify InferModel trait dispatch matches direct calls
+        let v_trait_fp32 = InferModel::forward_hidden_pooled(&tf, &tokens).unwrap();
+        let v_trait_q8 = InferModel::forward_hidden_pooled(&q8, &tokens).unwrap();
+        assert_eq!(v_fp32, v_trait_fp32);
+        assert_eq!(v_q8, v_trait_q8);
+
+        // Empty token slice returns Err
+        assert!(tf.forward_hidden_pooled(&[]).is_err());
+        assert!(q8.forward_hidden_pooled(&[]).is_err());
     }
 }

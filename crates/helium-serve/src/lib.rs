@@ -4,6 +4,7 @@
 //! - GET  /v1/models
 //! - POST /v1/chat/completions  (streaming SSE + non-streaming JSON + tool_calls)
 //! - POST /v1/completions
+//! - POST /v1/embeddings
 
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::{
@@ -101,6 +102,15 @@ impl ServeModel {
             Self::Vlm { model, .. } => {
                 model.build_multimodal_embeddings(tokens, image_pad_id, visual_embeds)
             }
+        }
+    }
+
+    /// Compute an L2-normalized mean-pooled hidden-state embedding `[dim]` for `tokens`.
+    pub fn forward_hidden_pooled(&self, tokens: &[usize]) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Fp32(m) => m.forward_hidden_pooled(tokens),
+            Self::Q8(m) | Self::Q4(m) => m.forward_hidden_pooled(tokens),
+            Self::Vlm { model, .. } => model.forward_hidden_pooled(tokens),
         }
     }
 
@@ -406,6 +416,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
         }
         ("POST", "/v1/completions") => {
             handle_completions(&mut stream, &state, &body_str);
+        }
+        ("POST", "/v1/embeddings") => {
+            handle_embeddings(&mut stream, &state, &body_str);
         }
         _ => {
             write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}");
@@ -758,6 +771,104 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
         gen_toks.len(),
         prompt_tokens + gen_toks.len()
     );
+    write_http_json(stream, "200 OK", &resp);
+}
+
+/// Parse an OpenAI `POST /v1/embeddings` request body (`"input": "str"` or `"input": ["s1", "s2"]`).
+pub(crate) fn parse_embedding_inputs(body: &str) -> Result<Vec<String>, String> {
+    let json = parse_json(body).map_err(|_| "invalid JSON".to_string())?;
+    match json.get("input") {
+        Some(JsonValue::Str(s)) => Ok(vec![s.clone()]),
+        Some(JsonValue::Array(arr)) => {
+            if arr.is_empty() {
+                return Err("input array must not be empty".into());
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    JsonValue::Str(s) => out.push(s.clone()),
+                    _ => return Err("input array elements must be strings".into()),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("missing or invalid input (expected string or array of strings)".into()),
+    }
+}
+
+/// Format an OpenAI `POST /v1/embeddings` JSON response body.
+pub(crate) fn format_embeddings_response(
+    model_id: &str,
+    embeddings: &[Vec<f32>],
+    total_tokens: usize,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(128 + embeddings.len() * 512);
+    out.push_str("{\"object\":\"list\",\"data\":[");
+    for (idx, vec) in embeddings.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(&mut out, "{{\"object\":\"embedding\",\"index\":{idx},\"embedding\":[");
+        for (j, &v) in vec.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let safe = if v.is_finite() { v } else { 0.0 };
+            let _ = write!(&mut out, "{safe}");
+        }
+        out.push_str("]}");
+    }
+    let _ = write!(
+        &mut out,
+        "],\"model\":\"{}\",\"usage\":{{\"prompt_tokens\":{total_tokens},\"total_tokens\":{total_tokens}}}}}",
+        json_escape(model_id)
+    );
+    out
+}
+
+fn handle_embeddings(stream: &mut TcpStream, state: &ServeState, body: &str) {
+    let inputs = match parse_embedding_inputs(body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+            );
+            return;
+        }
+    };
+
+    let max_seq_len = state.model.config().max_seq_len;
+    let mut vectors = Vec::with_capacity(inputs.len());
+    let mut total_tokens = 0usize;
+
+    for text in &inputs {
+        let mut toks = state.tok.encode(text);
+        if toks.is_empty() {
+            write_http_json(stream, "400 Bad Request", "{\"error\":\"empty input\"}");
+            return;
+        }
+        if toks.len() > max_seq_len {
+            toks.truncate(max_seq_len);
+        }
+        total_tokens += toks.len();
+        let usize_toks: Vec<usize> = toks.into_iter().map(|t| t.max(0) as usize).collect();
+        match state.model.forward_hidden_pooled(&usize_toks) {
+            Ok(vec) => vectors.push(vec),
+            Err(e) => {
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                );
+                return;
+            }
+        }
+    }
+
+    let resp = format_embeddings_response(&state.model_id, &vectors, total_tokens);
     write_http_json(stream, "200 OK", &resp);
 }
 
@@ -1241,5 +1352,86 @@ mod tests {
             text_prompt_tokens + 4,
             "expected VLM prompt_tokens ({vlm_prompt_tokens}) == text_prompt_tokens ({text_prompt_tokens}) + 4 visual tokens"
         );
+    }
+
+    #[test]
+    fn test_http_embeddings_single_and_batch_unit_norm() {
+        let (tf, tok) = tiny_transformer_and_tok();
+        let dim = tf.config.dim;
+        let state = Arc::new(ServeState {
+            model: ServeModel::Q8(QuantizedTransformer::from_transformer(&tf)),
+            tok,
+            model_id: "helium-embed-test".to_string(),
+            rag: None,
+            rag_top_k: 3,
+        });
+
+        // 1. Single string input
+        let single_body = r#"{"model":"helium-embed-test","input":"superfluid helium"}"#;
+        let req = format!(
+            "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{single_body}",
+            single_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, resp_body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}, body: {resp_body}");
+        let j = parse_json(resp_body).expect("valid embeddings JSON");
+        assert_eq!(j.get("object").and_then(JsonValue::as_str), Some("list"));
+        assert_eq!(
+            j.get("model").and_then(JsonValue::as_str),
+            Some("helium-embed-test")
+        );
+        let data = j.get("data").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].get("object").and_then(JsonValue::as_str), Some("embedding"));
+        assert_eq!(data[0].get("index").and_then(JsonValue::as_usize), Some(0));
+        let emb: Vec<f32> = data[0]
+            .get("embedding")
+            .and_then(JsonValue::as_arr)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(emb.len(), dim);
+        let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+        let usage = j.get("usage").unwrap();
+        let pt = usage.get("prompt_tokens").and_then(JsonValue::as_usize).unwrap();
+        let tt = usage.get("total_tokens").and_then(JsonValue::as_usize).unwrap();
+        assert!(pt > 0);
+        assert_eq!(pt, tt);
+
+        // 2. Array of strings input
+        let batch_body = r#"{"model":"helium-embed-test","input":["alpha beta","gamma delta epsilon"]}"#;
+        let req = format!(
+            "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{batch_body}",
+            batch_body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, resp_body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}, body: {resp_body}");
+        let j = parse_json(resp_body).expect("valid batch embeddings JSON");
+        assert_eq!(j.get("object").and_then(JsonValue::as_str), Some("list"));
+        let data = j.get("data").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(data.len(), 2);
+        for (expected_idx, item) in data.iter().enumerate() {
+            assert_eq!(item.get("object").and_then(JsonValue::as_str), Some("embedding"));
+            assert_eq!(item.get("index").and_then(JsonValue::as_usize), Some(expected_idx));
+            let v: Vec<f32> = item
+                .get("embedding")
+                .and_then(JsonValue::as_arr)
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            assert_eq!(v.len(), dim);
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((n - 1.0).abs() < 1e-4, "expected unit norm at index {expected_idx}, got {n}");
+        }
+        let batch_usage = j.get("usage").unwrap();
+        let bpt = batch_usage.get("prompt_tokens").and_then(JsonValue::as_usize).unwrap();
+        let btt = batch_usage.get("total_tokens").and_then(JsonValue::as_usize).unwrap();
+        assert!(bpt > pt);
+        assert_eq!(bpt, btt);
     }
 }

@@ -122,6 +122,7 @@ pub struct DeepSeekPrefixCacheStats {
 
 #[derive(Clone, Debug)]
 struct PrefixCacheEntry {
+    adapter_id: u64,
     tokens: Vec<u32>,
     state: DeepSeekPrefixState,
     last_logits: Vec<f32>,
@@ -211,12 +212,22 @@ impl DeepSeekPrefixCache {
         }
     }
 
-    /// Find the longest usable cached prefix for `prompt`.
+    /// Find the longest usable cached prefix for `prompt` (adapter_id = 0 / base).
     ///
     /// Returns `Some((matched_len, restored_state, exact_last_logits))` on a hit (updating LRU recency
     /// and `hits` / `saved_prefill_tokens`), or `None` on a miss (incrementing `misses`).
     pub fn longest_prefix_match(
         &mut self,
+        prompt: &[u32],
+    ) -> Option<(usize, DeepSeekPrefixState, Option<Vec<f32>>)> {
+        self.longest_prefix_match_for(0, prompt)
+    }
+
+    /// Find the longest usable cached prefix for `prompt` scoped to `adapter_id` so KV states never
+    /// cross-contaminate across LoRA adapters.
+    pub fn longest_prefix_match_for(
+        &mut self,
+        adapter_id: u64,
         prompt: &[u32],
     ) -> Option<(usize, DeepSeekPrefixState, Option<Vec<f32>>)> {
         if self.max_bytes == 0 || self.max_entries == 0 || prompt.is_empty() {
@@ -226,6 +237,9 @@ impl DeepSeekPrefixCache {
 
         let mut best: Option<(usize, usize, bool, u64)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
+            if e.adapter_id != adapter_id {
+                continue;
+            }
             let lcp = e
                 .tokens
                 .iter()
@@ -282,8 +296,19 @@ impl DeepSeekPrefixCache {
         }
     }
 
-    /// Insert (or refresh) a cached prefix snapshot under the configured LRU budget.
+    /// Insert (or refresh) a cached prefix snapshot under the configured LRU budget (adapter_id = 0 / base).
     pub fn insert(&mut self, tokens: Vec<u32>, state: DeepSeekPrefixState, last_logits: Vec<f32>) {
+        self.insert_for(0, tokens, state, last_logits);
+    }
+
+    /// Insert (or refresh) a cached prefix snapshot tagged with `adapter_id` under the configured LRU budget.
+    pub fn insert_for(
+        &mut self,
+        adapter_id: u64,
+        tokens: Vec<u32>,
+        state: DeepSeekPrefixState,
+        last_logits: Vec<f32>,
+    ) {
         if self.max_bytes == 0 || self.max_entries == 0 || tokens.is_empty() {
             return;
         }
@@ -293,7 +318,11 @@ impl DeepSeekPrefixCache {
             return;
         }
         self.tick += 1;
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.adapter_id == adapter_id && e.tokens == tokens)
+        {
             self.cur_bytes = self.cur_bytes.saturating_sub(existing.bytes);
             existing.state = state;
             existing.last_logits = last_logits;
@@ -302,6 +331,7 @@ impl DeepSeekPrefixCache {
             self.cur_bytes += bytes;
         } else {
             self.entries.push(PrefixCacheEntry {
+                adapter_id,
                 tokens,
                 state,
                 last_logits,
@@ -312,6 +342,112 @@ impl DeepSeekPrefixCache {
         }
         self.evict_if_needed();
     }
+}
+
+// ----------------------------------------------------------------------------------------------- Multi-LoRA Registry
+
+/// In-memory Multi-LoRA registry for DeepSeek-V3 and DeepSeek-V4 runners.
+///
+/// Assigns each registered adapter a unique non-zero `adapter_id: u64` (`0` is reserved for the
+/// frozen base model / LoRA disabled) so prefix KV-cache entries stay isolated per adapter while
+/// hot-swapping adapters in memory with zero base-weight reload.
+#[derive(Clone, Debug)]
+pub struct DsLoraRegistry<T> {
+    adapters: BTreeMap<String, (u64, T)>,
+    next_id: u64,
+    active_id: u64,
+    active_name: Option<String>,
+}
+
+impl<T> Default for DsLoraRegistry<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> DsLoraRegistry<T> {
+    pub fn new() -> Self {
+        Self {
+            adapters: BTreeMap::new(),
+            next_id: 1,
+            active_id: 0,
+            active_name: None,
+        }
+    }
+
+    pub fn register(&mut self, name: &str, adapter: T) -> Result<u64, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("register_lora_adapter: empty adapter name".into());
+        }
+        if name == "base" {
+            return Err("register_lora_adapter: 'base' is reserved for the frozen base model".into());
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.adapters.insert(name.to_string(), (id, adapter));
+        Ok(id)
+    }
+
+    pub fn get(&self, name: &str) -> Option<(u64, &T)> {
+        self.adapters.get(name).map(|(id, a)| (*id, a))
+    }
+
+    pub fn registered_names(&self) -> Vec<String> {
+        self.adapters.keys().cloned().collect()
+    }
+
+    pub fn active_id(&self) -> u64 {
+        self.active_id
+    }
+
+    pub fn active_name(&self) -> Option<&str> {
+        self.active_name.as_deref()
+    }
+
+    pub fn set_active(&mut self, id: u64, name: Option<String>) {
+        self.active_id = id;
+        self.active_name = name;
+    }
+
+    pub fn allocate_ephemeral_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+}
+
+fn resolve_lora_safetensors_path(path: &Path) -> std::path::PathBuf {
+    if path.is_dir() {
+        let peft = path.join("adapter_model.safetensors");
+        if peft.is_file() {
+            return peft;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn mean_pool_l2_normalize(x_norm: &[f32], n_tok: usize, h: usize) -> Vec<f32> {
+    let mut pooled = vec![0.0f32; h];
+    let inv_n = 1.0 / (n_tok.max(1) as f32);
+    for t in 0..n_tok {
+        let row = &x_norm[t * h..(t + 1) * h];
+        for d in 0..h {
+            pooled[d] += row[d] * inv_n;
+        }
+    }
+    let norm = pooled
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        .sqrt() as f32;
+    if norm > 1e-12 {
+        let inv = 1.0 / norm;
+        for v in &mut pooled {
+            *v *= inv;
+        }
+    }
+    pooled
 }
 
 // ----------------------------------------------------------------------------------------------- Inspection
@@ -1732,7 +1868,8 @@ fn save_v3_lora_file(
 }
 
 fn load_v3_lora_file(path: &Path, cfg: &DeepSeekV3Config) -> Result<DeepSeekLoraSet, String> {
-    let f = StFile::open(path)?;
+    let resolved = resolve_lora_safetensors_path(path);
+    let f = StFile::open(&resolved)?;
     let r: usize = f
         .metadata
         .get("r")
@@ -1886,7 +2023,8 @@ fn save_v4_lora_file(
 }
 
 fn load_v4_lora_file(path: &Path, cfg: &DeepSeekV4Config) -> Result<DeepSeekV4Lora, String> {
-    let f = StFile::open(path)?;
+    let resolved = resolve_lora_safetensors_path(path);
+    let f = StFile::open(&resolved)?;
     let r: usize = f
         .metadata
         .get("r")
@@ -2749,6 +2887,7 @@ pub struct DeepSeekV3BackendRunner<B: Backend> {
     scratch: DevScratch,
     pub lora: Option<DeepSeekLoraSet>,
     lora_enabled: bool,
+    lora_registry: DsLoraRegistry<DeepSeekLoraSet>,
     adam: Option<AdamState>,
     prefix_cache: DeepSeekPrefixCache,
 }
@@ -2801,6 +2940,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             scratch: DevScratch::new(),
             lora: None,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             adam: None,
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
@@ -2830,6 +2970,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             scratch: DevScratch::new(),
             lora: None,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             adam: None,
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
@@ -2847,16 +2988,70 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let total = v3_lora_layers_numel(&set.layers);
         self.lora = Some(set);
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         self.adam = Some(AdamState::new(total));
         self.prefix_cache.clear();
     }
 
     /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
     pub fn set_lora_enabled(&mut self, enabled: bool) {
-        if self.lora_enabled != enabled {
-            self.prefix_cache.clear();
-        }
         self.lora_enabled = enabled;
+    }
+
+    /// Register a named LoRA adapter in memory for zero-reload hot-swapping.
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> Result<u64, String> {
+        let set = load_v3_lora_file(path, &self.cfg)?;
+        self.lora_registry.register(name, set)
+    }
+
+    /// Hot-swap the active LoRA adapter in memory (`None` or `Some("base")` disables LoRA with `adapter_id = 0`).
+    /// Preserves prefix KV-cache entries across adapters via `adapter_id` tagging.
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("base") => {
+                self.lora_enabled = false;
+                self.lora_registry.set_active(0, None);
+                Ok(0)
+            }
+            Some(n) => {
+                let (id, adapter) = self
+                    .lora_registry
+                    .get(n)
+                    .ok_or_else(|| format!("unknown DeepSeek-V3 LoRA adapter '{n}'"))?;
+                if self.lora_registry.active_id() == id && self.lora_enabled && self.lora.is_some() {
+                    return Ok(id);
+                }
+                let cloned = adapter.clone();
+                self.lora = Some(cloned);
+                self.lora_enabled = true;
+                self.lora_registry.set_active(id, Some(n.to_string()));
+                Ok(id)
+            }
+        }
+    }
+
+    /// Return all registered LoRA adapter names.
+    pub fn registered_adapters(&self) -> Vec<String> {
+        self.lora_registry.registered_names()
+    }
+
+    /// Return the currently active `adapter_id` (`0` when base model / LoRA disabled).
+    pub fn active_adapter_id(&self) -> u64 {
+        if self.lora_enabled && self.lora.is_some() {
+            self.lora_registry.active_id()
+        } else {
+            0
+        }
+    }
+
+    /// Return the currently active registered adapter name, if any.
+    pub fn active_adapter_name(&self) -> Option<&str> {
+        if self.lora_enabled && self.lora.is_some() {
+            self.lora_registry.active_name()
+        } else {
+            None
+        }
     }
 
     /// Configure the LRU prefix KV-cache memory budget in MiB (`0` disables caching).
@@ -2886,6 +3081,8 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let total = v3_lora_layers_numel(&set.layers);
         self.lora = Some(set);
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         self.adam = Some(AdamState::new(total));
         self.prefix_cache.clear();
         Ok(())
@@ -2938,6 +3135,52 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
         sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
         Ok(logits)
+    }
+
+    /// Mean-pooled, L2-normalized final hidden states before `lm_head` (`[hidden_size]`).
+    pub fn forward_hidden_pooled(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("deepseek_v3 forward_hidden_pooled: empty tokens".into());
+        }
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut hidden = self.embed(tokens);
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
+        let mut scratch = DevScratch::new();
+        let layer_res: BResult<()> = (|| {
+            for li in 0..self.cfg.num_hidden_layers {
+                let lora_l = if self.lora_enabled {
+                    self.lora.as_ref().map(|l| &l.layers[li])
+                } else {
+                    None
+                };
+                v3_layer_forward_infer(
+                    &self.be,
+                    &mut scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    &self.layers[li],
+                    li,
+                    &mut hidden,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                    None,
+                )?;
+            }
+            Ok(())
+        })();
+        scratch.free_all(&self.be);
+        layer_res?;
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        Ok(mean_pool_l2_normalize(&x_norm, n_tok, h))
     }
 
     /// Forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
@@ -3051,7 +3294,8 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             return Ok(Vec::new());
         }
         let v = self.cfg.vocab_size;
-        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+        let adapter_id = self.active_adapter_id();
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match_for(adapter_id, prompt) {
             Some((matched_len, DeepSeekPrefixState::V3(mut cached), exact_logits)) => {
                 if matched_len == prompt.len() {
                     if let Some(last_l) = exact_logits {
@@ -3072,7 +3316,8 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             }
         };
         let prompt_last_logits = logits[logits.len() - v..].to_vec();
-        self.prefix_cache.insert(
+        self.prefix_cache.insert_for(
+            adapter_id,
             prompt.to_vec(),
             DeepSeekPrefixState::V3(cache.clone()),
             prompt_last_logits,
@@ -3104,7 +3349,8 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             full_tokens.extend_from_slice(prompt);
             full_tokens.extend_from_slice(&generated[..extra]);
             let end_last_logits = logits[logits.len() - v..].to_vec();
-            self.prefix_cache.insert(
+            self.prefix_cache.insert_for(
+                adapter_id,
                 full_tokens,
                 DeepSeekPrefixState::V3(cache),
                 end_last_logits,
@@ -3430,6 +3676,7 @@ pub struct DeepSeekV3PipeRunner<B: Backend> {
     lora_r: usize,
     lora_alpha: f32,
     lora_enabled: bool,
+    lora_registry: DsLoraRegistry<DeepSeekLoraSet>,
     prefix_cache: DeepSeekPrefixCache,
 }
 
@@ -3510,6 +3757,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
@@ -3585,6 +3833,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
@@ -3625,16 +3874,83 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         self.lora_r = r;
         self.lora_alpha = alpha;
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         for st in &mut self.stages {
             let slice = full.layers[st.range.clone()].to_vec();
             let total = v3_lora_layers_numel(&slice);
             st.lora = Some(slice);
             st.adam = Some(AdamState::new(total));
         }
+        self.prefix_cache.clear();
     }
 
     pub fn set_lora_enabled(&mut self, enabled: bool) {
         self.lora_enabled = enabled;
+    }
+
+    /// Register a named LoRA adapter in memory for zero-reload hot-swapping across all GPipe stages.
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> Result<u64, String> {
+        let set = load_v3_lora_file(path, &self.cfg)?;
+        self.lora_registry.register(name, set)
+    }
+
+    /// Hot-swap the active LoRA adapter in memory across all GPipe stages (`None` / `"base"` disables LoRA with `adapter_id = 0`).
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("base") => {
+                self.lora_enabled = false;
+                self.lora_registry.set_active(0, None);
+                Ok(0)
+            }
+            Some(n) => {
+                let (id, adapter) = self
+                    .lora_registry
+                    .get(n)
+                    .ok_or_else(|| format!("unknown DeepSeek-V3 pipe LoRA adapter '{n}'"))?;
+                if self.lora_registry.active_id() == id && self.lora_enabled && self.lora_r > 0 {
+                    return Ok(id);
+                }
+                let r = adapter.r;
+                let alpha = adapter.alpha;
+                let stage_slices: Vec<Vec<MlaLoraLayer>> = self
+                    .stages
+                    .iter()
+                    .map(|st| adapter.layers[st.range.clone()].to_vec())
+                    .collect();
+                self.lora_r = r;
+                self.lora_alpha = alpha;
+                self.lora_enabled = true;
+                for (st, slice) in self.stages.iter_mut().zip(stage_slices.into_iter()) {
+                    st.lora = Some(slice);
+                }
+                self.lora_registry.set_active(id, Some(n.to_string()));
+                Ok(id)
+            }
+        }
+    }
+
+    /// Return all registered LoRA adapter names.
+    pub fn registered_adapters(&self) -> Vec<String> {
+        self.lora_registry.registered_names()
+    }
+
+    /// Return the currently active `adapter_id` (`0` when base model / LoRA disabled).
+    pub fn active_adapter_id(&self) -> u64 {
+        if self.lora_enabled && self.lora_r > 0 {
+            self.lora_registry.active_id()
+        } else {
+            0
+        }
+    }
+
+    /// Return the currently active registered adapter name, if any.
+    pub fn active_adapter_name(&self) -> Option<&str> {
+        if self.lora_enabled && self.lora_r > 0 {
+            self.lora_registry.active_name()
+        } else {
+            None
+        }
     }
 
     pub fn lora_snapshot(&self) -> Option<DeepSeekLoraSet> {
@@ -3675,12 +3991,15 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         self.lora_r = set.r;
         self.lora_alpha = set.alpha;
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         for st in &mut self.stages {
             let slice = set.layers[st.range.clone()].to_vec();
             let total = v3_lora_layers_numel(&slice);
             st.lora = Some(slice);
             st.adam = Some(AdamState::new(total));
         }
+        self.prefix_cache.clear();
         Ok(())
     }
 
@@ -3848,7 +4167,8 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             return Ok(Vec::new());
         }
         let v = self.cfg.vocab_size;
-        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+        let adapter_id = self.active_adapter_id();
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match_for(adapter_id, prompt) {
             Some((matched_len, DeepSeekPrefixState::V3(mut cached), exact_logits)) => {
                 if matched_len == prompt.len() {
                     if let Some(last_l) = exact_logits {
@@ -3869,7 +4189,8 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             }
         };
         let prompt_last_logits = logits[logits.len() - v..].to_vec();
-        self.prefix_cache.insert(
+        self.prefix_cache.insert_for(
+            adapter_id,
             prompt.to_vec(),
             DeepSeekPrefixState::V3(cache.clone()),
             prompt_last_logits,
@@ -3901,7 +4222,8 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             full_tokens.extend_from_slice(prompt);
             full_tokens.extend_from_slice(&generated[..extra]);
             let end_last_logits = logits[logits.len() - v..].to_vec();
-            self.prefix_cache.insert(
+            self.prefix_cache.insert_for(
+                adapter_id,
                 full_tokens,
                 DeepSeekPrefixState::V3(cache),
                 end_last_logits,
@@ -5167,6 +5489,7 @@ pub struct DeepSeekV4BackendRunner<B: Backend> {
     scratch: DevScratch,
     pub lora: Option<DeepSeekV4Lora>,
     lora_enabled: bool,
+    lora_registry: DsLoraRegistry<DeepSeekV4Lora>,
     adam: Option<AdamState>,
     prefix_cache: DeepSeekPrefixCache,
 }
@@ -5224,6 +5547,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             scratch: DevScratch::new(),
             lora: None,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             adam: None,
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
@@ -5258,6 +5582,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             scratch: DevScratch::new(),
             lora: None,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             adam: None,
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         })
@@ -5275,16 +5600,70 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let total = v4_lora_layers_numel(&set.layers);
         self.lora = Some(set);
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         self.adam = Some(AdamState::new(total));
         self.prefix_cache.clear();
     }
 
     /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
     pub fn set_lora_enabled(&mut self, enabled: bool) {
-        if self.lora_enabled != enabled {
-            self.prefix_cache.clear();
-        }
         self.lora_enabled = enabled;
+    }
+
+    /// Register a named LoRA adapter in memory for zero-reload hot-swapping.
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> Result<u64, String> {
+        let set = load_v4_lora_file(path, &self.cfg)?;
+        self.lora_registry.register(name, set)
+    }
+
+    /// Hot-swap the active LoRA adapter in memory (`None` or `Some("base")` disables LoRA with `adapter_id = 0`).
+    /// Preserves prefix KV-cache entries across adapters via `adapter_id` tagging.
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("base") => {
+                self.lora_enabled = false;
+                self.lora_registry.set_active(0, None);
+                Ok(0)
+            }
+            Some(n) => {
+                let (id, adapter) = self
+                    .lora_registry
+                    .get(n)
+                    .ok_or_else(|| format!("unknown DeepSeek-V4 LoRA adapter '{n}'"))?;
+                if self.lora_registry.active_id() == id && self.lora_enabled && self.lora.is_some() {
+                    return Ok(id);
+                }
+                let cloned = adapter.clone();
+                self.lora = Some(cloned);
+                self.lora_enabled = true;
+                self.lora_registry.set_active(id, Some(n.to_string()));
+                Ok(id)
+            }
+        }
+    }
+
+    /// Return all registered LoRA adapter names.
+    pub fn registered_adapters(&self) -> Vec<String> {
+        self.lora_registry.registered_names()
+    }
+
+    /// Return the currently active `adapter_id` (`0` when base model / LoRA disabled).
+    pub fn active_adapter_id(&self) -> u64 {
+        if self.lora_enabled && self.lora.is_some() {
+            self.lora_registry.active_id()
+        } else {
+            0
+        }
+    }
+
+    /// Return the currently active registered adapter name, if any.
+    pub fn active_adapter_name(&self) -> Option<&str> {
+        if self.lora_enabled && self.lora.is_some() {
+            self.lora_registry.active_name()
+        } else {
+            None
+        }
     }
 
     /// Configure the LRU prefix KV-cache memory budget in MiB (`0` disables caching).
@@ -5314,6 +5693,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let total = v4_lora_layers_numel(&set.layers);
         self.lora = Some(set);
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         self.adam = Some(AdamState::new(total));
         self.prefix_cache.clear();
         Ok(())
@@ -5388,6 +5769,54 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
         sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
         Ok(logits)
+    }
+
+    /// Mean-pooled, L2-normalized final hidden states before `lm_head` (`[hidden_size]`).
+    pub fn forward_hidden_pooled(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("deepseek_v4 forward_hidden_pooled: empty tokens".into());
+        }
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut streams = self.embed_streams(tokens);
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
+        let mut scratch = DevScratch::new();
+        let layer_res: BResult<Vec<f32>> = (|| {
+            for li in 0..self.cfg.num_hidden_layers {
+                let lora_l = if self.lora_enabled {
+                    self.lora.as_ref().map(|l| &l.layers[li])
+                } else {
+                    None
+                };
+                streams = v4_layer_forward_infer(
+                    &self.be,
+                    &mut scratch,
+                    &self.cfg,
+                    &self.rope_inv_freq,
+                    &self.layers[li],
+                    li,
+                    streams,
+                    tokens,
+                    n_tok,
+                    lora_l,
+                    lscale,
+                    None,
+                )?;
+            }
+            Ok(streams)
+        })();
+        scratch.free_all(&self.be);
+        let streams = layer_res?;
+        let hidden = self.collapse_streams(&streams, n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        Ok(mean_pool_l2_normalize(&x_norm, n_tok, h))
     }
 
     /// Forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
@@ -5503,7 +5932,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             return Ok(Vec::new());
         }
         let v = self.cfg.vocab_size;
-        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+        let adapter_id = self.active_adapter_id();
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match_for(adapter_id, prompt) {
             Some((matched_len, DeepSeekPrefixState::V4(mut cached), exact_logits)) => {
                 if matched_len == prompt.len() {
                     if let Some(last_l) = exact_logits {
@@ -5524,7 +5954,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             }
         };
         let prompt_last_logits = logits[logits.len() - v..].to_vec();
-        self.prefix_cache.insert(
+        self.prefix_cache.insert_for(
+            adapter_id,
             prompt.to_vec(),
             DeepSeekPrefixState::V4(cache.clone()),
             prompt_last_logits,
@@ -5556,7 +5987,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             full_tokens.extend_from_slice(prompt);
             full_tokens.extend_from_slice(&generated[..extra]);
             let end_last_logits = logits[logits.len() - v..].to_vec();
-            self.prefix_cache.insert(
+            self.prefix_cache.insert_for(
+                adapter_id,
                 full_tokens,
                 DeepSeekPrefixState::V4(cache),
                 end_last_logits,
@@ -5895,6 +6327,7 @@ pub struct DeepSeekV4PipeRunner<B: Backend> {
     lora_r: usize,
     lora_alpha: f32,
     lora_enabled: bool,
+    lora_registry: DsLoraRegistry<DeepSeekV4Lora>,
     prefix_cache: DeepSeekPrefixCache,
 }
 
@@ -5980,6 +6413,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
@@ -6060,6 +6494,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
+            lora_registry: DsLoraRegistry::new(),
             prefix_cache: DeepSeekPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
         };
         if lora_r > 0 {
@@ -6100,16 +6535,83 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         self.lora_r = r;
         self.lora_alpha = alpha;
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         for st in &mut self.stages {
             let slice = full.layers[st.range.clone()].to_vec();
             let total = v4_lora_layers_numel(&slice);
             st.lora = Some(slice);
             st.adam = Some(AdamState::new(total));
         }
+        self.prefix_cache.clear();
     }
 
     pub fn set_lora_enabled(&mut self, enabled: bool) {
         self.lora_enabled = enabled;
+    }
+
+    /// Register a named LoRA adapter in memory for zero-reload hot-swapping across all GPipe stages.
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> Result<u64, String> {
+        let set = load_v4_lora_file(path, &self.cfg)?;
+        self.lora_registry.register(name, set)
+    }
+
+    /// Hot-swap the active LoRA adapter in memory across all GPipe stages (`None` / `"base"` disables LoRA with `adapter_id = 0`).
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("base") => {
+                self.lora_enabled = false;
+                self.lora_registry.set_active(0, None);
+                Ok(0)
+            }
+            Some(n) => {
+                let (id, adapter) = self
+                    .lora_registry
+                    .get(n)
+                    .ok_or_else(|| format!("unknown DeepSeek-V4 pipe LoRA adapter '{n}'"))?;
+                if self.lora_registry.active_id() == id && self.lora_enabled && self.lora_r > 0 {
+                    return Ok(id);
+                }
+                let r = adapter.r;
+                let alpha = adapter.alpha;
+                let stage_slices: Vec<Vec<CsaLoraLayer>> = self
+                    .stages
+                    .iter()
+                    .map(|st| adapter.layers[st.range.clone()].to_vec())
+                    .collect();
+                self.lora_r = r;
+                self.lora_alpha = alpha;
+                self.lora_enabled = true;
+                for (st, slice) in self.stages.iter_mut().zip(stage_slices.into_iter()) {
+                    st.lora = Some(slice);
+                }
+                self.lora_registry.set_active(id, Some(n.to_string()));
+                Ok(id)
+            }
+        }
+    }
+
+    /// Return all registered LoRA adapter names.
+    pub fn registered_adapters(&self) -> Vec<String> {
+        self.lora_registry.registered_names()
+    }
+
+    /// Return the currently active `adapter_id` (`0` when base model / LoRA disabled).
+    pub fn active_adapter_id(&self) -> u64 {
+        if self.lora_enabled && self.lora_r > 0 {
+            self.lora_registry.active_id()
+        } else {
+            0
+        }
+    }
+
+    /// Return the currently active registered adapter name, if any.
+    pub fn active_adapter_name(&self) -> Option<&str> {
+        if self.lora_enabled && self.lora_r > 0 {
+            self.lora_registry.active_name()
+        } else {
+            None
+        }
     }
 
     pub fn lora_snapshot(&self) -> Option<DeepSeekV4Lora> {
@@ -6150,12 +6652,15 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         self.lora_r = set.r;
         self.lora_alpha = set.alpha;
         self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
         for st in &mut self.stages {
             let slice = set.layers[st.range.clone()].to_vec();
             let total = v4_lora_layers_numel(&slice);
             st.lora = Some(slice);
             st.adam = Some(AdamState::new(total));
         }
+        self.prefix_cache.clear();
         Ok(())
     }
 
@@ -6347,7 +6852,8 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             return Ok(Vec::new());
         }
         let v = self.cfg.vocab_size;
-        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match(prompt) {
+        let adapter_id = self.active_adapter_id();
+        let (mut cache, mut logits) = match self.prefix_cache.longest_prefix_match_for(adapter_id, prompt) {
             Some((matched_len, DeepSeekPrefixState::V4(mut cached), exact_logits)) => {
                 if matched_len == prompt.len() {
                     if let Some(last_l) = exact_logits {
@@ -6368,7 +6874,8 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             }
         };
         let prompt_last_logits = logits[logits.len() - v..].to_vec();
-        self.prefix_cache.insert(
+        self.prefix_cache.insert_for(
+            adapter_id,
             prompt.to_vec(),
             DeepSeekPrefixState::V4(cache.clone()),
             prompt_last_logits,
@@ -6400,7 +6907,8 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             full_tokens.extend_from_slice(prompt);
             full_tokens.extend_from_slice(&generated[..extra]);
             let end_last_logits = logits[logits.len() - v..].to_vec();
-            self.prefix_cache.insert(
+            self.prefix_cache.insert_for(
+                adapter_id,
                 full_tokens,
                 DeepSeekPrefixState::V4(cache),
                 end_last_logits,
@@ -7306,6 +7814,230 @@ mod tests {
         assert_eq!(lru.stats().entries, 2);
         assert!(lru.longest_prefix_match(&[3, 4, 9]).is_none());
         assert!(lru.longest_prefix_match(&[1, 2, 9]).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v3_and_v4_multi_lora_hot_swap_and_prefix_cache_isolation() {
+        let dir = std::env::temp_dir().join(format!("helium_ds_multi_lora_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+        };
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let l2_norm = |v: &[f32]| -> f32 {
+            v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt() as f32
+        };
+
+        // 1. DeepSeek-V3 single-device + 2-stage GPipe Multi-LoRA hot-swap, prefix cache isolation, & forward_hidden_pooled
+        let v3_dir = dir.join("v3_hf");
+        let v3_cfg = tiny_v3_cfg();
+        let v3_ref = DeepSeekV3Model::random_tiny(v3_cfg.clone(), 505);
+        v3_ref.save_hf_dir(&v3_dir, Dtype::F32).unwrap();
+        let v3_a_path = dir.join("v3_a.safetensors");
+        let v3_b_path = dir.join("v3_b.safetensors");
+        {
+            let make_v3_lora = |seed: u64, scale: f32, out: &Path| {
+                let mut rng = Rng::new(seed);
+                let mut set = DeepSeekLoraSet::init(&v3_cfg, 4, 8.0, &mut rng);
+                for l in &mut set.layers {
+                    for opt in [&mut l.q_a, &mut l.q_b, &mut l.q_proj, &mut l.kv_a, &mut l.kv_b, &mut l.o_proj] {
+                        if let Some(ad) = opt.as_mut() {
+                            for x in &mut ad.b {
+                                *x = (rng.next_f32() * 2.0 - 1.0) * scale;
+                            }
+                        }
+                    }
+                }
+                save_v3_lora_file(out, &v3_cfg, set.r, set.alpha, &set.layers).unwrap();
+            };
+            make_v3_lora(111, 0.4, &v3_a_path);
+            make_v3_lora(222, 0.4, &v3_b_path);
+        }
+
+        let mut v3 = DeepSeekV3BackendRunner::load_hf_dir(HostBackend::new(1), &v3_dir, LinearFormat::F32).unwrap();
+        v3.set_prefix_cache_mb(32);
+        let v3_id_a = v3.register_lora_adapter("a", &v3_a_path).unwrap();
+        let v3_id_b = v3.register_lora_adapter("b", &v3_b_path).unwrap();
+        assert_ne!(v3_id_a, 0);
+        assert_ne!(v3_id_b, 0);
+        assert_ne!(v3_id_a, v3_id_b);
+        assert_eq!(v3.registered_adapters(), vec!["a".to_string(), "b".to_string()]);
+
+        let prompt_v3 = vec![2u32, 5, 9, 13];
+        // Base (None)
+        assert_eq!(v3.select_lora_adapter(None).unwrap(), 0);
+        assert_eq!(v3.active_adapter_id(), 0);
+        let mut v3_base_logits = Vec::new();
+        let v3_base_toks = v3
+            .generate_with_prefix_cache(&prompt_v3, 3, &greedy, 7, &[], Some(&mut |l| v3_base_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        // Adapter "a"
+        assert_eq!(v3.select_lora_adapter(Some("a")).unwrap(), v3_id_a);
+        assert_eq!(v3.active_adapter_id(), v3_id_a);
+        let mut v3_a_logits_1 = Vec::new();
+        let v3_a_toks_1 = v3
+            .generate_with_prefix_cache(&prompt_v3, 3, &greedy, 7, &[], Some(&mut |l| v3_a_logits_1.extend_from_slice(l)), |_| {})
+            .unwrap();
+        // Adapter "b"
+        assert_eq!(v3.select_lora_adapter(Some("b")).unwrap(), v3_id_b);
+        let mut v3_b_logits = Vec::new();
+        let _v3_b_toks = v3
+            .generate_with_prefix_cache(&prompt_v3, 3, &greedy, 7, &[], Some(&mut |l| v3_b_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        // Back to "a" -> prefix cache HIT for adapter "a", bit-exact repeatability, zero leakage from "b"
+        let hits_before_a2 = v3.prefix_cache_stats().hits;
+        assert_eq!(v3.select_lora_adapter(Some("a")).unwrap(), v3_id_a);
+        let mut v3_a_logits_2 = Vec::new();
+        let v3_a_toks_2 = v3
+            .generate_with_prefix_cache(&prompt_v3, 3, &greedy, 7, &[], Some(&mut |l| v3_a_logits_2.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(v3_a_toks_1, v3_a_toks_2);
+        assert_eq!(v3_a_logits_1, v3_a_logits_2);
+        assert!(v3.prefix_cache_stats().hits > hits_before_a2, "returning to adapter 'a' should hit prefix cache");
+        assert!(max_diff(&v3_base_logits, &v3_a_logits_1) > 1e-3, "V3 base vs adapter 'a' must differ");
+        assert!(max_diff(&v3_base_logits, &v3_b_logits) > 1e-3, "V3 base vs adapter 'b' must differ");
+        assert!(max_diff(&v3_a_logits_1, &v3_b_logits) > 1e-3, "V3 adapter 'a' vs 'b' must differ");
+        // Back to "base" -> prefix cache HIT for base (adapter_id = 0)
+        assert_eq!(v3.select_lora_adapter(Some("base")).unwrap(), 0);
+        let mut v3_base_logits_2 = Vec::new();
+        let v3_base_toks_2 = v3
+            .generate_with_prefix_cache(&prompt_v3, 3, &greedy, 7, &[], Some(&mut |l| v3_base_logits_2.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(v3_base_toks, v3_base_toks_2);
+        assert_eq!(v3_base_logits, v3_base_logits_2);
+
+        // V3 forward_hidden_pooled unit-norm check
+        let v3_emb = v3.forward_hidden_pooled(&prompt_v3).unwrap();
+        assert_eq!(v3_emb.len(), v3_cfg.hidden_size);
+        assert!(v3_emb.iter().all(|x| x.is_finite()));
+        assert!((l2_norm(&v3_emb) - 1.0).abs() < 1e-5, "V3 pooled embedding not unit norm: {}", l2_norm(&v3_emb));
+
+        // V3 2-stage PipeRunner hot-swap parity with single-device
+        let mut v3_pipe = DeepSeekV3PipeRunner::from_hf_dir_sharded(
+            &v3_dir,
+            LinearFormat::F32,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        v3_pipe.register_lora_adapter("a", &v3_a_path).unwrap();
+        v3_pipe.register_lora_adapter("b", &v3_b_path).unwrap();
+        v3_pipe.select_lora_adapter(Some("a")).unwrap();
+        let mut v3_pipe_a_logits = Vec::new();
+        v3_pipe
+            .generate_with_prefix_cache(&prompt_v3, 3, &greedy, 7, &[], Some(&mut |l| v3_pipe_a_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert!(max_diff(&v3_pipe_a_logits, &v3_a_logits_1) < 1e-4, "V3 pipe adapter 'a' diverged from single-device");
+
+        // 2. DeepSeek-V4 single-device + 2-stage GPipe Multi-LoRA hot-swap, prefix cache isolation, & forward_hidden_pooled
+        let v4_dir = dir.join("v4_hf");
+        let mut v4_cfg = DeepSeekV4Config::tiny_fixture();
+        v4_cfg.num_hash_layers = 1;
+        let v4_ref = DeepSeekV4Model::init_random(v4_cfg.clone(), 606);
+        v4_ref.save_hf_dir(&v4_dir, Dtype::F32).unwrap();
+        let v4_hsfq = dir.join("v4.hsfq");
+        convert_deepseek_v4_to_hsfq(&v4_dir, &v4_hsfq, LinearFormat::MxFp4).unwrap();
+
+        let v4_a_path = dir.join("v4_a.safetensors");
+        let v4_b_path = dir.join("v4_b.safetensors");
+        {
+            let make_v4_lora = |seed: u64, scale: f32, out: &Path| {
+                let mut rng = Rng::new(seed);
+                let mut set = DeepSeekV4Lora::init(&v4_cfg, 4, 8.0, &mut rng);
+                for l in &mut set.layers {
+                    for opt in [&mut l.q_a, &mut l.q_b, &mut l.kv_a, &mut l.o_b] {
+                        if let Some(ad) = opt.as_mut() {
+                            for x in &mut ad.b {
+                                *x = (rng.next_f32() * 2.0 - 1.0) * scale;
+                            }
+                        }
+                    }
+                }
+                save_v4_lora_file(out, &v4_cfg, set.r, set.alpha, &set.layers).unwrap();
+            };
+            make_v4_lora(333, 0.45, &v4_a_path);
+            make_v4_lora(444, 0.45, &v4_b_path);
+        }
+
+        let mut v4 = DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &v4_hsfq).unwrap();
+        v4.set_prefix_cache_mb(32);
+        let v4_id_a = v4.register_lora_adapter("a", &v4_a_path).unwrap();
+        let v4_id_b = v4.register_lora_adapter("b", &v4_b_path).unwrap();
+        assert_eq!(v4.registered_adapters(), vec!["a".to_string(), "b".to_string()]);
+
+        let prompt_v4 = vec![3u32, 7, 11, 15];
+        assert_eq!(v4.select_lora_adapter(None).unwrap(), 0);
+        let mut v4_base_logits = Vec::new();
+        let v4_base_toks = v4
+            .generate_with_prefix_cache(&prompt_v4, 3, &greedy, 13, &[], Some(&mut |l| v4_base_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+
+        assert_eq!(v4.select_lora_adapter(Some("a")).unwrap(), v4_id_a);
+        let mut v4_a_logits_1 = Vec::new();
+        let v4_a_toks_1 = v4
+            .generate_with_prefix_cache(&prompt_v4, 3, &greedy, 13, &[], Some(&mut |l| v4_a_logits_1.extend_from_slice(l)), |_| {})
+            .unwrap();
+
+        assert_eq!(v4.select_lora_adapter(Some("b")).unwrap(), v4_id_b);
+        let mut v4_b_logits = Vec::new();
+        let _v4_b_toks = v4
+            .generate_with_prefix_cache(&prompt_v4, 3, &greedy, 13, &[], Some(&mut |l| v4_b_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+
+        let v4_hits_before_a2 = v4.prefix_cache_stats().hits;
+        assert_eq!(v4.select_lora_adapter(Some("a")).unwrap(), v4_id_a);
+        let mut v4_a_logits_2 = Vec::new();
+        let v4_a_toks_2 = v4
+            .generate_with_prefix_cache(&prompt_v4, 3, &greedy, 13, &[], Some(&mut |l| v4_a_logits_2.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(v4_a_toks_1, v4_a_toks_2);
+        assert_eq!(v4_a_logits_1, v4_a_logits_2);
+        assert!(v4.prefix_cache_stats().hits > v4_hits_before_a2, "V4 returning to adapter 'a' should hit prefix cache");
+        assert!(max_diff(&v4_base_logits, &v4_a_logits_1) > 1e-3, "V4 base vs adapter 'a' must differ");
+        assert!(max_diff(&v4_base_logits, &v4_b_logits) > 1e-3, "V4 base vs adapter 'b' must differ");
+        assert!(max_diff(&v4_a_logits_1, &v4_b_logits) > 1e-3, "V4 adapter 'a' vs 'b' must differ");
+
+        assert_eq!(v4.select_lora_adapter(Some("base")).unwrap(), 0);
+        let mut v4_base_logits_2 = Vec::new();
+        let v4_base_toks_2 = v4
+            .generate_with_prefix_cache(&prompt_v4, 3, &greedy, 13, &[], Some(&mut |l| v4_base_logits_2.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert_eq!(v4_base_toks, v4_base_toks_2);
+        assert_eq!(v4_base_logits, v4_base_logits_2);
+
+        // V4 forward_hidden_pooled unit-norm check
+        let v4_emb = v4.forward_hidden_pooled(&prompt_v4).unwrap();
+        assert_eq!(v4_emb.len(), v4_cfg.hidden_size);
+        assert!(v4_emb.iter().all(|x| x.is_finite()));
+        assert!((l2_norm(&v4_emb) - 1.0).abs() < 1e-5, "V4 pooled embedding not unit norm: {}", l2_norm(&v4_emb));
+
+        // V4 2-stage PipeRunner hot-swap parity with single-device
+        let mut v4_pipe = DeepSeekV4PipeRunner::from_hsfq_sharded(
+            &v4_hsfq,
+            vec![HostBackend::new(1), HostBackend::new(1)],
+            0,
+            0.0,
+        )
+        .unwrap();
+        v4_pipe.register_lora_adapter("a", &v4_a_path).unwrap();
+        v4_pipe.register_lora_adapter("b", &v4_b_path).unwrap();
+        v4_pipe.select_lora_adapter(Some("b")).unwrap();
+        let mut v4_pipe_b_logits = Vec::new();
+        v4_pipe
+            .generate_with_prefix_cache(&prompt_v4, 3, &greedy, 13, &[], Some(&mut |l| v4_pipe_b_logits.extend_from_slice(l)), |_| {})
+            .unwrap();
+        assert!(max_diff(&v4_pipe_b_logits, &v4_b_logits) < 1e-4, "V4 pipe adapter 'b' diverged from single-device");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

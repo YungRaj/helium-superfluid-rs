@@ -1,1 +1,1 @@
-When calling `read_file`, pass `limit: 2000` (or read the entire file) instead of stopping at 100-200 lines. If a file is still truncated, immediately call `read_file` again with the next `offset` until you have read the entire relevant file before summarizing or answering.
+When calling `read_file`, always read the entire file (omit `limit` or read all lines to EOF). Never stop at a partial/truncated read — if any portion of the file remains unread, immediately read the rest until you have the complete file before summarizing or answering.

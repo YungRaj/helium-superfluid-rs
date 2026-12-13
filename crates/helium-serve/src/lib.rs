@@ -454,9 +454,13 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, Strin
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
-    let Some((method, path, body_str)) = read_http_request(&mut stream) else {
+    let Some((method, raw_path, body_str)) = read_http_request(&mut stream) else {
         return;
     };
+    let path = raw_path
+        .strip_prefix("/v1/v1/")
+        .map(|rest| format!("/v1/{rest}"))
+        .unwrap_or(raw_path);
     eprintln!("[Helium Serve] {method} {path} (body={} bytes)", body_str.len());
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
@@ -477,6 +481,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, &state, &body_str);
         }
+        ("POST", "/v1/responses") => {
+            handle_responses(&mut stream, &state, &body_str);
+        }
         ("POST", "/v1/completions") => {
             handle_completions(&mut stream, &state, &body_str);
         }
@@ -486,6 +493,216 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
         _ => {
             write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}");
         }
+    }
+}
+
+/// Format an OpenAI Responses API (`/v1/responses`) request into a ChatML prompt string.
+fn format_responses_prompt(json: &JsonValue) -> String {
+    let mut prompt = String::new();
+    if let Some(tools) = json.get("tools").and_then(JsonValue::as_arr) {
+        let sigs: Vec<String> = tools.iter().filter_map(format_tool_sig).collect();
+        if !sigs.is_empty() {
+            prompt.push_str(&format!(
+                "<|im_start|>system\nAvailable tools: {}. Emit tool calls inside <|tool_call|>{{\"name\":\"...\",\"arguments\":{{...}}}}<|/tool_call|>.\n<|im_end|>\n",
+                sigs.join(", ")
+            ));
+        }
+    }
+    if let Some(instr) = json.get("instructions").and_then(JsonValue::as_str) {
+        if !instr.is_empty() {
+            prompt.push_str(&format!("<|im_start|>system\n{instr}<|im_end|>\n"));
+        }
+    }
+    match json.get("input") {
+        Some(JsonValue::Str(s)) => {
+            prompt.push_str(&format!("<|im_start|>user\n{s}<|im_end|>\n"));
+        }
+        Some(JsonValue::Array(items)) => {
+            for item in items {
+                let item_type = item.get("type").and_then(JsonValue::as_str).unwrap_or("message");
+                if item_type == "function_call_output" {
+                    let out = item.get("output").and_then(JsonValue::as_str).unwrap_or("");
+                    prompt.push_str(&format!("<|im_start|>user\n<|tool_result|>\n{out}\n<|/tool_result|><|im_end|>\n"));
+                } else if item_type == "function_call" {
+                    let name = item.get("name").and_then(JsonValue::as_str).unwrap_or("unknown");
+                    let args = item.get("arguments").and_then(JsonValue::as_str).unwrap_or("{}");
+                    prompt.push_str(&format!(
+                        "<|im_start|>assistant\n<|tool_call|>{{\"name\":\"{}\",\"arguments\":{args}}}<|/tool_call|><|im_end|>\n",
+                        json_escape(name)
+                    ));
+                } else {
+                    let role = item.get("role").and_then(JsonValue::as_str).unwrap_or("user");
+                    let role = if role == "developer" { "system" } else { role };
+                    let text = match item.get("content") {
+                        Some(JsonValue::Str(s)) => s.clone(),
+                        Some(JsonValue::Array(parts)) => {
+                            let mut buf = String::new();
+                            for p in parts {
+                                if let Some(t) = p.get("text").and_then(JsonValue::as_str) {
+                                    if !buf.is_empty() { buf.push('\n'); }
+                                    buf.push_str(t);
+                                }
+                            }
+                            buf
+                        }
+                        _ => String::new(),
+                    };
+                    if !text.is_empty() {
+                        prompt.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    prompt.push_str("<|im_start|>assistant\n");
+    prompt
+}
+
+/// Handle OpenAI Responses API (`POST /v1/responses`), supporting both SSE streaming and JSON responses.
+fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
+    let Ok(json) = parse_json(body) else {
+        write_http_json(stream, "400 Bad Request", "{\"error\":{\"message\":\"invalid JSON\",\"type\":\"invalid_request_error\"}}");
+        return;
+    };
+
+    let prompt = format_responses_prompt(&json);
+    let max_tokens = json
+        .get("max_output_tokens")
+        .or_else(|| json.get("max_tokens"))
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(512);
+    let temperature = json
+        .get("temperature")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(0.7) as f32;
+    let top_p = json
+        .get("top_p")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(0.95) as f32;
+    let is_stream = json
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let sampler = SamplerConfig {
+        temperature,
+        top_p,
+        ..Default::default()
+    };
+
+    let mut kv = KvCache::new(state.model.config());
+    let mut rng = Rng::new(42);
+    let mut hist = state.tok.encode(&prompt);
+    let max_ctx = state.model.config().max_seq_len.saturating_sub(1).max(1);
+    if hist.len() > max_ctx {
+        let drop_n = hist.len() - max_ctx;
+        hist.drain(0..drop_n);
+    }
+    if hist.is_empty() {
+        hist.push(state.tok.bos_id());
+    }
+    let prompt_tokens = hist.len();
+    eprintln!("[Helium Serve] /v1/responses prefilling {prompt_tokens} tokens (stream={is_stream}, max_tokens={max_tokens})...");
+    let t_pre = std::time::Instant::now();
+    let mut logits = match state.model.forward_infer(&hist, &mut kv) {
+        Ok(l) => {
+            eprintln!("[Helium Serve] /v1/responses prefill done ({prompt_tokens} tok in {:.2}s)", t_pre.elapsed().as_secs_f64());
+            l
+        }
+        Err(e) => {
+            eprintln!("[Helium Serve] /v1/responses prefill error: {e}");
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &format!("{{\"error\":{{\"message\":\"inference failed: {}\",\"type\":\"server_error\"}}}}", json_escape(&e)),
+            );
+            return;
+        }
+    };
+
+    let eos = state.tok.eos_id();
+    let im_end = state.tok.im_end_id();
+    let model_esc = json_escape(&state.model_id);
+
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        let created_ev = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model_esc}\",\"output\":[]}}}}\n\n\
+             event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n\
+             event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\"}}}}\n\n"
+        );
+        if stream.write_all(created_ev.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+
+        let mut full_text = String::new();
+        let mut comp_tokens = 0usize;
+        for _ in 0..max_tokens {
+            if kv.len >= state.model.config().max_seq_len {
+                break;
+            }
+            let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+            if next_tok == eos || next_tok == im_end {
+                break;
+            }
+            hist.push(next_tok);
+            comp_tokens += 1;
+            let piece = state.tok.decode(&[next_tok]);
+            full_text.push_str(&piece);
+            let delta_ev = format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
+                json_escape(&piece)
+            );
+            if stream.write_all(delta_ev.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
+                break;
+            };
+            logits = next_logits;
+        }
+
+        let text_esc = json_escape(&full_text);
+        let done_ev = format!(
+            "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"text\":\"{text_esc}\"}}\n\n\
+             event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}}}\n\n\
+             event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}}}\n\n\
+             event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}}}\n\n",
+            prompt_tokens + comp_tokens
+        );
+        let _ = stream.write_all(done_ev.as_bytes());
+        let _ = stream.flush();
+    } else {
+        let mut gen_ids = Vec::new();
+        for _ in 0..max_tokens {
+            if kv.len >= state.model.config().max_seq_len {
+                break;
+            }
+            let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+            if next_tok == eos || next_tok == im_end {
+                break;
+            }
+            hist.push(next_tok);
+            gen_ids.push(next_tok);
+            let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
+                break;
+            };
+            logits = next_logits;
+        }
+        let text = state.tok.decode(&gen_ids);
+        let text_esc = json_escape(&text);
+        let comp_tokens = gen_ids.len();
+        let resp_body = format!(
+            "{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}],\"output_text\":\"{text_esc}\",\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}",
+            prompt_tokens + comp_tokens
+        );
+        write_http_json(stream, "200 OK", &resp_body);
     }
 }
 

@@ -4,7 +4,7 @@
     {
       "label": "Helium Local Model Server (Auto-Start)",
       "type": "shell",
-      "command": "./target/release/helium serve --gguf ~/.cache/helium/models/Qwen--Qwen2.5-1.5B-Instruct-GGUF/qwen2.5-1.5b-instruct-q4_k_m.gguf --model-id qwen2.5-1.5b-q4km --port 8080",
+      "command": "./target/release/helium serve --gguf ~/.cache/helium/models/Qwen--Qwen2.5-Coder-7B-Instruct-GGUF/qwen2.5-coder-7b-instruct-q4_k_m.gguf --model-id qwen2.5-coder-7b-q4km --port 8080",
       "isBackground": true,
       "runOptions": {
         "runOn": "folderOpen"

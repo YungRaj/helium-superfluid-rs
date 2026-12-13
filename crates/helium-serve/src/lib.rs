@@ -256,28 +256,74 @@ fn extract_json_str_fallback(body: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Extract `(tool_name, json_body)` from `<|tool_call|>...<|/tool_call|>` or `<tool_call>...</tool_call>`.
+/// Serialize a `JsonValue` back into compact valid JSON.
+fn json_value_to_string(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonValue::Number(n) => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        JsonValue::Str(s) => format!("\"{}\"", json_escape(s)),
+        JsonValue::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(json_value_to_string).collect();
+            format!("[{}]", parts.join(","))
+        }
+        JsonValue::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, val)| format!("\"{}\":{}", json_escape(k), json_value_to_string(val)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+/// Extract `(tool_name, json_body)` from `<|tool_call|>...<|/tool_call|>`, `<tool_call>...</tool_call>`,
+/// or a fenced ```` ```json {"name": "...", "arguments": {...}} ``` ```` block.
 pub fn extract_serve_tool_call(completion: &str) -> Option<(String, String)> {
-    let (after, close_tag) = if let Some(s) = completion.find("<|tool_call|>") {
-        (&completion[s + "<|tool_call|>".len()..], "<|/tool_call|>")
+    let tagged = if let Some(s) = completion.find("<|tool_call|>") {
+        Some((&completion[s + "<|tool_call|>".len()..], "<|/tool_call|>"))
     } else if let Some(s) = completion.find("<tool_call>") {
-        (&completion[s + "<tool_call>".len()..], "</tool_call>")
+        Some((&completion[s + "<tool_call>".len()..], "</tool_call>"))
     } else {
-        return None;
+        None
     };
-    let body = if let Some(e) = after.find(close_tag) {
-        after[..e].trim()
-    } else if after.trim_end().ends_with('}') {
-        after.trim()
-    } else {
-        return None;
-    };
-    let fn_name = parse_json(body)
-        .ok()
-        .and_then(|v| v.get("name").and_then(JsonValue::as_str).map(|x| x.to_string()))
-        .or_else(|| extract_json_str_fallback(body, "name"))
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((fn_name, body.to_string()))
+    if let Some((after, close_tag)) = tagged {
+        let body = if let Some(e) = after.find(close_tag) {
+            after[..e].trim()
+        } else if after.trim_end().ends_with('}') {
+            after.trim()
+        } else {
+            return None;
+        };
+        let fn_name = parse_json(body)
+            .ok()
+            .and_then(|v| v.get("name").and_then(JsonValue::as_str).map(|x| x.to_string()))
+            .or_else(|| extract_json_str_fallback(body, "name"))
+            .unwrap_or_else(|| "unknown".to_string());
+        return Some((fn_name, body.to_string()));
+    }
+    // Fallback: fenced ```json {"name": "...", "arguments": {...}} ``` block
+    let mut scan = completion;
+    while let Some(fence) = scan.find("```") {
+        let after = &scan[fence + 3..];
+        let Some(nl) = after.find('\n') else { break; };
+        let body_rest = &after[nl + 1..];
+        let Some(end) = body_rest.find("```") else { break; };
+        let inner = body_rest[..end].trim();
+        if let Ok(v) = parse_json(inner) {
+            if let (Some(name), Some(_)) = (v.get("name").and_then(JsonValue::as_str), v.get("arguments")) {
+                return Some((name.to_string(), inner.to_string()));
+            }
+        }
+        scan = &body_rest[end + 3..];
+    }
+    None
 }
 
 fn format_tool_sig(t: &JsonValue) -> Option<String> {
@@ -560,7 +606,7 @@ fn format_responses_prompt(json: &JsonValue) -> String {
         let sigs: Vec<String> = tools.iter().filter_map(format_tool_sig).collect();
         if !sigs.is_empty() {
             prompt.push_str(&format!(
-                "<|im_start|>system\nAvailable tools: {}. Emit tool calls inside <|tool_call|>{{\"name\":\"...\",\"arguments\":{{...}}}}<|/tool_call|>.\n<|im_end|>\n",
+                "<|im_start|>system\nAvailable tools: {}.\nYou MUST invoke a tool on every response using <tool_call>{{\"name\":\"<tool_name>\",\"arguments\":{{...}}}}</tool_call>. Use attempt_completion when finished or ask_followup_question to ask the user.\n<|im_end|>\n",
                 sigs.join(", ")
             ));
         }
@@ -648,7 +694,11 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         ..Default::default()
     };
 
-    let mut rng = Rng::new(42);
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let mut rng = Rng::new(seed);
     let mut hist = state.tok.encode(&prompt);
     let max_ctx = state.model.config().max_seq_len.saturating_sub(1).max(1);
     if hist.len() > max_ctx {
@@ -743,9 +793,9 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                 .ok()
                 .and_then(|v| v.get("arguments").map(|a| match a {
                     JsonValue::Str(s) => s.clone(),
-                    other => format!("{other:?}"),
+                    other => json_value_to_string(other),
                 }))
-                .unwrap_or_else(|| raw_body.clone());
+                .unwrap_or_else(|| "{}".to_string());
             let fn_esc = json_escape(&fn_name);
             let args_esc = json_escape(&args_str);
             format!(
@@ -872,7 +922,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     };
 
     let mut kv = KvCache::new(state.model.config());
-    let mut rng = Rng::new(42);
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let mut rng = Rng::new(seed);
 
     // Collect multimodal image attachments across messages in exact ChatML placeholder order.
     let mut images: Vec<ImageInput> = Vec::new();
@@ -1133,7 +1187,11 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
     }
     let prompt_tokens = history.len();
     let mut kv = KvCache::new(state.model.config());
-    let mut rng = Rng::new(42);
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let mut rng = Rng::new(seed);
     let Ok(mut logits) = state.model.forward_infer(&history, &mut kv) else {
         write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
         return;

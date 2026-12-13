@@ -14,7 +14,64 @@ use helium_core::{
 use helium_tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+struct DensePrefixEntry {
+    model_id: String,
+    tokens: Vec<i32>,
+    kv: KvCache,
+}
+
+fn dense_prefix_cache() -> &'static Mutex<Option<DensePrefixEntry>> {
+    static CACHE: OnceLock<Mutex<Option<DensePrefixEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Prefill `hist` with automatic longest-prefix KV-cache reuse across turns.
+/// Returns `(kv, logits, reused_tokens, prefilled_tokens)`.
+fn prefill_with_prefix_cache(
+    state: &ServeState,
+    hist: &[i32],
+) -> Result<(KvCache, Vec<f32>, usize, usize), String> {
+    let mut kv_opt: Option<(KvCache, usize)> = None;
+    if let Ok(guard) = dense_prefix_cache().lock() {
+        if let Some(ref entry) = *guard {
+            if entry.model_id == state.model_id
+                && entry.kv.max_seq_len == state.model.config().max_seq_len
+                && entry.kv.k.len() == state.model.config().n_layers
+            {
+                let max_match = entry.tokens.len().min(hist.len().saturating_sub(1));
+                let mut common = 0usize;
+                while common < max_match && entry.tokens[common] == hist[common] {
+                    common += 1;
+                }
+                if common >= 32 {
+                    let mut restored = entry.kv.clone();
+                    restored.len = common;
+                    kv_opt = Some((restored, common));
+                }
+            }
+        }
+    }
+
+    let (mut kv, reused) = match kv_opt {
+        Some((k, r)) => (k, r),
+        None => (KvCache::new(state.model.config()), 0),
+    };
+    let suffix = &hist[reused..];
+    let logits = state.model.forward_infer(suffix, &mut kv)?;
+
+    if hist.len() >= 32 {
+        if let Ok(mut guard) = dense_prefix_cache().lock() {
+            *guard = Some(DensePrefixEntry {
+                model_id: state.model_id.clone(),
+                tokens: hist.to_vec(),
+                kv: kv.clone(),
+            });
+        }
+    }
+    Ok((kv, logits, reused, suffix.len()))
+}
 
 pub mod engine;
 pub mod schema;
@@ -591,7 +648,6 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         ..Default::default()
     };
 
-    let mut kv = KvCache::new(state.model.config());
     let mut rng = Rng::new(42);
     let mut hist = state.tok.encode(&prompt);
     let max_ctx = state.model.config().max_seq_len.saturating_sub(1).max(1);
@@ -603,12 +659,24 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         hist.push(state.tok.bos_id());
     }
     let prompt_tokens = hist.len();
-    eprintln!("[Helium Serve] /v1/responses prefilling {prompt_tokens} tokens (stream={is_stream}, max_tokens={max_tokens})...");
     let t_pre = std::time::Instant::now();
-    let mut logits = match state.model.forward_infer(&hist, &mut kv) {
-        Ok(l) => {
-            eprintln!("[Helium Serve] /v1/responses prefill done ({prompt_tokens} tok in {:.2}s)", t_pre.elapsed().as_secs_f64());
-            l
+    let (mut kv, mut logits, reused, new_prefill) = match prefill_with_prefix_cache(state, &hist) {
+        Ok(v) => {
+            if v.2 > 0 {
+                eprintln!(
+                    "[Helium Serve] /v1/responses prefix cache HIT: reused {}/{} tok, prefilled {} new tok in {:.2}s",
+                    v.2,
+                    prompt_tokens,
+                    v.3,
+                    t_pre.elapsed().as_secs_f64()
+                );
+            } else {
+                eprintln!(
+                    "[Helium Serve] /v1/responses prefill done ({prompt_tokens} tok in {:.2}s)",
+                    t_pre.elapsed().as_secs_f64()
+                );
+            }
+            v
         }
         Err(e) => {
             eprintln!("[Helium Serve] /v1/responses prefill error: {e}");
@@ -620,6 +688,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             return;
         }
     };
+    let _ = (reused, new_prefill);
 
     let eos = state.tok.eos_id();
     let im_end = state.tok.im_end_id();
@@ -669,13 +738,35 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         }
 
         let text_esc = json_escape(&full_text);
-        let done_ev = format!(
-            "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"text\":\"{text_esc}\"}}\n\n\
-             event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}}}\n\n\
-             event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}}}\n\n\
-             event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}}}\n\n",
-            prompt_tokens + comp_tokens
-        );
+        let done_ev = if let Some((fn_name, raw_body)) = extract_serve_tool_call(&full_text) {
+            let args_str = parse_json(&raw_body)
+                .ok()
+                .and_then(|v| v.get("arguments").map(|a| match a {
+                    JsonValue::Str(s) => s.clone(),
+                    other => format!("{other:?}"),
+                }))
+                .unwrap_or_else(|| raw_body.clone());
+            let fn_esc = json_escape(&fn_name);
+            let args_esc = json_escape(&args_str);
+            format!(
+                "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"text\":\"{text_esc}\"}}\n\n\
+                 event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}}}\n\n\
+                 event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}}}\n\n\
+                 event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{{\"id\":\"fc-hsf-0\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_hsf_0\",\"name\":\"{fn_esc}\",\"arguments\":\"\"}}}}\n\n\
+                 event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc-hsf-0\",\"output_index\":1,\"arguments\":\"{args_esc}\"}}\n\n\
+                 event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"id\":\"fc-hsf-0\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_hsf_0\",\"name\":\"{fn_esc}\",\"arguments\":\"{args_esc}\"}}}}\n\n\
+                 event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{{\"id\":\"fc-hsf-0\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_hsf_0\",\"name\":\"{fn_esc}\",\"arguments\":\"{args_esc}\"}}],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}}}\n\n",
+                prompt_tokens + comp_tokens
+            )
+        } else {
+            format!(
+                "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"text\":\"{text_esc}\"}}\n\n\
+                 event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}}}\n\n\
+                 event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}}}\n\n\
+                 event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}}}\n\n",
+                prompt_tokens + comp_tokens
+            )
+        };
         let _ = stream.write_all(done_ev.as_bytes());
         let _ = stream.flush();
     } else {

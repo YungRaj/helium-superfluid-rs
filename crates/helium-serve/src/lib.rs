@@ -327,11 +327,42 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
 pub(crate) fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
     // TODO(security): Local inference server binds to 127.0.0.1 by default; add bearer auth/rate-limiting if exposed beyond localhost.
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn read_chunked_request_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line).map_err(|_| "incomplete chunked body")? == 0 {
+            return Err("unexpected EOF in chunked body");
+        }
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| "invalid chunk size")?;
+        if chunk_len == 0 {
+            // Drain trailing headers/CRLF until blank line
+            loop {
+                let mut trail = String::new();
+                if reader.read_line(&mut trail).unwrap_or(0) == 0 || trail.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err("payload too large");
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| "incomplete chunk data")?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
 }
 
 /// Read one HTTP/1.1 request: `(method, path, body)`. Writes the error response itself and returns `None`
@@ -351,6 +382,8 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, Strin
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut content_len = 0usize;
+    let mut is_chunked = false;
+    let mut expect_continue = false;
     loop {
         let mut hdr = String::new();
         if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
@@ -363,31 +396,60 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, Strin
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("expect")
+                && v.to_ascii_lowercase().contains("100-continue")
+            {
+                expect_continue = true;
             }
         }
     }
 
     if !matches!(method, "GET" | "POST" | "OPTIONS") {
-        write_http_json(stream, "405 Method Not Allowed", "{\"error\":\"method not allowed\"}");
+        write_http_json(stream, "405 Method Not Allowed", "{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request_error\"}}");
         return None;
     }
-    if content_len > MAX_HTTP_BODY_BYTES {
-        write_http_json(stream, "413 Payload Too Large", "{\"error\":\"request body exceeds 4MB limit\"}");
-        return None;
-    }
-
-    let mut body_bytes = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
-        write_http_json(stream, "400 Bad Request", "{\"error\":\"incomplete body\"}");
-        return None;
-    }
-    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Title, HTTP-Referer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
         return None;
     }
+
+    if expect_continue {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+
+    let body_bytes = if is_chunked {
+        match read_chunked_request_body(&mut reader, MAX_HTTP_BODY_BYTES) {
+            Ok(b) => b,
+            Err("payload too large") => {
+                write_http_json(stream, "413 Payload Too Large", "{\"error\":{\"message\":\"request body exceeds 4MB limit\",\"type\":\"invalid_request_error\"}}");
+                return None;
+            }
+            Err(msg) => {
+                write_http_json(stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\"}}}}"));
+                return None;
+            }
+        }
+    } else {
+        if content_len > MAX_HTTP_BODY_BYTES {
+            write_http_json(stream, "413 Payload Too Large", "{\"error\":{\"message\":\"request body exceeds 4MB limit\",\"type\":\"invalid_request_error\"}}");
+            return None;
+        }
+        let mut buf = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut buf).is_err() {
+            write_http_json(stream, "400 Bad Request", "{\"error\":{\"message\":\"incomplete body\",\"type\":\"invalid_request_error\"}}");
+            return None;
+        }
+        buf
+    };
+    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
     Some((method.to_string(), path.to_string(), body_str))
 }
 
@@ -478,8 +540,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     }
     let max_tokens = json
         .get("max_tokens")
+        .or_else(|| json.get("max_completion_tokens"))
         .and_then(JsonValue::as_usize)
-        .unwrap_or(256);
+        .unwrap_or(512);
     let temperature = json
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -565,11 +628,27 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         };
         (text_history, seq_len, prefill_logits)
     } else {
-        let hist = state.tok.encode(&prompt);
+        let mut hist = state.tok.encode(&prompt);
+        let max_ctx = state.model.config().max_seq_len.saturating_sub(1).max(1);
+        if hist.len() > max_ctx {
+            let drop_n = hist.len() - max_ctx;
+            hist.drain(0..drop_n);
+        }
+        if hist.is_empty() {
+            hist.push(state.tok.bos_id());
+        }
         let pt = hist.len();
-        let Ok(prefill_logits) = state.model.forward_infer(&hist, &mut kv) else {
-            write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
-            return;
+        let prefill_logits = match state.model.forward_infer(&hist, &mut kv) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[Helium Serve] prefill error (tokens={pt}): {e}");
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("{{\"error\":{{\"message\":\"inference failed: {}\",\"type\":\"server_error\"}}}}", json_escape(&e)),
+                );
+                return;
+            }
         };
         (hist, pt, prefill_logits)
     };
@@ -584,7 +663,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     };
 
     if is_stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         if stream.write_all(hdr.as_bytes()).is_err() {
             return;
         }

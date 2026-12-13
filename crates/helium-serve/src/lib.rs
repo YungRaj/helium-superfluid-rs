@@ -998,6 +998,12 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                     let _ = stream.flush();
                     pending.clear();
                 }
+            } else if comp_tokens % 16 == 0 {
+                // Periodic SSE keepalive while buffering so a disconnected client aborts immediately.
+                if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                    eprintln!("[Helium Serve] /v1/responses client disconnected while buffering; aborting generation");
+                    return;
+                }
             }
             let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                 break;

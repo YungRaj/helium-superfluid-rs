@@ -299,6 +299,65 @@ struct Head {
     logp: DPtr,
 }
 
+/// Host-resident snapshot of a named LoRA adapter pre-packed per pipeline partition
+/// for fast GPU hot-swapping into the existing LoRA arena (zero base-weight reload, zero VRAM growth).
+#[derive(Clone, Debug)]
+pub struct HostLoraSnapshot {
+    pub adapter_id: u64,
+    pub name: String,
+    pub config: crate::lora::LoraConfig,
+    /// Pre-packed f32 parameter buffers matching each partition's `Arena::p` layout.
+    pub part_buffers: Vec<Vec<f32>>,
+}
+
+/// Registry of host-resident named LoRA adapters attached to a [`GpuQwen3Moe`].
+#[derive(Clone, Debug)]
+pub struct LoraRegistry {
+    entries: Vec<HostLoraSnapshot>,
+    next_id: u64,
+}
+
+impl Default for LoraRegistry {
+    fn default() -> Self {
+        Self { entries: Vec::new(), next_id: 1 }
+    }
+}
+
+impl LoraRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn insert(&mut self, name: String, config: crate::lora::LoraConfig, part_buffers: Vec<Vec<f32>>) -> u64 {
+        let adapter_id = self.alloc_id();
+        let snap = HostLoraSnapshot { adapter_id, name: name.clone(), config, part_buffers };
+        if let Some(pos) = self.entries.iter().position(|e| e.name == name) {
+            self.entries[pos] = snap;
+        } else {
+            self.entries.push(snap);
+        }
+        adapter_id
+    }
+
+    pub fn get(&self, name: &str) -> Option<&HostLoraSnapshot> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    pub fn name_by_id(&self, id: u64) -> Option<&str> {
+        self.entries.iter().find(|e| e.adapter_id == id).map(|e| e.name.as_str())
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.name.clone()).collect()
+    }
+}
+
 /// Qwen3-MoE with frozen NF4 base weights and trainable LoRA adapters resident on one or more devices.
 pub struct GpuQwen3Moe<B: Backend> {
     be: B,
@@ -313,6 +372,10 @@ pub struct GpuQwen3Moe<B: Backend> {
     allocs: Vec<DPtr>,
     adam_step: u64,
     lora_enabled: bool,
+    /// Host registry of named LoRA adapters for fast GPU hot-swapping.
+    lora_registry: LoraRegistry,
+    /// Numeric tag of the LoRA weights currently resident in the GPU arena (0 = none/base).
+    loaded_adapter_id: u64,
     /// Generation state (paged KV pools etc.), allocated on first use.
     genst: Option<generate::GenState>,
     /// When Some: expert selections of the last forward per layer (`set_capture_routing`).
@@ -457,6 +520,8 @@ impl<B: Backend> GpuQwen3Moe<B> {
             allocs: Vec::new(),
             adam_step: 0,
             lora_enabled: true,
+            lora_registry: LoraRegistry::new(),
+            loaded_adapter_id: 0,
             genst: None,
             route_trace: std::cell::RefCell::new(None),
             mb: std::cell::Cell::new(0),
@@ -998,6 +1063,22 @@ impl<B: Backend> GpuQwen3Moe<B> {
     pub fn adam_step_count(&self) -> u64 {
         self.adam_step
     }
+    /// Active adapter ID (`0` when LoRA is disabled / base model is active).
+    pub fn active_adapter_id(&self) -> u64 {
+        if self.lora_enabled { self.loaded_adapter_id } else { 0 }
+    }
+    /// Names of all registered named LoRA adapters (in registration order).
+    pub fn registered_adapters(&self) -> Vec<String> {
+        self.lora_registry.names()
+    }
+    /// Active registered adapter name, if a named adapter is currently enabled.
+    pub fn active_adapter_name(&self) -> Option<&str> {
+        if self.lora_enabled {
+            self.lora_registry.name_by_id(self.loaded_adapter_id)
+        } else {
+            None
+        }
+    }
 
     /// Bytes of the optional per-layer MoE forward-state cache on device `dev` (not part of the
     /// `plan::estimate` footprint: allocated only from memory left over after loading).
@@ -1490,6 +1571,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
         }
         self.be.sync()?;
+        self.loaded_adapter_id = self.lora_registry.alloc_id();
         Ok(norm)
     }
 
@@ -1736,9 +1818,121 @@ impl<B: Backend> GpuQwen3Moe<B> {
     pub fn adam_state(&self) -> BResult<LoraAdamW> {
         Ok(LoraAdamW { m: self.arena_to_set(|a| a.m)?, v: self.arena_to_set(|a| a.v)?, step: self.adam_step })
     }
+    fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+        for p in &mut self.parts {
+            for l in &mut p.dl {
+                if let Some(ml) = l.moe_lora.as_mut() {
+                    ml.scale = scale;
+                }
+            }
+        }
+    }
+
+    /// Validate and pack `set` into per-partition arena host buffers (missing subset targets stay zeroed).
+    fn pack_lora_set(&self, set: &LoraSet) -> BResult<Vec<Vec<f32>>> {
+        Self::validate_lora(&self.cfg, set)?;
+        if set.config.r != self.template.config.r {
+            return Err(format!(
+                "adapter rank {} does not match loaded model LoRA rank {} (pass --lora-r {})",
+                set.config.r, self.template.config.r, set.config.r
+            ));
+        }
+        if set.layers.len() != self.template.layers.len() {
+            return Err("adapter layer count does not match the loaded model".into());
+        }
+        let mt = &self.template.config.targets;
+        let st = &set.config.targets;
+        if (st.q && !mt.q)
+            || (st.k && !mt.k)
+            || (st.v && !mt.v)
+            || (st.o && !mt.o)
+            || (st.dense_mlp && !mt.dense_mlp)
+            || (st.experts && !mt.experts)
+        {
+            return Err(format!(
+                "adapter targets '{}' exceed model LoRA targets '{}' (pass --lora-targets {})",
+                st.to_list(),
+                mt.to_list(),
+                st.to_list()
+            ));
+        }
+        let mut out = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            let mut v = vec![0.0f32; p.arena.len];
+            for &(li, s, ao, bo) in &p.arena.map {
+                let t = slot_ref(&self.template.layers[li], s).unwrap();
+                if let Some(a) = slot_ref(&set.layers[li], s) {
+                    if a.a.len() != t.a.len() || a.b.len() != t.b.len() {
+                        return Err(format!("adapter shape mismatch at layer {li} slot {s}"));
+                    }
+                    v[ao..ao + a.a.len()].copy_from_slice(&a.a);
+                    v[bo..bo + a.b.len()].copy_from_slice(&a.b);
+                }
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Register an in-memory [`LoraSet`] under `name` in the host multi-LoRA registry and return its unique `adapter_id`.
+    pub fn register_lora_set(&mut self, name: &str, set: &LoraSet) -> BResult<u64> {
+        let name = name.trim();
+        if name.is_empty() || name == "base" {
+            return Err("adapter name cannot be empty or 'base'".into());
+        }
+        let part_buffers = self.pack_lora_set(set)?;
+        Ok(self.lora_registry.insert(name.to_string(), set.config.clone(), part_buffers))
+    }
+
+    /// Load a LoRA adapter from a Helium `.safetensors` file or PEFT directory into the host registry
+    /// (validating shape/targets against the loaded model) and return its unique `adapter_id`.
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> BResult<u64> {
+        let set = if path.is_dir() {
+            LoraSet::import_peft(path, &self.cfg)?
+        } else {
+            LoraSet::load(path, &self.cfg)?.0
+        };
+        self.register_lora_set(name, &set)
+    }
+
+    /// Hot-swap the active LoRA adapter on the device with zero base-weight reload and zero extra VRAM:
+    /// - `None` or `Some("base")`: disables LoRA (`active_adapter_id == 0`).
+    /// - `Some(name)`: if already resident in the GPU LoRA slots, O(1) no-op; otherwise uploads only
+    ///   the compact LoRA A/B tensors into the existing arena and enables LoRA.
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> BResult<u64> {
+        let Some(name) = name.filter(|n| !n.is_empty() && *n != "base") else {
+            self.lora_enabled = false;
+            return Ok(0);
+        };
+        let (adapter_id, scale, needs_upload) = {
+            let snap = self.lora_registry.get(name).ok_or_else(|| {
+                format!("unknown LoRA adapter '{name}' (registered: {:?})", self.lora_registry.names())
+            })?;
+            (snap.adapter_id, snap.config.scale(), snap.adapter_id != self.loaded_adapter_id)
+        };
+        if needs_upload {
+            let snap = self.lora_registry.get(name).unwrap();
+            for (pi, p) in self.parts.iter().enumerate() {
+                if p.arena.len == 0 {
+                    continue;
+                }
+                self.be.set_device(p.dev)?;
+                upload(&self.be, p.arena.p, &snap.part_buffers[pi])?;
+            }
+            self.set_scale(scale);
+            self.loaded_adapter_id = adapter_id;
+        }
+        self.lora_enabled = true;
+        Ok(adapter_id)
+    }
+
     /// Replace the adapters on the device.
     pub fn set_lora(&mut self, set: &LoraSet) -> BResult {
-        self.set_to_arena(set, |a| a.p)
+        self.set_to_arena(set, |a| a.p)?;
+        self.set_scale(set.config.scale());
+        self.loaded_adapter_id = self.lora_registry.alloc_id();
+        Ok(())
     }
     /// Restore an AdamW state (e.g. from [`LoraSet::load`]).
     pub fn set_adam_state(&mut self, st: &LoraAdamW) -> BResult {

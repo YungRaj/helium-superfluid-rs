@@ -1,7 +1,7 @@
 //! `Q8_0`, `Q4_0`, native `Q4_K`, and native `Q6_K` Quantized Transformer for ~3.5x–7.1x smaller memory footprint and fast local inference.
 
 use crate::config::{ActFn, ModelConfig};
-use crate::model::{gated_act_fwd, KvCache, Transformer};
+use crate::model::{gated_act_fwd, splice_visual_embeddings, KvCache, Transformer};
 use crate::tensor::Tensor;
 
 /// Number of weights per symmetric `Q8_0` quantization block.
@@ -570,25 +570,11 @@ impl QuantizedTransformer {
         total
     }
 
-    /// Run incremental KV-cached inference on `tokens` and return next-token logits.
-    pub fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
-        let seq_q = tokens.len();
-        if seq_q == 0 {
-            return Err("Empty token slice".into());
-        }
-        let pos_offset = kv_cache.len;
-        let seq_kv = pos_offset + seq_q;
-        if seq_kv > kv_cache.max_seq_len {
-            return Err(format!("Sequence length {seq_kv} exceeds max_seq_len {}", kv_cache.max_seq_len));
-        }
-
+    /// Look up (and optionally scale) token embeddings `[tokens.len(), dim]`.
+    pub fn embed_tokens(&self, tokens: &[i32]) -> Vec<f32> {
         let cfg = &self.config;
         let dim = cfg.dim;
-        let q_dim = cfg.n_heads * cfg.head_dim;
-        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
-
-        let mut x = vec![0.0f32; seq_q * dim];
+        let mut x = vec![0.0f32; tokens.len() * dim];
         let emb_s = if cfg.embed_scale { (dim as f32).sqrt() } else { 1.0 };
         for (t, &tok) in tokens.iter().enumerate() {
             let tid = (tok.max(0) as usize).min(cfg.vocab_size - 1);
@@ -602,6 +588,80 @@ impl QuantizedTransformer {
                 dst.copy_from_slice(src);
             }
         }
+        x
+    }
+
+    /// Build a combined multimodal embedding sequence by looking up text token embeddings and
+    /// splicing each `[num_visual_tokens, dim]` visual slice at every `image_pad_id` placeholder.
+    ///
+    /// Returns `(embeddings, total_seq_len)` where `embeddings.len() == total_seq_len * config.dim`.
+    pub fn build_multimodal_embeddings(
+        &self,
+        tokens: &[usize],
+        image_pad_id: usize,
+        visual_embeds: &[&[f32]],
+    ) -> Result<(Vec<f32>, usize), String> {
+        let dim = self.config.dim;
+        for (idx, ve) in visual_embeds.iter().enumerate() {
+            if ve.len() % dim != 0 {
+                return Err(format!(
+                    "visual_embeds[{idx}] length {} is not divisible by model dim {dim}",
+                    ve.len()
+                ));
+            }
+        }
+        let i32_tokens: Vec<i32> = tokens
+            .iter()
+            .map(|&t| if t == image_pad_id { 0 } else { t as i32 })
+            .collect();
+        let tok_embeds = self.embed_tokens(&i32_tokens);
+        let spliced = splice_visual_embeddings(&tok_embeds, tokens, image_pad_id, visual_embeds, dim);
+        let seq_len = spliced.len() / dim;
+        Ok((spliced, seq_len))
+    }
+
+    /// Run incremental KV-cached inference on `tokens` and return next-token logits.
+    pub fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
+        let seq_q = tokens.len();
+        if seq_q == 0 {
+            return Err("Empty token slice".into());
+        }
+        let x = self.embed_tokens(tokens);
+        self.forward_infer_embeddings(&x, seq_q, kv_cache)
+    }
+
+    /// Run incremental KV-cached inference starting from pre-assembled `[seq_len, dim]` embeddings
+    /// (e.g. text token embeddings spliced with visual token embeddings from `VisionEncoder`).
+    /// Returns next-token logits `[vocab_size]` for the last position.
+    pub fn forward_infer_embeddings(
+        &self,
+        hidden_embeds: &[f32],
+        seq_len: usize,
+        kv_cache: &mut KvCache,
+    ) -> Result<Vec<f32>, String> {
+        let seq_q = seq_len;
+        if seq_q == 0 {
+            return Err("Empty embedding sequence".into());
+        }
+        let cfg = &self.config;
+        let dim = cfg.dim;
+        if hidden_embeds.len() != seq_q * dim {
+            return Err(format!(
+                "Embedding buffer length {} does not match seq_len ({seq_q}) * dim ({dim})",
+                hidden_embeds.len()
+            ));
+        }
+        let pos_offset = kv_cache.len;
+        let seq_kv = pos_offset + seq_q;
+        if seq_kv > kv_cache.max_seq_len {
+            return Err(format!("Sequence length {seq_kv} exceeds max_seq_len {}", kv_cache.max_seq_len));
+        }
+
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+
+        let mut x = hidden_embeds.to_vec();
 
         let mut norm_buf = vec![0.0f32; seq_q * dim];
         let mut q = vec![0.0f32; seq_q * q_dim];

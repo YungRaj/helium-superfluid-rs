@@ -1,12 +1,19 @@
 //! Pure-Rust Vision / Multimodal (VLM) foundation:
 //! - Base64 decoder/encoder and `data:image/...;base64,...` URI parser
-//! - Pure-Rust image decoder supporting PPM (P6/P3), 24/32-bit BMP, and PNG
-//!   (with RFC 1951 DEFLATE inflate + PNG row unfiltering: None/Sub/Up/Average/Paeth)
+//! - Pure-Rust image decoder supporting PPM (P6/P3), 24/32-bit BMP, PNG
+//!   (with RFC 1951 DEFLATE inflate + PNG row unfiltering: None/Sub/Up/Average/Paeth),
+//!   and Baseline DCT JPEG (SOF0, DQT, DHT, DRI, SOS, 4:4:4/4:2:2/4:2:0, separable 8×8 IDCT)
 //! - Bilinear resize and SigLIP / ImageNet normalization into `[3, H, W]` FP32 tensors
 //! - ViT / SigLIP patch encoder, spatial patch merger (e.g. 2×2 Qwen2.5-VL style),
-//!   and 2-layer MLP multimodal projector producing `[num_visual_tokens, lm_hidden_size]` embeddings.
+//!   2-layer MLP multimodal projector producing `[num_visual_tokens, lm_hidden_size]` embeddings,
+//!   and HuggingFace `.safetensors` weight saver/loader (F32/F16/BF16).
 
+use crate::json::{parse_json, JsonValue};
 use crate::tensor::{Rng, Tensor};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 // ============================================================================
 // Base64 & Data URI
@@ -183,17 +190,29 @@ impl RgbImage {
         [self.data[idx], self.data[idx + 1], self.data[idx + 2]]
     }
 
-    /// Auto-detect format (PNG, BMP, or PPM P6/P3) from magic bytes and decode to RGB24.
+    /// Auto-detect format (JPEG, PNG, BMP, or PPM P6/P3) from magic bytes and decode to RGB24.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+            Self::decode_jpeg(bytes)
+        } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
             Self::decode_png(bytes)
         } else if bytes.len() >= 2 && &bytes[..2] == b"BM" {
             Self::decode_bmp(bytes)
         } else if bytes.len() >= 2 && (&bytes[..2] == b"P6" || &bytes[..2] == b"P3") {
             Self::decode_ppm(bytes)
         } else {
-            Err("unsupported image format (expected PNG, BMP, or PPM P6/P3)".to_string())
+            Err("unsupported image format (expected JPEG, PNG, BMP, or PPM P6/P3)".to_string())
         }
+    }
+
+    /// Decode a Baseline DCT JPEG (`SOF0`, `0xFF 0xD8`) image into packed RGB24.
+    pub fn decode_jpeg(bytes: &[u8]) -> Result<Self, String> {
+        decode_jpeg(bytes)
+    }
+
+    /// Encode this image as a valid Baseline DCT JPEG (4:4:4 YCbCr, high quality).
+    pub fn to_jpeg(&self) -> Vec<u8> {
+        encode_jpeg_minimal(self)
     }
 
     /// Decode a `data:image/<fmt>;base64,...` URI into an `RgbImage`.
@@ -1055,6 +1074,961 @@ pub fn inflate_deflate(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 // ============================================================================
+// Pure-Rust Baseline DCT JPEG Decoder (SOF0) & Minimal Encoder
+// ============================================================================
+
+/// Standard JPEG 8×8 zigzag scan order: `ZIGZAG[k]` is the row-major index `y * 8 + x`.
+const JPEG_ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[inline]
+fn read_u16_be(b: &[u8], off: usize) -> Result<u16, String> {
+    let s = b.get(off..off + 2).ok_or_else(|| "jpeg: unexpected EOF".to_string())?;
+    Ok(u16::from_be_bytes([s[0], s[1]]))
+}
+
+struct JpegHuffTable {
+    count: [u32; 17],
+    first_code: [u32; 17],
+    first_sym: [usize; 17],
+    symbols: Vec<u8>,
+}
+
+impl JpegHuffTable {
+    fn from_dht(bits: &[u8; 16], symbols: Vec<u8>) -> Self {
+        let mut count = [0u32; 17];
+        let mut first_code = [0u32; 17];
+        let mut first_sym = [0usize; 17];
+        let mut code = 0u32;
+        let mut sym_idx = 0usize;
+        for len in 1..=16 {
+            count[len] = bits[len - 1] as u32;
+            first_code[len] = code;
+            first_sym[len] = sym_idx;
+            code = (code + count[len]) << 1;
+            sym_idx += count[len] as usize;
+        }
+        Self {
+            count,
+            first_code,
+            first_sym,
+            symbols,
+        }
+    }
+
+    fn decode(&self, br: &mut JpegBitReader<'_>) -> Result<u8, String> {
+        let mut code = 0u32;
+        for len in 1..=16usize {
+            code = (code << 1) | br.read_bit()?;
+            let cnt = self.count[len];
+            if cnt > 0 {
+                let first = self.first_code[len];
+                if code >= first && (code - first) < cnt {
+                    return Ok(self.symbols[self.first_sym[len] + (code - first) as usize]);
+                }
+            }
+        }
+        Err("jpeg: invalid Huffman code in entropy stream".to_string())
+    }
+}
+
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u8,
+    bit_cnt: u8,
+}
+
+impl<'a> JpegBitReader<'a> {
+    fn new(data: &'a [u8], start: usize) -> Self {
+        Self {
+            data,
+            pos: start,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    #[inline]
+    fn next_entropy_byte(&mut self) -> Result<u8, String> {
+        if self.pos >= self.data.len() {
+            return Err("jpeg: unexpected EOF in entropy stream".to_string());
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        if b == 0xff {
+            if self.pos >= self.data.len() {
+                return Err("jpeg: truncated 0xFF escape in entropy stream".to_string());
+            }
+            let next = self.data[self.pos];
+            if next == 0x00 {
+                self.pos += 1;
+                Ok(0xff)
+            } else {
+                // Step back so marker remains visible to the caller (e.g. RSTm or EOI).
+                self.pos -= 1;
+                Err(format!("jpeg: unexpected marker 0xFF{next:02X} inside entropy data"))
+            }
+        } else {
+            Ok(b)
+        }
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> Result<u32, String> {
+        if self.bit_cnt == 0 {
+            self.bit_buf = self.next_entropy_byte()?;
+            self.bit_cnt = 8;
+        }
+        let bit = ((self.bit_buf >> 7) & 1) as u32;
+        self.bit_buf <<= 1;
+        self.bit_cnt -= 1;
+        Ok(bit)
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u8) -> Result<u32, String> {
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Ok(val)
+    }
+
+    fn consume_restart_marker(&mut self) -> Result<(), String> {
+        // Discard remaining padding bits in current byte
+        self.bit_buf = 0;
+        self.bit_cnt = 0;
+        // Skip any 0xFF fill bytes before RSTm (0xD0..=0xD7)
+        while self.pos < self.data.len() && self.data[self.pos] == 0xff {
+            self.pos += 1;
+        }
+        if self.pos >= self.data.len() {
+            return Err("jpeg: unexpected EOF expecting restart marker".to_string());
+        }
+        let marker = self.data[self.pos];
+        if !(0xd0..=0xd7).contains(&marker) {
+            return Err(format!(
+                "jpeg: expected restart marker RST0..RST7 (0xD0..0xD7), got 0x{marker:02X}"
+            ));
+        }
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+#[inline]
+fn jpeg_extend(v: u32, t: u8) -> i32 {
+    if t == 0 {
+        return 0;
+    }
+    let threshold = 1u32 << (t - 1);
+    if v < threshold {
+        (v as i32) - ((1i32 << t) - 1)
+    } else {
+        v as i32
+    }
+}
+
+/// Precompute the 8×8 1D DCT/IDCT basis matrix `C[u][x] = 0.5 * alpha(u) * cos((2x+1) * u * pi / 16)`.
+fn dct_basis_8x8() -> [[f32; 8]; 8] {
+    let mut c = [[0.0f32; 8]; 8];
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let pi_over_16 = std::f32::consts::PI / 16.0;
+    for u in 0..8 {
+        let alpha = if u == 0 { inv_sqrt2 } else { 1.0 };
+        for x in 0..8 {
+            c[u][x] = 0.5 * alpha * (((2 * x + 1) * u) as f32 * pi_over_16).cos();
+        }
+    }
+    c
+}
+
+/// Separable 8×8 2D Inverse DCT (`freq[v*8 + u]` -> `spatial[y*8 + x]` shifted by +128 and clamped to `[0, 255]`).
+fn idct_8x8(freq: &[f32; 64], basis: &[[f32; 8]; 8]) -> [u8; 64] {
+    // 1D IDCT along rows (u -> x)
+    let mut tmp = [0.0f32; 64];
+    for v in 0..8 {
+        let row_off = v * 8;
+        for x in 0..8 {
+            let mut sum = 0.0f32;
+            for u in 0..8 {
+                sum += freq[row_off + u] * basis[u][x];
+            }
+            tmp[row_off + x] = sum;
+        }
+    }
+    // 1D IDCT along columns (v -> y) + level shift (+128)
+    let mut out = [0u8; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0f32;
+            for v in 0..8 {
+                sum += tmp[v * 8 + x] * basis[v][y];
+            }
+            out[y * 8 + x] = (sum + 128.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Separable 8×8 2D Forward DCT (`spatial[y*8 + x]` already level-shifted by -128 -> `freq[v*8 + u]`).
+fn fdct_8x8(spatial: &[f32; 64], basis: &[[f32; 8]; 8]) -> [f32; 64] {
+    // 1D DCT along rows (x -> u)
+    let mut tmp = [0.0f32; 64];
+    for y in 0..8 {
+        let row_off = y * 8;
+        for u in 0..8 {
+            let mut sum = 0.0f32;
+            for x in 0..8 {
+                sum += spatial[row_off + x] * basis[u][x];
+            }
+            tmp[row_off + u] = sum;
+        }
+    }
+    // 1D DCT along columns (y -> v)
+    let mut freq = [0.0f32; 64];
+    for v in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0f32;
+            for y in 0..8 {
+                sum += tmp[y * 8 + u] * basis[v][y];
+            }
+            freq[v * 8 + u] = sum;
+        }
+    }
+    freq
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JpegComponent {
+    id: u8,
+    h: usize,
+    v: usize,
+    qt_id: usize,
+    dc_id: usize,
+    ac_id: usize,
+}
+
+#[inline]
+fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> [u8; 3] {
+    let cb = cb - 128.0;
+    let cr = cr - 128.0;
+    let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+    let g = (y - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
+    let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+    [r, g, b]
+}
+
+/// Pure-Rust Baseline DCT JPEG (`SOF0`, `0xFF 0xD8`) decoder supporting:
+/// - `DQT` (8-bit quantization tables)
+/// - `DHT` (DC and AC Huffman tables)
+/// - `SOF0` (1-component grayscale or 3-component YCbCr with 4:4:4, 4:2:2, or 4:2:0 subsampling)
+/// - `DRI` (restart intervals & `RST0..RST7` markers)
+/// - `SOS` (MCU Huffman decode + zigzag dequantization + separable 8×8 2D IDCT + YCbCr→RGB)
+pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return Err("jpeg: invalid SOI signature (expected 0xFF 0xD8)".to_string());
+    }
+
+    let mut qtables: [Option<[u16; 64]>; 4] = [None, None, None, None];
+    let mut dc_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
+    let mut ac_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut components: Vec<JpegComponent> = Vec::new();
+    let mut restart_interval = 0usize;
+    let mut saw_sof0 = false;
+
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        // Find next 0xFF marker prefix
+        if bytes[pos] != 0xff {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        match marker {
+            0xd8 | 0x01 | 0xd0..=0xd7 => continue, // SOI / TEM / standalone RST
+            0xd9 => break,                         // EOI
+            0xdb => {
+                // DQT: Define Quantization Table(s)
+                let seg_len = read_u16_be(bytes, pos)? as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return Err("jpeg: invalid DQT segment length".to_string());
+                }
+                let seg_end = pos + seg_len;
+                let mut p = pos + 2;
+                while p < seg_end {
+                    let info = bytes[p];
+                    p += 1;
+                    let precision = info >> 4;
+                    let tq = (info & 0x0f) as usize;
+                    if tq >= 4 {
+                        return Err(format!("jpeg: invalid DQT table id {tq}"));
+                    }
+                    let mut qt = [0u16; 64];
+                    if precision == 0 {
+                        if p + 64 > seg_end {
+                            return Err("jpeg: truncated 8-bit DQT table".to_string());
+                        }
+                        for i in 0..64 {
+                            qt[i] = bytes[p + i] as u16;
+                        }
+                        p += 64;
+                    } else if precision == 1 {
+                        if p + 128 > seg_end {
+                            return Err("jpeg: truncated 16-bit DQT table".to_string());
+                        }
+                        for i in 0..64 {
+                            qt[i] = read_u16_be(bytes, p + i * 2)?;
+                        }
+                        p += 128;
+                    } else {
+                        return Err(format!("jpeg: unsupported DQT precision {precision}"));
+                    }
+                    qtables[tq] = Some(qt);
+                }
+                pos = seg_end;
+            }
+            0xc4 => {
+                // DHT: Define Huffman Table(s)
+                let seg_len = read_u16_be(bytes, pos)? as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return Err("jpeg: invalid DHT segment length".to_string());
+                }
+                let seg_end = pos + seg_len;
+                let mut p = pos + 2;
+                while p < seg_end {
+                    if p + 17 > seg_end {
+                        return Err("jpeg: truncated DHT header".to_string());
+                    }
+                    let info = bytes[p];
+                    p += 1;
+                    let tc = info >> 4; // 0 = DC, 1 = AC
+                    let th = (info & 0x0f) as usize;
+                    if th >= 4 || tc > 1 {
+                        return Err(format!("jpeg: invalid DHT class={tc} id={th}"));
+                    }
+                    let mut bits = [0u8; 16];
+                    bits.copy_from_slice(&bytes[p..p + 16]);
+                    p += 16;
+                    let total_syms: usize = bits.iter().map(|&b| b as usize).sum();
+                    if p + total_syms > seg_end {
+                        return Err("jpeg: truncated DHT symbols".to_string());
+                    }
+                    let syms = bytes[p..p + total_syms].to_vec();
+                    p += total_syms;
+                    let table = JpegHuffTable::from_dht(&bits, syms);
+                    if tc == 0 {
+                        dc_tables[th] = Some(table);
+                    } else {
+                        ac_tables[th] = Some(table);
+                    }
+                }
+                pos = seg_end;
+            }
+            0xdd => {
+                // DRI: Define Restart Interval
+                let seg_len = read_u16_be(bytes, pos)? as usize;
+                if seg_len != 4 || pos + seg_len > bytes.len() {
+                    return Err("jpeg: invalid DRI segment".to_string());
+                }
+                restart_interval = read_u16_be(bytes, pos + 2)? as usize;
+                pos += seg_len;
+            }
+            0xc0 => {
+                // SOF0: Baseline DCT
+                let seg_len = read_u16_be(bytes, pos)? as usize;
+                if seg_len < 8 || pos + seg_len > bytes.len() {
+                    return Err("jpeg: invalid SOF0 segment".to_string());
+                }
+                let precision = bytes[pos + 2];
+                if precision != 8 {
+                    return Err(format!(
+                        "jpeg: unsupported sample precision {precision} (only 8-bit Baseline supported)"
+                    ));
+                }
+                height = read_u16_be(bytes, pos + 3)? as usize;
+                width = read_u16_be(bytes, pos + 5)? as usize;
+                let n_comp = bytes[pos + 7] as usize;
+                if width == 0 || height == 0 {
+                    return Err("jpeg: zero width or height in SOF0".to_string());
+                }
+                if n_comp != 1 && n_comp != 3 {
+                    return Err(format!(
+                        "jpeg: unsupported component count {n_comp} (only 1-component grayscale or 3-component YCbCr supported)"
+                    ));
+                }
+                if seg_len < 8 + n_comp * 3 {
+                    return Err("jpeg: truncated SOF0 component table".to_string());
+                }
+                components.clear();
+                for i in 0..n_comp {
+                    let off = pos + 8 + i * 3;
+                    let id = bytes[off];
+                    let sf = bytes[off + 1];
+                    let h = (sf >> 4) as usize;
+                    let v = (sf & 0x0f) as usize;
+                    let qt_id = bytes[off + 2] as usize;
+                    if h == 0 || v == 0 || h > 4 || v > 4 || qt_id >= 4 {
+                        return Err(format!(
+                            "jpeg: invalid sampling factor ({h}x{v}) or qt_id {qt_id}"
+                        ));
+                    }
+                    components.push(JpegComponent {
+                        id,
+                        h,
+                        v,
+                        qt_id,
+                        dc_id: 0,
+                        ac_id: 0,
+                    });
+                }
+                saw_sof0 = true;
+                pos += seg_len;
+            }
+            0xc1 | 0xc2 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                return Err(format!(
+                    "jpeg: unsupported SOF marker 0xFF{marker:02X} (only Baseline DCT SOF0 is supported)"
+                ));
+            }
+            0xda => {
+                // SOS: Start of Scan
+                if !saw_sof0 {
+                    return Err("jpeg: SOS encountered before SOF0".to_string());
+                }
+                let seg_len = read_u16_be(bytes, pos)? as usize;
+                if seg_len < 6 || pos + seg_len > bytes.len() {
+                    return Err("jpeg: invalid SOS segment".to_string());
+                }
+                let ns = bytes[pos + 2] as usize;
+                if ns != components.len() || seg_len < 6 + ns * 2 {
+                    return Err("jpeg: SOS component count mismatch".to_string());
+                }
+                let mut scan_order = Vec::with_capacity(ns);
+                for i in 0..ns {
+                    let cs = bytes[pos + 3 + i * 2];
+                    let td_ta = bytes[pos + 4 + i * 2];
+                    let dc_id = (td_ta >> 4) as usize;
+                    let ac_id = (td_ta & 0x0f) as usize;
+                    if dc_id >= 4 || ac_id >= 4 {
+                        return Err(format!("jpeg: invalid SOS Huffman selector dc={dc_id} ac={ac_id}"));
+                    }
+                    let comp_idx = components
+                        .iter()
+                        .position(|c| c.id == cs)
+                        .ok_or_else(|| format!("jpeg: unknown component selector {cs} in SOS"))?;
+                    components[comp_idx].dc_id = dc_id;
+                    components[comp_idx].ac_id = ac_id;
+                    scan_order.push(comp_idx);
+                }
+
+                // Validate all referenced quantization and Huffman tables exist
+                for &ci in &scan_order {
+                    let c = components[ci];
+                    if qtables[c.qt_id].is_none() {
+                        return Err(format!("jpeg: missing quantization table {}", c.qt_id));
+                    }
+                    if dc_tables[c.dc_id].is_none() {
+                        return Err(format!("jpeg: missing DC Huffman table {}", c.dc_id));
+                    }
+                    if ac_tables[c.ac_id].is_none() {
+                        return Err(format!("jpeg: missing AC Huffman table {}", c.ac_id));
+                    }
+                }
+
+                let entropy_start = pos + seg_len;
+                let mut br = JpegBitReader::new(bytes, entropy_start);
+                let basis = dct_basis_8x8();
+
+                let max_h = components.iter().map(|c| c.h).max().unwrap_or(1);
+                let max_v = components.iter().map(|c| c.v).max().unwrap_or(1);
+                let mcu_w = max_h * 8;
+                let mcu_h = max_v * 8;
+                let mcu_cols = width.div_ceil(mcu_w);
+                let mcu_rows = height.div_ceil(mcu_h);
+                let total_mcus = mcu_cols * mcu_rows;
+
+                let mut dc_pred = vec![0i32; components.len()];
+                let mut rgb = vec![0u8; width * height * 3];
+                let mut comp_blocks: Vec<Vec<[u8; 64]>> = components
+                    .iter()
+                    .map(|c| vec![[0u8; 64]; c.h * c.v])
+                    .collect();
+
+                let mut mcus_decoded = 0usize;
+                for mcu_y in 0..mcu_rows {
+                    for mcu_x in 0..mcu_cols {
+                        // Decode all 8×8 blocks for each component in scan order
+                        for &ci in &scan_order {
+                            let comp = components[ci];
+                            let qt = qtables[comp.qt_id].as_ref().unwrap();
+                            let dc_tbl = dc_tables[comp.dc_id].as_ref().unwrap();
+                            let ac_tbl = ac_tables[comp.ac_id].as_ref().unwrap();
+                            let n_blocks = comp.h * comp.v;
+
+                            for blk_idx in 0..n_blocks {
+                                let mut freq = [0.0f32; 64];
+
+                                // 1. DC coefficient
+                                let dc_cat = dc_tbl.decode(&mut br)?;
+                                if dc_cat > 15 {
+                                    return Err(format!("jpeg: invalid DC category {dc_cat}"));
+                                }
+                                let dc_bits = br.read_bits(dc_cat)?;
+                                let dc_diff = jpeg_extend(dc_bits, dc_cat);
+                                dc_pred[ci] += dc_diff;
+                                freq[JPEG_ZIGZAG[0]] = (dc_pred[ci] as f32) * (qt[0] as f32);
+
+                                // 2. AC coefficients (k = 1..64)
+                                let mut k = 1usize;
+                                while k < 64 {
+                                    let rs = ac_tbl.decode(&mut br)?;
+                                    let r = (rs >> 4) as usize;
+                                    let s = rs & 0x0f;
+                                    if s == 0 {
+                                        if r == 0 {
+                                            break; // EOB
+                                        } else if r == 15 {
+                                            k += 16; // ZRL (16 zeros)
+                                            continue;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    k += r;
+                                    if k >= 64 {
+                                        return Err("jpeg: AC run-length exceeded 64 coefficients".to_string());
+                                    }
+                                    let ac_bits = br.read_bits(s)?;
+                                    let ac_val = jpeg_extend(ac_bits, s);
+                                    freq[JPEG_ZIGZAG[k]] = (ac_val as f32) * (qt[k] as f32);
+                                    k += 1;
+                                }
+
+                                comp_blocks[ci][blk_idx] = idct_8x8(&freq, &basis);
+                            }
+                        }
+
+                        // Upsample components and convert YCbCr (or grayscale) -> RGB for this MCU
+                        let x0 = mcu_x * mcu_w;
+                        let y0 = mcu_y * mcu_h;
+                        let py_max = mcu_h.min(height - y0);
+                        let px_max = mcu_w.min(width - x0);
+                        if components.len() == 1 {
+                            let h0 = components[0].h;
+                            let v0 = components[0].v;
+                            for py in 0..py_max {
+                                let cy = (py * v0) / max_v;
+                                let by = cy / 8;
+                                let iy = cy % 8;
+                                let dst_row = (y0 + py) * width * 3;
+                                for px in 0..px_max {
+                                    let cx = (px * h0) / max_h;
+                                    let bx = cx / 8;
+                                    let ix = cx % 8;
+                                    let g = comp_blocks[0][by * h0 + bx][iy * 8 + ix];
+                                    let d = dst_row + (x0 + px) * 3;
+                                    rgb[d] = g;
+                                    rgb[d + 1] = g;
+                                    rgb[d + 2] = g;
+                                }
+                            }
+                        } else {
+                            let (h0, v0) = (components[0].h, components[0].v);
+                            let (h1, v1) = (components[1].h, components[1].v);
+                            let (h2, v2) = (components[2].h, components[2].v);
+                            for py in 0..py_max {
+                                let cy0 = (py * v0) / max_v;
+                                let cy1 = (py * v1) / max_v;
+                                let cy2 = (py * v2) / max_v;
+                                let dst_row = (y0 + py) * width * 3;
+                                for px in 0..px_max {
+                                    let cx0 = (px * h0) / max_h;
+                                    let cx1 = (px * h1) / max_h;
+                                    let cx2 = (px * h2) / max_h;
+                                    let y_val = comp_blocks[0][(cy0 / 8) * h0 + (cx0 / 8)]
+                                        [(cy0 % 8) * 8 + (cx0 % 8)] as f32;
+                                    let cb_val = comp_blocks[1][(cy1 / 8) * h1 + (cx1 / 8)]
+                                        [(cy1 % 8) * 8 + (cx1 % 8)] as f32;
+                                    let cr_val = comp_blocks[2][(cy2 / 8) * h2 + (cx2 / 8)]
+                                        [(cy2 % 8) * 8 + (cx2 % 8)] as f32;
+                                    let [r, g, b] = ycbcr_to_rgb(y_val, cb_val, cr_val);
+                                    let d = dst_row + (x0 + px) * 3;
+                                    rgb[d] = r;
+                                    rgb[d + 1] = g;
+                                    rgb[d + 2] = b;
+                                }
+                            }
+                        }
+
+                        mcus_decoded += 1;
+                        if restart_interval > 0
+                            && mcus_decoded < total_mcus
+                            && mcus_decoded % restart_interval == 0
+                        {
+                            for p in &mut dc_pred {
+                                *p = 0;
+                            }
+                            br.consume_restart_marker()?;
+                        }
+                    }
+                }
+
+                return RgbImage::new(width, height, rgb);
+            }
+            _ => {
+                // Skip APPn, COM, and other length-prefixed segments
+                let seg_len = read_u16_be(bytes, pos)? as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return Err(format!("jpeg: invalid segment length for marker 0xFF{marker:02X}"));
+                }
+                pos += seg_len;
+            }
+        }
+    }
+
+    Err("jpeg: missing SOS entropy scan data".to_string())
+}
+
+struct JpegBitWriter {
+    out: Vec<u8>,
+    bit_buf: u8,
+    bit_cnt: u8,
+}
+
+impl JpegBitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, val: u32, n: u8) {
+        for i in (0..n).rev() {
+            let bit = ((val >> i) & 1) as u8;
+            self.bit_buf = (self.bit_buf << 1) | bit;
+            self.bit_cnt += 1;
+            if self.bit_cnt == 8 {
+                let byte = self.bit_buf;
+                self.out.push(byte);
+                if byte == 0xff {
+                    self.out.push(0x00); // JPEG byte stuffing
+                }
+                self.bit_buf = 0;
+                self.bit_cnt = 0;
+            }
+        }
+    }
+
+    fn flush_ones(&mut self) {
+        if self.bit_cnt > 0 {
+            let pad = 8 - self.bit_cnt;
+            self.write_bits((1u32 << pad) - 1, pad);
+        }
+    }
+}
+
+#[inline]
+fn jpeg_category_and_bits(val: i32) -> (u8, u32) {
+    if val == 0 {
+        return (0, 0);
+    }
+    let abs = val.unsigned_abs();
+    let cat = (32 - abs.leading_zeros()) as u8;
+    let bits = if val > 0 {
+        val as u32
+    } else {
+        ((1i32 << cat) - 1 + val) as u32
+    };
+    (cat, bits)
+}
+
+fn build_canonical_encode_map(bits: &[u8; 16], syms: &[u8]) -> [(u32, u8); 256] {
+    let mut map = [(0u32, 0u8); 256];
+    let mut code = 0u32;
+    let mut idx = 0usize;
+    for len in 1..=16u8 {
+        let cnt = bits[(len - 1) as usize] as usize;
+        for _ in 0..cnt {
+            map[syms[idx] as usize] = (code, len);
+            code += 1;
+            idx += 1;
+        }
+        code <<= 1;
+    }
+    map
+}
+
+/// Internal Baseline JPEG encoder supporting 4:4:4 YCbCr, 4:2:0 YCbCr, grayscale, and optional DRI.
+fn encode_jpeg_with_options(
+    img: &RgbImage,
+    q_step: u8,
+    subsample_420: bool,
+    grayscale: bool,
+    restart_interval: u16,
+) -> Vec<u8> {
+    let q_step = q_step.max(1);
+    let qtable = [q_step; 64];
+    let basis = dct_basis_8x8();
+
+    // Canonical DC Huffman table covering categories 0..=11
+    let dc_bits: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+    let dc_syms: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let dc_map = build_canonical_encode_map(&dc_bits, &dc_syms);
+
+    // Canonical AC Huffman table covering EOB (0x00), ZRL (0xF0), and all (run 0..16, size 1..=11)
+    let ac_bits: [u8; 16] = [0, 2, 0, 0, 0, 0, 0, 0, 176, 0, 0, 0, 0, 0, 0, 0];
+    let mut ac_syms = Vec::with_capacity(178);
+    ac_syms.push(0x00); // EOB
+    ac_syms.push(0xf0); // ZRL
+    for r in 0..16u8 {
+        for s in 1..=11u8 {
+            ac_syms.push((r << 4) | s);
+        }
+    }
+    let ac_map = build_canonical_encode_map(&ac_bits, &ac_syms);
+
+    let mut out = Vec::new();
+    // SOI
+    out.extend_from_slice(&[0xff, 0xd8]);
+
+    // DQT (table 0, 8-bit)
+    out.extend_from_slice(&[0xff, 0xdb, 0x00, 67, 0x00]);
+    out.extend_from_slice(&qtable);
+
+    // SOF0
+    let n_comp: u8 = if grayscale { 1 } else { 3 };
+    let sof_len = (8 + n_comp as usize * 3) as u16;
+    out.extend_from_slice(&[0xff, 0xc0]);
+    out.extend_from_slice(&sof_len.to_be_bytes());
+    out.push(8); // 8-bit precision
+    out.extend_from_slice(&(img.height as u16).to_be_bytes());
+    out.extend_from_slice(&(img.width as u16).to_be_bytes());
+    out.push(n_comp);
+    if grayscale {
+        out.extend_from_slice(&[1, 0x11, 0]);
+    } else if subsample_420 {
+        out.extend_from_slice(&[1, 0x22, 0]); // Y: 2x2
+        out.extend_from_slice(&[2, 0x11, 0]); // Cb: 1x1
+        out.extend_from_slice(&[3, 0x11, 0]); // Cr: 1x1
+    } else {
+        out.extend_from_slice(&[1, 0x11, 0]); // Y: 1x1
+        out.extend_from_slice(&[2, 0x11, 0]); // Cb: 1x1
+        out.extend_from_slice(&[3, 0x11, 0]); // Cr: 1x1
+    }
+
+    // DHT: DC table 0
+    let dc_len = (2 + 1 + 16 + dc_syms.len()) as u16;
+    out.extend_from_slice(&[0xff, 0xc4]);
+    out.extend_from_slice(&dc_len.to_be_bytes());
+    out.push(0x00); // tc=0 (DC), th=0
+    out.extend_from_slice(&dc_bits);
+    out.extend_from_slice(&dc_syms);
+
+    // DHT: AC table 0
+    let ac_len = (2 + 1 + 16 + ac_syms.len()) as u16;
+    out.extend_from_slice(&[0xff, 0xc4]);
+    out.extend_from_slice(&ac_len.to_be_bytes());
+    out.push(0x10); // tc=1 (AC), th=0
+    out.extend_from_slice(&ac_bits);
+    out.extend_from_slice(&ac_syms);
+
+    // Optional DRI
+    if restart_interval > 0 {
+        out.extend_from_slice(&[0xff, 0xdd, 0x00, 0x04]);
+        out.extend_from_slice(&restart_interval.to_be_bytes());
+    }
+
+    // SOS
+    let sos_len = (6 + n_comp as usize * 2) as u16;
+    out.extend_from_slice(&[0xff, 0xda]);
+    out.extend_from_slice(&sos_len.to_be_bytes());
+    out.push(n_comp);
+    for cid in 1..=n_comp {
+        out.push(cid);
+        out.push(0x00); // DC table 0, AC table 0
+    }
+    out.extend_from_slice(&[0x00, 0x3f, 0x00]); // Ss=0, Se=63, Ah/Al=0
+
+    // Helper to encode one 8×8 shifted spatial block
+    let encode_block = |spatial: &[f32; 64], dc_pred: &mut i32, bw: &mut JpegBitWriter| {
+        let freq = fdct_8x8(spatial, &basis);
+        let mut qz = [0i32; 64];
+        let inv_q = 1.0 / q_step as f32;
+        for k in 0..64 {
+            qz[k] = (freq[JPEG_ZIGZAG[k]] * inv_q).round() as i32;
+        }
+        let dc_diff = qz[0] - *dc_pred;
+        *dc_pred = qz[0];
+        let (dc_cat, dc_bits_val) = jpeg_category_and_bits(dc_diff);
+        let (code, len) = dc_map[dc_cat as usize];
+        bw.write_bits(code, len);
+        if dc_cat > 0 {
+            bw.write_bits(dc_bits_val, dc_cat);
+        }
+
+        let mut last_nz = 0usize;
+        for k in (1..64).rev() {
+            if qz[k] != 0 {
+                last_nz = k;
+                break;
+            }
+        }
+        let mut zero_run = 0u8;
+        for &val in &qz[1..=last_nz] {
+            if val == 0 {
+                zero_run += 1;
+                if zero_run == 16 {
+                    let (zcode, zlen) = ac_map[0xf0];
+                    bw.write_bits(zcode, zlen);
+                    zero_run = 0;
+                }
+            } else {
+                let (cat, bits_val) = jpeg_category_and_bits(val);
+                let sym = ((zero_run << 4) | cat) as usize;
+                let (ac_code, ac_len) = ac_map[sym];
+                bw.write_bits(ac_code, ac_len);
+                bw.write_bits(bits_val, cat);
+                zero_run = 0;
+            }
+        }
+        if last_nz < 63 {
+            let (eob_code, eob_len) = ac_map[0x00];
+            bw.write_bits(eob_code, eob_len);
+        }
+    };
+
+    let sample_ycbcr = |x: usize, y: usize| -> (f32, f32, f32) {
+        let cx = x.min(img.width - 1);
+        let cy = y.min(img.height - 1);
+        let [r, g, b] = img.pixel(cx, cy);
+        let (rf, gf, bf) = (r as f32, g as f32, b as f32);
+        let yv = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+        let cb = -0.168736 * rf - 0.331264 * gf + 0.5 * bf + 128.0;
+        let cr = 0.5 * rf - 0.418688 * gf - 0.081312 * bf + 128.0;
+        (yv - 128.0, cb - 128.0, cr - 128.0)
+    };
+
+    let mut bw = JpegBitWriter::new();
+    let mut dc_pred = [0i32; 3];
+    let mcu_step = if !grayscale && subsample_420 { 16 } else { 8 };
+    let mcu_cols = img.width.div_ceil(mcu_step);
+    let mcu_rows = img.height.div_ceil(mcu_step);
+    let total_mcus = mcu_cols * mcu_rows;
+    let mut mcu_idx = 0usize;
+    let mut rst_num = 0u8;
+
+    for my in 0..mcu_rows {
+        for mx in 0..mcu_cols {
+            let x0 = mx * mcu_step;
+            let y0 = my * mcu_step;
+            if grayscale {
+                let mut yb = [0.0f32; 64];
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        yb[dy * 8 + dx] = sample_ycbcr(x0 + dx, y0 + dy).0;
+                    }
+                }
+                encode_block(&yb, &mut dc_pred[0], &mut bw);
+            } else if subsample_420 {
+                // 4 Y blocks (2x2), then 1 Cb block, 1 Cr block
+                for by in 0..2 {
+                    for bx in 0..2 {
+                        let mut yb = [0.0f32; 64];
+                        for dy in 0..8 {
+                            for dx in 0..8 {
+                                yb[dy * 8 + dx] = sample_ycbcr(x0 + bx * 8 + dx, y0 + by * 8 + dy).0;
+                            }
+                        }
+                        encode_block(&yb, &mut dc_pred[0], &mut bw);
+                    }
+                }
+                let mut cbb = [0.0f32; 64];
+                let mut crb = [0.0f32; 64];
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let mut cb_sum = 0.0f32;
+                        let mut cr_sum = 0.0f32;
+                        for sy in 0..2 {
+                            for sx in 0..2 {
+                                let (_, cb, cr) = sample_ycbcr(x0 + dx * 2 + sx, y0 + dy * 2 + sy);
+                                cb_sum += cb;
+                                cr_sum += cr;
+                            }
+                        }
+                        cbb[dy * 8 + dx] = cb_sum * 0.25;
+                        crb[dy * 8 + dx] = cr_sum * 0.25;
+                    }
+                }
+                encode_block(&cbb, &mut dc_pred[1], &mut bw);
+                encode_block(&crb, &mut dc_pred[2], &mut bw);
+            } else {
+                // 4:4:4: 1 Y, 1 Cb, 1 Cr block per MCU
+                let mut yb = [0.0f32; 64];
+                let mut cbb = [0.0f32; 64];
+                let mut crb = [0.0f32; 64];
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let (yv, cb, cr) = sample_ycbcr(x0 + dx, y0 + dy);
+                        let i = dy * 8 + dx;
+                        yb[i] = yv;
+                        cbb[i] = cb;
+                        crb[i] = cr;
+                    }
+                }
+                encode_block(&yb, &mut dc_pred[0], &mut bw);
+                encode_block(&cbb, &mut dc_pred[1], &mut bw);
+                encode_block(&crb, &mut dc_pred[2], &mut bw);
+            }
+
+            mcu_idx += 1;
+            if restart_interval > 0
+                && mcu_idx < total_mcus
+                && mcu_idx % (restart_interval as usize) == 0
+            {
+                bw.flush_ones();
+                bw.out.push(0xff);
+                bw.out.push(0xd0 + (rst_num & 7));
+                rst_num = rst_num.wrapping_add(1);
+                dc_pred = [0; 3];
+            }
+        }
+    }
+
+    bw.flush_ones();
+    out.extend_from_slice(&bw.out);
+    // EOI
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+/// Encode an `RgbImage` into valid high-quality Baseline DCT JPEG bytes (4:4:4 YCbCr, `SOF0`).
+pub fn encode_jpeg_minimal(img: &RgbImage) -> Vec<u8> {
+    encode_jpeg_with_options(img, 1, false, false, 0)
+}
+
+// ============================================================================
 // ViT / SigLIP Vision Encoder + Spatial Patch Merger + Multimodal Projector
 // ============================================================================
 
@@ -1598,6 +2572,420 @@ impl VisionEncoder {
         let img = RgbImage::decode_data_uri(uri)?;
         self.encode_image(&img)
     }
+
+    /// Save all `VisionEncoder` and `VisionProjector` weights to a `.safetensors` file in FP32
+    /// using canonical `visual.*` / `visual.merger.*` HuggingFace naming.
+    pub fn save_safetensors(&self, path: &Path) -> Result<(), String> {
+        self.save_safetensors_dtype(path, false)
+    }
+
+    /// Save all `VisionEncoder` and `VisionProjector` weights to a `.safetensors` file in FP32
+    /// (`use_bf16 = false`) or BF16 (`use_bf16 = true`).
+    pub fn save_safetensors_dtype(&self, path: &Path, use_bf16: bool) -> Result<(), String> {
+        let mut entries: Vec<(String, &Tensor)> = Vec::new();
+        entries.push(("visual.patch_embed.proj.weight".into(), &self.patch_embed_w));
+        entries.push(("visual.patch_embed.proj.bias".into(), &self.patch_embed_b));
+        entries.push(("visual.pos_embed".into(), &self.pos_embed));
+        for (i, l) in self.layers.iter().enumerate() {
+            let p = format!("visual.blocks.{i}");
+            entries.push((format!("{p}.norm1.weight"), &l.ln1_w));
+            entries.push((format!("{p}.norm1.bias"), &l.ln1_b));
+            entries.push((format!("{p}.attn.q_proj.weight"), &l.wq));
+            entries.push((format!("{p}.attn.q_proj.bias"), &l.bq));
+            entries.push((format!("{p}.attn.k_proj.weight"), &l.wk));
+            entries.push((format!("{p}.attn.k_proj.bias"), &l.bk));
+            entries.push((format!("{p}.attn.v_proj.weight"), &l.wv));
+            entries.push((format!("{p}.attn.v_proj.bias"), &l.bv));
+            entries.push((format!("{p}.attn.proj.weight"), &l.wo));
+            entries.push((format!("{p}.attn.proj.bias"), &l.bo));
+            entries.push((format!("{p}.norm2.weight"), &l.ln2_w));
+            entries.push((format!("{p}.norm2.bias"), &l.ln2_b));
+            entries.push((format!("{p}.mlp.fc1.weight"), &l.fc1_w));
+            entries.push((format!("{p}.mlp.fc1.bias"), &l.fc1_b));
+            entries.push((format!("{p}.mlp.fc2.weight"), &l.fc2_w));
+            entries.push((format!("{p}.mlp.fc2.bias"), &l.fc2_b));
+        }
+        entries.push(("visual.post_layernorm.weight".into(), &self.post_ln_w));
+        entries.push(("visual.post_layernorm.bias".into(), &self.post_ln_b));
+        entries.push(("visual.merger.ln_q.weight".into(), &self.projector.norm_w));
+        entries.push(("visual.merger.ln_q.bias".into(), &self.projector.norm_b));
+        entries.push(("visual.merger.mlp.0.weight".into(), &self.projector.fc1_w));
+        entries.push(("visual.merger.mlp.0.bias".into(), &self.projector.fc1_b));
+        entries.push(("visual.merger.mlp.2.weight".into(), &self.projector.fc2_w));
+        entries.push(("visual.merger.mlp.2.bias".into(), &self.projector.fc2_b));
+
+        let elem_bytes = if use_bf16 { 2usize } else { 4usize };
+        let dtype_str = if use_bf16 { "BF16" } else { "F32" };
+        let mut header = String::from("{\"__metadata__\":{\"format\":\"pt\"}");
+        let mut offset = 0usize;
+        for (name, t) in &entries {
+            let len_bytes = t.data.len() * elem_bytes;
+            let shape_str = t
+                .shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            header.push_str(&format!(
+                ",\"{name}\":{{\"dtype\":\"{dtype_str}\",\"shape\":[{shape_str}],\"data_offsets\":[{offset},{}]}}",
+                offset + len_bytes
+            ));
+            offset += len_bytes;
+        }
+        header.push('}');
+        while header.len() % 8 != 0 {
+            header.push(' ');
+        }
+
+        let file = File::create(path).map_err(|e| format!("vision save_safetensors: {e}"))?;
+        let mut w = BufWriter::new(file);
+        w.write_all(&(header.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+        for (_, t) in &entries {
+            if use_bf16 {
+                let mut buf = Vec::with_capacity(t.data.len() * 2);
+                for &v in &t.data {
+                    let bits = v.to_bits();
+                    let lsb = (bits >> 16) & 1;
+                    let bf16 = (bits.wrapping_add(0x7fffu32.wrapping_add(lsb)) >> 16) as u16;
+                    buf.extend_from_slice(&bf16.to_le_bytes());
+                }
+                w.write_all(&buf).map_err(|e| e.to_string())?;
+            } else {
+                let mut buf = Vec::with_capacity(t.data.len() * 4);
+                for &v in &t.data {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                w.write_all(&buf).map_err(|e| e.to_string())?;
+            }
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Load `VisionEncoder` weights from a `.safetensors` file (`F32`, `F16`, or `BF16`).
+    ///
+    /// Accepts Helium canonical names (`visual.*`, `visual.merger.*`) as well as HuggingFace
+    /// Qwen2.5-VL / SigLIP / LLaVA naming conventions (`vision_tower.*`, `vision_model.*`,
+    /// `merger.*`, `mm_projector.*`, fused `attn.qkv`, and 4D Conv2d `patch_embedding`).
+    pub fn load_safetensors(path: &Path, cfg: VisionConfig) -> Result<Self, String> {
+        let mut file = File::open(path)
+            .map_err(|e| format!("vision load_safetensors: failed to open {}: {e}", path.display()))?;
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+        let header_len = u64::from_le_bytes(len_buf) as usize;
+        if header_len == 0 || header_len > 64 * 1024 * 1024 {
+            return Err(format!("vision safetensors: invalid header length {header_len}"));
+        }
+        let mut hdr_bytes = vec![0u8; header_len];
+        file.read_exact(&mut hdr_bytes).map_err(|e| e.to_string())?;
+        let hdr_str = String::from_utf8(hdr_bytes).map_err(|e| e.to_string())?;
+        let root = parse_json(&hdr_str)?;
+        let obj = root
+            .as_obj()
+            .ok_or_else(|| "vision safetensors: header is not a JSON object".to_string())?;
+
+        #[derive(Clone)]
+        struct StMeta {
+            dtype: String,
+            numel: usize,
+            start: usize,
+            end: usize,
+        }
+        let mut metas: HashMap<String, StMeta> = HashMap::new();
+        for (name, val) in obj {
+            if name == "__metadata__" {
+                continue;
+            }
+            let dtype = val
+                .get("dtype")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("vision safetensors: missing dtype for {name}"))?
+                .to_string();
+            let shape: Vec<usize> = val
+                .get("shape")
+                .and_then(JsonValue::as_arr)
+                .ok_or_else(|| format!("vision safetensors: missing shape for {name}"))?
+                .iter()
+                .filter_map(JsonValue::as_usize)
+                .collect();
+            let offsets = val
+                .get("data_offsets")
+                .and_then(JsonValue::as_arr)
+                .ok_or_else(|| format!("vision safetensors: missing data_offsets for {name}"))?;
+            let start = offsets.first().and_then(JsonValue::as_usize).unwrap_or(0);
+            let end = offsets.get(1).and_then(JsonValue::as_usize).unwrap_or(0);
+            if end < start {
+                return Err(format!("vision safetensors: corrupt offsets for {name}"));
+            }
+            metas.insert(
+                name.clone(),
+                StMeta {
+                    dtype,
+                    numel: shape.iter().product(),
+                    start,
+                    end,
+                },
+            );
+        }
+        let data_base = 8 + header_len as u64;
+
+        let mut read_key = |key: &str| -> Result<Option<Vec<f32>>, String> {
+            let Some(meta) = metas.get(key) else {
+                return Ok(None);
+            };
+            let byte_len = meta.end - meta.start;
+            file.seek(SeekFrom::Start(data_base + meta.start as u64))
+                .map_err(|e| e.to_string())?;
+            let mut raw = vec![0u8; byte_len];
+            file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+            match meta.dtype.as_str() {
+                "F32" => {
+                    if byte_len != meta.numel * 4 {
+                        return Err(format!("vision safetensors: F32 size mismatch for {key}"));
+                    }
+                    let out: Vec<f32> = raw
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    Ok(Some(out))
+                }
+                "BF16" => {
+                    if byte_len != meta.numel * 2 {
+                        return Err(format!("vision safetensors: BF16 size mismatch for {key}"));
+                    }
+                    let u16_buf: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let mut out = vec![0.0f32; meta.numel];
+                    helium_kernels::bf16_to_f32(&u16_buf, &mut out);
+                    Ok(Some(out))
+                }
+                "F16" => {
+                    if byte_len != meta.numel * 2 {
+                        return Err(format!("vision safetensors: F16 size mismatch for {key}"));
+                    }
+                    let u16_buf: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let mut out = vec![0.0f32; meta.numel];
+                    helium_kernels::f16_to_f32(&u16_buf, &mut out);
+                    Ok(Some(out))
+                }
+                other => Err(format!("vision safetensors: unsupported dtype '{other}' for {key}")),
+            }
+        };
+
+        let vision_prefixes = [
+            "visual.",
+            "vision_tower.vision_model.",
+            "vision_tower.",
+            "vision_model.",
+            "model.visual.",
+            "",
+        ];
+        let mut fetch_prefixed = |prefixes: &[&str], suffixes: &[&str]| -> Result<Option<Vec<f32>>, String> {
+            for &pre in prefixes {
+                for &suf in suffixes {
+                    let key = format!("{pre}{suf}");
+                    if let Some(data) = read_key(&key)? {
+                        return Ok(Some(data));
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        let copy_checked = |dst: &mut Tensor, src: Vec<f32>, label: &str| -> Result<(), String> {
+            if src.len() != dst.data.len() {
+                return Err(format!(
+                    "vision safetensors: tensor '{label}' length {} != expected {} (shape {:?})",
+                    src.len(),
+                    dst.data.len(),
+                    dst.shape
+                ));
+            }
+            dst.data = src;
+            Ok(())
+        };
+
+        let mut enc = Self::new(cfg.clone(), 0)?;
+
+        if let Some(d) = fetch_prefixed(
+            &vision_prefixes,
+            &["patch_embed.proj.weight", "embeddings.patch_embedding.weight"],
+        )? {
+            copy_checked(&mut enc.patch_embed_w, d, "patch_embed_w")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &vision_prefixes,
+            &["patch_embed.proj.bias", "embeddings.patch_embedding.bias"],
+        )? {
+            copy_checked(&mut enc.patch_embed_b, d, "patch_embed_b")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &vision_prefixes,
+            &["pos_embed", "pos_embed.weight", "embeddings.position_embedding.weight"],
+        )? {
+            copy_checked(&mut enc.pos_embed, d, "pos_embed")?;
+        }
+
+        let h = cfg.hidden_size;
+        for (i, layer) in enc.layers.iter_mut().enumerate() {
+            let block_prefixes_owned: Vec<String> = vision_prefixes
+                .iter()
+                .flat_map(|pre| {
+                    [
+                        format!("{pre}blocks.{i}."),
+                        format!("{pre}encoder.layers.{i}."),
+                        format!("{pre}layers.{i}."),
+                    ]
+                })
+                .collect();
+            let bp: Vec<&str> = block_prefixes_owned.iter().map(String::as_str).collect();
+
+            if let Some(d) = fetch_prefixed(&bp, &["norm1.weight", "layer_norm1.weight"])? {
+                copy_checked(&mut layer.ln1_w, d, "ln1_w")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["norm1.bias", "layer_norm1.bias"])? {
+                copy_checked(&mut layer.ln1_b, d, "ln1_b")?;
+            }
+
+            // Support fused Qwen2.5-VL attn.qkv.{weight,bias} OR split q/k/v projections
+            if let Some(qkv_w) = fetch_prefixed(&bp, &["attn.qkv.weight", "self_attn.qkv.weight"])? {
+                if qkv_w.len() != 3 * h * h {
+                    return Err(format!(
+                        "vision safetensors: fused qkv.weight len {} != {}",
+                        qkv_w.len(),
+                        3 * h * h
+                    ));
+                }
+                layer.wq.data.copy_from_slice(&qkv_w[0..h * h]);
+                layer.wk.data.copy_from_slice(&qkv_w[h * h..2 * h * h]);
+                layer.wv.data.copy_from_slice(&qkv_w[2 * h * h..3 * h * h]);
+            } else {
+                if let Some(d) = fetch_prefixed(&bp, &["attn.q_proj.weight", "self_attn.q_proj.weight"])? {
+                    copy_checked(&mut layer.wq, d, "wq")?;
+                }
+                if let Some(d) = fetch_prefixed(&bp, &["attn.k_proj.weight", "self_attn.k_proj.weight"])? {
+                    copy_checked(&mut layer.wk, d, "wk")?;
+                }
+                if let Some(d) = fetch_prefixed(&bp, &["attn.v_proj.weight", "self_attn.v_proj.weight"])? {
+                    copy_checked(&mut layer.wv, d, "wv")?;
+                }
+            }
+            if let Some(qkv_b) = fetch_prefixed(&bp, &["attn.qkv.bias", "self_attn.qkv.bias"])? {
+                if qkv_b.len() != 3 * h {
+                    return Err(format!(
+                        "vision safetensors: fused qkv.bias len {} != {}",
+                        qkv_b.len(),
+                        3 * h
+                    ));
+                }
+                layer.bq.data.copy_from_slice(&qkv_b[0..h]);
+                layer.bk.data.copy_from_slice(&qkv_b[h..2 * h]);
+                layer.bv.data.copy_from_slice(&qkv_b[2 * h..3 * h]);
+            } else {
+                if let Some(d) = fetch_prefixed(&bp, &["attn.q_proj.bias", "self_attn.q_proj.bias"])? {
+                    copy_checked(&mut layer.bq, d, "bq")?;
+                }
+                if let Some(d) = fetch_prefixed(&bp, &["attn.k_proj.bias", "self_attn.k_proj.bias"])? {
+                    copy_checked(&mut layer.bk, d, "bk")?;
+                }
+                if let Some(d) = fetch_prefixed(&bp, &["attn.v_proj.bias", "self_attn.v_proj.bias"])? {
+                    copy_checked(&mut layer.bv, d, "bv")?;
+                }
+            }
+
+            if let Some(d) = fetch_prefixed(
+                &bp,
+                &["attn.proj.weight", "self_attn.out_proj.weight", "attn.o_proj.weight"],
+            )? {
+                copy_checked(&mut layer.wo, d, "wo")?;
+            }
+            if let Some(d) = fetch_prefixed(
+                &bp,
+                &["attn.proj.bias", "self_attn.out_proj.bias", "attn.o_proj.bias"],
+            )? {
+                copy_checked(&mut layer.bo, d, "bo")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["norm2.weight", "layer_norm2.weight"])? {
+                copy_checked(&mut layer.ln2_w, d, "ln2_w")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["norm2.bias", "layer_norm2.bias"])? {
+                copy_checked(&mut layer.ln2_b, d, "ln2_b")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["mlp.fc1.weight", "mlp.linear_fc1.weight"])? {
+                copy_checked(&mut layer.fc1_w, d, "fc1_w")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["mlp.fc1.bias", "mlp.linear_fc1.bias"])? {
+                copy_checked(&mut layer.fc1_b, d, "fc1_b")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["mlp.fc2.weight", "mlp.linear_fc2.weight"])? {
+                copy_checked(&mut layer.fc2_w, d, "fc2_w")?;
+            }
+            if let Some(d) = fetch_prefixed(&bp, &["mlp.fc2.bias", "mlp.linear_fc2.bias"])? {
+                copy_checked(&mut layer.fc2_b, d, "fc2_b")?;
+            }
+        }
+
+        if let Some(d) = fetch_prefixed(
+            &vision_prefixes,
+            &["post_layernorm.weight", "post_ln.weight", "ln_post.weight"],
+        )? {
+            copy_checked(&mut enc.post_ln_w, d, "post_ln_w")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &vision_prefixes,
+            &["post_layernorm.bias", "post_ln.bias", "ln_post.bias"],
+        )? {
+            copy_checked(&mut enc.post_ln_b, d, "post_ln_b")?;
+        }
+
+        let proj_prefixes = [
+            "visual.merger.",
+            "merger.",
+            "mm_projector.",
+            "multi_modal_projector.",
+            "visual.projector.",
+            "model.mm_projector.",
+        ];
+        if let Some(d) = fetch_prefixed(&proj_prefixes, &["ln_q.weight", "norm.weight"])? {
+            copy_checked(&mut enc.projector.norm_w, d, "projector.norm_w")?;
+        }
+        if let Some(d) = fetch_prefixed(&proj_prefixes, &["ln_q.bias", "norm.bias"])? {
+            copy_checked(&mut enc.projector.norm_b, d, "projector.norm_b")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &proj_prefixes,
+            &["mlp.0.weight", "fc1.weight", "linear_1.weight", "0.weight"],
+        )? {
+            copy_checked(&mut enc.projector.fc1_w, d, "projector.fc1_w")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &proj_prefixes,
+            &["mlp.0.bias", "fc1.bias", "linear_1.bias", "0.bias"],
+        )? {
+            copy_checked(&mut enc.projector.fc1_b, d, "projector.fc1_b")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &proj_prefixes,
+            &["mlp.2.weight", "fc2.weight", "linear_2.weight", "2.weight"],
+        )? {
+            copy_checked(&mut enc.projector.fc2_w, d, "projector.fc2_w")?;
+        }
+        if let Some(d) = fetch_prefixed(
+            &proj_prefixes,
+            &["mlp.2.bias", "fc2.bias", "linear_2.bias", "2.bias"],
+        )? {
+            copy_checked(&mut enc.projector.fc2_b, d, "projector.fc2_b")?;
+        }
+
+        Ok(enc)
+    }
 }
 
 // ============================================================================
@@ -1954,5 +3342,182 @@ mod tests {
         let emb_nomerge = enc_nomerge.encode_image(&img).unwrap();
         assert_eq!(emb_nomerge.shape, vec![16, cfg_nomerge.lm_hidden_size]);
         assert!(emb_nomerge.data.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_jpeg_encode_decode_roundtrip() {
+        // 1. Solid 8x8 block (RGB = [180, 75, 210])
+        let solid = RgbImage::new(8, 8, [180u8, 75, 210].repeat(64)).unwrap();
+        let jpg_solid = encode_jpeg_minimal(&solid);
+        assert_eq!(&jpg_solid[..2], &[0xff, 0xd8]);
+        assert_eq!(&jpg_solid[jpg_solid.len() - 2..], &[0xff, 0xd9]);
+        let dec_solid = RgbImage::decode(&jpg_solid).unwrap();
+        assert_eq!((dec_solid.width, dec_solid.height), (8, 8));
+        let max_err_solid = solid
+            .data
+            .iter()
+            .zip(dec_solid.data.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_err_solid < 4,
+            "solid JPEG roundtrip pixel error {max_err_solid} >= 4"
+        );
+
+        // 2. Multi-MCU 16x16 smooth RGB gradient
+        let mut grad_data = Vec::with_capacity(16 * 16 * 3);
+        for y in 0..16 {
+            for x in 0..16 {
+                grad_data.push((x * 16) as u8);
+                grad_data.push((y * 16) as u8);
+                grad_data.push(((x + y) * 8) as u8);
+            }
+        }
+        let grad = RgbImage::new(16, 16, grad_data).unwrap();
+        let jpg_grad = grad.to_jpeg();
+        let dec_grad = RgbImage::decode(&jpg_grad).unwrap();
+        assert_eq!((dec_grad.width, dec_grad.height), (16, 16));
+        let max_err_grad = grad
+            .data
+            .iter()
+            .zip(dec_grad.data.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_err_grad < 4,
+            "gradient 16x16 JPEG roundtrip pixel error {max_err_grad} >= 4"
+        );
+
+        // 3. Non-multiple-of-8 multi-MCU image (13x11) with DRI restart interval = 2
+        let mut odd_data = Vec::with_capacity(13 * 11 * 3);
+        for y in 0..11 {
+            for x in 0..13 {
+                odd_data.push((20 + x * 18) as u8);
+                odd_data.push((30 + y * 20) as u8);
+                odd_data.push((200 - x * 10) as u8);
+            }
+        }
+        let odd = RgbImage::new(13, 11, odd_data).unwrap();
+        let jpg_dri = encode_jpeg_with_options(&odd, 1, false, false, 2);
+        let dec_dri = decode_jpeg(&jpg_dri).unwrap();
+        assert_eq!((dec_dri.width, dec_dri.height), (13, 11));
+        let max_err_dri = odd
+            .data
+            .iter()
+            .zip(dec_dri.data.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_err_dri < 4,
+            "DRI 13x11 JPEG roundtrip pixel error {max_err_dri} >= 4"
+        );
+
+        // 4. 4:2:0 chroma-subsampled 16x16 solid + grayscale 16x8
+        let solid16 = RgbImage::new(16, 16, [90u8, 160, 45].repeat(256)).unwrap();
+        let jpg_420 = encode_jpeg_with_options(&solid16, 1, true, false, 0);
+        let dec_420 = decode_jpeg(&jpg_420).unwrap();
+        let max_err_420 = solid16
+            .data
+            .iter()
+            .zip(dec_420.data.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_err_420 < 4,
+            "4:2:0 JPEG roundtrip pixel error {max_err_420} >= 4"
+        );
+
+        let mut gray_data = Vec::with_capacity(16 * 8 * 3);
+        for y in 0..8 {
+            for x in 0..16 {
+                let g = (x * 15 + y * 2) as u8;
+                gray_data.extend_from_slice(&[g, g, g]);
+            }
+        }
+        let gray = RgbImage::new(16, 8, gray_data).unwrap();
+        let jpg_gray = encode_jpeg_with_options(&gray, 1, false, true, 1);
+        let dec_gray = decode_jpeg(&jpg_gray).unwrap();
+        let max_err_gray = gray
+            .data
+            .iter()
+            .zip(dec_gray.data.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_err_gray < 4,
+            "grayscale JPEG roundtrip pixel error {max_err_gray} >= 4"
+        );
+
+        // 5. Data URI auto-detection with image/jpeg
+        let uri = format!("data:image/jpeg;base64,{}", encode_base64(&jpg_grad));
+        let dec_uri = RgbImage::decode_data_uri(&uri).unwrap();
+        assert_eq!(dec_uri, dec_grad);
+    }
+
+    #[test]
+    fn test_vision_encoder_safetensors_roundtrip_f32_and_bf16() {
+        let cfg = VisionConfig::tiny_fixture();
+        let enc = VisionEncoder::new(cfg.clone(), 1337).unwrap();
+        let img = RgbImage::new(8, 8, [64u8, 128, 220].repeat(64)).unwrap();
+        let ref_emb = enc.encode_image(&img).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "helium_vision_st_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. F32 bit-exact parity (max_diff == 0.0)
+        let f32_path = dir.join("vision_f32.safetensors");
+        enc.save_safetensors(&f32_path).unwrap();
+        let loaded_f32 = VisionEncoder::load_safetensors(&f32_path, cfg.clone()).unwrap();
+        let emb_f32 = loaded_f32.encode_image(&img).unwrap();
+        let max_diff_f32 = ref_emb
+            .data
+            .iter()
+            .zip(emb_f32.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_diff_f32, 0.0, "F32 safetensors roundtrip not bit-exact");
+        assert_eq!(enc.patch_embed_w.data, loaded_f32.patch_embed_w.data);
+        assert_eq!(enc.projector.fc2_w.data, loaded_f32.projector.fc2_w.data);
+
+        // 2. BF16 round-trip (per-weight max_diff < 1e-2, forward output < 5e-2)
+        let bf16_path = dir.join("vision_bf16.safetensors");
+        enc.save_safetensors_dtype(&bf16_path, true).unwrap();
+        let loaded_bf16 = VisionEncoder::load_safetensors(&bf16_path, cfg.clone()).unwrap();
+        let max_weight_diff_bf16 = enc
+            .patch_embed_w
+            .data
+            .iter()
+            .zip(loaded_bf16.patch_embed_w.data.iter())
+            .chain(enc.pos_embed.data.iter().zip(loaded_bf16.pos_embed.data.iter()))
+            .chain(enc.projector.fc1_w.data.iter().zip(loaded_bf16.projector.fc1_w.data.iter()))
+            .chain(enc.projector.fc2_w.data.iter().zip(loaded_bf16.projector.fc2_w.data.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_weight_diff_bf16 < 1e-2,
+            "BF16 safetensors weight roundtrip diverged: max_diff={max_weight_diff_bf16}"
+        );
+        let emb_bf16 = loaded_bf16.encode_image(&img).unwrap();
+        let max_diff_bf16 = ref_emb
+            .data
+            .iter()
+            .zip(emb_bf16.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_bf16 < 5e-2,
+            "BF16 safetensors forward roundtrip diverged: max_diff={max_diff_bf16}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

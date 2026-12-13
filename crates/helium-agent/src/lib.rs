@@ -10,11 +10,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub mod client;
+pub mod mcp;
 pub mod session;
 pub use client::{
-    http_post_json, http_post_json_sse, openai_tool_definitions, run_agent_remote,
-    run_agent_remote_with_hooks, RemoteAgentConfig, SseResponse,
+    http_post_json, http_post_json_sse, openai_tool_definitions, openai_tool_definitions_with_mcp,
+    run_agent_remote, run_agent_remote_with_hooks, RemoteAgentConfig, SseResponse,
 };
+pub use mcp::{McpClient, McpManager, McpServerConfig, McpToolDef};
 pub use session::{AgentMessage, AgentSession, AgentToolCall, SESSION_VERSION};
 
 /// Controls whether mutating tools (`write_file`, `edit_file`, `run_command`) require user confirmation.
@@ -272,6 +274,8 @@ pub struct AgentConfig {
     pub rag_top_k: usize,
     /// Approval policy for mutating tools (`write_file`, `edit_file`, `run_command`).
     pub approval_mode: ApprovalMode,
+    /// Optional stdio MCP servers to connect and expose as external tools.
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl Default for AgentConfig {
@@ -286,6 +290,7 @@ impl Default for AgentConfig {
             rag_index: None,
             rag_top_k: 3,
             approval_mode: ApprovalMode::AutoApprove,
+            mcp_servers: Vec::new(),
         }
     }
 }

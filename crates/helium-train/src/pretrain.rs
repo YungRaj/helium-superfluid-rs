@@ -3,8 +3,9 @@
 use crate::dataset::{restore_rng_state, BatchSource, DatasetCursor, IGNORE_INDEX};
 use crate::TrainConfig;
 use helium_core::checkpoint::{load_checkpoint, save_checkpoint};
+use helium_core::optim::{partition_params, ZeroShardConfig};
 use helium_core::{
-    compute_doc_ids_batch, AdamW, AdamWConfig, ModelConfig, OptimizerKind, Rng, Transformer,
+    compute_doc_ids_batch, AdamW, AdamWConfig, ModelConfig, OptimizerKind, Rng, Tensor, Transformer,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,12 +22,281 @@ fn compute_doc_ids_i32(inputs: &[i32], batch_size: usize, seq_len: usize, eos_id
         .collect()
 }
 
+/// Multi-rank ZeRO-1 Data-Parallel coordinator.
+///
+/// Replicates model weights across `world_size` ranks while sharding optimizer state
+/// (`AdamW` / `Muon` moments) so each rank only allocates and updates its owned parameter
+/// shard (~`1 / world_size` of total optimizer memory).
+pub struct Zero1DdpCoordinator {
+    /// Number of data-parallel ranks (`>= 1`).
+    pub world_size: usize,
+    /// Parameter-index -> owner-rank mapping shared across all ranks.
+    pub param_owners: Vec<usize>,
+    /// Model replicas (one per rank); kept bit-exact synchronized after every step.
+    pub models: Vec<Transformer>,
+    /// Sharded optimizers (one per rank); rank `r` holds state only for `param_owners[i] == r`.
+    pub optimizers: Vec<AdamW>,
+    /// Per-rank gradient buffers.
+    pub grads: Vec<Vec<Tensor>>,
+}
+
+impl Zero1DdpCoordinator {
+    /// Initialize a `world_size`-rank ZeRO-1 coordinator from a base `Transformer` and `AdamWConfig`.
+    pub fn new(base_model: Transformer, opt_cfg: AdamWConfig, world_size: usize) -> Self {
+        let world_size = world_size.max(1);
+        let mut models = Vec::with_capacity(world_size);
+        for _ in 1..world_size {
+            models.push(base_model.clone());
+        }
+        models.insert(0, base_model);
+
+        let optimizers: Vec<AdamW> = (0..world_size)
+            .map(|rank| {
+                let params = models[rank].params();
+                AdamW::new_sharded(
+                    &params,
+                    opt_cfg.clone(),
+                    ZeroShardConfig { rank, world_size },
+                )
+            })
+            .collect();
+        let param_owners = optimizers[0].param_owners().to_vec();
+        let grads: Vec<Vec<Tensor>> = models.iter().map(Transformer::alloc_grads).collect();
+
+        Self {
+            world_size,
+            param_owners,
+            models,
+            optimizers,
+            grads,
+        }
+    }
+
+    /// Initialize a `world_size`-rank ZeRO-1 coordinator from a resumed model and full (ZeRO-0)
+    /// optimizer state, sharding each parameter's moments onto its assigned owner rank.
+    pub fn from_resumed(base_model: Transformer, full_opt: &AdamW, world_size: usize) -> Self {
+        let mut coord = Self::new(base_model, full_opt.config.clone(), world_size);
+        for (rank, opt) in coord.optimizers.iter_mut().enumerate() {
+            opt.step = full_opt.step;
+            for &idx in opt.owned_param_indices().to_vec().iter() {
+                if full_opt.m[idx].len() == opt.m[idx].len() {
+                    opt.m[idx].copy_from_slice(&full_opt.m[idx]);
+                }
+                if full_opt.v[idx].len() == opt.v[idx].len() {
+                    opt.v[idx].copy_from_slice(&full_opt.v[idx]);
+                }
+            }
+            let _ = rank;
+        }
+        coord
+    }
+
+    /// Return the optimizer state bytes allocated on each rank.
+    pub fn per_rank_optimizer_bytes(&self) -> Vec<usize> {
+        self.optimizers
+            .iter()
+            .map(AdamW::optimizer_state_bytes)
+            .collect()
+    }
+
+    /// Return the total optimizer state bytes across all ranks (equals ZeRO-0 optimizer bytes).
+    pub fn total_optimizer_bytes(&self) -> usize {
+        self.optimizers.iter().map(AdamW::optimizer_state_bytes).sum()
+    }
+
+    /// Return the peak (maximum) optimizer state bytes held by any single rank.
+    pub fn max_rank_optimizer_bytes(&self) -> usize {
+        self.optimizers
+            .iter()
+            .map(AdamW::optimizer_state_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Return the optimizer memory reduction factor (`ZeRO-0 bytes / peak per-rank bytes`).
+    pub fn optimizer_vram_reduction(&self) -> f64 {
+        let max_b = self.max_rank_optimizer_bytes();
+        if max_b == 0 {
+            1.0
+        } else {
+            self.total_optimizer_bytes() as f64 / max_b as f64
+        }
+    }
+
+    /// Print the exact optimizer VRAM savings achieved by ZeRO-1 across `world_size` ranks.
+    pub fn log_vram_savings(&self) {
+        let total = self.total_optimizer_bytes();
+        let max_b = self.max_rank_optimizer_bytes();
+        let avg_b = total as f64 / self.world_size.max(1) as f64;
+        let reduction = self.optimizer_vram_reduction();
+        println!(
+            "[Helium Pretrain] ZeRO-1 across {} ranks: {:.1}x smaller optimizer state per device ({:.2} MB/rank avg, {:.2} MB/rank peak vs {:.2} MB ZeRO-0)",
+            self.world_size,
+            reduction,
+            avg_b / (1024.0 * 1024.0),
+            max_b as f64 / (1024.0 * 1024.0),
+            total as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    /// Perform reduce-scatter gradient averaging across ranks, step each rank's sharded
+    /// `AdamW`/`Muon` optimizer on its owned parameter shard only, and all-gather updated
+    /// parameters so all rank replicas stay bit-exact synchronized.
+    pub fn reduce_scatter_and_step(&mut self) -> (f32, f32) {
+        let world_size = self.world_size;
+        let inv_world = 1.0f32 / world_size as f32;
+        let n_params = self.param_owners.len();
+
+        // 1. Reduce-scatter: accumulate and average each parameter's gradient onto its owner rank.
+        for param_idx in 0..n_params {
+            let owner = self.param_owners[param_idx];
+            let len = self.grads[owner][param_idx].data.len();
+            let mut sum = vec![0.0f32; len];
+            for rank in 0..world_size {
+                let g = &self.grads[rank][param_idx].data;
+                for j in 0..len {
+                    sum[j] += g[j];
+                }
+            }
+            if world_size > 1 {
+                for v in &mut sum {
+                    *v *= inv_world;
+                }
+            }
+            self.grads[owner][param_idx].data = sum;
+        }
+
+        // 2. Global gradient norm all-reduce (scalar sum of squared norms across owned shards).
+        let mut global_sq_sum = 0.0f64;
+        for rank in 0..world_size {
+            for &param_idx in self.optimizers[rank].owned_param_indices() {
+                for &val in &self.grads[rank][param_idx].data {
+                    global_sq_sum += (val as f64) * (val as f64);
+                }
+            }
+        }
+        let global_grad_norm = global_sq_sum.sqrt() as f32;
+
+        // 3. Sharded optimizer step: each rank updates ONLY its owned parameters.
+        let mut lr = 0.0f32;
+        for rank in 0..world_size {
+            let mut params = self.models[rank].params_mut();
+            let (_, rank_lr) = self.optimizers[rank].step_sharded_with_grad_norm(
+                &mut params,
+                &self.grads[rank],
+                global_grad_norm,
+            );
+            lr = rank_lr;
+        }
+
+        // 4. All-gather updated parameter shards so all ranks hold bit-exact identical weights.
+        let mut model_refs: Vec<&mut Transformer> = self.models.iter_mut().collect();
+        AdamW::all_gather_params(&mut model_refs, &self.param_owners);
+
+        (global_grad_norm, lr)
+    }
+
+    /// Execute one full multi-rank ZeRO-1 DDP training step on CPU:
+    /// sample `world_size * per_rank_accum` micro-batches, run forward/backward per rank,
+    /// reduce-scatter gradients, step each sharded optimizer, and all-gather updated weights.
+    ///
+    /// Returns `(mean_loss, grad_norm, lr)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_step<D: BatchSource>(
+        &mut self,
+        dataset: &D,
+        batch_size: usize,
+        seq_len: usize,
+        per_rank_accum: usize,
+        doc_mask: bool,
+        eos_id: i32,
+        grad_checkpoint: bool,
+        rng: &mut Rng,
+    ) -> (f32, f32, f32) {
+        let per_rank_accum = per_rank_accum.max(1);
+        let mut total_loss = 0.0f32;
+
+        for rank in 0..self.world_size {
+            for g in &mut self.grads[rank] {
+                g.zero_grad();
+            }
+            let mut rank_loss = 0.0f32;
+            for _ in 0..per_rank_accum {
+                let (inputs, targets) = dataset.sample_batch(batch_size, seq_len, rng);
+                let doc_ids_buf = if doc_mask {
+                    Some(compute_doc_ids_batch(&inputs, batch_size, seq_len, eos_id))
+                } else {
+                    None
+                };
+                let doc_ids = doc_ids_buf.as_deref();
+                let (loss, _) = if grad_checkpoint {
+                    self.models[rank].forward_backward_checkpointed_masked(
+                        &inputs,
+                        &targets,
+                        batch_size,
+                        seq_len,
+                        IGNORE_INDEX,
+                        doc_ids,
+                        &mut self.grads[rank],
+                    )
+                } else {
+                    self.models[rank].forward_train_masked(
+                        &inputs,
+                        &targets,
+                        batch_size,
+                        seq_len,
+                        IGNORE_INDEX,
+                        doc_ids,
+                        &mut self.grads[rank],
+                    )
+                };
+                rank_loss += loss / per_rank_accum as f32;
+            }
+            if per_rank_accum > 1 {
+                let inv = 1.0f32 / per_rank_accum as f32;
+                for g in &mut self.grads[rank] {
+                    for v in &mut g.data {
+                        *v *= inv;
+                    }
+                }
+            }
+            total_loss += rank_loss / self.world_size as f32;
+        }
+
+        let (grad_norm, lr) = self.reduce_scatter_and_step();
+        (total_loss, grad_norm, lr)
+    }
+
+    /// Reconstruct a full (ZeRO-0) `AdamW` optimizer state by gathering each parameter's
+    /// moment buffers from its owner rank (used for portable `.hsf` checkpoint saving).
+    pub fn gather_full_optimizer(&self) -> AdamW {
+        let mut full = AdamW::new(&self.models[0], self.optimizers[0].config.clone());
+        full.step = self.optimizers[0].step;
+        for (param_idx, &owner) in self.param_owners.iter().enumerate() {
+            let src = &self.optimizers[owner];
+            if src.m[param_idx].len() == full.m[param_idx].len() {
+                full.m[param_idx].copy_from_slice(&src.m[param_idx]);
+            }
+            if src.v[param_idx].len() == full.v[param_idx].len() {
+                full.v[param_idx].copy_from_slice(&src.v[param_idx]);
+            }
+        }
+        full
+    }
+}
+
 /// Run causal language-model pretraining using `CudaDeviceTrainer` (when available) or host `AdamW`/`MuonAdamW`.
 pub fn train_pretrain<D: BatchSource>(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     dataset: &D,
 ) -> Result<Transformer, String> {
+    if train_cfg.zero_stage > 1 {
+        return Err(format!(
+            "Unsupported zero_stage {} (expected 0 or 1)",
+            train_cfg.zero_stage
+        ));
+    }
     let mut opt_cfg = AdamWConfig {
         lr: train_cfg.lr,
         min_lr: train_cfg.min_lr,
@@ -85,11 +355,34 @@ pub fn train_pretrain<D: BatchSource>(
     }
     if cuda_trainers.len() > 1 {
         println!(
-            "[Helium Pretrain] Multi-GPU DDP active on {} devices {:?} (grad_checkpoint={})",
+            "[Helium Pretrain] Multi-GPU DDP active on {} devices {:?} (grad_checkpoint={}, zero_stage={})",
             cuda_trainers.len(),
             devices,
-            train_cfg.grad_checkpoint
+            train_cfg.grad_checkpoint,
+            train_cfg.zero_stage
         );
+        if train_cfg.zero_stage == 1 {
+            let params = model.params();
+            let owners = partition_params(&params, &opt.config, cuda_trainers.len());
+            let mut per_rank_bytes = vec![0usize; cuda_trainers.len()];
+            let use_muon = opt.config.optimizer == OptimizerKind::Muon;
+            let n_params = params.len();
+            for (i, p) in params.iter().enumerate() {
+                let is_h2d = p.shape.len() == 2 && i > 0 && i + 1 < n_params;
+                let mult = if use_muon && is_h2d { 1 } else { 2 };
+                per_rank_bytes[owners[i]] += p.numel() * mult * std::mem::size_of::<f32>();
+            }
+            let total_b: usize = per_rank_bytes.iter().sum();
+            let max_b: usize = per_rank_bytes.iter().copied().max().unwrap_or(1);
+            let factor = total_b as f64 / max_b.max(1) as f64;
+            println!(
+                "[Helium Pretrain] ZeRO-1 across {} ranks: {:.1}x smaller optimizer state per device ({:.2} MB/rank peak vs {:.2} MB ZeRO-0)",
+                cuda_trainers.len(),
+                factor,
+                max_b as f64 / (1024.0 * 1024.0),
+                total_b as f64 / (1024.0 * 1024.0),
+            );
+        }
     } else if cuda_trainers.len() == 1 {
         println!(
             "[Helium Pretrain] GPU-resident CUDA trainer active on device {} (zero per-op PCIe copies, grad_checkpoint={})",
@@ -98,9 +391,25 @@ pub fn train_pretrain<D: BatchSource>(
         );
     }
 
-    let n_dev = cuda_trainers.len().max(1);
+    // Host multi-rank ZeRO-1 DDP coordinator when CUDA is not active and zero_stage == 1 with >1 devices.
+    let mut zero1_coord: Option<Zero1DdpCoordinator> =
+        if cuda_trainers.is_empty() && train_cfg.zero_stage == 1 && devices.len() > 1 {
+            let coord = Zero1DdpCoordinator::from_resumed(model.clone(), &opt, devices.len());
+            coord.log_vram_savings();
+            Some(coord)
+        } else {
+            None
+        };
+
+    let n_dev = if cuda_trainers.len() > 1 {
+        cuda_trainers.len()
+    } else if let Some(ref coord) = zero1_coord {
+        coord.world_size
+    } else {
+        1
+    };
     let per_dev_accum = (train_cfg.grad_accum_steps + n_dev - 1) / n_dev;
-    let total_micro_batches = if cuda_trainers.len() > 1 {
+    let total_micro_batches = if n_dev > 1 {
         per_dev_accum * n_dev
     } else {
         train_cfg.grad_accum_steps
@@ -112,13 +421,14 @@ pub fn train_pretrain<D: BatchSource>(
         OptimizerKind::Muon => "muon",
     };
     println!(
-        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={} | opt={} | doc_mask={}",
+        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={} | opt={} | doc_mask={} | zero_stage={}",
         model.config.param_count(),
         train_cfg.steps,
         tokens_per_step,
         train_cfg.seq_len,
         opt_label,
-        train_cfg.doc_mask
+        train_cfg.doc_mask,
+        train_cfg.zero_stage
     );
 
     let start_step = opt.step;
@@ -176,7 +486,21 @@ pub fn train_pretrain<D: BatchSource>(
     for step in (start_step + 1)..=train_cfg.steps {
         let t0 = Instant::now();
         let mut total_loss = 0.0f32;
-        if cuda_trainers.len() == 1 {
+        let mut zero1_step_out: Option<(f32, f32)> = None;
+        if let Some(ref mut coord) = zero1_coord {
+            let (loss, gn, lr) = coord.train_step(
+                dataset,
+                train_cfg.batch_size,
+                train_cfg.seq_len,
+                per_dev_accum,
+                train_cfg.doc_mask,
+                train_cfg.eos_id,
+                train_cfg.grad_checkpoint,
+                &mut rng,
+            );
+            total_loss = loss;
+            zero1_step_out = Some((gn, lr));
+        } else if cuda_trainers.len() == 1 {
             // Single-GPU fast path (zero thread/allreduce overhead).
             let ct = &cuda_trainers[0];
             ct.zero_grad();
@@ -302,7 +626,9 @@ pub fn train_pretrain<D: BatchSource>(
             }
         }
 
-        let (grad_norm, lr) = if cuda_trainers.len() == 1 {
+        let (grad_norm, lr) = if let Some((gn, lr)) = zero1_step_out {
+            (gn, lr)
+        } else if cuda_trainers.len() == 1 {
             opt.step += 1;
             let lr = opt.current_lr();
             let inv = 1.0 / train_cfg.grad_accum_steps as f32;
@@ -417,7 +743,8 @@ pub fn train_pretrain<D: BatchSource>(
                             train_cfg.seq_len,
                             train_cfg.eos_id,
                         );
-                        model.forward_loss_masked(
+                        let eval_model = zero1_coord.as_ref().map(|c| &c.models[0]).unwrap_or(&model);
+                        eval_model.forward_loss_masked(
                             &vi,
                             &vt,
                             train_cfg.batch_size,
@@ -426,7 +753,8 @@ pub fn train_pretrain<D: BatchSource>(
                             Some(&vdoc),
                         )
                     } else {
-                        model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
+                        let eval_model = zero1_coord.as_ref().map(|c| &c.models[0]).unwrap_or(&model);
+                        eval_model.forward_loss(&vi, &vt, train_cfg.batch_size, train_cfg.seq_len, IGNORE_INDEX)
                     };
                     sum += l as f64 * v as f64;
                     cnt += v;
@@ -455,18 +783,28 @@ pub fn train_pretrain<D: BatchSource>(
             }
             if vloss < best_val_loss {
                 best_val_loss = vloss;
-                if let Some(ct) = cuda_trainers.first() {
-                    sync_cuda_trainer(ct, &mut model, &mut opt);
+                if let Some(ref coord) = zero1_coord {
+                    let gathered = coord.gather_full_optimizer();
+                    let _ = save_checkpoint(&best_path, &coord.models[0], Some(&gathered));
+                } else {
+                    if let Some(ct) = cuda_trainers.first() {
+                        sync_cuda_trainer(ct, &mut model, &mut opt);
+                    }
+                    let _ = save_checkpoint(&best_path, &model, Some(&opt));
                 }
-                let _ = save_checkpoint(&best_path, &model, Some(&opt));
             }
         }
 
         if train_cfg.save_every > 0 && step % train_cfg.save_every == 0 {
-            if let Some(ct) = cuda_trainers.first() {
-                sync_cuda_trainer(ct, &mut model, &mut opt);
+            if let Some(ref coord) = zero1_coord {
+                let gathered = coord.gather_full_optimizer();
+                save_checkpoint(&train_cfg.checkpoint_out, &coord.models[0], Some(&gathered))?;
+            } else {
+                if let Some(ct) = cuda_trainers.first() {
+                    sync_cuda_trainer(ct, &mut model, &mut opt);
+                }
+                save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
             }
-            save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
             if let Some(cur) = dataset.snapshot_cursor(step, &rng) {
                 let _ = cur.save(&cursor_path);
             }
@@ -474,7 +812,11 @@ pub fn train_pretrain<D: BatchSource>(
         }
     }
 
-    if let Some(ct) = cuda_trainers.first() {
+    if let Some(coord) = zero1_coord {
+        let gathered = coord.gather_full_optimizer();
+        model = coord.models.into_iter().next().unwrap();
+        opt = gathered;
+    } else if let Some(ct) = cuda_trainers.first() {
         sync_cuda_trainer(ct, &mut model, &mut opt);
     }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
@@ -497,8 +839,16 @@ pub(crate) fn create_cuda_trainer_on_device(
     let params = model.params();
     let param_ptrs: Vec<*const f32> = params.iter().map(|p| p.data.as_ptr()).collect();
     let param_sizes: Vec<i64> = params.iter().map(|p| p.data.len() as i64).collect();
-    let m_ptrs: Vec<*const f32> = opt.m.iter().map(|v| v.as_ptr()).collect();
-    let v_ptrs: Vec<*const f32> = opt.v.iter().map(|v| v.as_ptr()).collect();
+    let m_ptrs: Vec<*const f32> = opt
+        .m
+        .iter()
+        .map(|v| if v.is_empty() { std::ptr::null() } else { v.as_ptr() })
+        .collect();
+    let v_ptrs: Vec<*const f32> = opt
+        .v
+        .iter()
+        .map(|v| if v.is_empty() { std::ptr::null() } else { v.as_ptr() })
+        .collect();
     let c = &model.config;
     unsafe {
         helium_kernels::CudaDeviceTrainer::new_on_device(
@@ -536,8 +886,16 @@ pub(crate) fn create_cuda_trainer(
 pub(crate) fn sync_cuda_trainer(ct: &helium_kernels::CudaDeviceTrainer, model: &mut Transformer, opt: &mut AdamW) {
     let mut params = model.params_mut();
     let mut param_ptrs: Vec<*mut f32> = params.iter_mut().map(|p| p.data.as_mut_ptr()).collect();
-    let mut m_ptrs: Vec<*mut f32> = opt.m.iter_mut().map(|v| v.as_mut_ptr()).collect();
-    let mut v_ptrs: Vec<*mut f32> = opt.v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let mut m_ptrs: Vec<*mut f32> = opt
+        .m
+        .iter_mut()
+        .map(|v| if v.is_empty() { std::ptr::null_mut() } else { v.as_mut_ptr() })
+        .collect();
+    let mut v_ptrs: Vec<*mut f32> = opt
+        .v
+        .iter_mut()
+        .map(|v| if v.is_empty() { std::ptr::null_mut() } else { v.as_mut_ptr() })
+        .collect();
     unsafe {
         ct.sync_to_host(&mut param_ptrs, &mut m_ptrs, &mut v_ptrs);
     }
@@ -828,5 +1186,126 @@ mod tests {
         let _ = std::fs::remove_file(tmp.with_extension("metrics.jsonl"));
         let _ = std::fs::remove_file(tmp.with_extension("best.hsf"));
         let _ = std::fs::remove_file(tmp.with_extension("cursor.json"));
+    }
+
+    #[test]
+    fn test_zero1_ddp_coordinator_matches_single_rank_pretrain() {
+        let mut model_cfg = ModelConfig::nano(64);
+        model_cfg.dim = 32;
+        model_cfg.hidden_dim = 64;
+        model_cfg.n_layers = 2;
+        model_cfg.n_heads = 4;
+        model_cfg.n_kv_heads = 2;
+        model_cfg.head_dim = 8;
+        model_cfg.max_seq_len = 16;
+        model_cfg.tie_word_embeddings = false;
+
+        let opt_cfg = AdamWConfig {
+            lr: 8e-3,
+            min_lr: 8e-4,
+            warmup_steps: 1,
+            total_steps: 10,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            optimizer: OptimizerKind::AdamW,
+            ..Default::default()
+        };
+
+        let base_model = Transformer::new(model_cfg, 77).unwrap();
+        let mut z0_model = base_model.clone();
+        let mut z0_opt = AdamW::new(&z0_model, opt_cfg.clone());
+        let mut z0_grads = z0_model.alloc_grads();
+
+        let mut coord = Zero1DdpCoordinator::new(base_model, opt_cfg, 2);
+        assert!(
+            coord.optimizer_vram_reduction() > 1.5,
+            "Expected >1.5x optimizer VRAM reduction across 2 ranks, got {:.2}x",
+            coord.optimizer_vram_reduction()
+        );
+        assert_eq!(
+            coord.total_optimizer_bytes(),
+            z0_opt.optimizer_state_bytes()
+        );
+
+        let src = PackedDocSource { eos_id: 1 };
+        let mut rng_z0 = Rng::new(2026);
+        let mut rng_z1 = Rng::new(2026);
+
+        let batch_size = 2;
+        let seq_len = 12;
+        let mut z0_losses = Vec::new();
+        let mut z1_losses = Vec::new();
+
+        for step in 0..6 {
+            // ZeRO-0 single-rank with grad_accum_steps = 2 (identical micro-batch stream).
+            for g in &mut z0_grads {
+                g.zero_grad();
+            }
+            let mut z0_loss = 0.0f32;
+            for _ in 0..2 {
+                let (inp, tgt) = src.sample_batch(batch_size, seq_len, &mut rng_z0);
+                let (l, _) = z0_model.forward_train_masked(
+                    &inp,
+                    &tgt,
+                    batch_size,
+                    seq_len,
+                    IGNORE_INDEX,
+                    None,
+                    &mut z0_grads,
+                );
+                z0_loss += l * 0.5;
+            }
+            for g in &mut z0_grads {
+                for v in &mut g.data {
+                    *v *= 0.5;
+                }
+            }
+            let (gn0, lr0) = z0_opt.step(&mut z0_model, &z0_grads);
+            z0_losses.push(z0_loss);
+
+            // ZeRO-1 2-rank DDP coordinator with per_rank_accum = 1.
+            let (z1_loss, gn1, lr1) =
+                coord.train_step(&src, batch_size, seq_len, 1, false, 1, false, &mut rng_z1);
+            z1_losses.push(z1_loss);
+
+            assert!(
+                (z0_loss - z1_loss).abs() < 1e-5,
+                "step {step} loss mismatch: z0={z0_loss:.6} vs z1={z1_loss:.6}"
+            );
+            assert!(
+                (gn0 - gn1).abs() < 1e-5,
+                "step {step} grad_norm mismatch: z0={gn0:.6} vs z1={gn1:.6}"
+            );
+            assert!((lr0 - lr1).abs() < 1e-9, "step {step} lr mismatch");
+        }
+
+        // Loss should drop over the 6 steps.
+        assert!(
+            z1_losses.last().unwrap() < z1_losses.first().unwrap(),
+            "Expected ZeRO-1 loss to drop: {:.4} -> {:.4}",
+            z1_losses[0],
+            z1_losses.last().unwrap()
+        );
+
+        // Both ranks must hold bit-exact identical weights and match ZeRO-0 (< 1e-6).
+        let p_z0 = z0_model.params();
+        let p_r0 = coord.models[0].params();
+        let p_r1 = coord.models[1].params();
+        for i in 0..p_z0.len() {
+            assert_eq!(
+                p_r0[i].data, p_r1[i].data,
+                "rank 0 and rank 1 weights diverged on param {i}"
+            );
+            let max_diff = p_z0[i]
+                .data
+                .iter()
+                .zip(p_r0[i].data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "ZeRO-1 param {i} diverged from ZeRO-0: max_diff={max_diff:.3e}"
+            );
+        }
     }
 }

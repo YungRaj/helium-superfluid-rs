@@ -15,7 +15,9 @@ pub use dataset::{
     snapshot_rng_state, BatchSource, DatasetCursor, MmapTokenDataset, SftDataset, SftExample,
     ShardedMmapDataset, TokenDataset, IGNORE_INDEX,
 };
-pub use pretrain::{cuda_attn_bench, cuda_attn_selftest, cuda_selftest, train_pretrain};
+pub use pretrain::{
+    cuda_attn_bench, cuda_attn_selftest, cuda_selftest, train_pretrain, Zero1DdpCoordinator,
+};
 pub use rl::{train_dpo, train_grpo};
 pub use sft::{train_lora, train_lora_adapter, train_sft};
 
@@ -73,6 +75,8 @@ pub struct TrainConfig {
     pub doc_mask: bool,
     /// End-of-sequence token ID used to split packed documents when `doc_mask` is enabled.
     pub eos_id: i32,
+    /// ZeRO optimizer sharding stage (`0` = standard DDP, `1` = ZeRO-1 optimizer state sharding).
+    pub zero_stage: u8,
 }
 
 impl Default for TrainConfig {
@@ -102,6 +106,7 @@ impl Default for TrainConfig {
             muon_momentum: 0.95,
             doc_mask: false,
             eos_id: helium_tokenizer::EOS_ID,
+            zero_stage: 0,
         }
     }
 }
@@ -584,6 +589,7 @@ mod tests {
             muon_momentum: 0.95,
             doc_mask: true,
             eos_id: EOS_ID,
+            zero_stage: 0,
         };
         let _m1 = train_pretrain(cfg.clone(), tcfg1.clone(), &ds).unwrap();
         assert!(ckpt.is_file(), "Checkpoint not written");

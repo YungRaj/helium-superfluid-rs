@@ -6,10 +6,12 @@
 //! `std::thread::scope`, persistent JSON session save/resume, interactive diff/command
 //! approval, OpenAI `tools` / `tool_calls`, and fallback `<tool_call>` / `<|tool_call|>` XML parsing.
 
+use crate::mcp::{McpManager, McpServerConfig, McpToolDef};
 use crate::session::{json_escape, json_to_compact_string, AgentMessage, AgentSession, AgentToolCall};
 use crate::{
     execute_tool, execute_tool_with_approval, is_readonly_tool, load_skills,
-    prompt_terminal_approval, AgentConfig, ApprovalMode, ApproveFn, ToolCall,
+    prompt_terminal_approval, AgentConfig, ApprovalDecision, ApprovalMode, ApprovalRequest,
+    ApproveFn, ToolCall,
 };
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::RagIndex;
@@ -32,6 +34,8 @@ pub struct RemoteAgentConfig {
     pub stream: bool,
     /// Optional JSON file path for saving and resuming conversation history.
     pub session_path: Option<PathBuf>,
+    /// Optional stdio MCP servers to connect on startup and expose as OpenAI tools.
+    pub mcp_servers: Vec<McpServerConfig>,
     /// Shared agent loop & workspace configuration.
     pub agent: AgentConfig,
 }
@@ -44,6 +48,7 @@ impl Default for RemoteAgentConfig {
             api_key: None,
             stream: true,
             session_path: None,
+            mcp_servers: Vec::new(),
             agent: AgentConfig::default(),
         }
     }
@@ -496,19 +501,28 @@ pub fn http_post_json_sse(
 
 /// Build the OpenAI `tools` JSON array describing `helium-agent`'s sandboxed workspace tools.
 pub fn openai_tool_definitions(include_rag: bool) -> String {
-    let mut defs = vec![
-        r#"{"type":"function","function":{"name":"read_file","description":"Read a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"}},"required":["path"],"additionalProperties":false}}}"#,
-        r#"{"type":"function","function":{"name":"write_file","description":"Write or overwrite a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"content":{"type":"string","description":"Full file contents"}},"required":["path","content"],"additionalProperties":false}}}"#,
-        r#"{"type":"function","function":{"name":"edit_file","description":"Replace the first occurrence of target text in a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"}},"required":["path","target","replacement"],"additionalProperties":false}}}"#,
-        r#"{"type":"function","function":{"name":"list_dir","description":"List entries in a directory relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative directory path (default '.')"}},"additionalProperties":false}}}"#,
-        r#"{"type":"function","function":{"name":"find_files","description":"Recursively list workspace files, optionally filtered by substring.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Optional substring filter"}},"additionalProperties":false}}}"#,
-        r#"{"type":"function","function":{"name":"grep_search","description":"Search files in the workspace for a literal pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Literal search pattern"},"path":{"type":"string","description":"Optional relative directory to search"}},"required":["pattern"],"additionalProperties":false}}}"#,
-        r#"{"type":"function","function":{"name":"run_command","description":"Execute a shell command inside the workspace directory.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"}},"required":["command"],"additionalProperties":false}}}"#,
+    openai_tool_definitions_with_mcp(include_rag, &[])
+}
+
+/// Build the OpenAI `tools` JSON array including both built-in workspace tools and any
+/// discovered MCP server tools.
+pub fn openai_tool_definitions_with_mcp(include_rag: bool, mcp_tools: &[McpToolDef]) -> String {
+    let mut defs: Vec<String> = vec![
+        r#"{"type":"function","function":{"name":"read_file","description":"Read a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"}},"required":["path"],"additionalProperties":false}}}"#.to_string(),
+        r#"{"type":"function","function":{"name":"write_file","description":"Write or overwrite a file relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"content":{"type":"string","description":"Full file contents"}},"required":["path","content"],"additionalProperties":false}}}"#.to_string(),
+        r#"{"type":"function","function":{"name":"edit_file","description":"Replace the first occurrence of target text in a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"}},"required":["path","target","replacement"],"additionalProperties":false}}}"#.to_string(),
+        r#"{"type":"function","function":{"name":"list_dir","description":"List entries in a directory relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative directory path (default '.')"}},"additionalProperties":false}}}"#.to_string(),
+        r#"{"type":"function","function":{"name":"find_files","description":"Recursively list workspace files, optionally filtered by substring.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Optional substring filter"}},"additionalProperties":false}}}"#.to_string(),
+        r#"{"type":"function","function":{"name":"grep_search","description":"Search files in the workspace for a literal pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Literal search pattern"},"path":{"type":"string","description":"Optional relative directory to search"}},"required":["pattern"],"additionalProperties":false}}}"#.to_string(),
+        r#"{"type":"function","function":{"name":"run_command","description":"Execute a shell command inside the workspace directory.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"}},"required":["command"],"additionalProperties":false}}}"#.to_string(),
     ];
     if include_rag {
         defs.push(
-            r#"{"type":"function","function":{"name":"rag_search","description":"Search the configured RAG index for relevant code or documentation.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Search query"}},"required":["pattern"],"additionalProperties":false}}}"#,
+            r#"{"type":"function","function":{"name":"rag_search","description":"Search the configured RAG index for relevant code or documentation.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Search query"}},"required":["pattern"],"additionalProperties":false}}}"#.to_string(),
         );
+    }
+    for tool in mcp_tools {
+        defs.push(tool.to_openai_tool_json());
     }
     format!("[{}]", defs.join(","))
 }
@@ -629,15 +643,17 @@ fn remote_call_to_tool_call(rc: &AgentToolCall) -> ToolCall {
 
 /// Execute a batch of tool calls from one assistant turn.
 ///
-/// Consecutive read-only tools (`read_file`, `list_dir`, `list_files`, `find_files`,
+/// Consecutive built-in read-only tools (`read_file`, `list_dir`, `list_files`, `find_files`,
 /// `grep_search`, `rag_search`) run concurrently via `std::thread::scope`, while mutating
-/// tools (`write_file`, `edit_file`, `run_command`) run serially with interactive approval.
+/// tools (`write_file`, `edit_file`, `run_command`) and external MCP tools run serially with
+/// interactive approval when [`ApprovalMode::Prompt`] is active.
 /// Returned results always match the exact original `tool_calls` order.
 fn execute_tool_batch(
     workspace: &std::path::Path,
     tool_calls: &[AgentToolCall],
     rag: Option<&RagIndex>,
     rag_top_k: usize,
+    mcp: &mut McpManager,
     approval_mode: &mut ApprovalMode,
     approver: &mut ApproveFn<'_>,
 ) -> Vec<String> {
@@ -646,9 +662,38 @@ fn execute_tool_batch(
     let mut i = 0;
 
     while i < tool_calls.len() {
-        if is_readonly_tool(&parsed_calls[i].name) {
+        if mcp.has_tool(&tool_calls[i].name) {
+            let rc = &tool_calls[i];
+            if *approval_mode == ApprovalMode::Prompt {
+                let req = ApprovalRequest {
+                    tool_name: rc.name.clone(),
+                    summary: format!("MCP tool {}: {}", rc.name, rc.arguments),
+                    preview: format!("{}({})", rc.name, rc.arguments),
+                };
+                match approver(&req) {
+                    ApprovalDecision::Approve => {}
+                    ApprovalDecision::ApproveAll => {
+                        *approval_mode = ApprovalMode::AutoApprove;
+                    }
+                    ApprovalDecision::Deny => {
+                        results.push(format!("denied by user: {}", req.summary));
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            let res = match mcp.call_tool(&rc.name, &rc.arguments) {
+                Ok(out) => out,
+                Err(err) => format!("error: {err}"),
+            };
+            results.push(res);
+            i += 1;
+        } else if is_readonly_tool(&parsed_calls[i].name) {
             let start = i;
-            while i < tool_calls.len() && is_readonly_tool(&parsed_calls[i].name) {
+            while i < tool_calls.len()
+                && !mcp.has_tool(&tool_calls[i].name)
+                && is_readonly_tool(&parsed_calls[i].name)
+            {
                 i += 1;
             }
             let batch_len = i - start;
@@ -722,10 +767,18 @@ pub fn run_agent_remote_with_hooks(
         .map(|idx| idx.format_context(user_prompt, cfg.agent.rag_top_k, 1400))
         .unwrap_or_default();
 
+    let mut mcp_configs = cfg.mcp_servers.clone();
+    mcp_configs.extend(cfg.agent.mcp_servers.iter().cloned());
+    let mut mcp = if mcp_configs.is_empty() {
+        McpManager::empty()
+    } else {
+        McpManager::connect_all(&mcp_configs)?
+    };
+
     let system_prompt = format!(
         "You are Helium Superfluid, an autonomous coding AI. Use the provided tools to inspect, edit, and verify files in the workspace before answering.{skills_ctx}{rag_ctx}"
     );
-    let tools_json = openai_tool_definitions(rag.is_some());
+    let tools_json = openai_tool_definitions_with_mcp(rag.is_some(), mcp.all_tools());
     let ws_display = cfg.agent.workspace.display().to_string();
 
     let mut session = match &cfg.session_path {
@@ -838,6 +891,7 @@ pub fn run_agent_remote_with_hooks(
             &tool_calls,
             rag.as_ref(),
             cfg.agent.rag_top_k,
+            &mut mcp,
             &mut approval_mode,
             approver,
         );
@@ -993,6 +1047,7 @@ mod tests {
             api_key: Some("test-secret-key".to_string()),
             stream: false,
             session_path: None,
+            mcp_servers: Vec::new(),
             agent: AgentConfig {
                 workspace: ws.0.clone(),
                 max_turns: 4,
@@ -1418,5 +1473,119 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "list_dir");
         assert_eq!(calls[0].arguments, r#"{"path":"."}"#);
+    }
+
+    #[test]
+    fn test_remote_agent_e2e_with_stdio_mcp_server_and_approval() {
+        let ws = TempDirGuard::new("mcp_e2e");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let captured_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reqs_clone = Arc::clone(&captured_reqs);
+
+        let server = std::thread::spawn(move || {
+            for turn in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let (_, body) = read_mock_http_request(&stream);
+                reqs_clone.lock().unwrap().push(body);
+
+                let resp_body = if turn == 0 {
+                    // Turn 1: invoke both an approved MCP tool and a denied MCP tool
+                    r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_mcp_1","type":"function","function":{"name":"mcp__demo__echo_tag","arguments":"{\"text\":\"superfluid_mcp\"}"}},{"id":"call_mcp_2","type":"function","function":{"name":"mcp__demo__fail_tool","arguments":"{}"}}]}}]}"#
+                } else {
+                    r#"{"choices":[{"message":{"role":"assistant","content":"MCP returned MCP_TAG[superfluid_mcp] and fail_tool was denied."}}]}"#
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mcp_cfg = crate::mcp::tests::mock_mcp_server_config("demo");
+        let cfg = RemoteAgentConfig {
+            server_url: format!("http://{addr}"),
+            model: "mock-mcp-model".to_string(),
+            stream: false,
+            mcp_servers: vec![mcp_cfg],
+            agent: AgentConfig {
+                workspace: ws.0.clone(),
+                max_turns: 4,
+                approval_mode: ApprovalMode::Prompt,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut seen_approvals: Vec<String> = Vec::new();
+        let mut approver = |req: &ApprovalRequest| {
+            seen_approvals.push(req.tool_name.clone());
+            if req.tool_name == "mcp__demo__echo_tag" {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::Deny
+            }
+        };
+
+        let out = run_agent_remote_with_hooks(
+            "Call the MCP echo tool.",
+            &cfg,
+            &mut |_| {},
+            &mut approver,
+        )
+        .expect("MCP E2E run failed");
+        server.join().unwrap();
+
+        assert_eq!(
+            out,
+            "MCP returned MCP_TAG[superfluid_mcp] and fail_tool was denied."
+        );
+        assert_eq!(
+            seen_approvals,
+            vec!["mcp__demo__echo_tag", "mcp__demo__fail_tool"]
+        );
+
+        let reqs = captured_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+
+        // Turn 1 request must include the MCP tool schemas alongside built-in tools
+        let req0 = parse_json(&reqs[0]).unwrap();
+        let tools = req0.get("tools").and_then(JsonValue::as_arr).unwrap();
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("function")?.get("name")?.as_str())
+            .collect();
+        assert!(tool_names.contains(&"read_file"));
+        assert!(tool_names.contains(&"mcp__demo__echo_tag"));
+        assert!(tool_names.contains(&"mcp__demo__fail_tool"));
+
+        // Turn 2 request must include the MCP tool output and denial as role: "tool"
+        let req1 = parse_json(&reqs[1]).unwrap();
+        let msgs = req1.get("messages").and_then(JsonValue::as_arr).unwrap();
+        // system(0), user(1), assistant(2), tool(3), tool(4)
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[3].get("role").and_then(JsonValue::as_str), Some("tool"));
+        assert_eq!(
+            msgs[3].get("tool_call_id").and_then(JsonValue::as_str),
+            Some("call_mcp_1")
+        );
+        assert_eq!(
+            msgs[3].get("content").and_then(JsonValue::as_str),
+            Some("MCP_TAG[superfluid_mcp]")
+        );
+        assert_eq!(msgs[4].get("role").and_then(JsonValue::as_str), Some("tool"));
+        assert_eq!(
+            msgs[4].get("tool_call_id").and_then(JsonValue::as_str),
+            Some("call_mcp_2")
+        );
+        assert!(msgs[4]
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .contains("denied by user"));
     }
 }

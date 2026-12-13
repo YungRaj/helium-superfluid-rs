@@ -621,6 +621,9 @@ pub fn cmd_preflight(args: &[String]) -> Result<(), String> {
     // GPU memory estimate for the GPU-resident CUDA trainer (fp32 params/grads/Adam moments plus
     // per-row activations kept for backward), so batch sizes that would OOM are caught up front.
     {
+        let train_cfg_mem = parse_train_cfg(args, "unused.hsf").unwrap_or_default();
+        let world_size = train_cfg_mem.devices.len().max(1);
+        let zero_stage = train_cfg_mem.zero_stage;
         let rows = (batch_size * seq_len) as f64;
         let (d, h, v) = (cfg.dim as f64, cfg.hidden_dim as f64, cfg.vocab_size as f64);
         let q = (cfg.n_heads * cfg.head_dim) as f64;
@@ -628,15 +631,22 @@ pub fn cmd_preflight(args: &[String]) -> Result<(), String> {
         let per_layer = 4.0 * d + 3.0 * q + 3.0 * kv + 3.0 * h + 2.0 * cfg.n_heads as f64 + 4.0;
         let global = 2.0 * v + 6.0 * d + 3.0 * h + 3.0 * q + 3.0 * kv;
         let act_bytes = rows * 4.0 * (cfg.n_layers as f64 * per_layer + global);
-        let param_bytes = params as f64 * 16.0;
+        let opt_bytes_per_param = if zero_stage == 1 && world_size > 1 {
+            8.0 / world_size as f64
+        } else {
+            8.0
+        };
+        let param_bytes = params as f64 * (8.0 + opt_bytes_per_param);
         let total_gb = (act_bytes + param_bytes) / 1e9;
         let gpu_gb: f64 = get_arg(args, "--gpu-mem-gb").and_then(|v| v.parse().ok()).unwrap_or(80.0);
         println!(
-            "  gpu memory estimate : {:.1} GB (activations {:.1} GB @ {} rows/micro-batch + weights/grads/Adam {:.2} GB) of {:.0} GB",
+            "  gpu memory estimate : {:.1} GB (activations {:.1} GB @ {} rows/micro-batch + weights/grads/Adam {:.2} GB, zero_stage={}, devices={}) of {:.0} GB",
             total_gb,
             act_bytes / 1e9,
             batch_size * seq_len,
             param_bytes / 1e9,
+            zero_stage,
+            world_size,
             gpu_gb
         );
         if total_gb > 0.9 * gpu_gb {

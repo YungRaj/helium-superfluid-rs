@@ -56,6 +56,7 @@ COMMANDS
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
             [--prefix-cache-mb 256] [--no-prefix-cache]
+            [--adapters name=path[,name2=path2]] (repeatable; multi-LoRA hot-swapping via OpenAI "model" field)
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
             (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
 
@@ -79,6 +80,19 @@ pub struct Args(pub Vec<String>);
 impl Args {
     pub fn get(&self, k: &str) -> Option<String> {
         self.0.windows(2).find(|w| w[0] == k).map(|w| w[1].clone())
+    }
+    pub fn get_all(&self, k: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < self.0.len() {
+            if self.0[i] == k {
+                out.push(self.0[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
     pub fn has(&self, k: &str) -> bool {
         self.0.iter().any(|a| a == k)
@@ -1537,27 +1551,74 @@ impl WithDeepSeekTrainer for DeepSeekGrpoCmd {
 
 // ------------------------------------------------------------------------------------------------ serve
 
+/// Parse repeatable and/or comma-separated `--adapters name=path[,name2=path2]` specifications.
+pub fn parse_adapters(a: &Args) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for raw in a.get_all("--adapters") {
+        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, path) = item
+                .split_once('=')
+                .ok_or_else(|| format!("--adapters: expected name=path, got '{item}'"))?;
+            let name = name.trim();
+            let path = path.trim();
+            if name.is_empty() || path.is_empty() {
+                return Err(format!("--adapters: empty name or path in '{item}'"));
+            }
+            if name == "base" {
+                return Err("--adapters: 'base' is reserved for the frozen base model".into());
+            }
+            if out.iter().any(|(n, _)| n == name) {
+                return Err(format!("--adapters: duplicate adapter name '{name}'"));
+            }
+            out.push((name.to_string(), PathBuf::from(path)));
+        }
+    }
+    Ok(out)
+}
+
 struct ServeWorker {
     stream_chunk: usize,
     prefix_cache_mb: usize,
     prefix_stats: Arc<serve::PrefixCacheCounters>,
+    adapters: Vec<(String, PathBuf)>,
+    has_default_adapter: bool,
     jobs: std::sync::mpsc::Receiver<serve::Job>,
-    ready: std::sync::mpsc::Sender<Result<(chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>), String>>,
+    ready: std::sync::mpsc::Sender<Result<(chat::MoeTokenizer, chat::ChatTemplate, Vec<i32>, Vec<String>), String>>,
 }
 
 impl WithEngine for ServeWorker {
     type Out = ();
     fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
         eng.model.set_prefix_cache_mb(self.prefix_cache_mb);
-        let _ = self.ready.send(Ok((eng.tok.clone(), eng.tmpl.clone(), eng.stops.clone())));
-        serve::worker_loop_with_stats(&mut eng, self.jobs, self.stream_chunk, Some(&self.prefix_stats));
+        for (name, path) in &self.adapters {
+            let id = eng.model.register_lora_adapter(name, path)?;
+            println!("[moe serve] registered LoRA adapter '{name}' (id={id}) from {}", path.display());
+        }
+        if !self.adapters.is_empty() && !self.has_default_adapter {
+            eng.model.select_lora_adapter(None)?;
+        }
+        let registered = eng.model.registered_adapters();
+        let _ = self.ready.send(Ok((eng.tok.clone(), eng.tmpl.clone(), eng.stops.clone(), registered)));
+        serve::worker_loop_with_options(&mut eng, self.jobs, self.stream_chunk, Some(&self.prefix_stats), self.has_default_adapter);
         Ok(())
     }
 }
 
 /// Start the model worker thread and build the HTTP-side engine handle.
 pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread::JoinHandle<()>), String> {
-    let o = ModelOpts::parse(a)?;
+    let mut o = ModelOpts::parse(a)?;
+    let adapters = parse_adapters(a)?;
+    let has_default_adapter = o.adapter.is_some();
+    if !adapters.is_empty() && o.adapter.is_none() && !a.has("--lora-r") && !a.has("--lora-targets") {
+        let cfg = o.config()?;
+        let first_path = &adapters[0].1;
+        let first_set = if first_path.is_dir() {
+            helium_moe::LoraSet::import_peft(first_path, &cfg)?
+        } else {
+            helium_moe::LoraSet::load(first_path, &cfg)?.0
+        };
+        o.lora = first_set.config;
+    }
     let (jtx, jrx) = std::sync::mpsc::channel();
     let (rtx, rrx) = std::sync::mpsc::channel();
     let stream_chunk: usize = a.num("--stream-chunk", 16)?;
@@ -1569,12 +1630,25 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
     let worker_stats = Arc::clone(&prefix_stats);
     let h = std::thread::spawn(move || {
         let ready = rtx.clone();
-        if let Err(e) = dispatch(&o2, mb, ms, ServeWorker { stream_chunk, prefix_cache_mb, prefix_stats: worker_stats, jobs: jrx, ready: rtx }) {
+        if let Err(e) = dispatch(
+            &o2,
+            mb,
+            ms,
+            ServeWorker {
+                stream_chunk,
+                prefix_cache_mb,
+                prefix_stats: worker_stats,
+                adapters,
+                has_default_adapter,
+                jobs: jrx,
+                ready: rtx,
+            },
+        ) {
             let _ = ready.send(Err(e.clone()));
             eprintln!("[moe serve] worker error: {e}");
         }
     });
-    let (tok, tmpl, stops) = rrx.recv().map_err(|_| "model worker exited during load")??;
+    let (tok, tmpl, stops, registered_adapters) = rrx.recv().map_err(|_| "model worker exited during load")??;
     let cfg = o.config()?;
     let engine = serve::MoeChat {
         tx: std::sync::Mutex::new(jtx),
@@ -1582,6 +1656,7 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
         tmpl,
         stops,
         model_id: a.get("--model-id").unwrap_or_else(|| o.base_model_name()),
+        adapters: registered_adapters,
         backend: o.backend.clone(),
         max_ctx: a.num("--max-ctx", cfg.max_position_embeddings.min(32768))?,
         default_think: !a.has("--no-think"),
@@ -1621,5 +1696,5 @@ fn cmd_serve(a: &Args) -> Result<(), String> {
         return helium_serve::serve_engine(&addr, engine);
     }
     let (engine, _h) = start_serve_engine(a)?;
-    helium_serve::serve_engine(&addr, engine)
+    serve::serve_moe_engine(&addr, engine)
 }

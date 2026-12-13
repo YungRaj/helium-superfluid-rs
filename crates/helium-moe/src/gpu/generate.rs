@@ -29,6 +29,8 @@ pub struct KvPrefixSnapshot {
     pub dtype: KvDtype,
     /// Whether LoRA adapters were enabled when this snapshot was computed.
     pub lora_enabled: bool,
+    /// Active LoRA adapter ID (`0` when LoRA is disabled / base model).
+    pub adapter_id: u64,
     /// Optimizer step count when this snapshot was computed.
     pub adam_step: u64,
     /// Per-partition, per-layer raw K page bytes: `k_pages[pi][j]` has `n_pages * page_bytes` bytes.
@@ -147,10 +149,14 @@ impl PrefixCache {
 
     /// Like [`Self::longest_prefix_match`], restricted to snapshots matching the active KV layout and model state.
     pub fn longest_prefix_match_compat(
-        &mut self, tokens: &[u32], page_size: usize, dtype: KvDtype, lora_enabled: bool, adam_step: u64,
+        &mut self, tokens: &[u32], page_size: usize, dtype: KvDtype, lora_enabled: bool, adapter_id: u64, adam_step: u64,
     ) -> Option<(&KvPrefixSnapshot, usize)> {
         self.longest_prefix_match_filtered(tokens, |s| {
-            s.page_size == page_size && s.dtype == dtype && s.lora_enabled == lora_enabled && s.adam_step == adam_step
+            s.page_size == page_size
+                && s.dtype == dtype
+                && s.lora_enabled == lora_enabled
+                && s.adapter_id == adapter_id
+                && s.adam_step == adam_step
         })
     }
 
@@ -195,12 +201,13 @@ impl PrefixCache {
         if !self.is_enabled() || snapshot.len < self.min_prefix_tokens || snapshot.bytes > self.max_bytes {
             return;
         }
-        // Replace an identical entry (same tokens + layout + weights) if already cached.
+        // Replace an identical entry (same tokens + layout + weights + adapter) if already cached.
         if let Some(pos) = self.entries.iter().position(|e| {
             e.tokens == snapshot.tokens
                 && e.page_size == snapshot.page_size
                 && e.dtype == snapshot.dtype
                 && e.lora_enabled == snapshot.lora_enabled
+                && e.adapter_id == snapshot.adapter_id
                 && e.adam_step == snapshot.adam_step
         }) {
             let old = self.entries.remove(pos);
@@ -304,7 +311,7 @@ pub(super) struct GenState {
     prefix_cache: PrefixCache,
 }
 
-type GraphKey = (usize, usize, bool);
+type GraphKey = (usize, usize, bool, u32);
 
 thread_local! {
     /// Tests: keep the decode batch composition like the graph path does, on any backend.
@@ -575,6 +582,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             page_bytes,
             dtype,
             lora_enabled: self.lora_enabled,
+            adapter_id: self.active_adapter_id(),
             adam_step: self.adam_step,
             k_pages,
             v_pages,
@@ -773,13 +781,14 @@ impl<B: Backend> GpuQwen3Moe<B> {
         let mut off = vec![0usize; seqs.len()];
         if self.genst.as_ref().is_some_and(|g| g.prefix_cache.is_enabled()) {
             let lora_on = self.lora_enabled;
+            let adapter_id = self.active_adapter_id();
             let step = self.adam_step;
             let g = self.genst.as_mut().unwrap();
             let ps = g.opts.page_size;
             let dtype = g.opts.kv_dtype();
             for (si, s) in seqs.iter().enumerate() {
                 let toks_u32: Vec<u32> = s.hist.iter().map(|&t| t as u32).collect();
-                if let Some((snap, matched_len)) = g.prefix_cache.longest_prefix_match_compat(&toks_u32, ps, dtype, lora_on, step) {
+                if let Some((snap, matched_len)) = g.prefix_cache.longest_prefix_match_compat(&toks_u32, ps, dtype, lora_on, adapter_id, step) {
                     Self::restore_prefix_pages(&self.be, &self.parts, &g.parts, table, s.id, snap, matched_len)?;
                     off[si] = matched_len;
                 }
@@ -905,7 +914,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             Capture,
             Replay,
         }
-        let key: GraphKey = (n, splits, self.lora_enabled);
+        let key: GraphKey = (n, splits, self.lora_enabled, self.scale.to_bits());
         let mode = {
             let want = self.graphs_wanted();
             let g = self.genst.as_mut().unwrap();
@@ -1220,6 +1229,7 @@ mod graph_path_tests {
             page_bytes: 16,
             dtype: helium_kernels::decode_gpu::KvDtype::F32,
             lora_enabled: true,
+            adapter_id: 1,
             adam_step: 0,
             k_pages: vec![vec![vec![0u8; bytes / 2]]],
             v_pages: vec![vec![vec![0u8; bytes - bytes / 2]]],
@@ -1351,5 +1361,133 @@ mod graph_path_tests {
             let warm_nolora = g_warm.generate_batch(std::slice::from_ref(&prompt2), 4, &greedy, 1, &[]).unwrap();
             assert_eq!(warm_nolora[0].tokens, cold_nolora[0].tokens, "{label}: LoRA-off tokens differ");
         }
+    }
+
+    #[test]
+    fn multi_lora_hot_swap_and_prefix_cache_isolation() {
+        let w = gpu_tiny_weights(0, 51).unwrap();
+        let init_lora = test_lora(&w.config, 52);
+        let alpha_lora = test_lora(&w.config, 101);
+        let mut beta_lora = test_lora(&w.config, 202);
+        // Distinct scale for beta to verify scale updates cleanly on hot-swap.
+        beta_lora.config.alpha = init_lora.config.alpha * 1.75;
+
+        let dir = std::env::temp_dir().join(format!("helium_multi_lora_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let alpha_path = dir.join("alpha.safetensors");
+        let beta_path = dir.join("beta.safetensors");
+        alpha_lora.save(&alpha_path, None).unwrap();
+        beta_lora.save(&beta_path, None).unwrap();
+
+        let opts = GpuOptions {
+            devices: vec![0, 1],
+            split: Some(vec![2, 2]),
+            max_batch: 2,
+            max_seq: 64,
+            lm_chunk: 4,
+            capacities: None,
+            micro_batches: 1,
+        };
+        let mut g = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &init_lora, &opts).unwrap();
+        g.set_gen_options(GenOptions { page_size: 4, kv_f32: true, ..Default::default() }).unwrap();
+        g.set_prefix_cache_mb(32);
+
+        let id_alpha = g.register_lora_adapter("alpha", &alpha_path).unwrap();
+        let id_beta = g.register_lora_adapter("beta", &beta_path).unwrap();
+        assert_ne!(id_alpha, 0);
+        assert_ne!(id_beta, 0);
+        assert_ne!(id_alpha, id_beta);
+        assert_eq!(g.registered_adapters(), vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(g.register_lora_adapter("base", &alpha_path).is_err(), "'base' must be rejected");
+        assert!(g.select_lora_adapter(Some("nonexistent")).is_err());
+
+        // 1. Logits parity & distinctness across None -> "alpha" -> "beta" -> "alpha"
+        let toks: Vec<u32> = (1..=8).collect();
+        assert_eq!(g.select_lora_adapter(None).unwrap(), 0);
+        assert_eq!(g.active_adapter_id(), 0);
+        assert!(!g.lora_enabled());
+        let logits_base = g.forward_logits(super::Input::Tokens(&toks), 1, toks.len()).unwrap();
+
+        assert_eq!(g.select_lora_adapter(Some("alpha")).unwrap(), id_alpha);
+        assert_eq!(g.active_adapter_id(), id_alpha);
+        assert_eq!(g.active_adapter_name(), Some("alpha"));
+        let logits_alpha_1 = g.forward_logits(super::Input::Tokens(&toks), 1, toks.len()).unwrap();
+
+        // Re-selecting "alpha" is an O(1) no-op and yields identical logits.
+        assert_eq!(g.select_lora_adapter(Some("alpha")).unwrap(), id_alpha);
+        let logits_alpha_noop = g.forward_logits(super::Input::Tokens(&toks), 1, toks.len()).unwrap();
+        assert_eq!(logits_alpha_1, logits_alpha_noop);
+
+        assert_eq!(g.select_lora_adapter(Some("beta")).unwrap(), id_beta);
+        assert_eq!(g.active_adapter_id(), id_beta);
+        assert_eq!(g.active_adapter_name(), Some("beta"));
+        let logits_beta = g.forward_logits(super::Input::Tokens(&toks), 1, toks.len()).unwrap();
+
+        assert_eq!(g.select_lora_adapter(Some("alpha")).unwrap(), id_alpha);
+        let logits_alpha_2 = g.forward_logits(super::Input::Tokens(&toks), 1, toks.len()).unwrap();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        assert!(max_diff(&logits_base, &logits_alpha_1) > 1e-2, "alpha must differ from base");
+        assert!(max_diff(&logits_base, &logits_beta) > 1e-2, "beta must differ from base");
+        assert!(max_diff(&logits_alpha_1, &logits_beta) > 1e-2, "alpha must differ from beta");
+        assert_eq!(logits_alpha_1, logits_alpha_2, "returning to alpha must be bit-exact");
+
+        // 2. Prefix-cache isolation across adapters + cache hit preservation on return to "alpha"
+        let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+        let prompt1: Vec<i32> = (0..20).map(|i| ((i * 19 + 5) % 384) as i32).collect();
+        let mut prompt2 = prompt1.clone();
+        prompt2.extend((0..8).map(|i| ((i * 23 + 11) % 384) as i32));
+
+        // Cold reference (prefix cache disabled) for alpha, beta, base
+        let mut g_cold = GpuQwen3Moe::with_backend(HostBackend::new(2), &w, &init_lora, &opts).unwrap();
+        g_cold.set_gen_options(GenOptions { page_size: 4, kv_f32: true, ..Default::default() }).unwrap();
+        g_cold.register_lora_adapter("alpha", &alpha_path).unwrap();
+        g_cold.register_lora_adapter("beta", &beta_path).unwrap();
+
+        g_cold.select_lora_adapter(Some("alpha")).unwrap();
+        let cold_alpha_p2 = g_cold.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+        g_cold.select_lora_adapter(Some("beta")).unwrap();
+        let cold_beta_p2 = g_cold.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+        g_cold.select_lora_adapter(None).unwrap();
+        let cold_base_p2 = g_cold.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+
+        // Warm run: populate cache under "alpha" with prompt1 (miss #1)
+        g.select_lora_adapter(Some("alpha")).unwrap();
+        let _ = g.generate_batch(std::slice::from_ref(&prompt1), 4, &greedy, 1, &[]).unwrap();
+        let (h1, m1, _, _) = g.prefix_cache_stats();
+        assert_eq!((h1, m1), (0, 1));
+
+        // Switch to "beta" with prompt2 -> MUST MISS (no cross-contamination from alpha!) and match cold_beta_p2
+        g.select_lora_adapter(Some("beta")).unwrap();
+        let warm_beta_p2 = g.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+        assert_eq!(warm_beta_p2[0].tokens, cold_beta_p2[0].tokens, "beta must not use alpha prefix cache");
+        for (a, b) in warm_beta_p2[0].logprobs.iter().zip(&cold_beta_p2[0].logprobs) {
+            assert!((a - b).abs() < 1e-5, "beta logprob mismatch: {a} vs {b}");
+        }
+        let (h2, m2, _, _) = g.prefix_cache_stats();
+        assert_eq!((h2, m2), (0, 2), "beta must miss alpha's cached prefix");
+
+        // Switch to base (None) with prompt2 -> MUST MISS and match cold_base_p2
+        g.select_lora_adapter(None).unwrap();
+        let warm_base_p2 = g.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+        assert_eq!(warm_base_p2[0].tokens, cold_base_p2[0].tokens, "base must not use adapter prefix cache");
+        let (h3, m3, _, _) = g.prefix_cache_stats();
+        assert_eq!((h3, m3), (0, 3), "base must miss adapter cached prefixes");
+
+        // Return to "alpha" with prompt2 -> MUST HIT alpha's cached prompt1 and match cold_alpha_p2 bit-exactly!
+        g.select_lora_adapter(Some("alpha")).unwrap();
+        let warm_alpha_p2 = g.generate_batch(std::slice::from_ref(&prompt2), 6, &greedy, 1, &[]).unwrap();
+        assert_eq!(warm_alpha_p2[0].tokens, cold_alpha_p2[0].tokens, "alpha return must match cold reference");
+        for (a, b) in warm_alpha_p2[0].logprobs.iter().zip(&cold_alpha_p2[0].logprobs) {
+            assert!((a - b).abs() < 1e-5, "alpha return logprob mismatch: {a} vs {b}");
+        }
+        let (h4, m4, saved4, _) = g.prefix_cache_stats();
+        assert_eq!((h4, m4), (1, 3), "returning to alpha must hit alpha's cached prefix");
+        assert!(saved4 >= prompt1.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

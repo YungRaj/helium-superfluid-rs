@@ -368,6 +368,7 @@ fn serve_worker_batching_and_oversized_prompt_isolation() {
             sampler: greedy.clone(),
             seed: 42,
             response_format: helium_serve::ResponseFormat::Text,
+            adapter: None,
             events: etx,
         })
         .unwrap();
@@ -380,6 +381,7 @@ fn serve_worker_batching_and_oversized_prompt_isolation() {
         sampler: greedy.clone(),
         seed: 42,
         response_format: helium_serve::ResponseFormat::Text,
+        adapter: None,
         events: bad_tx,
     })
     .unwrap();
@@ -1320,4 +1322,178 @@ fn deepseek_v4_cli_sft_dpo_and_grpo_e2e() {
     assert!(grpo_out.join("metrics.jsonl").is_file());
 
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn serve_multi_lora_hot_swap_http_e2e() {
+    let dir = tmp("multi_lora_serve");
+    let cfg = super::engine::model_config(&fixture_dir()).unwrap();
+    let lc = helium_moe::LoraConfig {
+        r: 8,
+        alpha: 16.0,
+        targets: helium_moe::LoraTargets::default(),
+    };
+    let make_adapter = |seed: u64, scale: f32| -> helium_moe::LoraSet {
+        let mut set = helium_moe::LoraSet::new(&cfg, lc.clone(), seed);
+        let mut rng = helium_core::Rng::new(seed ^ 0xA5A5_5A5A);
+        set.for_each_mut(|_, a| {
+            for x in &mut a.b {
+                *x = (rng.next_f32() * 2.0 - 1.0) * scale;
+            }
+        });
+        set
+    };
+    let path_a = dir.join("a.safetensors");
+    let path_b = dir.join("b.safetensors");
+    make_adapter(101, 0.35).save(&path_a, None).unwrap();
+    make_adapter(202, 0.35).save(&path_b, None).unwrap();
+
+    // Verify repeatable --adapters parsing as well as comma-separated form.
+    let rep_args = args(&[
+        "--adapters",
+        &format!("a={}", path_a.display()),
+        "--adapters",
+        &format!("b={}", path_b.display()),
+    ]);
+    let parsed_rep = super::parse_adapters(&rep_args).unwrap();
+    assert_eq!(parsed_rep.len(), 2);
+    assert_eq!(parsed_rep[0].0, "a");
+    assert_eq!(parsed_rep[1].0, "b");
+
+    let adapters_arg = format!("a={},b={}", path_a.display(), path_b.display());
+    let a = args(&[
+        "--max-ctx",
+        "200",
+        "--max-batch",
+        "4",
+        "--stream-chunk",
+        "4",
+        "--max-seq",
+        "64",
+        "--kv-f32",
+        "--model-id",
+        "tiny-moe",
+        "--adapters",
+        &adapters_arg,
+    ]);
+    let (engine, _worker) = start_serve_engine(&a).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    // 7 sequential requests + 3 concurrent requests = 10 total
+    let th = std::thread::spawn(move || super::serve::serve_moe_engine_listener(l, engine, Some(10)).unwrap());
+
+    let get = |path: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+    let post = |path: &str, body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+    let chat_content = |model: &str| -> String {
+        let body = format!(
+            r#"{{"model":"{model}","messages":[{{"role":"user","content":"multi lora routing test prompt"}}],"max_tokens":12,"temperature":0,"chat_template_kwargs":{{"enable_thinking":false}}}}"#
+        );
+        let r = post("/v1/chat/completions", &body);
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "model={model}: {r}");
+        let j = parse_json(&r[r.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(j.get("model").and_then(JsonValue::as_str), Some(model));
+        j.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. GET /v1/models lists base model + qualified and unqualified adapter IDs
+    let r_models = get("/v1/models");
+    assert!(r_models.starts_with("HTTP/1.1 200 OK"), "{r_models}");
+    let jm = parse_json(&r_models[r_models.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let model_ids: Vec<String> = jm
+        .get("data")
+        .and_then(JsonValue::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("id").and_then(JsonValue::as_str).map(|s| s.to_string()))
+        .collect();
+    for expected in ["tiny-moe", "tiny-moe:a", "a", "tiny-moe:b", "b"] {
+        assert!(model_ids.iter().any(|id| id == expected), "missing '{expected}' in /v1/models: {model_ids:?}");
+    }
+
+    // 2. Sequential routing across base, a, b, tiny-moe:a, base:b
+    let out_base = chat_content("base");
+    let out_a_1 = chat_content("a");
+    let out_b_1 = chat_content("b");
+    let out_a_2 = chat_content("tiny-moe:a");
+    let out_b_2 = chat_content("base:b");
+
+    assert_eq!(out_a_1, out_a_2, "adapter 'a' must be deterministic across 'a' and 'tiny-moe:a'");
+    assert_eq!(out_b_1, out_b_2, "adapter 'b' must be deterministic across 'b' and 'base:b'");
+    assert_ne!(out_a_1, out_b_1, "adapter 'a' and 'b' must produce distinct outputs");
+    assert_ne!(out_a_1, out_base, "adapter 'a' and base must produce distinct outputs");
+    assert_ne!(out_b_1, out_base, "adapter 'b' and base must produce distinct outputs");
+
+    // 3. Unknown model returns 400 Bad Request
+    let r_bad = post(
+        "/v1/chat/completions",
+        r#"{"model":"does-not-exist","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}"#,
+    );
+    assert!(r_bad.starts_with("HTTP/1.1 400 Bad Request"), "{r_bad}");
+
+    // 4. Concurrent requests targeting "a", "b", and "base" must never mix LoRA weights
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let concurrent_models = ["a", "b", "base"];
+    let handles: Vec<_> = concurrent_models
+        .into_iter()
+        .map(|m| {
+            let addr = addr.clone();
+            let bar = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                bar.wait();
+                let body = format!(
+                    r#"{{"model":"{m}","messages":[{{"role":"user","content":"multi lora routing test prompt"}}],"max_tokens":12,"temperature":0,"chat_template_kwargs":{{"enable_thinking":false}}}}"#
+                );
+                let mut s = std::net::TcpStream::connect(&addr).unwrap();
+                s.write_all(
+                    format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let mut o = String::new();
+                s.read_to_string(&mut o).unwrap();
+                assert!(o.starts_with("HTTP/1.1 200 OK"), "concurrent model={m}: {o}");
+                let j = parse_json(&o[o.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+                j.get("choices").and_then(JsonValue::as_arr).unwrap()[0]
+                    .get("message")
+                    .and_then(|msg| msg.get("content"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+        })
+        .collect();
+    let conc_outs: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(conc_outs[0], out_a_1, "concurrent 'a' diverged from sequential 'a'");
+    assert_eq!(conc_outs[1], out_b_1, "concurrent 'b' diverged from sequential 'b'");
+    assert_eq!(conc_outs[2], out_base, "concurrent 'base' diverged from sequential 'base'");
+
+    th.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

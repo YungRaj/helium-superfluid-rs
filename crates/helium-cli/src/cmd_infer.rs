@@ -4,7 +4,7 @@ use crate::args::{get_arg, has_flag, load_model_from_args, load_tokenizer_from_a
 use crate::bench;
 use helium_agent::{
     generate_text, run_agent, run_agent_remote, run_repl, AgentConfig, ApprovalMode,
-    RemoteAgentConfig,
+    McpServerConfig, RemoteAgentConfig,
 };
 use helium_core::gguf::{export_gguf, GgufQuant, GgufTokenizer};
 use helium_core::safetensors::save_hf_dir;
@@ -276,16 +276,78 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         (sm, tok)
     };
     let addr = format!("127.0.0.1:{port}");
-    serve(
-        &addr,
-        ServeState {
-            model: serve_model,
-            tok,
-            model_id,
-            rag,
-            rag_top_k,
-        },
-    )
+    let mut state = ServeState {
+        model: serve_model,
+        tok,
+        model_id,
+        rag,
+        rag_top_k,
+    };
+    if let Some(vw) = get_arg(args, "--vision-weights") {
+        let lm_dim = state.model.config().dim;
+        let mut vcfg = helium_core::vision::VisionConfig::qwen2_5_vl_tiny();
+        vcfg.lm_hidden_size = lm_dim;
+        let enc = helium_core::vision::VisionEncoder::load_safetensors(&PathBuf::from(&vw), vcfg)?;
+        state = state.with_vision_encoder(enc);
+    }
+    serve(&addr, state)
+}
+
+fn load_cli_vision_encoder(
+    args: &[String],
+    lm_dim: usize,
+) -> Result<helium_core::vision::VisionEncoder, String> {
+    if let Some(vw) = get_arg(args, "--vision-weights") {
+        let mut vcfg = helium_core::vision::VisionConfig::qwen2_5_vl_tiny();
+        vcfg.lm_hidden_size = lm_dim;
+        helium_core::vision::VisionEncoder::load_safetensors(&PathBuf::from(&vw), vcfg)
+    } else {
+        let mut vcfg = helium_core::vision::VisionConfig::tiny_fixture();
+        vcfg.lm_hidden_size = lm_dim;
+        helium_core::vision::VisionEncoder::new(vcfg, 42)
+    }
+}
+
+fn generate_with_image<M: helium_core::InferModel>(
+    model: &M,
+    text_embeds: &[f32],
+    prompt_len: usize,
+    tok: &Tokenizer,
+    image_path: &str,
+    vision: &helium_core::vision::VisionEncoder,
+    max_tokens: usize,
+    sampler: &SamplerConfig,
+) -> Result<String, String> {
+    use std::io::Write;
+    let img_bytes = std::fs::read(image_path).map_err(|e| format!("read image {image_path}: {e}"))?;
+    let rgb = helium_core::vision::RgbImage::decode(&img_bytes)?;
+    let vis_emb = vision.encode_image(&rgb)?;
+    let n_vis = vis_emb.shape[0];
+    let dim = model.config().dim;
+    // Prepend visual token embeddings before text prompt embeddings.
+    let mut hidden = Vec::with_capacity((n_vis + prompt_len) * dim);
+    hidden.extend_from_slice(&vis_emb.data);
+    hidden.extend_from_slice(text_embeds);
+    let mut kv = helium_core::KvCache::new(model.config());
+    let total_prefill = n_vis + prompt_len;
+    let mut logits = model.forward_infer_embeddings(&hidden, total_prefill, &mut kv)?;
+    let mut rng = helium_core::Rng::new(42);
+    let mut generated = Vec::new();
+    let mut out_text = String::new();
+    for _ in 0..max_tokens {
+        let next = helium_core::sample_token(&logits, &generated, sampler, &mut rng);
+        if next == tok.eos_id() {
+            break;
+        }
+        generated.push(next);
+        let piece = tok.decode(&[next]);
+        print!("{piece}");
+        let _ = std::io::stdout().flush();
+        out_text.push_str(&piece);
+        logits = model.forward_infer(&[next], &mut kv)?;
+    }
+    println!();
+    Ok(out_text)
 }
 
 pub fn cmd_generate(args: &[String]) -> Result<(), String> {
@@ -314,6 +376,7 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
         temperature: temp,
         ..Default::default()
     };
+    let image_path = get_arg(args, "--image");
 
     if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
         let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
@@ -328,7 +391,15 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
         );
         print!("{prompt}");
         let t0 = Instant::now();
-        let out = generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let out = if let Some(ref img) = image_path {
+            let vision = load_cli_vision_encoder(args, q.config.dim)?;
+            let mut pids = tok.encode(&prompt);
+            if pids.is_empty() { pids.push(tok.bos_id()); }
+            let te = q.embed_tokens(&pids);
+            generate_with_image(&q, &te, pids.len(), &tok, img, &vision, max_tokens, &sampler)?
+        } else {
+            generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?
+        };
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
         let gen_toks = tok.encode(&out).len();
         println!(
@@ -357,7 +428,15 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
         );
         print!("{prompt}");
         let t0 = Instant::now();
-        let out = generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let out = if let Some(ref img) = image_path {
+            let vision = load_cli_vision_encoder(args, q.config.dim)?;
+            let mut pids = tok.encode(&prompt);
+            if pids.is_empty() { pids.push(tok.bos_id()); }
+            let te = q.embed_tokens(&pids);
+            generate_with_image(&q, &te, pids.len(), &tok, img, &vision, max_tokens, &sampler)?
+        } else {
+            generate_text(&q, &tok, &prompt, max_tokens, &sampler, 42, true)?
+        };
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
         let gen_toks = tok.encode(&out).len();
         println!(
@@ -375,7 +454,15 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
         );
         print!("{prompt}");
         let t0 = Instant::now();
-        let out = generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?;
+        let out = if let Some(ref img) = image_path {
+            let vision = load_cli_vision_encoder(args, model.config.dim)?;
+            let mut pids = tok.encode(&prompt);
+            if pids.is_empty() { pids.push(tok.bos_id()); }
+            let te = model.embed_tokens(&pids);
+            generate_with_image(&model, &te, pids.len(), &tok, img, &vision, max_tokens, &sampler)?
+        } else {
+            generate_text(&model, &tok, &prompt, max_tokens, &sampler, 42, true)?
+        };
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
         let gen_toks = tok.encode(&out).len();
         println!(
@@ -386,6 +473,20 @@ pub fn cmd_generate(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn get_all_args(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 pub fn cmd_agent(args: &[String]) -> Result<(), String> {
@@ -415,6 +516,10 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         ApprovalMode::AutoApprove
     };
     let stream = !has_flag(args, "--no-stream") || has_flag(args, "--stream");
+    let mcp_servers: Vec<McpServerConfig> = get_all_args(args, "--mcp-server")
+        .into_iter()
+        .map(|spec| McpServerConfig::parse(&spec))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut cfg = AgentConfig {
         max_new_tokens,
@@ -439,14 +544,20 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
             .as_ref()
             .map(|p| format!(" | session={}", p.display()))
             .unwrap_or_default();
+        let mcp_label = if mcp_servers.is_empty() {
+            String::new()
+        } else {
+            format!(" | mcp={}", mcp_servers.len())
+        };
         println!(
-            "[Helium Agent] server={} | model={} | temp={} | stream={} | approve={}{} | workspace={}",
+            "[Helium Agent] server={} | model={} | temp={} | stream={} | approve={}{}{} | workspace={}",
             server_url,
             model,
             temp,
             stream,
             approve_label,
             session_label,
+            mcp_label,
             workspace.display()
         );
         let remote_cfg = RemoteAgentConfig {
@@ -455,11 +566,13 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
             api_key,
             stream,
             session_path,
+            mcp_servers,
             agent: cfg,
         };
         run_agent_remote(&prompt, &remote_cfg)?;
         return Ok(());
     }
+    cfg.mcp_servers = mcp_servers;
 
     if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
         let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;

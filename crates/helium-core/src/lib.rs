@@ -34,8 +34,8 @@ pub mod vision;
 pub use config::{ActFn, ModelConfig};
 pub use gguf::{export_gguf, load_gguf, load_gguf_tokenizer, GgufQuant, GgufTokenizer};
 pub use model::{
-    compute_doc_ids, compute_doc_ids_batch, layer_param_indices, KvCache, LayerParamIndices,
-    Transformer,
+    compute_doc_ids, compute_doc_ids_batch, layer_param_indices, splice_visual_embeddings,
+    KvCache, LayerParamIndices, Transformer,
 };
 pub use optim::{newton_schulz_5, AdamW, AdamWConfig, LrSchedule, MuonAdamW, OptimizerKind};
 pub use quantized::{Q4Linear, QuantLinear, QuantScheme, QuantizedTransformer};
@@ -43,8 +43,8 @@ pub use rag::{RagChunk, RagHit, RagIndex};
 pub use sampler::{sample_token, SamplerConfig};
 pub use tensor::{Rng, Tensor};
 pub use vision::{
-    decode_base64, encode_base64, parse_data_uri, DataUri, RgbImage, VisionBlock, VisionConfig,
-    VisionEncoder, VisionProjector,
+    decode_base64, decode_jpeg, encode_base64, encode_jpeg_minimal, parse_data_uri, DataUri,
+    RgbImage, VisionBlock, VisionConfig, VisionEncoder, VisionProjector,
 };
 
 /// Common inference interface for FP32 `Transformer` and `Q8_0` `QuantizedTransformer`.
@@ -53,6 +53,13 @@ pub trait InferModel {
     fn config(&self) -> &ModelConfig;
     /// Run an incremental KV-cached forward pass and return next-token logits.
     fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String>;
+    /// Run an incremental KV-cached forward pass starting from pre-assembled `[seq_len, dim]` embeddings.
+    fn forward_infer_embeddings(
+        &self,
+        hidden_embeds: &[f32],
+        seq_len: usize,
+        kv_cache: &mut KvCache,
+    ) -> Result<Vec<f32>, String>;
 }
 
 impl InferModel for Transformer {
@@ -63,6 +70,15 @@ impl InferModel for Transformer {
     fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
         Transformer::forward_infer(self, tokens, kv_cache)
     }
+
+    fn forward_infer_embeddings(
+        &self,
+        hidden_embeds: &[f32],
+        seq_len: usize,
+        kv_cache: &mut KvCache,
+    ) -> Result<Vec<f32>, String> {
+        Transformer::forward_infer_embeddings(self, hidden_embeds, seq_len, kv_cache)
+    }
 }
 
 impl InferModel for QuantizedTransformer {
@@ -72,6 +88,15 @@ impl InferModel for QuantizedTransformer {
 
     fn forward_infer(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<Vec<f32>, String> {
         QuantizedTransformer::forward_infer(self, tokens, kv_cache)
+    }
+
+    fn forward_infer_embeddings(
+        &self,
+        hidden_embeds: &[f32],
+        seq_len: usize,
+        kv_cache: &mut KvCache,
+    ) -> Result<Vec<f32>, String> {
+        QuantizedTransformer::forward_infer_embeddings(self, hidden_embeds, seq_len, kv_cache)
     }
 }
 
@@ -1075,5 +1100,124 @@ mod tests {
                 "doc-masked wq[{idx}] num={num_g} vs ana={ana_g}"
             );
         }
+    }
+
+    #[test]
+    fn test_forward_infer_embeddings_and_visual_splicing() {
+        let cfg = ModelConfig {
+            vocab_size: 48,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let model = Transformer::new(cfg.clone(), 42).unwrap();
+        let q8 = QuantizedTransformer::from_transformer(&model);
+        let q4 = QuantizedTransformer::from_transformer_q4(&model);
+
+        let tokens = [3i32, 11, 27, 5, 19];
+
+        // 1. Bit-exact parity (< 1e-6) between forward_infer and forward_infer_embeddings for FP32, Q8, Q4
+        let embeds_fp = model.embed_tokens(&tokens);
+        let mut kv_tok = KvCache::new(&cfg);
+        let mut kv_emb = KvCache::new(&cfg);
+        let logits_tok = model.forward_infer(&tokens, &mut kv_tok).unwrap();
+        let logits_emb = model
+            .forward_infer_embeddings(&embeds_fp, tokens.len(), &mut kv_emb)
+            .unwrap();
+        let diff_fp = logits_tok
+            .iter()
+            .zip(logits_emb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_fp < 1e-6, "FP32 forward_infer_embeddings parity failed: max_diff={diff_fp}");
+        assert_eq!(kv_tok.len, kv_emb.len);
+
+        for qm in [&q8, &q4] {
+            let embeds_q = qm.embed_tokens(&tokens);
+            let mut kv_qt = KvCache::new(&cfg);
+            let mut kv_qe = KvCache::new(&cfg);
+            let l_qt = qm.forward_infer(&tokens, &mut kv_qt).unwrap();
+            let l_qe = qm
+                .forward_infer_embeddings(&embeds_q, tokens.len(), &mut kv_qe)
+                .unwrap();
+            let diff_q = l_qt
+                .iter()
+                .zip(l_qe.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_q < 1e-6,
+                "{} forward_infer_embeddings parity failed: max_diff={diff_q}",
+                qm.quant_label()
+            );
+        }
+
+        // 2. Visual embedding splicing with VisionEncoder: two different images must yield different logits
+        let vcfg = VisionConfig::tiny_fixture(); // lm_hidden_size = 64 == cfg.dim, num_visual_tokens = 4
+        let vision = VisionEncoder::new(vcfg.clone(), 99).unwrap();
+        let img_red = RgbImage::new(8, 8, [255u8, 0, 0].repeat(64)).unwrap();
+        let img_blue = RgbImage::new(8, 8, [0u8, 0, 255].repeat(64)).unwrap();
+        let vis_red = vision.encode_image(&img_red).unwrap();
+        let vis_blue = vision.encode_image(&img_blue).unwrap();
+        assert_eq!(vis_red.shape, vec![4, 64]);
+
+        const IMAGE_PAD: usize = 47;
+        let mm_tokens = [1usize, 4, IMAGE_PAD, 9, 12]; // 4 text tokens + 1 image pad -> 4 + 4 = 8 positions
+        let (emb_red, seq_red) = model
+            .build_multimodal_embeddings(&mm_tokens, IMAGE_PAD, &[&vis_red.data])
+            .unwrap();
+        let (emb_blue, seq_blue) = model
+            .build_multimodal_embeddings(&mm_tokens, IMAGE_PAD, &[&vis_blue.data])
+            .unwrap();
+        assert_eq!(seq_red, 8);
+        assert_eq!(seq_blue, 8);
+
+        let mut kv_r = KvCache::new(&cfg);
+        let mut kv_b = KvCache::new(&cfg);
+        let logits_r = model.forward_infer_embeddings(&emb_red, seq_red, &mut kv_r).unwrap();
+        let logits_b = model.forward_infer_embeddings(&emb_blue, seq_blue, &mut kv_b).unwrap();
+        let vis_logit_diff = logits_r
+            .iter()
+            .zip(logits_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            vis_logit_diff > 1e-4,
+            "Expected distinct images to produce distinct logits, got max_diff={vis_logit_diff}"
+        );
+
+        // Also verify QuantizedTransformer multimodal splicing produces distinct finite logits
+        let (qemb_r, qseq_r) = q8
+            .build_multimodal_embeddings(&mm_tokens, IMAGE_PAD, &[&vis_red.data])
+            .unwrap();
+        let (qemb_b, qseq_b) = q8
+            .build_multimodal_embeddings(&mm_tokens, IMAGE_PAD, &[&vis_blue.data])
+            .unwrap();
+        let mut qkv_r = KvCache::new(&cfg);
+        let mut qkv_b = KvCache::new(&cfg);
+        let ql_r = q8.forward_infer_embeddings(&qemb_r, qseq_r, &mut qkv_r).unwrap();
+        let ql_b = q8.forward_infer_embeddings(&qemb_b, qseq_b, &mut qkv_b).unwrap();
+        let q_diff = ql_r
+            .iter()
+            .zip(ql_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            q_diff > 1e-4,
+            "Expected Q8 multimodal logits to change with image content, got max_diff={q_diff}"
+        );
     }
 }

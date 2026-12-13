@@ -26,7 +26,7 @@ pub use schema::{validate_json_against_schema, JsonConstraint, JsonSchema, Respo
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Model backend wrapper supporting FP32, quantized Q8_0, and quantized Q4_0 inference.
+/// Model backend wrapper supporting FP32, quantized Q8_0, quantized Q4_0, and VLM multimodal inference.
 pub enum ServeModel {
     /// Standard FP32 `Transformer` weights.
     Fp32(Transformer),
@@ -34,6 +34,13 @@ pub enum ServeModel {
     Q8(QuantizedTransformer),
     /// Block-quantized `Q4_0` weights (`~6.4x` lower memory footprint).
     Q4(QuantizedTransformer),
+    /// Multimodal Vision-Language model pairing any `ServeModel` with a `VisionEncoder`.
+    Vlm {
+        /// Underlying language model backend (`Fp32`, `Q8`, or `Q4`).
+        model: Box<ServeModel>,
+        /// Attached `VisionEncoder` producing `[num_visual_tokens, dim]` embeddings.
+        vision: vision::VisionEncoder,
+    },
 }
 
 impl ServeModel {
@@ -42,6 +49,15 @@ impl ServeModel {
         match self {
             Self::Fp32(m) => &m.config,
             Self::Q8(m) | Self::Q4(m) => &m.config,
+            Self::Vlm { model, .. } => model.config(),
+        }
+    }
+
+    /// Return the attached `VisionEncoder`, if this model is a multimodal `Vlm`.
+    pub fn vision_encoder(&self) -> Option<&vision::VisionEncoder> {
+        match self {
+            Self::Vlm { vision, .. } => Some(vision),
+            _ => None,
         }
     }
 
@@ -50,6 +66,41 @@ impl ServeModel {
         match self {
             Self::Fp32(m) => m.forward_infer(tokens, kv),
             Self::Q8(m) | Self::Q4(m) => m.forward_infer(tokens, kv),
+            Self::Vlm { model, .. } => model.forward_infer(tokens, kv),
+        }
+    }
+
+    /// Run an incremental KV-cached forward pass starting from pre-assembled `[seq_len, dim]`
+    /// embeddings (e.g. text embeddings spliced with visual token embeddings).
+    pub fn forward_infer_embeddings(
+        &self,
+        hidden_embeds: &[f32],
+        seq_len: usize,
+        kv: &mut KvCache,
+    ) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Fp32(m) => m.forward_infer_embeddings(hidden_embeds, seq_len, kv),
+            Self::Q8(m) | Self::Q4(m) => m.forward_infer_embeddings(hidden_embeds, seq_len, kv),
+            Self::Vlm { model, .. } => model.forward_infer_embeddings(hidden_embeds, seq_len, kv),
+        }
+    }
+
+    /// Build multimodal `[total_seq_len, dim]` embeddings by splicing visual embeddings at each
+    /// `image_pad_id` placeholder position in `tokens`.
+    pub fn build_multimodal_embeddings(
+        &self,
+        tokens: &[usize],
+        image_pad_id: usize,
+        visual_embeds: &[&[f32]],
+    ) -> Result<(Vec<f32>, usize), String> {
+        match self {
+            Self::Fp32(m) => m.build_multimodal_embeddings(tokens, image_pad_id, visual_embeds),
+            Self::Q8(m) | Self::Q4(m) => {
+                m.build_multimodal_embeddings(tokens, image_pad_id, visual_embeds)
+            }
+            Self::Vlm { model, .. } => {
+                model.build_multimodal_embeddings(tokens, image_pad_id, visual_embeds)
+            }
         }
     }
 
@@ -59,13 +110,14 @@ impl ServeModel {
             Self::Fp32(_) => "fp32",
             Self::Q8(_) => "q8_0",
             Self::Q4(_) => "q4_0",
+            Self::Vlm { model, .. } => model.quant_label(),
         }
     }
 }
 
 /// Shared immutable server state passed to HTTP worker threads.
 pub struct ServeState {
-    /// Loaded FP32, Q8_0, or Q4_0 model weights.
+    /// Loaded FP32, Q8_0, Q4_0, or VLM model weights.
     pub model: ServeModel,
     /// Tokenizer matching the served model.
     pub tok: Tokenizer,
@@ -75,6 +127,27 @@ pub struct ServeState {
     pub rag: Option<RagIndex>,
     /// Number of RAG chunks to inject per user query.
     pub rag_top_k: usize,
+}
+
+impl ServeState {
+    /// Attach an optional `VisionEncoder` to this `ServeState`, enabling end-to-end multimodal
+    /// image decoding, vision encoding, and visual embedding splicing on `/v1/chat/completions`.
+    pub fn with_vision_encoder(mut self, vision: vision::VisionEncoder) -> Self {
+        let base = match self.model {
+            ServeModel::Vlm { model, .. } => *model,
+            other => other,
+        };
+        self.model = ServeModel::Vlm {
+            model: Box::new(base),
+            vision,
+        };
+        self
+    }
+
+    /// Return a reference to the attached `VisionEncoder`, if any.
+    pub fn vision_encoder(&self) -> Option<&vision::VisionEncoder> {
+        self.model.vision_encoder()
+    }
 }
 
 pub(crate) fn json_escape(s: &str) -> String {
@@ -413,13 +486,79 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         ..Default::default()
     };
 
-    let mut history = state.tok.encode(&prompt);
-    let prompt_tokens = history.len();
     let mut kv = KvCache::new(state.model.config());
     let mut rng = Rng::new(42);
-    let Ok(mut logits) = state.model.forward_infer(&history, &mut kv) else {
-        write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
-        return;
+
+    // Collect multimodal image attachments across messages in exact ChatML placeholder order.
+    let mut images: Vec<ImageInput> = Vec::new();
+    for m in messages {
+        let (_, msg_imgs) = engine::extract_content_and_images(m.get("content"));
+        images.extend(msg_imgs);
+    }
+
+    let (mut history, prompt_tokens, mut logits) = if let (Some(vision), false) =
+        (state.vision_encoder(), images.is_empty())
+    {
+        let mut vis_tensors = Vec::with_capacity(images.len());
+        for img in &images {
+            match img.encode_with(vision) {
+                Ok(t) => vis_tensors.push(t),
+                Err(e) => {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &format!("{{\"error\":\"image encode failed: {}\"}}", json_escape(&e)),
+                    );
+                    return;
+                }
+            }
+        }
+        let vis_slices: Vec<&[f32]> = vis_tensors.iter().map(|t| t.data.as_slice()).collect();
+
+        // Split formatted ChatML prompt on "<|image|>" markers and splice visual embeddings.
+        const IMAGE_PAD_SENTINEL: usize = usize::MAX;
+        let mut tokens_with_pads: Vec<usize> = Vec::new();
+        let mut text_history: Vec<i32> = Vec::new();
+        let segments: Vec<&str> = prompt.split("<|image|>").collect();
+        for (idx, seg) in segments.iter().enumerate() {
+            if !seg.is_empty() {
+                let toks = state.tok.encode(seg);
+                text_history.extend_from_slice(&toks);
+                tokens_with_pads.extend(toks.into_iter().map(|t| t.max(0) as usize));
+            }
+            if idx + 1 < segments.len() {
+                tokens_with_pads.push(IMAGE_PAD_SENTINEL);
+            }
+        }
+
+        let (embeds, seq_len) = match state.model.build_multimodal_embeddings(
+            &tokens_with_pads,
+            IMAGE_PAD_SENTINEL,
+            &vis_slices,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                );
+                return;
+            }
+        };
+        let Ok(prefill_logits) = state.model.forward_infer_embeddings(&embeds, seq_len, &mut kv) else {
+            write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
+            return;
+        };
+        (text_history, seq_len, prefill_logits)
+    } else {
+        let hist = state.tok.encode(&prompt);
+        let pt = hist.len();
+        let Ok(prefill_logits) = state.model.forward_infer(&hist, &mut kv) else {
+            write_http_json(stream, "500 Internal Server Error", "{\"error\":\"inference failed\"}");
+            return;
+        };
+        (hist, pt, prefill_logits)
     };
 
     let eos = state.tok.eos_id();
@@ -1018,5 +1157,89 @@ mod tests {
         assert!(status.contains("200 OK"), "unexpected status: {status}, body: {resp_body}");
         let j = parse_json(resp_body).expect("valid response JSON");
         assert!(j.get("choices").and_then(JsonValue::as_arr).is_some());
+    }
+
+    #[test]
+    fn test_http_chat_completions_vlm_jpeg_splicing() {
+        let tok = Tokenizer::Helium(helium_tokenizer::BpeTokenizer::byte_level());
+        let cfg = ModelConfig {
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 256,
+            ..ModelConfig::nano(tok.vocab_size())
+        };
+        let tf = Transformer::new(cfg, 42).expect("tiny transformer init");
+        let mut vcfg = vision::VisionConfig::tiny_fixture();
+        vcfg.lm_hidden_size = 32; // match LLM dim=32 (produces 4 visual tokens)
+        let vision_enc = vision::VisionEncoder::new(vcfg, 7).expect("tiny vision encoder");
+
+        let state = Arc::new(
+            ServeState {
+                model: ServeModel::Fp32(tf),
+                tok,
+                model_id: "helium-vlm-jpeg".to_string(),
+                rag: None,
+                rag_top_k: 3,
+            }
+            .with_vision_encoder(vision_enc),
+        );
+        assert!(state.vision_encoder().is_some());
+
+        // Encode an 8x8 RGB image as Baseline JPEG and embed as data:image/jpeg;base64,...
+        let mut pixels = Vec::with_capacity(8 * 8 * 3);
+        for y in 0..8 {
+            for x in 0..8 {
+                pixels.push((x * 32) as u8);
+                pixels.push((y * 32) as u8);
+                pixels.push(180);
+            }
+        }
+        let img = vision::RgbImage::new(8, 8, pixels).unwrap();
+        let jpeg_bytes = vision::encode_jpeg_minimal(&img);
+        assert_eq!(&jpeg_bytes[..2], &[0xff, 0xd8]);
+        let uri = format!("data:image/jpeg;base64,{}", vision::encode_base64(&jpeg_bytes));
+
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"What is this?"}},{{"type":"image_url","image_url":{{"url":"{uri}"}}}}]}}],"max_tokens":4,"temperature":0.0}}"#
+        );
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = send_http_request(Arc::clone(&state), &req);
+        let (status, resp_body) = split_http_response(&raw);
+        assert!(status.contains("200 OK"), "unexpected status: {status}, body: {resp_body}");
+        let j = parse_json(resp_body).expect("valid response JSON");
+        assert!(j.get("choices").and_then(JsonValue::as_arr).is_some());
+        let vlm_prompt_tokens = j
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(0);
+
+        // Compare against text-only request: VLM prompt_tokens must include the 4 spliced visual tokens
+        let text_body = r#"{"messages":[{"role":"user","content":"What is this?"}],"max_tokens":4,"temperature":0.0}"#;
+        let text_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{text_body}",
+            text_body.len()
+        );
+        let raw_text = send_http_request(state, &text_req);
+        let (status_t, resp_t) = split_http_response(&raw_text);
+        assert!(status_t.contains("200 OK"), "unexpected status: {status_t}");
+        let jt = parse_json(resp_t).expect("valid text response JSON");
+        let text_prompt_tokens = jt
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(0);
+        assert_eq!(
+            vlm_prompt_tokens,
+            text_prompt_tokens + 4,
+            "expected VLM prompt_tokens ({vlm_prompt_tokens}) == text_prompt_tokens ({text_prompt_tokens}) + 4 visual tokens"
+        );
     }
 }

@@ -9,15 +9,21 @@
 use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, ThinkMode, ThinkSplitter};
 use super::data::augment_with_rag;
 use super::engine::Engine;
+use helium_core::json::{parse_json, JsonValue};
 use helium_core::{RagIndex, Rng, SamplerConfig};
 use helium_moe::deepseek::DeepSeekV3Model;
 use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner};
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gpu::{Backend, HostBackend, Input};
+use helium_moe::LoraSet;
+use helium_serve::engine::{extract_qwen_tool_calls, parse_chat_request, parse_gen_params};
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams, JsonConstraint, ResponseFormat};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Atomic prefix-cache counters shared between the model worker thread and HTTP `/health` handlers.
 #[derive(Default)]
@@ -50,6 +56,8 @@ pub struct Job {
     pub sampler: SamplerConfig,
     pub seed: u64,
     pub response_format: ResponseFormat,
+    /// Optional LoRA adapter target (`None` = default, `Some("base")` = base model, `Some(name)` = registered adapter).
+    pub adapter: Option<String>,
     pub events: Sender<Ev>,
 }
 
@@ -61,6 +69,7 @@ struct ActiveJob {
     seed: u64,
     iter: u64,
     response_format: ResponseFormat,
+    adapter: Option<String>,
     events: Sender<Ev>,
 }
 
@@ -112,6 +121,7 @@ fn admit_job<B: Backend>(eng: &Engine<B>, job: Job) -> Option<ActiveJob> {
         seed: job.seed,
         iter: 0,
         response_format: job.response_format,
+        adapter: job.adapter,
         events: job.events,
     })
 }
@@ -171,16 +181,61 @@ fn run_constrained_job<B: Backend>(eng: &mut Engine<B>, job: &mut ActiveJob) {
     let _ = job.events.send(Ev::Done { finished });
 }
 
+fn apply_job_adapter<B: Backend>(
+    eng: &mut Engine<B>,
+    adapter: Option<&str>,
+    default_lora: Option<&LoraSet>,
+) -> Result<(), String> {
+    match adapter {
+        Some("base") => {
+            eng.model.select_lora_adapter(None)?;
+            Ok(())
+        }
+        Some(name) => {
+            eng.model.select_lora_adapter(Some(name))?;
+            Ok(())
+        }
+        None => {
+            if let Some(def) = default_lora {
+                if eng.model.active_adapter_name().is_some() || !eng.model.lora_enabled() {
+                    eng.model.set_lora(def)?;
+                    eng.model.set_lora_enabled(true);
+                }
+            } else if !eng.model.registered_adapters().is_empty() {
+                eng.model.select_lora_adapter(None)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Worker loop: runs jobs with continuous / dynamic request batching until every sender is dropped.
 #[allow(dead_code)]
 pub fn worker_loop<B: Backend>(eng: &mut Engine<B>, jobs: Receiver<Job>, stream_chunk: usize) {
-    worker_loop_with_stats(eng, jobs, stream_chunk, None);
+    worker_loop_with_options(eng, jobs, stream_chunk, None, false);
 }
 
 /// Worker loop with optional shared prefix-cache observability counters.
+#[allow(dead_code)]
 pub fn worker_loop_with_stats<B: Backend>(
     eng: &mut Engine<B>, jobs: Receiver<Job>, stream_chunk: usize, stats: Option<&PrefixCacheCounters>,
 ) {
+    worker_loop_with_options(eng, jobs, stream_chunk, stats, false);
+}
+
+/// Worker loop with optional shared prefix-cache counters and default-adapter preservation.
+pub fn worker_loop_with_options<B: Backend>(
+    eng: &mut Engine<B>,
+    jobs: Receiver<Job>,
+    stream_chunk: usize,
+    stats: Option<&PrefixCacheCounters>,
+    has_default_adapter: bool,
+) {
+    let default_lora = if has_default_adapter && !eng.model.registered_adapters().is_empty() {
+        eng.model.lora().ok()
+    } else {
+        None
+    };
     let max_batch = eng.max_batch.max(1);
     let mut active: Vec<ActiveJob> = Vec::with_capacity(max_batch);
     let mut disconnected = false;
@@ -219,6 +274,10 @@ pub fn worker_loop_with_stats<B: Backend>(
         // Constrained JSON jobs run individually through logits masking + JsonConstraint
         if let Some(cidx) = active.iter().position(|j| !matches!(j.response_format, ResponseFormat::Text)) {
             let mut job = active.remove(cidx);
+            if let Err(e) = apply_job_adapter(eng, job.adapter.as_deref(), default_lora.as_ref()) {
+                let _ = job.events.send(Ev::Err(e));
+                continue;
+            }
             run_constrained_job(eng, &mut job);
             continue;
         }
@@ -228,32 +287,37 @@ pub fn worker_loop_with_stats<B: Backend>(
             let mut keep = true;
             {
                 let job = &mut active[0];
-                let left = job.left();
-                let n = if stream_chunk == 0 { left } else { stream_chunk.min(left) };
-                let seed = job.seed.wrapping_add(job.iter.wrapping_mul(0x9E37_79B9));
-                let res = if eng.draft.is_some() {
-                    eng.generate_speculative(&job.ctx, n, &job.sampler, seed).map(|(g, _)| g)
+                if let Err(e) = apply_job_adapter(eng, job.adapter.as_deref(), default_lora.as_ref()) {
+                    let _ = job.events.send(Ev::Err(e));
+                    keep = false;
                 } else {
-                    let out = eng.generate(std::slice::from_ref(&job.ctx), n, &job.sampler, seed).map(|mut v| v.remove(0));
-                    sync_prefix_stats(eng, stats);
-                    out
-                };
-                job.iter += 1;
-                match res {
-                    Ok(g) => {
-                        job.produced += g.tokens.len();
-                        job.ctx.extend_from_slice(&g.tokens);
-                        let done = g.finished || job.produced >= job.max_new || g.tokens.is_empty();
-                        if job.events.send(Ev::Toks(g.tokens)).is_err() {
-                            keep = false; // client went away
-                        } else if done {
-                            let _ = job.events.send(Ev::Done { finished: g.finished });
+                    let left = job.left();
+                    let n = if stream_chunk == 0 { left } else { stream_chunk.min(left) };
+                    let seed = job.seed.wrapping_add(job.iter.wrapping_mul(0x9E37_79B9));
+                    let res = if eng.draft.is_some() {
+                        eng.generate_speculative(&job.ctx, n, &job.sampler, seed).map(|(g, _)| g)
+                    } else {
+                        let out = eng.generate(std::slice::from_ref(&job.ctx), n, &job.sampler, seed).map(|mut v| v.remove(0));
+                        sync_prefix_stats(eng, stats);
+                        out
+                    };
+                    job.iter += 1;
+                    match res {
+                        Ok(g) => {
+                            job.produced += g.tokens.len();
+                            job.ctx.extend_from_slice(&g.tokens);
+                            let done = g.finished || job.produced >= job.max_new || g.tokens.is_empty();
+                            if job.events.send(Ev::Toks(g.tokens)).is_err() {
+                                keep = false; // client went away
+                            } else if done {
+                                let _ = job.events.send(Ev::Done { finished: g.finished });
+                                keep = false;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = job.events.send(Ev::Err(e));
                             keep = false;
                         }
-                    }
-                    Err(e) => {
-                        let _ = job.events.send(Ev::Err(e));
-                        keep = false;
                     }
                 }
             }
@@ -264,10 +328,14 @@ pub fn worker_loop_with_stats<B: Backend>(
         }
 
         // Batched path (`active.len() >= 2`, non-speculative):
-        // Group active requests by compatible `SamplerConfig` so every request honors its own sampling params.
+        // Group active requests by BOTH adapter target and compatible `SamplerConfig` so concurrent
+        // requests targeting different adapters never mix LoRA weights in the same batch.
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (idx, job) in active.iter().enumerate() {
-            if let Some(g) = groups.iter_mut().find(|g| sampler_eq(&active[g[0]].sampler, &job.sampler)) {
+            if let Some(g) = groups
+                .iter_mut()
+                .find(|g| active[g[0]].adapter == job.adapter && sampler_eq(&active[g[0]].sampler, &job.sampler))
+            {
                 g.push(idx);
             } else {
                 groups.push(vec![idx]);
@@ -276,6 +344,14 @@ pub fn worker_loop_with_stats<B: Backend>(
 
         let mut keep = vec![true; active.len()];
         for group in groups {
+            let group_adapter = active[group[0]].adapter.clone();
+            if let Err(e) = apply_job_adapter(eng, group_adapter.as_deref(), default_lora.as_ref()) {
+                for &i in &group {
+                    let _ = active[i].events.send(Ev::Err(e.clone()));
+                    keep[i] = false;
+                }
+                continue;
+            }
             let sampler = active[group[0]].sampler.clone();
             let longest = group.iter().map(|&i| active[i].ctx.len()).max().unwrap_or(0);
             let ctx_headroom = eng.cfg.max_position_embeddings.saturating_sub(longest).max(1);
@@ -352,6 +428,8 @@ pub struct MoeChat {
     pub tmpl: ChatTemplate,
     pub stops: Vec<i32>,
     pub model_id: String,
+    /// Registered named LoRA adapters available for per-request hot-swapping.
+    pub adapters: Vec<String>,
     pub backend: String,
     pub max_ctx: usize,
     pub default_think: bool,
@@ -362,12 +440,64 @@ pub struct MoeChat {
 }
 
 impl MoeChat {
+    /// Return all model IDs advertised by `GET /v1/models`: base `model_id` plus `<model_id>:<name>` and `<name>`
+    /// for every registered LoRA adapter.
+    pub fn list_models(&self) -> Vec<String> {
+        let mut out = vec![self.model_id.clone()];
+        for name in &self.adapters {
+            let qualified = format!("{}:{name}", self.model_id);
+            if !out.contains(&qualified) {
+                out.push(qualified);
+            }
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// Resolve a requested OpenAI `"model"` field into `(job_adapter, response_model_id)`.
+    pub fn resolve_model(&self, req_model: Option<&str>) -> Result<(Option<String>, String), String> {
+        let Some(m) = req_model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok((None, self.model_id.clone()));
+        };
+        if m == "base" {
+            return Ok((Some("base".to_string()), "base".to_string()));
+        }
+        if m == self.model_id {
+            return Ok((None, self.model_id.clone()));
+        }
+        let prefixed = m
+            .strip_prefix(&format!("{}:", self.model_id))
+            .or_else(|| m.strip_prefix("base:"));
+        if let Some(name) = prefixed {
+            if self.adapters.iter().any(|a| a == name) {
+                return Ok((Some(name.to_string()), m.to_string()));
+            }
+            return Err(format!(
+                "unknown adapter '{name}' in model '{m}' (available: {})",
+                self.list_models().join(", ")
+            ));
+        }
+        if self.adapters.iter().any(|a| a == m) {
+            return Ok((Some(m.to_string()), m.to_string()));
+        }
+        if !self.adapters.is_empty() {
+            return Err(format!(
+                "unknown model '{m}' (available: {})",
+                self.list_models().join(", ")
+            ));
+        }
+        Ok((None, self.model_id.clone()))
+    }
+
     fn run(
         &self,
         prompt_ids: Vec<i32>,
         p: &GenParams,
         think: Option<(bool, bool)>,
         response_format: ResponseFormat,
+        adapter: Option<String>,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
         if prompt_ids.is_empty() {
@@ -382,7 +512,7 @@ impl MoeChat {
         self.tx
             .lock()
             .map_err(|_| "worker lock poisoned")?
-            .send(Job { prompt: prompt_ids.clone(), max_new, sampler, seed: p.seed, response_format, events: etx })
+            .send(Job { prompt: prompt_ids.clone(), max_new, sampler, seed: p.seed, response_format, adapter, events: etx })
             .map_err(|_| "model worker is not running")?;
         let (starts_in, enabled) = think.unwrap_or((false, false));
         let mut split = ThinkSplitter::new(starts_in, enabled);
@@ -535,6 +665,32 @@ fn build_chat_prompt(
     tmpl.prompt(&msgs, think)
 }
 
+impl MoeChat {
+    pub fn chat_with_adapter(
+        &self,
+        adapter: Option<String>,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
+        let ids = self.tok.encode(&prompt);
+        let constrained = !matches!(req.response_format, ResponseFormat::Text);
+        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
+        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        self.run(ids, &req.params, think, req.response_format.clone(), adapter, on_delta)
+    }
+
+    pub fn complete_with_adapter(
+        &self,
+        adapter: Option<String>,
+        prompt: &str,
+        params: &GenParams,
+        on_delta: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<ChatResult, String> {
+        self.run(self.tok.encode(prompt), params, None, ResponseFormat::Text, adapter, on_delta)
+    }
+}
+
 impl ChatEngine for MoeChat {
     fn model_id(&self) -> String {
         self.model_id.clone()
@@ -543,22 +699,418 @@ impl ChatEngine for MoeChat {
         let hits = self.prefix_stats.hits.load(Ordering::Relaxed);
         let misses = self.prefix_stats.misses.load(Ordering::Relaxed);
         let saved = self.prefix_stats.saved_prefill_tokens.load(Ordering::Relaxed);
+        let adapters_json = if self.adapters.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = self.adapters.iter().map(|a| format!("\"{}\"", json_escape(a))).collect();
+            format!(",\"adapters\":[{}]", items.join(","))
+        };
         format!(
-            "\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{},\"prefix_cache_hits\":{},\"prefix_cache_misses\":{},\"saved_prefill_tokens\":{}",
-            self.backend, self.max_ctx, hits, misses, saved
+            "\"backend\":\"{}\",\"family\":\"qwen3_moe\",\"max_context\":{},\"prefix_cache_hits\":{},\"prefix_cache_misses\":{},\"saved_prefill_tokens\":{}{}",
+            self.backend, self.max_ctx, hits, misses, saved, adapters_json
         )
     }
     fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        let prompt = build_chat_prompt(req, self.system.as_deref(), self.rag.as_ref(), self.rag_top_k, &self.tmpl, self.default_think);
-        let ids = self.tok.encode(&prompt);
-        let constrained = !matches!(req.response_format, ResponseFormat::Text);
-        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
-        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
-        self.run(ids, &req.params, think, req.response_format.clone(), on_delta)
+        self.chat_with_adapter(None, req, on_delta)
     }
     fn complete(&self, prompt: &str, params: &GenParams, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
-        self.run(self.tok.encode(prompt), params, None, ResponseFormat::Text, on_delta)
+        self.complete_with_adapter(None, prompt, params, on_delta)
     }
+}
+
+// ------------------------------------------------------------------------------------------------ Multi-LoRA HTTP Server
+
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn request_id() -> String {
+    static C: AtomicU64 = AtomicU64::new(0);
+    let n = C.fetch_add(1, Ordering::Relaxed);
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    format!("{:x}{:04x}", t ^ 0x9E37_79B9_7F4A_7C15, n & 0xffff)
+}
+
+fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return None;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_len = 0usize;
+    loop {
+        let mut hdr = String::new();
+        if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = hdr.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    if method == "OPTIONS" {
+        let _ = stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        return None;
+    }
+    if !matches!(method, "GET" | "POST") {
+        write_http_json(stream, "405 Method Not Allowed", "{\"error\":\"method not allowed\"}");
+        return None;
+    }
+    if content_len > MAX_HTTP_BODY_BYTES {
+        write_http_json(stream, "413 Payload Too Large", "{\"error\":\"request body exceeds 4MB limit\"}");
+        return None;
+    }
+    let mut body_bytes = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"incomplete body\"}");
+        return None;
+    }
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+    Some((method.to_string(), path.to_string(), body))
+}
+
+fn sse(stream: &mut TcpStream, payload: &str) -> bool {
+    let ok = stream.write_all(format!("data: {payload}\n\n").as_bytes()).is_ok();
+    let _ = stream.flush();
+    ok
+}
+
+fn usage_json(r: &ChatResult) -> String {
+    format!(
+        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}",
+        r.prompt_tokens,
+        r.completion_tokens,
+        r.prompt_tokens + r.completion_tokens
+    )
+}
+
+fn handle_moe_chat(stream: &mut TcpStream, engine: &MoeChat, body: &str) {
+    let req = match parse_chat_request(body) {
+        Ok(r) => r,
+        Err(e) => {
+            write_http_json(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+            return;
+        }
+    };
+    let json = parse_json(body).ok();
+    let req_model = json.as_ref().and_then(|j| j.get("model").and_then(JsonValue::as_str));
+    let (adapter, resp_model) = match engine.resolve_model(req_model) {
+        Ok(x) => x,
+        Err(e) => {
+            write_http_json(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+            return;
+        }
+    };
+    let is_stream = json.as_ref().and_then(|j| j.get("stream").and_then(JsonValue::as_bool)).unwrap_or(false);
+    let id = format!("chatcmpl-{}", request_id());
+    let created = now_secs();
+    let model = json_escape(&resp_model);
+    if is_stream {
+        const OPEN_TAG: &str = "<tool_call>";
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        let head = format!(
+            "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}"
+        );
+        if !sse(stream, &head) {
+            return;
+        }
+        let mut alive = true;
+        let mut pending = String::new();
+        let mut buffering_tool = false;
+        let mut saw_content_delta = false;
+        let res = {
+            let mut on_delta = |d: Delta| -> bool {
+                match d {
+                    Delta::Reasoning(t) => {
+                        if t.is_empty() {
+                            return alive;
+                        }
+                        let c = format!(
+                            "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                            json_escape(t)
+                        );
+                        alive = sse(stream, &c);
+                        alive
+                    }
+                    Delta::Content(t) => {
+                        if t.is_empty() {
+                            return alive;
+                        }
+                        saw_content_delta = true;
+                        pending.push_str(t);
+                        if !buffering_tool {
+                            if let Some(pos) = pending.find(OPEN_TAG) {
+                                if pos > 0 {
+                                    let prefix = &pending[..pos];
+                                    let c = format!(
+                                        "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                                        json_escape(prefix)
+                                    );
+                                    alive = sse(stream, &c);
+                                }
+                                pending.drain(..pos);
+                                buffering_tool = true;
+                            } else {
+                                let keep = (1..OPEN_TAG.len())
+                                    .rev()
+                                    .find(|&k| {
+                                        pending.len() >= k
+                                            && pending.is_char_boundary(pending.len() - k)
+                                            && OPEN_TAG.starts_with(&pending[pending.len() - k..])
+                                    })
+                                    .unwrap_or(0);
+                                let emit_len = pending.len() - keep;
+                                if emit_len > 0 {
+                                    let piece = &pending[..emit_len];
+                                    let c = format!(
+                                        "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                                        json_escape(piece)
+                                    );
+                                    alive = sse(stream, &c);
+                                    pending.drain(..emit_len);
+                                }
+                            }
+                        }
+                        alive
+                    }
+                }
+            };
+            engine.chat_with_adapter(adapter, &req, &mut on_delta)
+        };
+        match res {
+            Ok(r) => {
+                let (extra_text, tool_calls) = if buffering_tool {
+                    extract_qwen_tool_calls(&pending)
+                } else if !saw_content_delta {
+                    extract_qwen_tool_calls(&r.content)
+                } else {
+                    (std::mem::take(&mut pending), Vec::new())
+                };
+                if alive && !extra_text.is_empty() {
+                    let c = format!(
+                        "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                        json_escape(&extra_text)
+                    );
+                    alive = sse(stream, &c);
+                }
+                if alive && !tool_calls.is_empty() {
+                    let tc_items: Vec<String> = tool_calls
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tc)| {
+                            format!(
+                                "{{\"index\":{idx},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                                json_escape(&tc.id),
+                                json_escape(&tc.name),
+                                json_escape(&tc.arguments)
+                            )
+                        })
+                        .collect();
+                    let tc_chunk = format!(
+                        "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}",
+                        tc_items.join(",")
+                    );
+                    let _ = sse(stream, &tc_chunk);
+                }
+                let finish_reason = if !tool_calls.is_empty() { "tool_calls" } else { r.finish_reason.as_str() };
+                let fin = format!(
+                    "{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
+                    json_escape(finish_reason),
+                    usage_json(&r)
+                );
+                let _ = sse(stream, &fin);
+            }
+            Err(e) => {
+                let _ = sse(stream, &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e)));
+            }
+        }
+        let _ = sse(stream, "[DONE]");
+    } else {
+        match engine.chat_with_adapter(adapter, &req, &mut |_| true) {
+            Ok(r) => {
+                let (visible, tool_calls) = extract_qwen_tool_calls(&r.content);
+                let reasoning = match &r.reasoning {
+                    Some(s) => format!(",\"reasoning_content\":\"{}\"", json_escape(s)),
+                    None => String::new(),
+                };
+                let (content_json, tool_calls_json, finish_reason) = if tool_calls.is_empty() {
+                    (format!("\"{}\"", json_escape(&r.content)), String::new(), r.finish_reason.as_str())
+                } else {
+                    let c = if visible.is_empty() {
+                        "null".to_string()
+                    } else {
+                        format!("\"{}\"", json_escape(&visible))
+                    };
+                    let tc_items: Vec<String> = tool_calls
+                        .iter()
+                        .map(|tc| {
+                            format!(
+                                "{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                                json_escape(&tc.id),
+                                json_escape(&tc.name),
+                                json_escape(&tc.arguments)
+                            )
+                        })
+                        .collect();
+                    (c, format!(",\"tool_calls\":[{}]", tc_items.join(",")), "tool_calls")
+                };
+                let b = format!(
+                    "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning}{tool_calls_json}}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
+                    json_escape(finish_reason),
+                    usage_json(&r)
+                );
+                write_http_json(stream, "200 OK", &b);
+            }
+            Err(e) => write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+        }
+    }
+}
+
+fn handle_moe_completion(stream: &mut TcpStream, engine: &MoeChat, body: &str) {
+    let Ok(json) = parse_json(body) else {
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"invalid JSON\"}");
+        return;
+    };
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let (adapter, resp_model) = match engine.resolve_model(req_model) {
+        Ok(x) => x,
+        Err(e) => {
+            write_http_json(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+            return;
+        }
+    };
+    let prompt = json.get("prompt").and_then(JsonValue::as_str).unwrap_or("").to_string();
+    if prompt.is_empty() {
+        write_http_json(stream, "400 Bad Request", "{\"error\":\"empty prompt\"}");
+        return;
+    }
+    let params = parse_gen_params(&json, 128);
+    let id = format!("cmpl-{}", request_id());
+    let created = now_secs();
+    let model = json_escape(&resp_model);
+    match engine.complete_with_adapter(adapter, &prompt, &params, &mut |_| true) {
+        Ok(r) => {
+            let b = format!(
+                "{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"{}\"}}],\"usage\":{}}}",
+                json_escape(&r.content),
+                json_escape(&r.finish_reason),
+                usage_json(&r)
+            );
+            write_http_json(stream, "200 OK", &b);
+        }
+        Err(e) => write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+    }
+}
+
+fn handle_moe_client(mut stream: TcpStream, engine: Arc<MoeChat>) {
+    let Some((method, path, body)) = read_http_request(&mut stream) else {
+        return;
+    };
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            let extra = engine.health_fields();
+            let sep = if extra.is_empty() { "" } else { "," };
+            write_http_json(&mut stream, "200 OK", &format!("{{\"status\":\"ok\"{sep}{extra}}}"));
+        }
+        ("GET", "/v1/models") => {
+            let items: Vec<String> = engine
+                .list_models()
+                .iter()
+                .map(|m| format!("{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"helium-superfluid\"}}", json_escape(m)))
+                .collect();
+            let b = format!("{{\"object\":\"list\",\"data\":[{}]}}", items.join(","));
+            write_http_json(&mut stream, "200 OK", &b);
+        }
+        ("POST", "/v1/chat/completions") => handle_moe_chat(&mut stream, engine.as_ref(), &body),
+        ("POST", "/v1/completions") => handle_moe_completion(&mut stream, engine.as_ref(), &body),
+        _ => write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}"),
+    }
+}
+
+/// Serve a [`MoeChat`] engine with multi-LoRA per-request adapter routing on an already-bound listener.
+pub fn serve_moe_engine_listener(
+    listener: TcpListener,
+    engine: Arc<MoeChat>,
+    max_requests: Option<usize>,
+) -> Result<(), String> {
+    let mut handles = Vec::new();
+    for (i, stream) in listener.incoming().enumerate() {
+        let Ok(stream) = stream else { continue };
+        let e = Arc::clone(&engine);
+        let h = std::thread::spawn(move || handle_moe_client(stream, e));
+        if let Some(m) = max_requests {
+            handles.push(h);
+            if i + 1 >= m {
+                break;
+            }
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+/// Bind `addr` (e.g. `127.0.0.1:8080`) and serve `engine` with multi-LoRA routing forever.
+pub fn serve_moe_engine(addr: &str, engine: Arc<MoeChat>) -> Result<(), String> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    if engine.adapters.is_empty() {
+        println!("[Helium Serve] Listening on http://{addr} (model={})", engine.model_id);
+    } else {
+        println!(
+            "[Helium Serve] Listening on http://{addr} (model={}, adapters=[{}])",
+            engine.model_id,
+            engine.adapters.join(", ")
+        );
+    }
+    println!("  OpenAI Base URL: http://{addr}/v1");
+    serve_moe_engine_listener(listener, engine, None)
 }
 
 struct DsQuantReq {

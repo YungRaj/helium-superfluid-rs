@@ -63,6 +63,7 @@ OPTIONS:
   --muon-momentum <M>                     Muon Nesterov momentum (default: 0.95)
   --doc-mask                              Block cross-document attention across EOS boundaries
   --devices <0|0,1|auto>                  CUDA device IDs for training / multi-GPU DDP (default: 0)
+  --zero-stage <0|1>                      ZeRO optimizer sharding stage (0=DDP, 1=sharded optimizer; default: 0)
   --rank <R>                              LoRA rank (default: 16)
   --lr <LR>                               Peak learning rate (default: 6e-4; CPT default: 5e-5)
   --resume <ckpt.hsf>                     Resume weights/optimizer from checkpoint
@@ -254,6 +255,15 @@ pub fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig
             cfg.devices = parsed;
         }
     }
+    if let Some(v) = get_arg(args, "--zero-stage") {
+        let stage: u8 = v
+            .parse()
+            .map_err(|e| format!("--zero-stage '{v}': {e} (expected 0 or 1)"))?;
+        if stage > 1 {
+            return Err(format!("Unsupported --zero-stage {stage} (expected 0 or 1)"));
+        }
+        cfg.zero_stage = stage;
+    }
     cfg.checkpoint_out = PathBuf::from(
         get_arg(args, "--out").unwrap_or_else(|| default_out.to_string()),
     );
@@ -356,6 +366,7 @@ mod tests {
         assert_eq!(def.schedule, LrSchedule::Cosine);
         assert!(!def.grad_checkpoint);
         assert_eq!(def.devices, vec![0]);
+        assert_eq!(def.zero_stage, 0);
         assert_eq!(def.checkpoint_out, PathBuf::from("out/default.hsf"));
         assert!(def.resume_from.is_none());
 
@@ -419,7 +430,16 @@ mod tests {
         assert!((muon_cfg.muon_momentum - 0.92).abs() < 1e-7);
         assert!(muon_cfg.doc_mask);
 
+        // ZeRO stage parsing
+        let z0 = parse_train_cfg(&args(&["--zero-stage", "0"]), "x.hsf").unwrap();
+        assert_eq!(z0.zero_stage, 0);
+        let z1 = parse_train_cfg(&args(&["--zero-stage", "1", "--devices", "0,1"]), "x.hsf").unwrap();
+        assert_eq!(z1.zero_stage, 1);
+        assert_eq!(z1.devices, vec![0, 1]);
+
         // Error cases
+        assert!(parse_train_cfg(&args(&["--zero-stage", "9"]), "x.hsf").is_err());
+        assert!(parse_train_cfg(&args(&["--zero-stage", "two"]), "x.hsf").is_err());
         assert!(parse_train_cfg(&args(&["--optimizer", "sgd"]), "x.hsf").is_err());
         assert!(parse_train_cfg(&args(&["--schedule", "linear"]), "x.hsf").is_err());
         assert!(parse_train_cfg(&args(&["--devices", "0,0"]), "x.hsf").is_err());

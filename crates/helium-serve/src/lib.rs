@@ -743,6 +743,19 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
     let eos = state.tok.eos_id();
     let im_end = state.tok.im_end_id();
     let model_esc = json_escape(&state.model_id);
+    let has_tool = |target: &str| -> bool {
+        json.get("tools")
+            .and_then(JsonValue::as_arr)
+            .map(|arr| {
+                arr.iter().any(|t| {
+                    let f = t.get("function").unwrap_or(t);
+                    f.get("name").and_then(JsonValue::as_str) == Some(target)
+                })
+            })
+            .unwrap_or(false)
+    };
+    let has_attempt_completion = has_tool("attempt_completion");
+    let has_ask_followup = has_tool("ask_followup_question");
 
     if is_stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
@@ -788,14 +801,37 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         }
 
         let text_esc = json_escape(&full_text);
-        let done_ev = if let Some((fn_name, raw_body)) = extract_serve_tool_call(&full_text) {
-            let args_str = parse_json(&raw_body)
-                .ok()
-                .and_then(|v| v.get("arguments").map(|a| match a {
-                    JsonValue::Str(s) => s.clone(),
-                    other => json_value_to_string(other),
-                }))
-                .unwrap_or_else(|| "{}".to_string());
+        let resolved_call: Option<(String, String)> =
+            if let Some((fn_name, raw_body)) = extract_serve_tool_call(&full_text) {
+                let args_str = parse_json(&raw_body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("arguments").map(|a| match a {
+                            JsonValue::Str(s) => s.clone(),
+                            other => json_value_to_string(other),
+                        })
+                    })
+                    .unwrap_or_else(|| "{}".to_string());
+                Some((fn_name, args_str))
+            } else if !full_text.trim().is_empty() && (has_attempt_completion || has_ask_followup) {
+                let trimmed = full_text.trim();
+                if trimmed.ends_with('?') && has_ask_followup {
+                    Some((
+                        "ask_followup_question".to_string(),
+                        format!("{{\"question\":\"{}\",\"follow_up\":[{{\"text\":\"Continue\"}}]}}", json_escape(trimmed)),
+                    ))
+                } else if has_attempt_completion {
+                    Some((
+                        "attempt_completion".to_string(),
+                        format!("{{\"result\":\"{}\"}}", json_escape(trimmed)),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let done_ev = if let Some((fn_name, args_str)) = resolved_call {
             let fn_esc = json_escape(&fn_name);
             let args_esc = json_escape(&args_str);
             format!(

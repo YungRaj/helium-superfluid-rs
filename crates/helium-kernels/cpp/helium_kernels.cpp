@@ -957,6 +957,60 @@ inline float q6k_dot_superblock_f32(const uint8_t* blk, const float* x) {
     return d * sb_acc;
 }
 
+inline void q4k_dequant_superblock_f32(const uint8_t* blk, float* out) {
+    uint16_t d_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+    uint16_t dmin_bits = static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8);
+    float d = q4k_f16_to_f32(d_bits);
+    float dmin = q4k_f16_to_f32(dmin_bits);
+    const uint8_t* scales = blk + 4;
+    const uint8_t* qs = blk + 16;
+
+    for (int j = 0; j < 4; ++j) {
+        int is0 = j * 2;
+        int is1 = j * 2 + 1;
+        uint8_t sc0, m0, sc1, m1;
+        q4k_get_scale_min(is0, scales, sc0, m0);
+        q4k_get_scale_min(is1, scales, sc1, m1);
+        float d0 = d * static_cast<float>(sc0);
+        float min0 = dmin * static_cast<float>(m0);
+        float d1 = d * static_cast<float>(sc1);
+        float min1 = dmin * static_cast<float>(m1);
+        const uint8_t* q = qs + j * 32;
+        float* o0 = out + j * 64;
+        float* o1 = o0 + 32;
+        for (int l = 0; l < 32; ++l) {
+            o0[l] = d0 * static_cast<float>(q[l] & 0x0Fu) - min0;
+            o1[l] = d1 * static_cast<float>(q[l] >> 4) - min1;
+        }
+    }
+}
+
+inline void q6k_dequant_superblock_f32(const uint8_t* blk, float* out) {
+    const uint8_t* ql_all = blk;
+    const uint8_t* qh_all = blk + 128;
+    const int8_t* sc_all = reinterpret_cast<const int8_t*>(blk + 192);
+    uint16_t d_bits = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8);
+    float d = q4k_f16_to_f32(d_bits);
+
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = ql_all + half * 64;
+        const uint8_t* qh = qh_all + half * 32;
+        const int8_t* sc = sc_all + half * 8;
+        float* oh = out + half * 128;
+        for (int l = 0; l < 32; ++l) {
+            int is = l / 16;
+            int q1 = static_cast<int>((ql[l] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            oh[l + 0]  = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            oh[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            oh[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            oh[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+    }
+}
+
 } // namespace
 
 void helium_q4k_matmul_f32(
@@ -973,14 +1027,43 @@ void helium_q4k_matmul_f32(
         return;
     }
 
+    int32_t blocks_per_row = in_dim / 256;
+    size_t row_bytes = static_cast<size_t>(blocks_per_row) * 144;
+
+#if defined(HELIUM_USE_ACCELERATE)
+    // Tiled AMX/BLAS prefill: dequantize 256 output rows at a time into L2-resident scratch
+    // and run cblas_sgemm so weights are read once instead of m times (~50-100x faster prefill).
+    if (m >= 8) {
+        constexpr int32_t TILE_N = 256;
+        std::vector<float> w_tile(static_cast<size_t>(std::min(TILE_N, out_dim)) * static_cast<size_t>(in_dim));
+        for (int32_t n0 = 0; n0 < out_dim; n0 += TILE_N) {
+            int32_t tn = std::min(TILE_N, out_dim - n0);
+            global_pool().parallel_for(tn, [&](int32_t r0, int32_t r1) {
+                for (int32_t r = r0; r < r1; ++r) {
+                    const uint8_t* b_row = blocks + static_cast<size_t>(n0 + r) * row_bytes;
+                    float* w_row = w_tile.data() + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+                    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+                        q4k_dequant_superblock_f32(b_row + static_cast<size_t>(sb) * 144, w_row + sb * 256);
+                    }
+                }
+            });
+            cblas_sgemm(
+                CblasRowMajor, CblasNoTrans, CblasTrans,
+                m, tn, in_dim,
+                1.0f, x, in_dim, w_tile.data(), in_dim,
+                0.0f, y + n0, out_dim
+            );
+        }
+        return;
+    }
+#endif
+
 #if defined(HELIUM_USE_METAL)
     if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
         if (helium_metal_q4k_matmul(blocks, x, y, m, out_dim, in_dim)) return;
     }
 #endif
 
-    int32_t blocks_per_row = in_dim / 256;
-    size_t row_bytes = static_cast<size_t>(blocks_per_row) * 144;
     global_pool().parallel_for(m * out_dim, [&](int32_t idx0, int32_t idx1) {
         for (int32_t idx = idx0; idx < idx1; ++idx) {
             int32_t mi = idx / out_dim;
@@ -1020,14 +1103,41 @@ void helium_q6k_matmul_f32(
         return;
     }
 
+    int32_t blocks_per_row = in_dim / 256;
+    size_t row_bytes = static_cast<size_t>(blocks_per_row) * 210;
+
+#if defined(HELIUM_USE_ACCELERATE)
+    if (m >= 8) {
+        constexpr int32_t TILE_N = 256;
+        std::vector<float> w_tile(static_cast<size_t>(std::min(TILE_N, out_dim)) * static_cast<size_t>(in_dim));
+        for (int32_t n0 = 0; n0 < out_dim; n0 += TILE_N) {
+            int32_t tn = std::min(TILE_N, out_dim - n0);
+            global_pool().parallel_for(tn, [&](int32_t r0, int32_t r1) {
+                for (int32_t r = r0; r < r1; ++r) {
+                    const uint8_t* b_row = blocks + static_cast<size_t>(n0 + r) * row_bytes;
+                    float* w_row = w_tile.data() + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+                    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+                        q6k_dequant_superblock_f32(b_row + static_cast<size_t>(sb) * 210, w_row + sb * 256);
+                    }
+                }
+            });
+            cblas_sgemm(
+                CblasRowMajor, CblasNoTrans, CblasTrans,
+                m, tn, in_dim,
+                1.0f, x, in_dim, w_tile.data(), in_dim,
+                0.0f, y + n0, out_dim
+            );
+        }
+        return;
+    }
+#endif
+
 #if defined(HELIUM_USE_METAL)
     if (g_backend.load(std::memory_order_relaxed) == 1 && hsf_metal_available()) {
         if (helium_metal_q6k_matmul(blocks, x, y, m, out_dim, in_dim)) return;
     }
 #endif
 
-    int32_t blocks_per_row = in_dim / 256;
-    size_t row_bytes = static_cast<size_t>(blocks_per_row) * 210;
     global_pool().parallel_for(m * out_dim, [&](int32_t idx0, int32_t idx1) {
         for (int32_t idx = idx0; idx < idx1; ++idx) {
             int32_t mi = idx / out_dim;

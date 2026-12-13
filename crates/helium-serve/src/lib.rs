@@ -891,6 +891,24 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         hist.push(state.tok.bos_id());
     }
     let prompt_tokens = hist.len();
+    let model_esc = json_escape(&state.model_id);
+    if is_stream {
+        // Send SSE headers + response.created immediately before prefill so Node.js fetch() never hits headersTimeout.
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        let created_ev = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model_esc}\",\"output\":[]}}}}\n\n\
+             event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n\
+             event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\"}}}}\n\n"
+        );
+        if stream.write_all(created_ev.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+
     let _infer_guard = dense_infer_lock().lock().unwrap_or_else(|e| e.into_inner());
     let t_pre = std::time::Instant::now();
     let (mut kv, mut logits, reused, new_prefill) = match prefill_with_prefix_cache(state, &hist) {
@@ -913,18 +931,26 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         }
         Err(e) => {
             eprintln!("[Helium Serve] /v1/responses prefill error: {e}");
-            write_http_json(
-                stream,
-                "500 Internal Server Error",
-                &format!("{{\"error\":{{\"message\":\"inference failed: {}\",\"type\":\"server_error\"}}}}", json_escape(&e)),
-            );
+            if is_stream {
+                let fail_ev = format!(
+                    "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"failed\",\"error\":{{\"message\":\"inference failed: {}\"}}}}}}\n\n",
+                    json_escape(&e)
+                );
+                let _ = stream.write_all(fail_ev.as_bytes());
+                let _ = stream.flush();
+            } else {
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("{{\"error\":{{\"message\":\"inference failed: {}\",\"type\":\"server_error\"}}}}", json_escape(&e)),
+                );
+            }
             return;
         }
     };
     let _ = (reused, new_prefill);
 
     let stop_ids = template::stop_token_ids(dialect, &state.tok);
-    let model_esc = json_escape(&state.model_id);
     let has_tool = |target: &str| -> bool {
         json.get("tools")
             .and_then(JsonValue::as_arr)
@@ -940,20 +966,6 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
     let has_ask_followup = has_tool("ask_followup_question");
 
     if is_stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
-        if stream.write_all(hdr.as_bytes()).is_err() {
-            return;
-        }
-        let created_ev = format!(
-            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model_esc}\",\"output\":[]}}}}\n\n\
-             event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n\
-             event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\"}}}}\n\n"
-        );
-        if stream.write_all(created_ev.as_bytes()).is_err() {
-            return;
-        }
-        let _ = stream.flush();
-
         let mut full_text = String::new();
         let mut pending = String::new();
         let mut buffering_tool = false;
@@ -973,6 +985,18 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             pending.push_str(&piece);
             if !buffering_tool {
                 let p_trim = pending.trim_start();
+                let partial_tool_tag = pending.ends_with('<')
+                    || pending.ends_with("<|")
+                    || pending.ends_with("<t")
+                    || pending.ends_with("<to")
+                    || pending.ends_with("<too")
+                    || pending.ends_with("<tool")
+                    || pending.ends_with("<tool_")
+                    || pending.ends_with("<tool_c")
+                    || pending.ends_with("<tool_ca")
+                    || pending.ends_with("<tool_cal")
+                    || pending.ends_with("<tool_call")
+                    || pending.ends_with('`');
                 if p_trim.starts_with('{')
                     || pending.contains("<tool_call>")
                     || pending.contains("<|tool_call|>")
@@ -982,12 +1006,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                     || pending.contains("```")
                 {
                     buffering_tool = true;
-                } else if !pending.ends_with('<')
-                    && !pending.ends_with('`')
-                    && !pending.contains("<|")
-                    && !pending.contains("<t")
-                    && !p_trim.is_empty()
-                {
+                } else if !partial_tool_tag && !p_trim.is_empty() {
                     let delta_ev = format!(
                         "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
                         json_escape(&pending)

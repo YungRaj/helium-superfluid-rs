@@ -798,7 +798,7 @@ fn format_responses_prompt(json: &JsonValue, dialect: ModelDialect) -> String {
     }
 
     let extra_system = if !tools.is_empty() {
-        Some("Use the provided tools when needed. Use attempt_completion when finished or ask_followup_question to ask the user if those tools are available.")
+        Some("You have direct access to the provided tools. Never ask the user to run terminal commands or paste file contents—invoke the appropriate tool directly. Use attempt_completion when finished or ask_followup_question to ask the user if those tools are available.")
     } else {
         None
     };
@@ -852,10 +852,15 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         .or_else(|| json.get("max_tokens"))
         .and_then(JsonValue::as_usize)
         .unwrap_or(512);
+    let has_tools_param = json
+        .get("tools")
+        .and_then(JsonValue::as_arr)
+        .is_some_and(|a| !a.is_empty());
+    let default_temp = if has_tools_param { 0.1 } else { 0.7 };
     let temperature = json
         .get("temperature")
         .and_then(JsonValue::as_f64)
-        .unwrap_or(0.7) as f32;
+        .unwrap_or(default_temp) as f32;
     let top_p = json
         .get("top_p")
         .and_then(JsonValue::as_f64)
@@ -1159,10 +1164,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         .or_else(|| json.get("max_completion_tokens"))
         .and_then(JsonValue::as_usize)
         .unwrap_or(512);
+    let has_tools_param = json
+        .get("tools")
+        .and_then(JsonValue::as_arr)
+        .is_some_and(|a| !a.is_empty());
+    let default_temp = if has_tools_param { 0.1 } else { 0.7 };
     let temperature = json
         .get("temperature")
         .and_then(JsonValue::as_f64)
-        .unwrap_or(0.7) as f32;
+        .unwrap_or(default_temp) as f32;
     let top_p = json
         .get("top_p")
         .and_then(JsonValue::as_f64)

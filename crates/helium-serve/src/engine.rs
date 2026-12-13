@@ -169,7 +169,10 @@ pub fn parse_gen_params(json: &JsonValue, default_max: usize) -> GenParams {
             .or_else(|| json.get("max_tokens"))
             .and_then(JsonValue::as_usize)
             .unwrap_or(default_max),
-        temperature: json.get("temperature").and_then(JsonValue::as_f64).map(|v| v as f32).unwrap_or(d.temperature),
+        temperature: json.get("temperature").and_then(JsonValue::as_f64).map(|v| v as f32).unwrap_or_else(|| {
+            let has_tools = json.get("tools").and_then(JsonValue::as_arr).is_some_and(|a| !a.is_empty());
+            if has_tools { 0.1 } else { d.temperature }
+        }),
         top_p: json.get("top_p").and_then(JsonValue::as_f64).map(|v| v as f32).unwrap_or(d.top_p),
         top_k: json.get("top_k").and_then(JsonValue::as_usize).unwrap_or(0),
         seed: json.get("seed").and_then(JsonValue::as_f64).map(|v| v as u64).unwrap_or(d.seed),

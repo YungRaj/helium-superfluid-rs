@@ -248,6 +248,11 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
     let rag_top_k: usize = get_arg(args, "--rag-top-k")
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
+    let dialect_override = match get_arg(args, "--chat-template") {
+        Some(ct) => helium_serve::ModelDialect::from_str(&ct)?,
+        None => None,
+    };
+    helium_serve::set_serve_dialect(dialect_override);
 
     let (serve_model, tok) = if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
         let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;

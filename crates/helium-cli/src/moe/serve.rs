@@ -1239,11 +1239,17 @@ pub fn serve_moe_engine_listener(
 /// Bind `addr` (e.g. `127.0.0.1:8080`) and serve `engine` with multi-LoRA routing forever.
 pub fn serve_moe_engine(addr: &str, engine: Arc<MoeChat>) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    let dialect = helium_serve::get_serve_dialect()
+        .map(helium_serve::ModelDialect::as_str)
+        .unwrap_or("auto");
     if engine.adapters.is_empty() {
-        println!("[Helium Serve] Listening on http://{addr} (model={})", engine.model_id);
+        println!(
+            "[Helium Serve] Listening on http://{addr} (model={}, dialect={dialect})",
+            engine.model_id
+        );
     } else {
         println!(
-            "[Helium Serve] Listening on http://{addr} (model={}, adapters=[{}])",
+            "[Helium Serve] Listening on http://{addr} (model={}, dialect={dialect}, adapters=[{}])",
             engine.model_id,
             engine.adapters.join(", ")
         );
@@ -1264,11 +1270,17 @@ pub fn serve_deepseek_engine_listener(
 /// Bind `addr` (e.g. `127.0.0.1:8080`) and serve `engine` (DeepSeek-V2/V3/V4) with multi-LoRA routing forever.
 pub fn serve_deepseek_engine(addr: &str, engine: Arc<DeepSeekChat>) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    let dialect = helium_serve::get_serve_dialect()
+        .map(helium_serve::ModelDialect::as_str)
+        .unwrap_or("deepseek");
     if engine.adapters.is_empty() {
-        println!("[Helium Serve] Listening on http://{addr} (model={})", engine.model_id);
+        println!(
+            "[Helium Serve] Listening on http://{addr} (model={}, dialect={dialect})",
+            engine.model_id
+        );
     } else {
         println!(
-            "[Helium Serve] Listening on http://{addr} (model={}, adapters=[{}])",
+            "[Helium Serve] Listening on http://{addr} (model={}, dialect={dialect}, adapters=[{}])",
             engine.model_id,
             engine.adapters.join(", ")
         );

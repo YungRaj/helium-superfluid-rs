@@ -55,6 +55,7 @@ COMMANDS
             [--max-turns 1] [--tool-cmd <program args>] [--tool-timeout 30]
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
+            [--chat-template auto|qwen|deepseek|llama3|mistral|helium]
             [--prefix-cache-mb 256] [--no-prefix-cache]
             [--adapters name=path[,name2=path2]] (repeatable; multi-LoRA hot-swapping via OpenAI "model" field)
             [--vision-weights <vision.safetensors>] (optional ViT/SigLIP weights for OpenAI multimodal image_url)
@@ -1744,6 +1745,14 @@ pub fn start_deepseek_serve_engine(a: &Args) -> Result<Arc<serve::DeepSeekChat>,
 
 fn cmd_serve(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
+    let dialect_override = match a.get("--chat-template") {
+        Some(ct) => helium_serve::ModelDialect::from_str(&ct)?,
+        None => None,
+    };
+    helium_serve::set_serve_dialect(dialect_override);
+    if let Some(d) = dialect_override {
+        println!("[moe serve] chat_template={}", d.as_str());
+    }
     let addr = format!("{}:{}", a.get("--host").unwrap_or_else(|| "127.0.0.1".into()), a.num("--port", 8080u16)?);
     if is_deepseek_dir(&o.model) {
         let engine = start_deepseek_serve_engine(a)?;

@@ -263,7 +263,7 @@ pub(crate) fn extract_content_and_images(content_val: Option<&JsonValue>) -> (St
             for p in parts {
                 let ptype = p.get("type").and_then(JsonValue::as_str);
                 match ptype {
-                    Some("image_url") => {
+                    Some("image_url") | Some("input_image") => {
                         if let Some(img_val) = p.get("image_url") {
                             match img_val {
                                 JsonValue::Str(u) => images.push(ImageInput {
@@ -351,6 +351,356 @@ pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
         tools,
         response_format,
     })
+}
+
+/// Parse an OpenAI Responses API (`POST /v1/responses`) request body into a [`ChatRequest`]
+/// plus `(has_attempt_completion, has_ask_followup)` tool presence flags.
+pub fn parse_responses_request(body: &str, default_model: &str) -> Result<(ChatRequest, bool, bool), String> {
+    let _ = default_model;
+    let json = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let mut messages = Vec::new();
+
+    if let Some(instr) = json.get("instructions").and_then(JsonValue::as_str) {
+        if !instr.is_empty() {
+            messages.push(ChatMessage {
+                role: "system".to_string(),
+                content: instr.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+
+    match json.get("input") {
+        Some(JsonValue::Str(s)) => {
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: s.clone(),
+                ..Default::default()
+            });
+        }
+        Some(JsonValue::Array(items)) => {
+            for (idx, item) in items.iter().enumerate() {
+                let item_type = item
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("message");
+                if item_type == "function_call_output" {
+                    let output = match item.get("output") {
+                        Some(JsonValue::Str(s)) => s.clone(),
+                        Some(v) => json_to_string(v),
+                        None => String::new(),
+                    };
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    messages.push(ChatMessage {
+                        role: "tool".to_string(),
+                        content: output,
+                        tool_call_id: call_id,
+                        ..Default::default()
+                    });
+                } else if item_type == "function_call" {
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_hsf_{idx}"));
+                    let name = item
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let arguments = match item.get("arguments") {
+                        Some(JsonValue::Str(s)) => s.clone(),
+                        Some(v) => json_to_string(v),
+                        None => "{}".to_string(),
+                    };
+                    messages.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: String::new(),
+                        tool_calls: vec![ParsedToolCall { id, name, arguments }],
+                        ..Default::default()
+                    });
+                } else {
+                    let raw_role = item
+                        .get("role")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("user");
+                    let role = if raw_role == "developer" { "system" } else { raw_role };
+                    let (content, images) = extract_content_and_images(item.get("content"));
+                    if !content.is_empty() || !images.is_empty() {
+                        messages.push(ChatMessage {
+                            role: role.to_string(),
+                            content,
+                            images,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+        None => return Err("missing input".into()),
+        _ => return Err("invalid input (expected string or array)".into()),
+    }
+
+    let enable_thinking = json
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .or_else(|| json.get("enable_thinking"))
+        .and_then(JsonValue::as_bool);
+
+    let tools_arr = json.get("tools").and_then(JsonValue::as_arr);
+    let tools = match tools_arr {
+        Some(arr) => arr.iter().map(json_to_string).collect(),
+        None => Vec::new(),
+    };
+    let has_tool = |target: &str| -> bool {
+        tools_arr
+            .map(|arr| {
+                arr.iter().any(|t| {
+                    let f = t.get("function").unwrap_or(t);
+                    f.get("name").and_then(JsonValue::as_str) == Some(target)
+                })
+            })
+            .unwrap_or(false)
+    };
+    let has_attempt_completion = has_tool("attempt_completion");
+    let has_ask_followup = has_tool("ask_followup_question");
+
+    let response_format = match json.get("response_format") {
+        Some(rf) => ResponseFormat::parse(rf)?,
+        None => ResponseFormat::Text,
+    };
+
+    let mut params = parse_gen_params(&json, 512);
+    if let Some(mot) = json.get("max_output_tokens").and_then(JsonValue::as_usize) {
+        params.max_tokens = mot;
+    }
+
+    Ok((
+        ChatRequest {
+            messages,
+            params,
+            enable_thinking,
+            tools,
+            response_format,
+        },
+        has_attempt_completion,
+        has_ask_followup,
+    ))
+}
+
+fn resolve_responses_tool_calls(
+    parsed: &crate::template::ParsedAssistantOutput,
+    has_attempt_completion: bool,
+    has_ask_followup: bool,
+) -> Vec<crate::template::ParsedToolCall> {
+    if !parsed.tool_calls.is_empty() {
+        return parsed.tool_calls.clone();
+    }
+    let trimmed = parsed.content.trim();
+    if !trimmed.is_empty() && (has_attempt_completion || has_ask_followup) {
+        if trimmed.ends_with('?') && has_ask_followup {
+            return vec![crate::template::ParsedToolCall {
+                id: "call_hsf_0".to_string(),
+                name: "ask_followup_question".to_string(),
+                arguments: format!(
+                    "{{\"question\":\"{}\",\"follow_up\":[{{\"text\":\"Continue\"}}]}}",
+                    json_escape(trimmed)
+                ),
+            }];
+        } else if has_attempt_completion {
+            return vec![crate::template::ParsedToolCall {
+                id: "call_hsf_0".to_string(),
+                name: "attempt_completion".to_string(),
+                arguments: format!("{{\"result\":\"{}\"}}", json_escape(trimmed)),
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Write a non-streaming OpenAI Responses API (`POST /v1/responses`) JSON response.
+pub fn write_responses_json(
+    stream: &mut TcpStream,
+    model_id: &str,
+    result: &ChatResult,
+    has_attempt_completion: bool,
+    has_ask_followup: bool,
+) {
+    let parsed = crate::template::parse_assistant_output(&result.content);
+    let text_esc = json_escape(&parsed.content);
+    let model_esc = json_escape(model_id);
+    let resolved_calls = resolve_responses_tool_calls(&parsed, has_attempt_completion, has_ask_followup);
+
+    let mut output_items: Vec<String> = Vec::new();
+    if resolved_calls.is_empty() || !parsed.content.is_empty() {
+        output_items.push(format!(
+            "{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}"
+        ));
+    }
+    for (idx, tc) in resolved_calls.iter().enumerate() {
+        output_items.push(format!(
+            "{{\"id\":\"fc-hsf-{idx}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"{}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+            json_escape(&tc.id),
+            json_escape(&tc.name),
+            json_escape(&tc.arguments)
+        ));
+    }
+    let resp_body = format!(
+        "{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{}],\"output_text\":\"{text_esc}\",\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"total_tokens\":{}}}}}",
+        output_items.join(","),
+        result.prompt_tokens,
+        result.completion_tokens,
+        result.prompt_tokens + result.completion_tokens
+    );
+    write_http_json(stream, "200 OK", &resp_body);
+}
+
+/// Stream an OpenAI Responses API (`POST /v1/responses`) SSE response while running `run_chat`.
+pub fn write_responses_sse(
+    stream: &mut TcpStream,
+    model_id: &str,
+    has_attempt_completion: bool,
+    has_ask_followup: bool,
+    run_chat: impl FnOnce(&mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String>,
+) {
+    let model_esc = json_escape(model_id);
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return;
+    }
+    let created_ev = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model_esc}\",\"output\":[]}}}}\n\n\
+         event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n\
+         event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\"}}}}\n\n"
+    );
+    if stream.write_all(created_ev.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+
+    let mut full_text = String::new();
+    let mut pending = String::new();
+    let mut buffering_tool = false;
+    let mut alive = true;
+
+    let res = {
+        let mut on_delta = |d: Delta| -> bool {
+            match d {
+                Delta::Reasoning(_) => alive,
+                Delta::Content(t) => {
+                    if t.is_empty() {
+                        return alive;
+                    }
+                    full_text.push_str(t);
+                    pending.push_str(t);
+                    if !buffering_tool {
+                        let p_trim = pending.trim_start();
+                        if p_trim.starts_with('{')
+                            || pending.contains("<tool_call>")
+                            || pending.contains("<|tool_call|>")
+                            || pending.contains("[TOOL_CALLS]")
+                            || pending.contains("<|python_tag|>")
+                            || pending.contains("<｜tool")
+                            || pending.contains("```")
+                        {
+                            buffering_tool = true;
+                        } else if !pending.ends_with('<')
+                            && !pending.ends_with('`')
+                            && !pending.contains("<|")
+                            && !pending.contains("<t")
+                            && !pending.contains("<｜")
+                            && !pending.contains("[T")
+                            && !p_trim.is_empty()
+                        {
+                            let delta_ev = format!(
+                                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
+                                json_escape(&pending)
+                            );
+                            alive = stream.write_all(delta_ev.as_bytes()).is_ok();
+                            let _ = stream.flush();
+                            pending.clear();
+                        }
+                    }
+                    alive
+                }
+            }
+        };
+        run_chat(&mut on_delta)
+    };
+
+    match res {
+        Ok(r) => {
+            if !alive {
+                return;
+            }
+            let raw_text = if full_text.is_empty() { r.content.as_str() } else { full_text.as_str() };
+            let parsed = crate::template::parse_assistant_output(raw_text);
+            let text_esc = json_escape(&parsed.content);
+            let resolved_calls =
+                resolve_responses_tool_calls(&parsed, has_attempt_completion, has_ask_followup);
+
+            if !buffering_tool && !pending.is_empty() && resolved_calls.is_empty() {
+                let delta_ev = format!(
+                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
+                    json_escape(&pending)
+                );
+                let _ = stream.write_all(delta_ev.as_bytes());
+                let _ = stream.flush();
+            }
+
+            let prompt_tokens = r.prompt_tokens;
+            let comp_tokens = r.completion_tokens;
+
+            let mut done_ev = format!(
+                "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"text\":\"{text_esc}\"}}\n\n\
+                 event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}}}\n\n\
+                 event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}}}\n\n"
+            );
+
+            if !resolved_calls.is_empty() {
+                let mut output_items = Vec::with_capacity(resolved_calls.len());
+                for (idx, tc) in resolved_calls.iter().enumerate() {
+                    let out_idx = idx + 1;
+                    let item_id = format!("fc-hsf-{idx}");
+                    let call_id = json_escape(&tc.id);
+                    let fn_esc = json_escape(&tc.name);
+                    let args_esc = json_escape(&tc.arguments);
+                    done_ev.push_str(&format!(
+                        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{item_id}\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"{call_id}\",\"name\":\"{fn_esc}\",\"arguments\":\"\"}}}}\n\n\
+                         event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{item_id}\",\"output_index\":{out_idx},\"arguments\":\"{args_esc}\"}}\n\n\
+                         event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{item_id}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"{call_id}\",\"name\":\"{fn_esc}\",\"arguments\":\"{args_esc}\"}}}}\n\n"
+                    ));
+                    output_items.push(format!(
+                        "{{\"id\":\"{item_id}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"{call_id}\",\"name\":\"{fn_esc}\",\"arguments\":\"{args_esc}\"}}"
+                    ));
+                }
+                done_ev.push_str(&format!(
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{}],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}}}\n\n",
+                    output_items.join(","),
+                    prompt_tokens + comp_tokens
+                ));
+            } else {
+                done_ev.push_str(&format!(
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-hsf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model_esc}\",\"output\":[{{\"id\":\"msg-hsf\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_esc}\"}}]}}],\"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{comp_tokens},\"total_tokens\":{}}}}}}}\n\n",
+                    prompt_tokens + comp_tokens
+                ));
+            }
+            let _ = stream.write_all(done_ev.as_bytes());
+            let _ = stream.flush();
+        }
+        Err(e) => {
+            let err_ev = format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"{}\"}}}}\n\n",
+                json_escape(&e)
+            );
+            let _ = stream.write_all(err_ev.as_bytes());
+            let _ = stream.flush();
+        }
+    }
 }
 
 fn sse(stream: &mut TcpStream, payload: &str) -> bool {
@@ -615,10 +965,53 @@ fn handle_embeddings(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str
     write_http_json(stream, "200 OK", &resp);
 }
 
+fn handle_responses(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str) {
+    let model_id = engine.model_id();
+    let (req, has_attempt_completion, has_ask_followup) = match parse_responses_request(body, &model_id) {
+        Ok(v) => v,
+        Err(e) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}",
+                    json_escape(&e)
+                ),
+            );
+            return;
+        }
+    };
+    let is_stream = parse_json(body)
+        .ok()
+        .and_then(|j| j.get("stream").and_then(JsonValue::as_bool))
+        .unwrap_or(false);
+    if is_stream {
+        write_responses_sse(stream, &model_id, has_attempt_completion, has_ask_followup, |on_delta| {
+            engine.chat(&req, on_delta)
+        });
+    } else {
+        match engine.chat(&req, &mut |_| true) {
+            Ok(r) => write_responses_json(stream, &model_id, &r, has_attempt_completion, has_ask_followup),
+            Err(e) => write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}",
+                    json_escape(&e)
+                ),
+            ),
+        }
+    }
+}
+
 fn handle_engine_client(mut stream: TcpStream, engine: Arc<dyn ChatEngine>) {
-    let Some((method, path, body)) = read_http_request(&mut stream) else {
+    let Some((method, raw_path, body)) = read_http_request(&mut stream) else {
         return;
     };
+    let path = raw_path
+        .strip_prefix("/v1/v1/")
+        .map(|rest| format!("/v1/{rest}"))
+        .unwrap_or(raw_path);
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
             let extra = engine.health_fields();
@@ -633,6 +1026,7 @@ fn handle_engine_client(mut stream: TcpStream, engine: Arc<dyn ChatEngine>) {
             write_http_json(&mut stream, "200 OK", &b);
         }
         ("POST", "/v1/chat/completions") => handle_chat(&mut stream, engine.as_ref(), &body),
+        ("POST", "/v1/responses") => handle_responses(&mut stream, engine.as_ref(), &body),
         ("POST", "/v1/completions") => handle_completion(&mut stream, engine.as_ref(), &body),
         ("POST", "/v1/embeddings") => handle_embeddings(&mut stream, engine.as_ref(), &body),
         _ => write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}"),
@@ -1108,6 +1502,160 @@ mod tests {
         let th = std::thread::spawn(move || serve_engine_listener(l, Arc::new(Echo), Some(1)).unwrap());
         let r3 = post(&addr, "/v1/embeddings", r#"{"input":"hello"}"#);
         assert!(r3.starts_with("HTTP/1.1 501 Not Implemented"), "{r3}");
+        th.join().unwrap();
+    }
+
+    #[test]
+    fn parses_responses_request_and_input_variants() {
+        let body = r#"{
+            "model": "qwen3-30b",
+            "instructions": "You are a helpful coding agent.",
+            "input": [
+                {"type": "message", "role": "developer", "content": "Be concise."},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Read Cargo.toml"}]},
+                {"type": "function_call", "call_id": "fc_1", "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"},
+                {"type": "function_call_output", "call_id": "fc_1", "output": "[package]\nname = \"helium\""}
+            ],
+            "tools": [
+                {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                {"type": "function", "name": "attempt_completion", "parameters": {"type": "object", "properties": {"result": {"type": "string"}}}},
+                {"type": "function", "name": "ask_followup_question", "parameters": {"type": "object", "properties": {"question": {"type": "string"}}}}
+            ],
+            "max_output_tokens": 128,
+            "temperature": 0.25,
+            "top_p": 0.9,
+            "response_format": {"type": "json_object"}
+        }"#;
+        let (req, has_ac, has_af) = parse_responses_request(body, "default-model").unwrap();
+        assert!(has_ac);
+        assert!(has_af);
+        assert_eq!(req.messages.len(), 5);
+        assert_eq!(req.messages[0].role, "system");
+        assert_eq!(req.messages[0].content, "You are a helpful coding agent.");
+        assert_eq!(req.messages[1].role, "system");
+        assert_eq!(req.messages[1].content, "Be concise.");
+        assert_eq!(req.messages[2].role, "user");
+        assert_eq!(req.messages[2].content, "Read Cargo.toml");
+        assert_eq!(req.messages[3].role, "assistant");
+        assert_eq!(req.messages[3].tool_calls.len(), 1);
+        assert_eq!(req.messages[3].tool_calls[0].id, "fc_1");
+        assert_eq!(req.messages[3].tool_calls[0].name, "read_file");
+        assert_eq!(req.messages[4].role, "tool");
+        assert_eq!(req.messages[4].tool_call_id.as_deref(), Some("fc_1"));
+        assert_eq!(req.tools.len(), 3);
+        assert_eq!(req.params.max_tokens, 128);
+        assert!((req.params.temperature - 0.25).abs() < 1e-5);
+        assert!((req.params.top_p - 0.9).abs() < 1e-5);
+        assert_eq!(req.response_format, ResponseFormat::JsonObject);
+
+        let (req_str, has_ac2, has_af2) =
+            parse_responses_request(r#"{"input":"hello","max_tokens":32}"#, "default-model").unwrap();
+        assert!(!has_ac2 && !has_af2);
+        assert_eq!(req_str.messages.len(), 1);
+        assert_eq!(req_str.messages[0].role, "user");
+        assert_eq!(req_str.messages[0].content, "hello");
+        assert_eq!(req_str.params.max_tokens, 32);
+    }
+
+    #[test]
+    fn serves_responses_json_sse_function_calls_and_v1_v1_normalization() {
+        struct ResponsesMock;
+        impl ChatEngine for ResponsesMock {
+            fn model_id(&self) -> String {
+                "qwen3-responses-mock".into()
+            }
+            fn chat(&self, req: &ChatRequest, on_delta: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+                let last = req.messages.last().map(|m| m.content.as_str()).unwrap_or("");
+                let full = match last {
+                    "call_tool" => {
+                        "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}</tool_call>"
+                    }
+                    "plain_done" => "All tests pass.",
+                    "plain_ask" => "Which file should I inspect?",
+                    other => other,
+                };
+                for chunk in full.as_bytes().chunks(7) {
+                    let s = std::str::from_utf8(chunk).unwrap();
+                    if !on_delta(Delta::Content(s)) {
+                        break;
+                    }
+                }
+                Ok(ChatResult {
+                    content: full.to_string(),
+                    reasoning: None,
+                    prompt_tokens: 11,
+                    completion_tokens: 7,
+                    finish_reason: "stop".into(),
+                })
+            }
+            fn complete(&self, _: &str, _: &GenParams, _: &mut dyn FnMut(Delta) -> bool) -> Result<ChatResult, String> {
+                Ok(ChatResult::default())
+            }
+        }
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let th = std::thread::spawn(move || serve_engine_listener(l, Arc::new(ResponsesMock), Some(5)).unwrap());
+
+        // 1. Non-streaming JSON with tool call
+        let r1 = post(&addr, "/v1/responses", r#"{"input":"call_tool","stream":false}"#);
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        let j1 = parse_json(&r1[r1.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(j1.get("object").and_then(JsonValue::as_str), Some("response"));
+        assert_eq!(j1.get("status").and_then(JsonValue::as_str), Some("completed"));
+        assert_eq!(j1.get("model").and_then(JsonValue::as_str), Some("qwen3-responses-mock"));
+        let out1 = j1.get("output").and_then(JsonValue::as_arr).unwrap();
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].get("type").and_then(JsonValue::as_str), Some("function_call"));
+        assert_eq!(out1[0].get("name").and_then(JsonValue::as_str), Some("read_file"));
+        assert_eq!(out1[0].get("arguments").and_then(JsonValue::as_str), Some(r#"{"path":"Cargo.toml"}"#));
+        assert_eq!(j1.get("usage").and_then(|u| u.get("total_tokens")).and_then(JsonValue::as_usize), Some(18));
+
+        // 2. Streaming SSE with function_call (raw <tool_call> suppressed from output_text.delta)
+        let r2 = post(&addr, "/v1/responses", r#"{"input":"call_tool","stream":true}"#);
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        assert!(r2.contains("text/event-stream"), "{r2}");
+        assert!(r2.contains("event: response.created"), "{r2}");
+        assert!(r2.contains("event: response.output_item.added"), "{r2}");
+        assert!(r2.contains("event: response.content_part.added"), "{r2}");
+        assert!(r2.contains("event: response.output_text.done"), "{r2}");
+        assert!(r2.contains("event: response.content_part.done"), "{r2}");
+        assert!(r2.contains("event: response.output_item.done"), "{r2}");
+        assert!(r2.contains("event: response.function_call_arguments.done"), "{r2}");
+        assert!(r2.contains("event: response.completed"), "{r2}");
+        assert!(!r2.contains("event: response.output_text.delta"), "raw tool_call must not leak into output_text.delta: {r2}");
+        assert!(r2.contains("\"name\":\"read_file\""), "{r2}");
+
+        // 3. Streaming SSE with Roo Code attempt_completion fallback
+        let r3 = post(
+            &addr,
+            "/v1/responses",
+            r#"{"input":"plain_done","stream":true,"tools":[{"type":"function","name":"attempt_completion"}]}"#,
+        );
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "{r3}");
+        assert!(r3.contains("event: response.function_call_arguments.done"), "{r3}");
+        assert!(r3.contains("\"name\":\"attempt_completion\""), "{r3}");
+
+        // 4. Non-streaming JSON with ask_followup_question fallback
+        let r4 = post(
+            &addr,
+            "/v1/responses",
+            r#"{"input":"plain_ask","stream":false,"tools":[{"type":"function","name":"ask_followup_question"}]}"#,
+        );
+        assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
+        let j4 = parse_json(&r4[r4.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let out4 = j4.get("output").and_then(JsonValue::as_arr).unwrap();
+        assert!(out4.iter().any(|item| {
+            item.get("type").and_then(JsonValue::as_str) == Some("function_call")
+                && item.get("name").and_then(JsonValue::as_str) == Some("ask_followup_question")
+        }));
+
+        // 5. /v1/v1/responses path normalization
+        let r5 = post(&addr, "/v1/v1/responses", r#"{"input":"hello normalized"}"#);
+        assert!(r5.starts_with("HTTP/1.1 200 OK"), "{r5}");
+        let j5 = parse_json(&r5[r5.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(j5.get("output_text").and_then(JsonValue::as_str), Some("hello normalized"));
+
         th.join().unwrap();
     }
 }

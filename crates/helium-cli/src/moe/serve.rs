@@ -17,7 +17,10 @@ use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner}
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gpu::{Backend, HostBackend, Input};
 use helium_moe::{LinearFormat, LoraSet};
-use helium_serve::engine::{extract_qwen_tool_calls, parse_chat_request, parse_gen_params, ImageInput};
+use helium_serve::engine::{
+    extract_qwen_tool_calls, parse_chat_request, parse_gen_params, parse_responses_request,
+    write_responses_json, write_responses_sse, ImageInput,
+};
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams, JsonConstraint, ResponseFormat};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1179,10 +1182,69 @@ fn handle_moe_completion<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine:
     }
 }
 
+fn handle_moe_responses<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine: &E, body: &str) {
+    let default_model = engine.model_id();
+    let (req, has_attempt_completion, has_ask_followup) = match parse_responses_request(body, &default_model) {
+        Ok(v) => v,
+        Err(e) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}",
+                    json_escape(&e)
+                ),
+            );
+            return;
+        }
+    };
+    let json = parse_json(body).ok();
+    let req_model = json.as_ref().and_then(|j| j.get("model").and_then(JsonValue::as_str));
+    let (adapter, resp_model) = match engine.resolve_model(req_model) {
+        Ok(x) => x,
+        Err(e) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}",
+                    json_escape(&e)
+                ),
+            );
+            return;
+        }
+    };
+    let is_stream = json
+        .as_ref()
+        .and_then(|j| j.get("stream").and_then(JsonValue::as_bool))
+        .unwrap_or(false);
+    if is_stream {
+        write_responses_sse(stream, &resp_model, has_attempt_completion, has_ask_followup, |on_delta| {
+            engine.chat_with_adapter(adapter, &req, on_delta)
+        });
+    } else {
+        match engine.chat_with_adapter(adapter, &req, &mut |_| true) {
+            Ok(r) => write_responses_json(stream, &resp_model, &r, has_attempt_completion, has_ask_followup),
+            Err(e) => write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}",
+                    json_escape(&e)
+                ),
+            ),
+        }
+    }
+}
+
 fn handle_moe_client<E: MultiLoraChatEngine>(mut stream: TcpStream, engine: Arc<E>) {
-    let Some((method, path, body)) = read_http_request(&mut stream) else {
+    let Some((method, raw_path, body)) = read_http_request(&mut stream) else {
         return;
     };
+    let path = raw_path
+        .strip_prefix("/v1/v1/")
+        .map(|rest| format!("/v1/{rest}"))
+        .unwrap_or(raw_path);
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
             let extra = engine.health_fields();
@@ -1199,6 +1261,7 @@ fn handle_moe_client<E: MultiLoraChatEngine>(mut stream: TcpStream, engine: Arc<
             write_http_json(&mut stream, "200 OK", &b);
         }
         ("POST", "/v1/chat/completions") => handle_moe_chat(&mut stream, engine.as_ref(), &body),
+        ("POST", "/v1/responses") => handle_moe_responses(&mut stream, engine.as_ref(), &body),
         ("POST", "/v1/completions") => handle_moe_completion(&mut stream, engine.as_ref(), &body),
         _ => write_http_json(&mut stream, "404 Not Found", "{\"error\":\"not found\"}"),
     }

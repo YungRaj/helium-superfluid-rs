@@ -630,32 +630,92 @@ impl QuantizedTransformer {
         self.forward_infer_embeddings(&x, seq_q, kv_cache)
     }
 
+    /// Default prefill chunk size (in tokens) to bound peak activation memory on long prompts.
+    pub const PREFILL_CHUNK_SIZE: usize = 512;
+
     /// Run incremental KV-cached inference starting from pre-assembled `[seq_len, dim]` embeddings
     /// (e.g. text token embeddings spliced with visual token embeddings from `VisionEncoder`).
     /// Returns next-token logits `[vocab_size]` for the last position.
+    ///
+    /// Sequences longer than `PREFILL_CHUNK_SIZE` (512 tokens) are automatically processed in
+    /// 512-token chunks so peak activation memory stays bounded while producing identical logits.
     pub fn forward_infer_embeddings(
         &self,
         hidden_embeds: &[f32],
         seq_len: usize,
         kv_cache: &mut KvCache,
     ) -> Result<Vec<f32>, String> {
-        let seq_q = seq_len;
-        if seq_q == 0 {
+        self.forward_infer_embeddings_chunked(
+            hidden_embeds,
+            seq_len,
+            kv_cache,
+            Self::PREFILL_CHUNK_SIZE,
+        )
+    }
+
+    /// Chunked variant of [`Self::forward_infer_embeddings`] with a configurable `chunk_size`.
+    /// Intermediate chunks populate `kv_cache` and skip final RMSNorm + `lm_head`; only the
+    /// final chunk computes and returns last-token logits `[vocab_size]`.
+    pub fn forward_infer_embeddings_chunked(
+        &self,
+        hidden_embeds: &[f32],
+        seq_len: usize,
+        kv_cache: &mut KvCache,
+        chunk_size: usize,
+    ) -> Result<Vec<f32>, String> {
+        if seq_len == 0 {
             return Err("Empty embedding sequence".into());
         }
-        let cfg = &self.config;
-        let dim = cfg.dim;
-        if hidden_embeds.len() != seq_q * dim {
+        let dim = self.config.dim;
+        if hidden_embeds.len() != seq_len * dim {
             return Err(format!(
-                "Embedding buffer length {} does not match seq_len ({seq_q}) * dim ({dim})",
+                "Embedding buffer length {} does not match seq_len ({seq_len}) * dim ({dim})",
                 hidden_embeds.len()
             ));
         }
+        let total_seq_kv = kv_cache.len + seq_len;
+        if total_seq_kv > kv_cache.max_seq_len {
+            return Err(format!(
+                "Sequence length {total_seq_kv} exceeds max_seq_len {}",
+                kv_cache.max_seq_len
+            ));
+        }
+        kv_cache.ensure_capacity(total_seq_kv);
+
+        let step = chunk_size.max(1);
+        let mut offset = 0usize;
+        while offset < seq_len {
+            let chunk_len = (seq_len - offset).min(step);
+            let is_last = offset + chunk_len == seq_len;
+            let chunk_slice = &hidden_embeds[offset * dim..(offset + chunk_len) * dim];
+            let maybe_logits =
+                self.forward_infer_embeddings_single_chunk(chunk_slice, chunk_len, kv_cache, is_last)?;
+            if is_last {
+                return Ok(maybe_logits.expect("last chunk always computes logits"));
+            }
+            offset += chunk_len;
+        }
+        unreachable!("seq_len > 0 guarantees at least one chunk")
+    }
+
+    fn forward_infer_embeddings_single_chunk(
+        &self,
+        hidden_embeds: &[f32],
+        seq_q: usize,
+        kv_cache: &mut KvCache,
+        compute_logits: bool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let cfg = &self.config;
+        let dim = cfg.dim;
         let pos_offset = kv_cache.len;
         let seq_kv = pos_offset + seq_q;
         if seq_kv > kv_cache.max_seq_len {
-            return Err(format!("Sequence length {seq_kv} exceeds max_seq_len {}", kv_cache.max_seq_len));
+            return Err(format!(
+                "Sequence length {seq_kv} exceeds max_seq_len {}",
+                kv_cache.max_seq_len
+            ));
         }
+        kv_cache.ensure_capacity(seq_kv);
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -780,13 +840,16 @@ impl QuantizedTransformer {
         }
 
         kv_cache.len = seq_kv;
+        if !compute_logits {
+            return Ok(None);
+        }
         let last_x = &x[(seq_q - 1) * dim..seq_q * dim];
         let mut last_norm = vec![0.0f32; dim];
         helium_kernels::decode_rmsnorm_f32(last_x, &self.norm, &mut last_norm, 1, dim, cfg.rms_norm_eps);
 
         let mut logits = vec![0.0f32; cfg.vocab_size];
         self.lm_head.matmul(&last_norm, 1, &mut logits);
-        Ok(logits)
+        Ok(Some(logits))
     }
 
     /// Run quantized Transformer layers + final RMSNorm (skipping `lm_head`), mean-pool across all
@@ -915,5 +978,65 @@ impl QuantizedTransformer {
         }
 
         Ok(pooled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chunked_prefill_matches_unchunked_logits() {
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            max_seq_len: 1024,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let tf = Transformer::new(cfg.clone(), 123).expect("init transformer");
+        let q8 = QuantizedTransformer::from_transformer(&tf);
+
+        // Test both 600 tokens (chunks 512 + 88) and 513 tokens (chunks 512 + 1 decode tail).
+        for seq_len in [600usize, 513usize] {
+            let tokens: Vec<i32> = (0..seq_len).map(|i| ((i * 17 + 5) % cfg.vocab_size) as i32).collect();
+            let embeds = q8.embed_tokens(&tokens);
+
+            let mut kv_chunked = KvCache::new(&cfg);
+            let logits_chunked = q8
+                .forward_infer_embeddings(&embeds, seq_len, &mut kv_chunked)
+                .expect("chunked prefill");
+
+            let mut kv_single = KvCache::new(&cfg);
+            let logits_single = q8
+                .forward_infer_embeddings_chunked(&embeds, seq_len, &mut kv_single, seq_len)
+                .expect("single-shot prefill");
+
+            assert_eq!(kv_chunked.len, seq_len);
+            assert_eq!(kv_single.len, seq_len);
+            assert_eq!(logits_chunked.len(), logits_single.len());
+
+            let max_diff = logits_chunked
+                .iter()
+                .zip(logits_single.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "seq_len={seq_len}: chunked vs unchunked max logit diff {max_diff} >= 1e-5"
+            );
+        }
     }
 }

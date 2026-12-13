@@ -440,12 +440,12 @@ pub struct Transformer {
     pub lm_head: Option<Tensor>,  // [vocab_size, dim] if !tie_word_embeddings
 }
 
-/// Preallocated key/value cache for autoregressive decoding across all layers.
+/// Grow-on-demand key/value cache for autoregressive decoding across all layers.
 #[derive(Clone, Debug)]
 pub struct KvCache {
-    /// Per-layer cached keys: [max_seq_len, kv_dim]
+    /// Per-layer cached keys: `[cap, kv_dim]` where `cap <= max_seq_len`.
     pub k: Vec<Vec<f32>>,
-    /// Per-layer cached values: [max_seq_len, kv_dim]
+    /// Per-layer cached values: `[cap, kv_dim]` where `cap <= max_seq_len`.
     pub v: Vec<Vec<f32>>,
     /// Current number of cached sequence positions.
     pub len: usize,
@@ -456,10 +456,15 @@ pub struct KvCache {
 }
 
 impl KvCache {
-    /// Allocates an empty KV cache sized for `config`.
+    /// Initial sequence-position capacity before growing on demand.
+    pub const INIT_SEQ_CAP: usize = 1024;
+
+    /// Allocates an empty KV cache sized for `config`, starting at
+    /// `min(config.max_seq_len, 1024)` slots and growing on demand up to `max_seq_len`.
     pub fn new(config: &ModelConfig) -> Self {
         let kv_dim = config.n_kv_heads * config.head_dim;
-        let cap = config.max_seq_len * kv_dim;
+        let init_seq_cap = config.max_seq_len.min(Self::INIT_SEQ_CAP);
+        let cap = init_seq_cap * kv_dim;
         Self {
             k: (0..config.n_layers).map(|_| vec![0.0; cap]).collect(),
             v: (0..config.n_layers).map(|_| vec![0.0; cap]).collect(),
@@ -467,6 +472,48 @@ impl KvCache {
             max_seq_len: config.max_seq_len,
             kv_dim,
         }
+    }
+
+    /// Current allocated sequence-position capacity (`<= max_seq_len`).
+    pub fn capacity(&self) -> usize {
+        if self.kv_dim == 0 || self.k.is_empty() {
+            return 0;
+        }
+        self.k[0].len() / self.kv_dim
+    }
+
+    /// Ensures the backing K/V buffers can hold at least `needed_seq` sequence
+    /// positions (capped at `self.max_seq_len`), doubling capacity on demand
+    /// while preserving all previously cached prefix values.
+    pub fn ensure_capacity(&mut self, needed_seq: usize) {
+        if self.kv_dim == 0 || self.k.is_empty() {
+            return;
+        }
+        let target = needed_seq.min(self.max_seq_len);
+        let cur_cap = self.capacity();
+        if target <= cur_cap {
+            return;
+        }
+        let doubled = cur_cap.saturating_mul(2).max(1);
+        let new_cap = doubled.max(target).min(self.max_seq_len);
+        let new_elems = new_cap * self.kv_dim;
+        for buf in &mut self.k {
+            if buf.len() < new_elems {
+                buf.resize(new_elems, 0.0);
+            }
+        }
+        for buf in &mut self.v {
+            if buf.len() < new_elems {
+                buf.resize(new_elems, 0.0);
+            }
+        }
+    }
+
+    /// Total heap memory in bytes currently allocated for all K/V buffers.
+    pub fn memory_bytes(&self) -> usize {
+        let k_bytes: usize = self.k.iter().map(|b| b.len() * std::mem::size_of::<f32>()).sum();
+        let v_bytes: usize = self.v.iter().map(|b| b.len() * std::mem::size_of::<f32>()).sum();
+        k_bytes + v_bytes
     }
 
     /// Resets the cached token count to zero without reallocating buffers.
@@ -747,6 +794,7 @@ impl Transformer {
                 kv_cache.max_seq_len
             ));
         }
+        kv_cache.ensure_capacity(seq_kv);
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -1759,5 +1807,75 @@ mod tests {
         // Empty token slice returns Err
         assert!(tf.forward_hidden_pooled(&[]).is_err());
         assert!(q8.forward_hidden_pooled(&[]).is_err());
+    }
+
+    #[test]
+    fn test_kv_cache_grow_on_demand_saves_memory_on_large_context() {
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 8,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 131_072,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: false,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut kv = KvCache::new(&cfg);
+        let full_bytes =
+            2 * cfg.n_layers * cfg.max_seq_len * (cfg.n_kv_heads * cfg.head_dim) * std::mem::size_of::<f32>();
+
+        // Initial allocation should be min(max_seq_len, 1024) = 1024 slots (< 1% of 131,072).
+        assert_eq!(kv.capacity(), 1024);
+        assert_eq!(kv.len, 0);
+        assert!(
+            kv.memory_bytes() * 20 < full_bytes,
+            "expected initial KvCache ({} bytes) < 5% of full 131k allocation ({} bytes)",
+            kv.memory_bytes(),
+            full_bytes
+        );
+
+        // Seed prefix values across all layers and verify they survive capacity growth.
+        let kv_dim = kv.kv_dim;
+        for layer in 0..cfg.n_layers {
+            for pos in 0..1024 {
+                let val_k = (layer as f32) * 10_000.0 + pos as f32 + 0.25;
+                let val_v = -val_k;
+                kv.k[layer][pos * kv_dim] = val_k;
+                kv.v[layer][pos * kv_dim] = val_v;
+            }
+        }
+        kv.len = 1024;
+
+        // Growing past 1024 doubles capacity to 2048 and preserves all prefix entries.
+        kv.ensure_capacity(1025);
+        assert_eq!(kv.capacity(), 2048);
+        assert_eq!(kv.k[0].len(), 2048 * kv_dim);
+        assert_eq!(kv.v[0].len(), 2048 * kv_dim);
+        for layer in 0..cfg.n_layers {
+            for pos in 0..1024 {
+                let expected_k = (layer as f32) * 10_000.0 + pos as f32 + 0.25;
+                assert_eq!(kv.k[layer][pos * kv_dim], expected_k);
+                assert_eq!(kv.v[layer][pos * kv_dim], -expected_k);
+            }
+            // Newly grown tail is zero-initialized.
+            assert_eq!(kv.k[layer][1024 * kv_dim], 0.0);
+            assert_eq!(kv.v[layer][1024 * kv_dim], 0.0);
+        }
+
+        // Requesting a jump beyond 2x grows directly to needed_seq (capped at max_seq_len).
+        kv.ensure_capacity(5000);
+        assert_eq!(kv.capacity(), 5000);
+        kv.ensure_capacity(200_000);
+        assert_eq!(kv.capacity(), cfg.max_seq_len);
     }
 }

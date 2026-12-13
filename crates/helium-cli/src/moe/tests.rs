@@ -1686,3 +1686,116 @@ fn deepseek_v4_serve_multi_lora_and_vision_image_url_e2e() {
     th.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn serve_moe_and_deepseek_responses_api_streaming_and_non_streaming() {
+    // 1. Qwen3-MoE via serve_moe_engine_listener
+    let a = args(&["--max-ctx", "256", "--stream-chunk", "3", "--max-seq", "64", "--model-id", "tiny-moe"]);
+    let (engine, _worker) = start_serve_engine(&a).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let th = std::thread::spawn(move || super::serve::serve_moe_engine_listener(l, engine, Some(3)).unwrap());
+
+    let post = |target_addr: &str, path: &str, body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(target_addr).unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+
+    // 1a. Non-streaming JSON POST /v1/responses
+    let r_json = post(
+        &addr,
+        "/v1/responses",
+        r#"{"model":"tiny-moe","instructions":"You are concise.","input":"hello","max_output_tokens":6,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_json.starts_with("HTTP/1.1 200 OK"), "{r_json}");
+    let j = parse_json(&r_json[r_json.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(j.get("object").and_then(JsonValue::as_str), Some("response"));
+    assert_eq!(j.get("status").and_then(JsonValue::as_str), Some("completed"));
+    assert_eq!(j.get("model").and_then(JsonValue::as_str), Some("tiny-moe"));
+    assert!(j.get("output").and_then(JsonValue::as_arr).is_some_and(|arr| !arr.is_empty()));
+    let u = j.get("usage").unwrap();
+    assert!(u.get("input_tokens").and_then(JsonValue::as_usize).unwrap() > 0);
+    assert!((1..=6).contains(&u.get("output_tokens").and_then(JsonValue::as_usize).unwrap()));
+
+    // 1b. Streaming SSE POST /v1/responses
+    let r_sse = post(
+        &addr,
+        "/v1/responses",
+        r#"{"model":"tiny-moe","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"max_output_tokens":6,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_sse.starts_with("HTTP/1.1 200 OK"), "{r_sse}");
+    assert!(r_sse.contains("text/event-stream"), "{r_sse}");
+    assert!(r_sse.contains("event: response.created"), "{r_sse}");
+    assert!(r_sse.contains("event: response.output_item.added"), "{r_sse}");
+    assert!(r_sse.contains("event: response.content_part.added"), "{r_sse}");
+    assert!(r_sse.contains("event: response.output_text.done"), "{r_sse}");
+    assert!(r_sse.contains("event: response.content_part.done"), "{r_sse}");
+    assert!(r_sse.contains("event: response.output_item.done"), "{r_sse}");
+    assert!(r_sse.contains("event: response.completed"), "{r_sse}");
+
+    // 1c. /v1/v1/responses path normalization
+    let r_norm = post(
+        &addr,
+        "/v1/v1/responses",
+        r#"{"model":"tiny-moe","input":"hi","max_output_tokens":4,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(r_norm.starts_with("HTTP/1.1 200 OK"), "{r_norm}");
+    let jn = parse_json(&r_norm[r_norm.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(jn.get("object").and_then(JsonValue::as_str), Some("response"));
+    th.join().unwrap();
+
+    // 2. DeepSeek via serve_deepseek_engine_listener
+    let ds_dir = tmp("ds_responses_api");
+    super::cmd_moe(&[
+        "fixture".into(),
+        "--deepseek".into(),
+        "--out".into(),
+        ds_dir.display().to_string(),
+        "--seed".into(),
+        "7".into(),
+    ])
+    .unwrap();
+    let ds_args = Args(vec![
+        "--model".into(),
+        ds_dir.display().to_string(),
+        "--model-id".into(),
+        "tiny-ds-resp".into(),
+        "--max-ctx".into(),
+        "256".into(),
+    ]);
+    let ds_engine = super::start_deepseek_serve_engine(&ds_args).unwrap();
+    let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = l2.local_addr().unwrap().to_string();
+    let th2 = std::thread::spawn(move || super::serve::serve_deepseek_engine_listener(l2, ds_engine, Some(2)).unwrap());
+
+    let ds_json = post(
+        &addr2,
+        "/v1/responses",
+        r#"{"model":"tiny-ds-resp","input":"hello","max_output_tokens":5,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(ds_json.starts_with("HTTP/1.1 200 OK"), "{ds_json}");
+    let jds = parse_json(&ds_json[ds_json.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(jds.get("object").and_then(JsonValue::as_str), Some("response"));
+    assert_eq!(jds.get("model").and_then(JsonValue::as_str), Some("tiny-ds-resp"));
+
+    let ds_sse = post(
+        &addr2,
+        "/v1/v1/responses",
+        r#"{"model":"tiny-ds-resp","stream":true,"input":"hello","max_output_tokens":5,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}"#,
+    );
+    assert!(ds_sse.starts_with("HTTP/1.1 200 OK"), "{ds_sse}");
+    assert!(ds_sse.contains("event: response.completed"), "{ds_sse}");
+
+    th2.join().unwrap();
+    let _ = std::fs::remove_dir_all(&ds_dir);
+}

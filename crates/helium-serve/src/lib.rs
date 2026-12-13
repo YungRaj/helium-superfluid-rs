@@ -27,6 +27,13 @@ fn dense_prefix_cache() -> &'static Mutex<Option<DensePrefixEntry>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Serializes dense prefill + decode across concurrent HTTP connections so
+/// overlapping client retries never allocate 2x KV caches / activations at once.
+fn dense_infer_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Prefill `hist` with automatic longest-prefix KV-cache reuse across turns.
 /// Returns `(kv, logits, reused_tokens, prefilled_tokens)`.
 fn prefill_with_prefix_cache(
@@ -879,6 +886,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         hist.push(state.tok.bos_id());
     }
     let prompt_tokens = hist.len();
+    let _infer_guard = dense_infer_lock().lock().unwrap_or_else(|e| e.into_inner());
     let t_pre = std::time::Instant::now();
     let (mut kv, mut logits, reused, new_prefill) = match prefill_with_prefix_cache(state, &hist) {
         Ok(v) => {
@@ -1170,6 +1178,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         ..Default::default()
     };
 
+    let _infer_guard = dense_infer_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut kv = KvCache::new(state.model.config());
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1497,6 +1506,7 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
         return;
     }
     let prompt_tokens = history.len();
+    let _infer_guard = dense_infer_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut kv = KvCache::new(state.model.config());
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

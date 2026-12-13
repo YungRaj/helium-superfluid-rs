@@ -457,6 +457,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
     let Some((method, path, body_str)) = read_http_request(&mut stream) else {
         return;
     };
+    eprintln!("[Helium Serve] {method} {path} (body={} bytes)", body_str.len());
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
             let b = format!(
@@ -638,8 +639,13 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             hist.push(state.tok.bos_id());
         }
         let pt = hist.len();
+        eprintln!("[Helium Serve] prefilling {pt} tokens (stream={is_stream}, max_tokens={max_tokens})...");
+        let t_pre = std::time::Instant::now();
         let prefill_logits = match state.model.forward_infer(&hist, &mut kv) {
-            Ok(l) => l,
+            Ok(l) => {
+                eprintln!("[Helium Serve] prefill done ({pt} tok in {:.2}s)", t_pre.elapsed().as_secs_f64());
+                l
+            }
             Err(e) => {
                 eprintln!("[Helium Serve] prefill error (tokens={pt}): {e}");
                 write_http_json(

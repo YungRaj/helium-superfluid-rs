@@ -614,6 +614,55 @@ fn extract_xml_tool_calls(text: &str) -> (String, Vec<AgentToolCall>) {
         rest = &after[end + close_tag.len()..];
     }
 
+    if calls.is_empty() {
+        // Fallback for models that emit fenced ```json {"name": "...", "arguments": {...}} ``` blocks.
+        let mut scan = text;
+        let mut stripped = String::new();
+        while let Some(fence) = scan.find("```") {
+            let after_fence = &scan[fence + 3..];
+            let Some(nl) = after_fence.find('\n') else {
+                stripped.push_str(scan);
+                scan = "";
+                break;
+            };
+            let lang = after_fence[..nl].trim().to_ascii_lowercase();
+            let body = &after_fence[nl + 1..];
+            let Some(end_fence) = body.find("```") else {
+                stripped.push_str(scan);
+                scan = "";
+                break;
+            };
+            let inner = body[..end_fence].trim();
+            let mut matched = false;
+            if lang.is_empty() || lang == "json" {
+                if let Ok(v) = parse_json(inner) {
+                    if let (Some(name), Some(arg_v)) = (v.get("name").and_then(JsonValue::as_str), v.get("arguments")) {
+                        let arguments = match arg_v {
+                            JsonValue::Str(s) => s.clone(),
+                            other => json_to_compact_string(other),
+                        };
+                        calls.push(AgentToolCall {
+                            id: format!("call_json_{}", calls.len()),
+                            name: name.to_string(),
+                            arguments,
+                        });
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                stripped.push_str(&scan[..fence]);
+            } else {
+                stripped.push_str(&scan[..fence + 3 + nl + 1 + end_fence + 3]);
+            }
+            scan = &body[end_fence + 3..];
+        }
+        if !calls.is_empty() {
+            stripped.push_str(scan);
+            return (stripped.trim().to_string(), calls);
+        }
+    }
+
     (visible.trim().to_string(), calls)
 }
 

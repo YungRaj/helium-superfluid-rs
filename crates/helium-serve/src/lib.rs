@@ -942,6 +942,8 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         let _ = stream.flush();
 
         let mut full_text = String::new();
+        let mut pending = String::new();
+        let mut buffering_tool = false;
         let mut comp_tokens = 0usize;
         for _ in 0..max_tokens {
             if kv.len >= state.model.config().max_seq_len {
@@ -955,14 +957,35 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             comp_tokens += 1;
             let piece = state.tok.decode(&[next_tok]);
             full_text.push_str(&piece);
-            let delta_ev = format!(
-                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
-                json_escape(&piece)
-            );
-            if stream.write_all(delta_ev.as_bytes()).is_err() {
-                return;
+            pending.push_str(&piece);
+            if !buffering_tool {
+                let p_trim = pending.trim_start();
+                if p_trim.starts_with('{')
+                    || pending.contains("<tool_call>")
+                    || pending.contains("<|tool_call|>")
+                    || pending.contains("[TOOL_CALLS]")
+                    || pending.contains("<|python_tag|>")
+                    || pending.contains("<｜tool")
+                    || pending.contains("```")
+                {
+                    buffering_tool = true;
+                } else if !pending.ends_with('<')
+                    && !pending.ends_with('`')
+                    && !pending.contains("<|")
+                    && !pending.contains("<t")
+                    && !p_trim.is_empty()
+                {
+                    let delta_ev = format!(
+                        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
+                        json_escape(&pending)
+                    );
+                    if stream.write_all(delta_ev.as_bytes()).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                    pending.clear();
+                }
             }
-            let _ = stream.flush();
             let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                 break;
             };
@@ -973,6 +996,10 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         let text_esc = json_escape(&parsed.content);
         let resolved_calls =
             resolve_responses_tool_calls(&parsed, has_attempt_completion, has_ask_followup);
+        if !resolved_calls.is_empty() {
+            let names: Vec<&str> = resolved_calls.iter().map(|c| c.name.as_str()).collect();
+            eprintln!("[Helium Serve] /v1/responses emitting {} function_call(s): {:?}", resolved_calls.len(), names);
+        }
 
         let mut done_ev = format!(
             "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"text\":\"{text_esc}\"}}\n\n\

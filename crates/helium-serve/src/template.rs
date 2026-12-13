@@ -882,7 +882,7 @@ fn extract_fenced_tool_calls(text: &str, calls: &mut Vec<(String, String)>) -> S
         };
         let inner = body_rest[..end].trim();
         let mut matched = false;
-        if let Ok(v) = parse_json(inner) {
+        if let Ok(v) = parse_json_lenient(inner) {
             match &v {
                 JsonValue::Object(_) => {
                     if v.get("name").and_then(JsonValue::as_str).is_some()
@@ -924,6 +924,105 @@ fn extract_fenced_tool_calls(text: &str, calls: &mut Vec<(String, String)>) -> S
     cleaned
 }
 
+/// Repair unquoted JS-style object keys (e.g. `include_header: true` -> `"include_header": true`)
+/// and trailing commas before `}` or `]` so small local models' minor JSON typos still execute cleanly.
+fn repair_lenient_json(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < n {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let prev_non_ws = out.trim_end().as_bytes().last().copied();
+            if matches!(prev_non_ws, Some(b'{') | Some(b',')) {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                let mut j = i;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b':' {
+                    out.push('"');
+                    out.push_str(&input[start..i]);
+                    out.push('"');
+                    continue;
+                } else {
+                    out.push_str(&input[start..i]);
+                    continue;
+                }
+            }
+        }
+        if b == b',' {
+            let mut j = i + 1;
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < n && (bytes[j] == b'}' || bytes[j] == b']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn parse_json_lenient(s: &str) -> Result<JsonValue, String> {
+    parse_json(s).or_else(|_| parse_json(&repair_lenient_json(s)))
+}
+
+/// Extract bare `{ "name": "...", "arguments": { ... } }` tool-call JSON objects emitted without tags/fences.
+fn extract_bare_json_tool_calls(text: &str, calls: &mut Vec<(String, String)>) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(brace) = rest.find('{') {
+        let candidate = &rest[brace..];
+        if let Some(obj_len) = scan_balanced_json(candidate) {
+            let slice = &candidate[..obj_len];
+            if let Ok(val) = parse_json_lenient(slice) {
+                if val.get("name").and_then(JsonValue::as_str).is_some()
+                    && (val.get("arguments").is_some() || val.get("parameters").is_some())
+                {
+                    if let Some(pair) = parse_tool_call_object(&val) {
+                        cleaned.push_str(&rest[..brace]);
+                        calls.push(pair);
+                        rest = &candidate[obj_len..];
+                        continue;
+                    }
+                }
+            }
+        }
+        cleaned.push_str(&rest[..brace + 1]);
+        rest = &rest[brace + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
 /// Parse raw assistant output across all 5 dialects, extracting thinking blocks and all tool calls.
 pub fn parse_assistant_output(raw: &str) -> ParsedAssistantOutput {
     let mut reasoning_parts: Vec<String> = Vec::new();
@@ -939,6 +1038,11 @@ pub fn parse_assistant_output(raw: &str) -> ParsedAssistantOutput {
 
     let text = if raw_calls.is_empty() {
         extract_fenced_tool_calls(&text, &mut raw_calls)
+    } else {
+        text
+    };
+    let text = if raw_calls.is_empty() {
+        extract_bare_json_tool_calls(&text, &mut raw_calls)
     } else {
         text
     };
@@ -1191,5 +1295,41 @@ mod tests {
         ] {
             assert!(!stop_token_strings(d).is_empty());
         }
+    }
+
+    #[test]
+    fn test_bare_json_and_unquoted_keys_tool_call() {
+        let raw = r#"{
+  "name": "read_file",
+  "arguments": {
+    "path": "crates/helium-kernels/cpp/helium_cuda.cu",
+    "mode": "indentation",
+    "offset": 1,
+    "limit": 200,
+    "indentation": {
+      "anchor_line": 1,
+      "max_lines": 200,
+      include_header: true,
+      include_siblings: false,
+      max_levels: 1
+    }
+  }
+}"#;
+        let out = parse_assistant_output(raw);
+        assert!(out.content.is_empty(), "content should be stripped: {:?}", out.content);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "read_file");
+        let parsed_args = parse_json(&out.tool_calls[0].arguments).expect("valid repaired JSON");
+        assert_eq!(
+            parsed_args.get("path").and_then(JsonValue::as_str),
+            Some("crates/helium-kernels/cpp/helium_cuda.cu")
+        );
+        assert_eq!(
+            parsed_args
+                .get("indentation")
+                .and_then(|v| v.get("include_header"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 }

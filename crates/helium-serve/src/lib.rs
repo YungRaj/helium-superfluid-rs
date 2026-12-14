@@ -101,12 +101,19 @@ fn prefill_with_prefix_cache(
         Some((k, r)) => (k, r),
         None => (KvCache::new(state.model.config()), 0),
     };
+    let chunk_size = if helium_kernels::get_backend() == helium_kernels::DeviceBackend::Cuda
+        && helium_kernels::cuda_available()
+    {
+        2048
+    } else {
+        PREFILL_CHUNK_TOKENS
+    };
     let suffix = &hist[reused..];
     let total_new = suffix.len();
     let mut logits = Vec::new();
     let mut done = 0usize;
     while done < total_new {
-        let end = (done + PREFILL_CHUNK_TOKENS).min(total_new);
+        let end = (done + chunk_size).min(total_new);
         logits = state
             .model
             .forward_infer(&suffix[done..end], &mut kv)

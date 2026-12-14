@@ -649,12 +649,14 @@ impl QuantizedTransformer {
         seq_len: usize,
         kv_cache: &mut KvCache,
     ) -> Result<Vec<f32>, String> {
-        self.forward_infer_embeddings_chunked(
-            hidden_embeds,
-            seq_len,
-            kv_cache,
-            Self::PREFILL_CHUNK_SIZE,
-        )
+        let chunk = if helium_kernels::get_backend() == helium_kernels::DeviceBackend::Cuda
+            && helium_kernels::cuda_available()
+        {
+            2048
+        } else {
+            Self::PREFILL_CHUNK_SIZE
+        };
+        self.forward_infer_embeddings_chunked(hidden_embeds, seq_len, kv_cache, chunk)
     }
 
     /// Chunked variant of [`Self::forward_infer_embeddings`] with a configurable `chunk_size`.

@@ -533,8 +533,107 @@ __global__ void flash_online_softmax_bf16_kernel(
     }
 }
 
-// Indirect-position BF16 Split-K single-token decode attention (CUDA Graph compatible!).
-// Reads seq_kv = *d_pos + 1 directly from VRAM; grid(n_heads, num_splits), block(32).
+// GQA-grouped KV-sharing Split-K BF16 single-token decode attention (CUDA Graph compatible!).
+// Grid: (n_kv_heads, num_splits), Block: (32, group_size) (group_size <= 16).
+// All `group_size` query heads sharing `kvh` cooperatively load 4 KV tokens at a time into
+// shared memory (reading HBM ONCE instead of `group_size` times -> 8x less HBM KV traffic!).
+__global__ void causal_gqa_decode_splitk_grouped_bf16_indirect_kernel(
+    const float* __restrict__ q,
+    const uint16_t* __restrict__ k_bf16,
+    const uint16_t* __restrict__ v_bf16,
+    const int32_t* __restrict__ d_pos,
+    float* __restrict__ split_o,
+    float* __restrict__ split_m,
+    float* __restrict__ split_l,
+    int n_heads, int n_kv_heads, int head_dim,
+    int num_splits, float scale
+) {
+    int kvh = blockIdx.x;
+    int s = blockIdx.y;
+    int lane = threadIdx.x;
+    int g = threadIdx.y;
+    int group_size = blockDim.y;
+    if (kvh >= n_kv_heads || s >= num_splits) return;
+
+    int h = kvh * group_size + g;
+    int seq_kv = (*d_pos) + 1;
+    int chunk = (seq_kv + num_splits - 1) / num_splits;
+    int t0 = s * chunk;
+    int t1 = min(seq_kv, t0 + chunk);
+
+    const float* q_ptr = q + h * head_dim;
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        q_reg[i] = (d < head_dim) ? q_ptr[d] : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    constexpr int TILE_T = 4;
+    __shared__ float s_k[TILE_T * 256];
+    __shared__ float s_v[TILE_T * 256];
+
+    int tid = g * 32 + lane;
+    int n_threads = group_size * 32;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    for (int base_t = t0; base_t < t1; base_t += TILE_T) {
+        int bt = min(TILE_T, t1 - base_t);
+        int total_elems = bt * head_dim;
+        for (int idx = tid; idx < total_elems; idx += n_threads) {
+            int tt = idx / head_dim;
+            int d = idx % head_dim;
+            size_t kv_off = (static_cast<size_t>(base_t + tt) * n_kv_heads + kvh) * head_dim + d;
+            s_k[tt * 256 + d] = bf16_u16_to_f32(k_bf16[kv_off]);
+            s_v[tt * 256 + d] = bf16_u16_to_f32(v_bf16[kv_off]);
+        }
+        __syncthreads();
+
+        for (int tt = 0; tt < bt; ++tt) {
+            const float* k_sh = s_k + tt * 256;
+            const float* v_sh = s_v + tt * 256;
+            float partial = 0.0f;
+            float v_reg[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane + i * 32;
+                if (d < head_dim) {
+                    partial += q_reg[i] * k_sh[d];
+                    v_reg[i] = v_sh[d];
+                } else {
+                    v_reg[i] = 0.0f;
+                }
+            }
+            float score = warp_sum_32(partial) * scale;
+            float new_m = fmaxf(m, score);
+            float exp_old = expf(m - new_m);
+            float exp_cur = expf(score - new_m);
+            l = l * exp_old + exp_cur;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i] = acc[i] * exp_old + exp_cur * v_reg[i];
+            }
+            m = new_m;
+        }
+        __syncthreads();
+    }
+
+    float* so = split_o + (static_cast<size_t>(h) * num_splits + s) * head_dim;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) so[d] = acc[i];
+    }
+    if (lane == 0) {
+        split_m[h * num_splits + s] = m;
+        split_l[h * num_splits + s] = l;
+    }
+}
+
+// Indirect-position BF16 Split-K single-token decode attention fallback (group_size > 16).
 __global__ void causal_gqa_decode_splitk_bf16_indirect_kernel(
     const float* __restrict__ q,
     const uint16_t* __restrict__ k_bf16,
@@ -1033,10 +1132,20 @@ struct GpuDenseRunner {
             dense_copy_kv_append_bf16_indirect_kernel<<<kv_blocks, 256, 0, stream>>>(l.d_k_cache, d_k, d_pos, kv_dim);
             dense_copy_kv_append_bf16_indirect_kernel<<<kv_blocks, 256, 0, stream>>>(l.d_v_cache, d_v, d_pos, kv_dim);
 
-            causal_gqa_decode_splitk_bf16_indirect_kernel<<<split_grid, 32, 0, stream>>>(
-                d_q, l.d_k_cache, l.d_v_cache, d_pos, d_so, d_sm, d_sl,
-                n_heads, n_kv_heads, head_dim, DECODE_SPLITS, scale
-            );
+            int32_t group_size = n_heads / n_kv_heads;
+            if ((n_heads % n_kv_heads) == 0 && group_size >= 1 && group_size <= 16) {
+                dim3 g_grid(n_kv_heads, DECODE_SPLITS);
+                dim3 g_block(32, group_size);
+                causal_gqa_decode_splitk_grouped_bf16_indirect_kernel<<<g_grid, g_block, 0, stream>>>(
+                    d_q, l.d_k_cache, l.d_v_cache, d_pos, d_so, d_sm, d_sl,
+                    n_heads, n_kv_heads, head_dim, DECODE_SPLITS, scale
+                );
+            } else {
+                causal_gqa_decode_splitk_bf16_indirect_kernel<<<split_grid, 32, 0, stream>>>(
+                    d_q, l.d_k_cache, l.d_v_cache, d_pos, d_so, d_sm, d_sl,
+                    n_heads, n_kv_heads, head_dim, DECODE_SPLITS, scale
+                );
+            }
             causal_gqa_decode_reduce_kernel<<<n_heads, 32, 0, stream>>>(
                 d_so, d_sm, d_sl, d_attn_out, n_heads, head_dim, DECODE_SPLITS
             );

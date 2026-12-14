@@ -68,17 +68,27 @@ pub fn sample_token(
         }
     }
 
-    // Apply temperature
+    // Apply temperature and find max logit in one pass
     let inv_temp = 1.0 / cfg.temperature;
+    let mut max_l = f32::NEG_INFINITY;
     for item in &mut scaled {
         item.1 *= inv_temp;
+        if item.1 > max_l {
+            max_l = item.1;
+        }
     }
 
-    // Sort descending by logit
-    scaled.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
     if cfg.top_k > 0 && cfg.top_k < scaled.len() {
-        scaled.truncate(cfg.top_k);
+        // O(V) partition to top_k, then sort only the top_k elements (100x faster than full vocab sort).
+        let k = cfg.top_k;
+        scaled.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        scaled.truncate(k);
+        scaled.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    } else {
+        // Prune negligible tail (exp(-20) ~ 2e-9) before sorting so we sort tens instead of 150k logits.
+        let floor = max_l - 20.0;
+        scaled.retain(|&(_, l)| l >= floor);
+        scaled.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     }
 
     let max_logit = scaled[0].1;

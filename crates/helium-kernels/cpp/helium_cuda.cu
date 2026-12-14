@@ -35,8 +35,8 @@ struct CachedKvLayer {
 
 struct CudaWorkspace {
     cublasHandle_t cublas = nullptr;
-    void* bufs[10] = {nullptr};
-    size_t caps[10] = {0};
+    void* bufs[16] = {nullptr};
+    size_t caps[16] = {0};
     std::unordered_map<const float*, CachedWeight> weight_cache;
     std::unordered_map<const uint8_t*, CachedRawWeight> raw_weight_cache;
     std::unordered_map<const float*, CachedKvLayer> kv_cache;
@@ -633,6 +633,134 @@ __global__ void causal_gqa_decode_reduce_kernel(
     for (int i = 0; i < 8; ++i) {
         int d = lane + i * 32;
         if (d < head_dim) o_ptr[d] = acc[i] * inv_l;
+    }
+}
+
+// Transpose Q from [seq_q, n_heads, head_dim] -> head-major [n_heads, seq_q, head_dim]
+// and initialize O_h = 0, row_m = -1e30, row_l = 0.
+__global__ void flash_prep_q_kernel(
+    const float* __restrict__ q,
+    float* __restrict__ q_h,
+    float* __restrict__ o_h,
+    float* __restrict__ row_m,
+    float* __restrict__ row_l,
+    int seq_q, int n_heads, int head_dim
+) {
+    int total = seq_q * n_heads * head_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int h = tmp % n_heads;
+        int sq = tmp / n_heads;
+        size_t dst = (static_cast<size_t>(h) * seq_q + sq) * head_dim + d;
+        q_h[dst] = q[idx];
+        o_h[dst] = 0.0f;
+    }
+    int n_rows = n_heads * seq_q;
+    if (idx < n_rows) {
+        row_m[idx] = -1e30f;
+        row_l[idx] = 0.0f;
+    }
+}
+
+// Gather KV tile [k0 .. k0+bkv, n_kv_heads, head_dim] -> head-major [n_kv_heads, bkv, head_dim].
+__global__ void flash_gather_kv_tile_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ k_tile,
+    float* __restrict__ v_tile,
+    int k0, int bkv, int n_kv_heads, int head_dim
+) {
+    int total = bkv * n_kv_heads * head_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int d = idx % head_dim;
+    int tmp = idx / head_dim;
+    int kvh = tmp % n_kv_heads;
+    int j = tmp / n_kv_heads;
+    size_t src = (static_cast<size_t>(k0 + j) * n_kv_heads + kvh) * head_dim + d;
+    size_t dst = (static_cast<size_t>(kvh) * bkv + j) * head_dim + d;
+    k_tile[dst] = k[src];
+    v_tile[dst] = v[src];
+}
+
+// Fused causal mask + online softmax on S[n_heads, seq_q, bkv] + rescale O_h[n_heads, seq_q, head_dim].
+// 1 warp (32 threads) per (h, sq) row.
+__global__ void flash_online_softmax_kernel(
+    float* __restrict__ s_buf,
+    float* __restrict__ o_h,
+    float* __restrict__ row_m,
+    float* __restrict__ row_l,
+    int n_heads, int seq_q, int bkv, int head_dim, int pos_offset, int k0
+) {
+    int row = blockIdx.x;
+    int n_rows = n_heads * seq_q;
+    if (row >= n_rows) return;
+    int lane = threadIdx.x;
+    int sq = row % seq_q;
+
+    int q_pos = pos_offset + sq;
+    int valid = min(bkv, max(0, q_pos - k0 + 1));
+    float* s_row = s_buf + static_cast<size_t>(row) * bkv;
+
+    float blk_max = -1e30f;
+    for (int j = lane; j < valid; j += 32) {
+        blk_max = fmaxf(blk_max, s_row[j]);
+    }
+    blk_max = warp_max_bcast(blk_max);
+
+    float old_m = row_m[row];
+    float new_m = fmaxf(old_m, blk_max);
+    float alpha = (valid > 0) ? expf(old_m - new_m) : 1.0f;
+
+    float sum_p = 0.0f;
+    for (int j = lane; j < bkv; j += 32) {
+        if (j < valid) {
+            float p = expf(s_row[j] - new_m);
+            s_row[j] = p;
+            sum_p += p;
+        } else {
+            s_row[j] = 0.0f;
+        }
+    }
+    sum_p = warp_sum_bcast(sum_p);
+
+    if (alpha != 1.0f) {
+        float* o_row = o_h + static_cast<size_t>(row) * head_dim;
+        for (int d = lane; d < head_dim; d += 32) {
+            o_row[d] *= alpha;
+        }
+    }
+    if (lane == 0 && valid > 0) {
+        row_l[row] = row_l[row] * alpha + sum_p;
+        row_m[row] = new_m;
+    }
+}
+
+// Normalize O_h[n_heads, seq_q, head_dim] by 1/row_l and transpose back to out[seq_q, n_heads, head_dim].
+__global__ void flash_finalize_out_kernel(
+    const float* __restrict__ o_h,
+    const float* __restrict__ row_m,
+    const float* __restrict__ row_l,
+    float* __restrict__ out,
+    float* __restrict__ lse,
+    int seq_q, int n_heads, int head_dim
+) {
+    int total = seq_q * n_heads * head_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % head_dim;
+        int tmp = idx / head_dim;
+        int h = tmp % n_heads;
+        int sq = tmp / n_heads;
+        int row = h * seq_q + sq;
+        float l = row_l[row];
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        out[idx] = o_h[static_cast<size_t>(row) * head_dim + d] * inv_l;
+    }
+    if (lse && idx < n_heads * seq_q) {
+        lse[idx] = row_m[idx] + logf(fmaxf(row_l[idx], 1e-30f));
     }
 }
 
@@ -1663,6 +1791,80 @@ int32_t hsf_cuda_causal_gqa_fwd(
                 d_so, d_sm, d_sl, dout, n_heads, head_dim, num_splits
             );
             cudaMemcpy(out, dout, nq * sizeof(float), cudaMemcpyDeviceToHost);
+            return 1;
+        }
+    }
+
+    if (batch == 1 && seq_q >= 16 && (n_heads % n_kv_heads) == 0) {
+        // Batched cuBLAS Tensor Core FlashAttention prefill:
+        // reshapes Q_h as [n_kv_heads, group_size * seq_q, head_dim] so ONE
+        // cublasGemmStridedBatchedEx computes S = Q @ K^T and ONE computes O += P @ V on Tensor Cores.
+        ws.init_cublas();
+        constexpr int32_t BKV = 512;
+        int32_t group_size = n_heads / n_kv_heads;
+        int32_t m_g = group_size * seq_q;
+        int32_t max_kv_total = std::min(seq_kv, pos_offset + seq_q);
+        int32_t tile_kv = std::min(BKV, std::max(1, max_kv_total));
+
+        float* d_qh = ws.get<float>(6, static_cast<size_t>(n_heads) * seq_q * head_dim);
+        float* d_oh = ws.get<float>(7, static_cast<size_t>(n_heads) * seq_q * head_dim);
+        float* d_kt = ws.get<float>(8, static_cast<size_t>(n_kv_heads) * tile_kv * head_dim);
+        float* d_vt = ws.get<float>(9, static_cast<size_t>(n_kv_heads) * tile_kv * head_dim);
+        float* d_s  = ws.get<float>(10, static_cast<size_t>(n_heads) * seq_q * tile_kv);
+        float* d_rm = ws.get<float>(11, static_cast<size_t>(n_heads) * seq_q);
+        float* d_rl = ws.get<float>(12, static_cast<size_t>(n_heads) * seq_q);
+
+        if (d_qh && d_oh && d_kt && d_vt && d_s && d_rm && d_rl) {
+            int total_q = seq_q * n_heads * head_dim;
+            int prep_blocks = (total_q + 255) / 256;
+            flash_prep_q_kernel<<<prep_blocks, 256>>>(dq, d_qh, d_oh, d_rm, d_rl, seq_q, n_heads, head_dim);
+
+            const float one = 1.0f;
+            const float zero = 0.0f;
+            int n_rows = n_heads * seq_q;
+
+            for (int32_t k0 = 0; k0 < max_kv_total; k0 += BKV) {
+                int32_t bkv = std::min(BKV, max_kv_total - k0);
+                int total_kv = bkv * n_kv_heads * head_dim;
+                int kv_blocks = (total_kv + 255) / 256;
+                flash_gather_kv_tile_kernel<<<kv_blocks, 256>>>(dk, dv, d_kt, d_vt, k0, bkv, n_kv_heads, head_dim);
+
+                // S_col[bkv, m_g] = scale * K_col[head_dim, bkv]^T @ Q_col[head_dim, m_g]
+                cublasGemmStridedBatchedEx(
+                    ws.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    bkv, m_g, head_dim,
+                    &scale,
+                    d_kt, CUDA_R_32F, head_dim, static_cast<long long>(bkv) * head_dim,
+                    d_qh, CUDA_R_32F, head_dim, static_cast<long long>(m_g) * head_dim,
+                    &zero,
+                    d_s, CUDA_R_32F, bkv, static_cast<long long>(m_g) * bkv,
+                    n_kv_heads,
+                    CUBLAS_COMPUTE_32F_FAST_16BF,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+
+                flash_online_softmax_kernel<<<n_rows, 32>>>(
+                    d_s, d_oh, d_rm, d_rl, n_heads, seq_q, bkv, head_dim, pos_offset, k0
+                );
+
+                // O_col[head_dim, m_g] += V_col[head_dim, bkv] @ P_col[bkv, m_g]
+                cublasGemmStridedBatchedEx(
+                    ws.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    head_dim, m_g, bkv,
+                    &one,
+                    d_vt, CUDA_R_32F, head_dim, static_cast<long long>(bkv) * head_dim,
+                    d_s, CUDA_R_32F, bkv, static_cast<long long>(m_g) * bkv,
+                    &one,
+                    d_oh, CUDA_R_32F, head_dim, static_cast<long long>(m_g) * head_dim,
+                    n_kv_heads,
+                    CUBLAS_COMPUTE_32F_FAST_16BF,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+            }
+
+            flash_finalize_out_kernel<<<prep_blocks, 256>>>(d_oh, d_rm, d_rl, dout, dlse, seq_q, n_heads, head_dim);
+            cudaMemcpy(out, dout, nq * sizeof(float), cudaMemcpyDeviceToHost);
+            if (lse && dlse) cudaMemcpy(lse, dlse, nlse * sizeof(float), cudaMemcpyDeviceToHost);
             return 1;
         }
     }

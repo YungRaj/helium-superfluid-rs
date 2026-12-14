@@ -22,16 +22,177 @@ struct CachedRawWeight {
     size_t bytes = 0;
 };
 
+struct CachedKvLayer {
+    const float* v_host = nullptr;
+    float* d_k = nullptr;
+    float* d_v = nullptr;
+    size_t cap_elems = 0;
+    int32_t cached_len = 0;
+    int32_t kv_stride = 0;
+    float k0 = 0.0f, k1 = 0.0f, v0 = 0.0f, k_last = 0.0f;
+    uint64_t last_use = 0;
+};
+
 struct CudaWorkspace {
     cublasHandle_t cublas = nullptr;
     void* bufs[10] = {nullptr};
     size_t caps[10] = {0};
     std::unordered_map<const float*, CachedWeight> weight_cache;
     std::unordered_map<const uint8_t*, CachedRawWeight> raw_weight_cache;
+    std::unordered_map<const float*, CachedKvLayer> kv_cache;
     size_t cached_bytes = 0;
+    size_t kv_cached_bytes = 0;
+    uint64_t kv_use_tick = 0;
     size_t max_cache_bytes = 0;
     static constexpr size_t MAX_CACHE_BYTES = 12ULL * 1024ULL * 1024ULL * 1024ULL; // fallback cap
     std::mutex mu;
+
+    size_t kv_cache_budget() {
+        size_t total = cache_budget();
+        size_t b = total / 2;
+        return b > (12ULL * 1024ULL * 1024ULL * 1024ULL) ? (12ULL * 1024ULL * 1024ULL * 1024ULL) : b;
+    }
+
+    void evict_kv_until(size_t needed_bytes) {
+        size_t budget = kv_cache_budget();
+        while (!kv_cache.empty() && (kv_cached_bytes + needed_bytes > budget || kv_cache.size() >= 128)) {
+            auto oldest = kv_cache.begin();
+            for (auto it = kv_cache.begin(); it != kv_cache.end(); ++it) {
+                if (it->second.last_use < oldest->second.last_use) oldest = it;
+            }
+            if (oldest->second.d_k) cudaFree(oldest->second.d_k);
+            if (oldest->second.d_v) cudaFree(oldest->second.d_v);
+            size_t freed = oldest->second.cap_elems * sizeof(float) * 2;
+            kv_cached_bytes = (kv_cached_bytes >= freed) ? (kv_cached_bytes - freed) : 0;
+            kv_cache.erase(oldest);
+        }
+    }
+
+    // Incrementally sync host K/V [seq_kv, kv_stride] into persistent VRAM buffers.
+    // On append (prefill chunk or +1 decode token), copies ONLY [cached_len .. seq_kv].
+    bool sync_kv_incremental(
+        const float* k_host, const float* v_host,
+        int32_t seq_kv, int32_t kv_stride,
+        float*& d_k_out, float*& d_v_out
+    ) {
+        size_t needed_elems = static_cast<size_t>(seq_kv) * static_cast<size_t>(kv_stride);
+        if (needed_elems == 0) return false;
+        uint64_t tick = ++kv_use_tick;
+        float cur_k0 = k_host[0];
+        float cur_k1 = (needed_elems > 1) ? k_host[1] : 0.0f;
+        float cur_v0 = v_host[0];
+
+        auto it = kv_cache.find(k_host);
+        if (it != kv_cache.end()) {
+            CachedKvLayer& e = it->second;
+            e.last_use = tick;
+            bool prefix_valid = (e.v_host == v_host)
+                && (e.kv_stride == kv_stride)
+                && (e.cached_len > 0)
+                && (seq_kv >= e.cached_len)
+                && (e.k0 == cur_k0) && (e.k1 == cur_k1) && (e.v0 == cur_v0)
+                && (e.k_last == k_host[static_cast<size_t>(e.cached_len - 1) * static_cast<size_t>(kv_stride)]);
+
+            if (needed_elems > e.cap_elems) {
+                size_t new_cap = e.cap_elems ? e.cap_elems : 1024ULL * static_cast<size_t>(kv_stride);
+                while (new_cap < needed_elems) new_cap *= 2;
+                size_t add_bytes = (new_cap - e.cap_elems) * sizeof(float) * 2;
+                if (kv_cached_bytes + add_bytes > kv_cache_budget()) {
+                    size_t old_bytes = e.cap_elems * sizeof(float) * 2;
+                    float* old_k = e.d_k;
+                    float* old_v = e.d_v;
+                    kv_cache.erase(it);
+                    if (old_k) cudaFree(old_k);
+                    if (old_v) cudaFree(old_v);
+                    kv_cached_bytes = (kv_cached_bytes >= old_bytes) ? (kv_cached_bytes - old_bytes) : 0;
+                } else {
+                    float* new_k = nullptr;
+                    float* new_v = nullptr;
+                    if (cudaMalloc(&new_k, new_cap * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&new_v, new_cap * sizeof(float)) != cudaSuccess) {
+                        if (new_k) cudaFree(new_k);
+                        if (new_v) cudaFree(new_v);
+                        return false;
+                    }
+                    if (prefix_valid && e.cached_len > 0) {
+                        size_t copy_b = static_cast<size_t>(e.cached_len) * static_cast<size_t>(kv_stride) * sizeof(float);
+                        cudaMemcpy(new_k, e.d_k, copy_b, cudaMemcpyDeviceToDevice);
+                        cudaMemcpy(new_v, e.d_v, copy_b, cudaMemcpyDeviceToDevice);
+                    } else {
+                        e.cached_len = 0;
+                    }
+                    if (e.d_k) cudaFree(e.d_k);
+                    if (e.d_v) cudaFree(e.d_v);
+                    kv_cached_bytes += add_bytes;
+                    e.d_k = new_k;
+                    e.d_v = new_v;
+                    e.cap_elems = new_cap;
+                    int32_t start_tok = prefix_valid ? e.cached_len : 0;
+                    if (seq_kv > start_tok) {
+                        size_t off = static_cast<size_t>(start_tok) * static_cast<size_t>(kv_stride);
+                        size_t delta_b = static_cast<size_t>(seq_kv - start_tok) * static_cast<size_t>(kv_stride) * sizeof(float);
+                        cudaMemcpy(e.d_k + off, k_host + off, delta_b, cudaMemcpyHostToDevice);
+                        cudaMemcpy(e.d_v + off, v_host + off, delta_b, cudaMemcpyHostToDevice);
+                    }
+                    e.v_host = v_host;
+                    e.kv_stride = kv_stride;
+                    e.cached_len = seq_kv;
+                    e.k0 = cur_k0; e.k1 = cur_k1; e.v0 = cur_v0;
+                    e.k_last = k_host[static_cast<size_t>(seq_kv - 1) * static_cast<size_t>(kv_stride)];
+                    d_k_out = e.d_k;
+                    d_v_out = e.d_v;
+                    return true;
+                }
+            } else {
+                int32_t start_tok = prefix_valid ? e.cached_len : 0;
+                if (seq_kv > start_tok) {
+                    size_t off = static_cast<size_t>(start_tok) * static_cast<size_t>(kv_stride);
+                    size_t delta_b = static_cast<size_t>(seq_kv - start_tok) * static_cast<size_t>(kv_stride) * sizeof(float);
+                    cudaMemcpy(e.d_k + off, k_host + off, delta_b, cudaMemcpyHostToDevice);
+                    cudaMemcpy(e.d_v + off, v_host + off, delta_b, cudaMemcpyHostToDevice);
+                }
+                e.v_host = v_host;
+                e.kv_stride = kv_stride;
+                e.cached_len = seq_kv;
+                e.k0 = cur_k0; e.k1 = cur_k1; e.v0 = cur_v0;
+                e.k_last = k_host[static_cast<size_t>(seq_kv - 1) * static_cast<size_t>(kv_stride)];
+                d_k_out = e.d_k;
+                d_v_out = e.d_v;
+                return true;
+            }
+        }
+
+        size_t cap = 1024ULL * static_cast<size_t>(kv_stride);
+        while (cap < needed_elems) cap *= 2;
+        size_t need_bytes = cap * sizeof(float) * 2;
+        evict_kv_until(need_bytes);
+        if (kv_cached_bytes + need_bytes > kv_cache_budget()) return false;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        if (cudaMalloc(&d_k, cap * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_v, cap * sizeof(float)) != cudaSuccess) {
+            if (d_k) cudaFree(d_k);
+            if (d_v) cudaFree(d_v);
+            return false;
+        }
+        cudaMemcpy(d_k, k_host, needed_elems * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v, v_host, needed_elems * sizeof(float), cudaMemcpyHostToDevice);
+        kv_cached_bytes += need_bytes;
+        CachedKvLayer e;
+        e.v_host = v_host;
+        e.d_k = d_k;
+        e.d_v = d_v;
+        e.cap_elems = cap;
+        e.cached_len = seq_kv;
+        e.kv_stride = kv_stride;
+        e.k0 = cur_k0; e.k1 = cur_k1; e.v0 = cur_v0;
+        e.k_last = k_host[static_cast<size_t>(seq_kv - 1) * static_cast<size_t>(kv_stride)];
+        e.last_use = tick;
+        kv_cache[k_host] = e;
+        d_k_out = d_k;
+        d_v_out = d_v;
+        return true;
+    }
 
     size_t cache_budget() {
         if (max_cache_bytes == 0) {
@@ -352,6 +513,126 @@ __global__ void causal_gqa_fwd_kernel(
     }
     if (lane == 0 && lse) {
         lse[(b * n_heads + h) * seq_q + sq] = m + logf(fmaxf(l, 1e-30f));
+    }
+}
+
+// Split-K single-token decode attention: grid(n_heads, num_splits), block(32).
+// Saturates all GPU SMs during long-context decode (seq_q == 1).
+__global__ void causal_gqa_decode_splitk_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ split_o,
+    float* __restrict__ split_m,
+    float* __restrict__ split_l,
+    int seq_kv, int n_heads, int n_kv_heads, int head_dim,
+    int num_splits, float scale
+) {
+    int h = blockIdx.x;
+    int s = blockIdx.y;
+    int lane = threadIdx.x;
+    if (h >= n_heads || s >= num_splits) return;
+
+    int group_size = n_heads / n_kv_heads;
+    int kvh = h / group_size;
+    int chunk = (seq_kv + num_splits - 1) / num_splits;
+    int t0 = s * chunk;
+    int t1 = min(seq_kv, t0 + chunk);
+
+    const float* q_ptr = q + h * head_dim;
+    float q_reg[8];
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        q_reg[i] = (d < head_dim) ? q_ptr[d] : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    for (int skv = t0; skv < t1; ++skv) {
+        const float* k_ptr = k + (static_cast<size_t>(skv) * n_kv_heads + kvh) * head_dim;
+        const float* v_ptr = v + (static_cast<size_t>(skv) * n_kv_heads + kvh) * head_dim;
+        float partial = 0.0f;
+        float v_reg[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            if (d < head_dim) {
+                partial += q_reg[i] * k_ptr[d];
+                v_reg[i] = v_ptr[d];
+            } else {
+                v_reg[i] = 0.0f;
+            }
+        }
+        float score = warp_sum_32(partial) * scale;
+        float new_m = fmaxf(m, score);
+        float exp_old = expf(m - new_m);
+        float exp_cur = expf(score - new_m);
+        l = l * exp_old + exp_cur;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = acc[i] * exp_old + exp_cur * v_reg[i];
+        }
+        m = new_m;
+    }
+
+    float* so = split_o + (static_cast<size_t>(h) * num_splits + s) * head_dim;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) so[d] = acc[i];
+    }
+    if (lane == 0) {
+        split_m[h * num_splits + s] = m;
+        split_l[h * num_splits + s] = l;
+    }
+}
+
+__global__ void causal_gqa_decode_reduce_kernel(
+    const float* __restrict__ split_o,
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    float* __restrict__ out,
+    int n_heads, int head_dim, int num_splits
+) {
+    int h = blockIdx.x;
+    int lane = threadIdx.x;
+    if (h >= n_heads) return;
+
+    float g_m = -1e30f;
+    for (int s = 0; s < num_splits; ++s) {
+        float l_s = split_l[h * num_splits + s];
+        if (l_s > 0.0f) {
+            g_m = fmaxf(g_m, split_m[h * num_splits + s]);
+        }
+    }
+
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    float g_l = 0.0f;
+
+    for (int s = 0; s < num_splits; ++s) {
+        float l_s = split_l[h * num_splits + s];
+        if (l_s <= 0.0f) continue;
+        float w = expf(split_m[h * num_splits + s] - g_m);
+        g_l += l_s * w;
+        const float* so = split_o + (static_cast<size_t>(h) * num_splits + s) * head_dim;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            if (d < head_dim) acc[i] += so[d] * w;
+        }
+    }
+
+    float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    float* o_ptr = out + h * head_dim;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        if (d < head_dim) o_ptr[d] = acc[i] * inv_l;
     }
 }
 
@@ -1345,15 +1626,47 @@ int32_t hsf_cuda_causal_gqa_fwd(
     size_t nkv = static_cast<size_t>(batch) * seq_kv * n_kv_heads * head_dim;
     size_t nlse = static_cast<size_t>(batch) * n_heads * seq_q;
     float* dq = ws.get<float>(0, nq);
-    float* dk = ws.get<float>(1, nkv);
-    float* dv = ws.get<float>(2, nkv);
     float* dout = ws.get<float>(3, nq);
     float* dlse = lse ? ws.get<float>(4, nlse) : nullptr;
-    if (!dq || !dk || !dv || !dout) return 0;
+    if (!dq || !dout) return 0;
+
+    float* dk = nullptr;
+    float* dv = nullptr;
+    if (batch == 1 && !ws.sync_kv_incremental(k, v, seq_kv, n_kv_heads * head_dim, dk, dv)) {
+        dk = ws.get<float>(1, nkv);
+        dv = ws.get<float>(2, nkv);
+        if (!dk || !dv) return 0;
+        cudaMemcpy(dk, k, nkv * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, v, nkv * sizeof(float), cudaMemcpyHostToDevice);
+    } else if (batch != 1) {
+        dk = ws.get<float>(1, nkv);
+        dv = ws.get<float>(2, nkv);
+        if (!dk || !dv) return 0;
+        cudaMemcpy(dk, k, nkv * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, v, nkv * sizeof(float), cudaMemcpyHostToDevice);
+    }
 
     cudaMemcpy(dq, q, nq * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dk, k, nkv * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dv, v, nkv * sizeof(float), cudaMemcpyHostToDevice);
+
+    if (batch == 1 && seq_q == 1 && !lse && seq_kv >= 256 && head_dim <= 256 && pos_offset >= seq_kv - 1) {
+        int num_splits = (seq_kv >= 2048) ? 32 : 16;
+        float* d_so = ws.get<float>(6, static_cast<size_t>(n_heads) * num_splits * head_dim);
+        float* d_sm = ws.get<float>(7, static_cast<size_t>(n_heads) * num_splits);
+        float* d_sl = ws.get<float>(8, static_cast<size_t>(n_heads) * num_splits);
+        if (d_so && d_sm && d_sl) {
+            dim3 grid(n_heads, num_splits);
+            causal_gqa_decode_splitk_kernel<<<grid, 32>>>(
+                dq, dk, dv, d_so, d_sm, d_sl,
+                seq_kv, n_heads, n_kv_heads, head_dim, num_splits, scale
+            );
+            causal_gqa_decode_reduce_kernel<<<n_heads, 32>>>(
+                d_so, d_sm, d_sl, dout, n_heads, head_dim, num_splits
+            );
+            cudaMemcpy(out, dout, nq * sizeof(float), cudaMemcpyDeviceToHost);
+            return 1;
+        }
+    }
+
     int total_qh = batch * seq_q * n_heads;
     causal_gqa_fwd_kernel<<<total_qh, 32>>>(dq, dk, dv, dout, dlse, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale);
     cudaMemcpy(out, dout, nq * sizeof(float), cudaMemcpyDeviceToHost);

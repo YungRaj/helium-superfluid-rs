@@ -2068,6 +2068,31 @@ impl CudaDenseRunner {
             if ok != 0 { Some(None) } else { None }
         }
     }
+
+    /// Verify `seq_q` (`<= 16`) speculative draft tokens in a single GPU pass and return
+    /// logits `[seq_q * vocab_size]` for every position.
+    pub fn forward_verify(
+        &mut self,
+        hidden_embeds: &[f32],
+        seq_q: usize,
+        pos_offset: usize,
+    ) -> Option<Vec<f32>> {
+        if seq_q == 0 || seq_q > 16 {
+            return None;
+        }
+        let mut logits = vec![0.0f32; seq_q * self.vocab_size];
+        let ok = unsafe {
+            hsf_cuda_dense_forward_chunk(
+                self.handle,
+                hidden_embeds.as_ptr(),
+                seq_q as i32,
+                pos_offset as i32,
+                2,
+                logits.as_mut_ptr(),
+            )
+        };
+        if ok != 0 { Some(logits) } else { None }
+    }
 }
 
 impl Drop for CudaDenseRunner {

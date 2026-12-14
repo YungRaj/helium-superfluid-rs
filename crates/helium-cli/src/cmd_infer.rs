@@ -254,6 +254,26 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
     };
     helium_serve::set_serve_dialect(dialect_override);
 
+    if let Some(draft_gguf) = get_arg(args, "--draft-gguf") {
+        let spec_tokens: usize = get_arg(args, "--spec-tokens")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let (dq, _) = helium_core::QuantizedTransformer::from_gguf(&PathBuf::from(&draft_gguf))?;
+        let d_params = dq.config.param_count();
+        let d_model = match dq.format {
+            helium_core::quantized::QuantFormat::Q8_0 => helium_serve::ServeModel::Q8(dq),
+            helium_core::quantized::QuantFormat::Q4_0
+            | helium_core::quantized::QuantFormat::Q4K => helium_serve::ServeModel::Q4(dq),
+        };
+        println!(
+            "[Helium Serve] Speculative decoding enabled (draft={}, K={}, params={})",
+            draft_gguf, spec_tokens, d_params
+        );
+        helium_serve::set_serve_draft_model(Some(d_model), spec_tokens);
+    } else {
+        helium_serve::set_serve_draft_model(None, 0);
+    }
+
     let (serve_model, tok) = if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
         let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
         let sm = match q.format {

@@ -179,6 +179,36 @@ pub fn get_serve_dialect() -> Option<ModelDialect> {
     serve_dialect_override().lock().ok().and_then(|g| *g)
 }
 
+fn serve_draft_model() -> &'static Mutex<Option<(Arc<ServeModel>, usize)>> {
+    static DRAFT: OnceLock<Mutex<Option<(Arc<ServeModel>, usize)>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+/// Configure an optional small draft model (e.g. `Qwen3-0.6B-Q4_K_M.gguf`) for lossless
+/// speculative decoding in `helium serve` (`spec_tokens` = number of draft tokens per step, 1..=15).
+pub fn set_serve_draft_model(draft: Option<ServeModel>, spec_tokens: usize) {
+    if let Ok(mut guard) = serve_draft_model().lock() {
+        *guard = draft.map(|m| (Arc::new(m), spec_tokens.clamp(1, 15)));
+    }
+}
+
+/// Return the currently configured speculative draft model and lookahead `K`, if any.
+pub fn get_serve_draft_model() -> Option<(Arc<ServeModel>, usize)> {
+    serve_draft_model().lock().ok().and_then(|g| g.clone())
+}
+
+fn argmax_logit(logits: &[f32]) -> i32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as i32
+}
+
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Model backend wrapper supporting FP32, quantized Q8_0, quantized Q4_0, and VLM multimodal inference.
@@ -222,6 +252,26 @@ impl ServeModel {
             Self::Fp32(m) => m.forward_infer(tokens, kv),
             Self::Q8(m) | Self::Q4(m) => m.forward_infer(tokens, kv),
             Self::Vlm { model, .. } => model.forward_infer(tokens, kv),
+        }
+    }
+
+    /// Run a batched speculative-decoding verification pass for `tokens` (`<= 16`) and return
+    /// next-token logits for every position.
+    pub fn forward_infer_verify(
+        &self,
+        tokens: &[i32],
+        kv: &mut KvCache,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            Self::Q8(m) | Self::Q4(m) => m.forward_infer_verify(tokens, kv),
+            Self::Vlm { model, .. } => model.forward_infer_verify(tokens, kv),
+            Self::Fp32(m) => {
+                let mut out = Vec::with_capacity(tokens.len());
+                for &t in tokens {
+                    out.push(m.forward_infer(&[t], kv)?);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -1069,25 +1119,38 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
     let has_attempt_completion = has_tool("attempt_completion");
     let has_ask_followup = has_tool("ask_followup_question");
 
+    let draft_cfg = get_serve_draft_model();
+    let mut draft_kv_opt = draft_cfg.as_ref().and_then(|(draft, _)| {
+        if hist.len() < draft.config().max_seq_len.saturating_sub(16) {
+            let mut dkv = KvCache::new(draft.config());
+            if draft.forward_infer(&hist, &mut dkv).is_ok() {
+                return Some(dkv);
+            }
+        }
+        None
+    });
+
     if is_stream {
         let mut full_text = String::new();
         let mut pending = String::new();
         let mut buffering_tool = false;
         let mut comp_tokens = 0usize;
-        for _ in 0..max_tokens {
-            if kv.len >= state.model.config().max_seq_len {
-                break;
-            }
-            let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
-            if stop_ids.contains(&next_tok) {
-                break;
-            }
-            hist.push(next_tok);
-            comp_tokens += 1;
-            let piece = state.tok.decode(&[next_tok]);
+        let mut client_gone = false;
+
+        let emit_token = |tok: i32,
+                              hist: &mut Vec<i32>,
+                              stream: &mut TcpStream,
+                              full_text: &mut String,
+                              pending: &mut String,
+                              buffering_tool: &mut bool,
+                              comp_tokens: &mut usize|
+         -> bool {
+            hist.push(tok);
+            *comp_tokens += 1;
+            let piece = state.tok.decode(&[tok]);
             full_text.push_str(&piece);
             pending.push_str(&piece);
-            if !buffering_tool {
+            if !*buffering_tool {
                 let in_think = full_text.contains("<think>") && !full_text.contains("</think>");
                 let p_trim = pending.trim_start();
                 let partial_tool_tag = !in_think
@@ -1111,29 +1174,175 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                         || p_trim.starts_with("{\"name\"")
                         || p_trim.starts_with("{\n  \"name\""))
                 {
-                    buffering_tool = true;
+                    *buffering_tool = true;
                 } else if !partial_tool_tag && !pending.is_empty() {
                     let delta_ev = format!(
                         "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
-                        json_escape(&pending)
+                        json_escape(pending)
                     );
                     if stream.write_all(delta_ev.as_bytes()).is_err() {
-                        return;
+                        return false;
                     }
                     let _ = stream.flush();
                     pending.clear();
                 }
-            } else if comp_tokens % 16 == 0 {
-                // Periodic SSE keepalive while buffering so a disconnected client aborts immediately.
+            } else if *comp_tokens % 16 == 0 {
                 if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
                     eprintln!("[Helium Serve] /v1/responses client disconnected while buffering; aborting generation");
-                    return;
+                    return false;
                 }
             }
-            let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
-                break;
-            };
-            logits = next_logits;
+            true
+        };
+
+        if let (Some((draft, spec_k)), Some(ref mut dkv)) = (draft_cfg.as_ref(), draft_kv_opt.as_mut()) {
+            // Exact speculative decoding loop (lossless verification against target logits)
+            if kv.len < state.model.config().max_seq_len && max_tokens > 0 {
+                let first_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                if !stop_ids.contains(&first_tok) {
+                    if !emit_token(
+                        first_tok,
+                        &mut hist,
+                        stream,
+                        &mut full_text,
+                        &mut pending,
+                        &mut buffering_tool,
+                        &mut comp_tokens,
+                    ) {
+                        return;
+                    }
+                    let mut cur_tok = first_tok;
+                    let mut spec_accepted = 0usize;
+                    let mut spec_proposed = 0usize;
+                    let max_seq = state.model.config().max_seq_len;
+                    let d_max_seq = draft.config().max_seq_len;
+                    while comp_tokens < max_tokens && kv.len + 1 < max_seq {
+                        let rem = max_tokens - comp_tokens;
+                        let k_step = (*spec_k)
+                            .min(rem.saturating_sub(1))
+                            .min(max_seq.saturating_sub(kv.len + 2))
+                            .min(d_max_seq.saturating_sub(dkv.len + 2));
+                        if k_step == 0 {
+                            let Ok(nl) = state.model.forward_infer(&[cur_tok], &mut kv) else { break };
+                            let t = sample_token(&nl, &hist, &sampler, &mut rng);
+                            if stop_ids.contains(&t) { break; }
+                            if !emit_token(t, &mut hist, stream, &mut full_text, &mut pending, &mut buffering_tool, &mut comp_tokens) {
+                                client_gone = true;
+                                break;
+                            }
+                            cur_tok = t;
+                            continue;
+                        }
+                        let draft_base = dkv.len;
+                        let target_base = kv.len;
+                        let mut draft_toks = Vec::with_capacity(k_step);
+                        let mut d_in = cur_tok;
+                        for _ in 0..k_step {
+                            let Ok(dl) = draft.forward_infer(&[d_in], dkv) else { break };
+                            let dt = argmax_logit(&dl);
+                            draft_toks.push(dt);
+                            if stop_ids.contains(&dt) {
+                                break;
+                            }
+                            d_in = dt;
+                        }
+                        if draft_toks.is_empty() {
+                            break;
+                        }
+                        let m = draft_toks.len();
+                        spec_proposed += m;
+                        let mut verify_in = Vec::with_capacity(m + 1);
+                        verify_in.push(cur_tok);
+                        verify_in.extend_from_slice(&draft_toks);
+                        let Ok(all_logits) = state.model.forward_infer_verify(&verify_in, &mut kv) else {
+                            break;
+                        };
+                        let mut all_matched = true;
+                        let mut stopped = false;
+                        for j in 0..m {
+                            let t_j = sample_token(&all_logits[j], &hist, &sampler, &mut rng);
+                            if stop_ids.contains(&t_j) {
+                                kv.len = target_base + j + 1;
+                                dkv.len = draft_base + j + 1;
+                                stopped = true;
+                                all_matched = false;
+                                break;
+                            }
+                            if !emit_token(t_j, &mut hist, stream, &mut full_text, &mut pending, &mut buffering_tool, &mut comp_tokens) {
+                                client_gone = true;
+                                stopped = true;
+                                all_matched = false;
+                                break;
+                            }
+                            if t_j != draft_toks[j] {
+                                kv.len = target_base + j + 1;
+                                dkv.len = draft_base + j + 1;
+                                cur_tok = t_j;
+                                all_matched = false;
+                                break;
+                            }
+                            spec_accepted += 1;
+                            if comp_tokens >= max_tokens {
+                                stopped = true;
+                                all_matched = false;
+                                break;
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                        if all_matched {
+                            let bonus = sample_token(&all_logits[m], &hist, &sampler, &mut rng);
+                            if stop_ids.contains(&bonus) {
+                                break;
+                            }
+                            if !emit_token(bonus, &mut hist, stream, &mut full_text, &mut pending, &mut buffering_tool, &mut comp_tokens) {
+                                client_gone = true;
+                                break;
+                            }
+                            // Sync draft KV cache with the last accepted draft token
+                            if dkv.len == draft_base + m {
+                                let _ = draft.forward_infer(&[draft_toks[m - 1]], dkv);
+                            }
+                            cur_tok = bonus;
+                        }
+                    }
+                    if spec_proposed > 0 {
+                        eprintln!(
+                            "[Helium Serve] speculative decode: accepted {spec_accepted}/{spec_proposed} ({:.0}%)",
+                            100.0 * (spec_accepted as f64) / (spec_proposed as f64)
+                        );
+                    }
+                }
+            }
+            if client_gone {
+                return;
+            }
+        } else {
+            for _ in 0..max_tokens {
+                if kv.len >= state.model.config().max_seq_len {
+                    break;
+                }
+                let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                if stop_ids.contains(&next_tok) {
+                    break;
+                }
+                if !emit_token(
+                    next_tok,
+                    &mut hist,
+                    stream,
+                    &mut full_text,
+                    &mut pending,
+                    &mut buffering_tool,
+                    &mut comp_tokens,
+                ) {
+                    return;
+                }
+                let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
+                    break;
+                };
+                logits = next_logits;
+            }
         }
 
         let parsed = template::parse_assistant_output(&full_text);

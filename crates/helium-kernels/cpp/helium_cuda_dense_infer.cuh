@@ -230,10 +230,65 @@ __global__ void q6k_dequant_rows_bf16_kernel(
     }
 }
 
-// High-occupancy 8-warp/block vectorized Q4_K GEMV/small-batch GEMM.
-// Unpacks all 8 scales/mins branchlessly once per superblock and uses coalesced 32-lane access.
-// Block dim: (32, 8), grid dim: ((out_dim + 7) / 8, m).
-__global__ void q4k_matvec_fast_kernel(
+// Coalesced 4-warp Split-K Q4_K GEMV/small-batch GEMM.
+// 4 warps cooperate on 1 output row (grid: (out_dim, m), block: (32, 4)).
+// Each warp loads all 128 bytes of `qs` in ONE 128-byte coalesced uint32_t transaction
+// and loads `x` via 128-bit coalesced float4 vectors.
+__device__ __forceinline__ float q4k_superblock_dot_vec(
+    const uint8_t* __restrict__ blk,
+    const float* __restrict__ x_sb,
+    int32_t lane
+) {
+    float d = load_f16_le(blk);
+    float dmin = load_f16_le(blk + 2);
+    const uint8_t* sc = blk + 4;
+
+    // Branchless unpack of all 8 (scale, min) pairs
+    uint32_t u0 = static_cast<uint32_t>(sc[0]) | (static_cast<uint32_t>(sc[1]) << 8)
+                | (static_cast<uint32_t>(sc[2]) << 16) | (static_cast<uint32_t>(sc[3]) << 24);
+    uint32_t u1 = static_cast<uint32_t>(sc[4]) | (static_cast<uint32_t>(sc[5]) << 8)
+                | (static_cast<uint32_t>(sc[6]) << 16) | (static_cast<uint32_t>(sc[7]) << 24);
+    uint32_t u2 = static_cast<uint32_t>(sc[8]) | (static_cast<uint32_t>(sc[9]) << 8)
+                | (static_cast<uint32_t>(sc[10]) << 16) | (static_cast<uint32_t>(sc[11]) << 24);
+
+    uint32_t sc_lo = u0 & 0x3F3F3F3Fu;
+    uint32_t mn_lo = u1 & 0x3F3F3F3Fu;
+    uint32_t sc_hi = (u2 & 0x0F0F0F0Fu) | (((u0 >> 6) & 0x03030303u) << 4);
+    uint32_t mn_hi = ((u2 >> 4) & 0x0F0F0F0Fu) | (((u1 >> 6) & 0x03030303u) << 4);
+
+    int32_t g = lane >> 3;          // 0..3 (which 32-byte qs group)
+    int32_t sub = (lane & 7) << 2;  // 0, 4, 8, ..., 28
+
+    // Select the 2 (scale, min) pairs for group g
+    uint32_t sc_pair = (g < 2) ? (sc_lo >> (g * 16)) : (sc_hi >> ((g - 2) * 16));
+    uint32_t mn_pair = (g < 2) ? (mn_lo >> (g * 16)) : (mn_hi >> ((g - 2) * 16));
+    float s_lo = d * static_cast<float>(sc_pair & 0xFFu);
+    float m_lo = dmin * static_cast<float>(mn_pair & 0xFFu);
+    float s_hi = d * static_cast<float>((sc_pair >> 8) & 0xFFu);
+    float m_hi = dmin * static_cast<float>((mn_pair >> 8) & 0xFFu);
+
+    // 1 coalesced 32-bit load from 16-byte-aligned qs (128 bytes across the warp!)
+    const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(blk + 16);
+    uint32_t q4 = qs32[lane];
+
+    // 2 coalesced 128-bit float4 loads from x_sb
+    const float4 xlo = *reinterpret_cast<const float4*>(x_sb + g * 64 + sub);
+    const float4 xhi = *reinterpret_cast<const float4*>(x_sb + g * 64 + 32 + sub);
+
+    float sum_lo = xlo.x * (s_lo * static_cast<float>(q4 & 0x0Fu) - m_lo)
+                 + xlo.y * (s_lo * static_cast<float>((q4 >> 8) & 0x0Fu) - m_lo)
+                 + xlo.z * (s_lo * static_cast<float>((q4 >> 16) & 0x0Fu) - m_lo)
+                 + xlo.w * (s_lo * static_cast<float>((q4 >> 24) & 0x0Fu) - m_lo);
+
+    float sum_hi = xhi.x * (s_hi * static_cast<float>((q4 >> 4) & 0x0Fu) - m_hi)
+                 + xhi.y * (s_hi * static_cast<float>((q4 >> 12) & 0x0Fu) - m_hi)
+                 + xhi.z * (s_hi * static_cast<float>((q4 >> 20) & 0x0Fu) - m_hi)
+                 + xhi.w * (s_hi * static_cast<float>((q4 >> 28) & 0x0Fu) - m_hi);
+
+    return sum_lo + sum_hi;
+}
+
+__global__ void q4k_matvec_splitk_kernel(
     const uint8_t* __restrict__ blocks,
     const float* __restrict__ x,
     float* __restrict__ y,
@@ -242,77 +297,78 @@ __global__ void q4k_matvec_fast_kernel(
     int32_t in_dim,
     int32_t blocks_per_row
 ) {
-    int32_t n = static_cast<int32_t>(blockIdx.x) * 8 + static_cast<int32_t>(threadIdx.y);
+    int32_t n = static_cast<int32_t>(blockIdx.x);
     int32_t mi = static_cast<int32_t>(blockIdx.y);
     int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    int32_t wid = static_cast<int32_t>(threadIdx.y);  // 0..3
     if (mi >= m || n >= out_dim) return;
 
     const float* x_row = x + static_cast<size_t>(mi) * static_cast<size_t>(in_dim);
     size_t b_row_sb = static_cast<size_t>(n) * static_cast<size_t>(blocks_per_row);
     float acc = 0.0f;
 
-    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+    for (int32_t sb = wid; sb < blocks_per_row; sb += 4) {
         const uint8_t* blk = blocks + (b_row_sb + static_cast<size_t>(sb)) * 144ULL;
-        float d = load_f16_le(blk);
-        float dmin = load_f16_le(blk + 2);
-        const uint8_t* sc = blk + 4;
-        const uint8_t* qs = blk + 16;
         const float* x_sb = x_row + static_cast<size_t>(sb) * 256ULL;
-
-        // Branchless unpack of all 8 (scale, min) pairs from the 12-byte packed header
-        uint32_t u0 = static_cast<uint32_t>(sc[0]) | (static_cast<uint32_t>(sc[1]) << 8)
-                    | (static_cast<uint32_t>(sc[2]) << 16) | (static_cast<uint32_t>(sc[3]) << 24);
-        uint32_t u1 = static_cast<uint32_t>(sc[4]) | (static_cast<uint32_t>(sc[5]) << 8)
-                    | (static_cast<uint32_t>(sc[6]) << 16) | (static_cast<uint32_t>(sc[7]) << 24);
-        uint32_t u2 = static_cast<uint32_t>(sc[8]) | (static_cast<uint32_t>(sc[9]) << 8)
-                    | (static_cast<uint32_t>(sc[10]) << 16) | (static_cast<uint32_t>(sc[11]) << 24);
-
-        uint32_t sc_lo = u0 & 0x3F3F3F3Fu;
-        uint32_t mn_lo = u1 & 0x3F3F3F3Fu;
-        uint32_t sc_hi = (u2 & 0x0F0F0F0Fu) | (((u0 >> 6) & 0x03030303u) << 4);
-        uint32_t mn_hi = ((u2 >> 4) & 0x0F0F0F0Fu) | (((u1 >> 6) & 0x03030303u) << 4);
-
-        uint8_t q0 = qs[lane];
-        uint8_t q1 = qs[32 + lane];
-        uint8_t q2 = qs[64 + lane];
-        uint8_t q3 = qs[96 + lane];
-
-        float s0 = d * static_cast<float>(sc_lo & 0xFFu);
-        float m0 = dmin * static_cast<float>(mn_lo & 0xFFu);
-        float s1 = d * static_cast<float>((sc_lo >> 8) & 0xFFu);
-        float m1 = dmin * static_cast<float>((mn_lo >> 8) & 0xFFu);
-        float s2 = d * static_cast<float>((sc_lo >> 16) & 0xFFu);
-        float m2 = dmin * static_cast<float>((mn_lo >> 16) & 0xFFu);
-        float s3 = d * static_cast<float>((sc_lo >> 24) & 0xFFu);
-        float m3 = dmin * static_cast<float>((mn_lo >> 24) & 0xFFu);
-
-        float s4 = d * static_cast<float>(sc_hi & 0xFFu);
-        float m4 = dmin * static_cast<float>(mn_hi & 0xFFu);
-        float s5 = d * static_cast<float>((sc_hi >> 8) & 0xFFu);
-        float m5 = dmin * static_cast<float>((mn_hi >> 8) & 0xFFu);
-        float s6 = d * static_cast<float>((sc_hi >> 16) & 0xFFu);
-        float m6 = dmin * static_cast<float>((mn_hi >> 16) & 0xFFu);
-        float s7 = d * static_cast<float>((sc_hi >> 24) & 0xFFu);
-        float m7 = dmin * static_cast<float>((mn_hi >> 24) & 0xFFu);
-
-        acc += x_sb[lane]       * (s0 * static_cast<float>(q0 & 0x0Fu) - m0);
-        acc += x_sb[lane + 32]  * (s1 * static_cast<float>(q0 >> 4)    - m1);
-        acc += x_sb[lane + 64]  * (s2 * static_cast<float>(q1 & 0x0Fu) - m2);
-        acc += x_sb[lane + 96]  * (s3 * static_cast<float>(q1 >> 4)    - m3);
-        acc += x_sb[lane + 128] * (s4 * static_cast<float>(q2 & 0x0Fu) - m4);
-        acc += x_sb[lane + 160] * (s5 * static_cast<float>(q2 >> 4)    - m5);
-        acc += x_sb[lane + 192] * (s6 * static_cast<float>(q3 & 0x0Fu) - m6);
-        acc += x_sb[lane + 224] * (s7 * static_cast<float>(q3 >> 4)    - m7);
+        acc += q4k_superblock_dot_vec(blk, x_sb, lane);
     }
 
     acc = warp_sum_bcast(acc);
-    if (lane == 0) {
-        y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] = acc;
+    __shared__ float warp_sums[4];
+    if (lane == 0) warp_sums[wid] = acc;
+    __syncthreads();
+    if (wid == 0 && lane == 0) {
+        y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] =
+            warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
     }
 }
 
-// High-occupancy 8-warp/block Q6_K GEMV/small-batch GEMM.
-__global__ void q6k_matvec_fast_kernel(
+// Fused Q4_K Gate + Up + SwiGLU decode kernel: reads x ONCE, writes silu(gate) * up directly.
+// Eliminates d_gate/d_up HBM traffic and swiglu_fwd_kernel launch during decode.
+__global__ void q4k_gate_up_swiglu_splitk_kernel(
+    const uint8_t* __restrict__ w_gate_blocks,
+    const uint8_t* __restrict__ w_up_blocks,
+    const float* __restrict__ x,
+    float* __restrict__ swiglu_out,
+    int32_t hidden_dim,
+    int32_t in_dim,
+    int32_t blocks_per_row
+) {
+    int32_t n = static_cast<int32_t>(blockIdx.x);
+    int32_t lane = static_cast<int32_t>(threadIdx.x);
+    int32_t wid = static_cast<int32_t>(threadIdx.y);
+    if (n >= hidden_dim) return;
+
+    size_t b_row_sb = static_cast<size_t>(n) * static_cast<size_t>(blocks_per_row);
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+
+    for (int32_t sb = wid; sb < blocks_per_row; sb += 4) {
+        size_t off = (b_row_sb + static_cast<size_t>(sb)) * 144ULL;
+        const float* x_sb = x + static_cast<size_t>(sb) * 256ULL;
+        g_acc += q4k_superblock_dot_vec(w_gate_blocks + off, x_sb, lane);
+        u_acc += q4k_superblock_dot_vec(w_up_blocks + off, x_sb, lane);
+    }
+
+    g_acc = warp_sum_bcast(g_acc);
+    u_acc = warp_sum_bcast(u_acc);
+    __shared__ float g_sums[4];
+    __shared__ float u_sums[4];
+    if (lane == 0) {
+        g_sums[wid] = g_acc;
+        u_sums[wid] = u_acc;
+    }
+    __syncthreads();
+    if (wid == 0 && lane == 0) {
+        float g = g_sums[0] + g_sums[1] + g_sums[2] + g_sums[3];
+        float u = u_sums[0] + u_sums[1] + u_sums[2] + u_sums[3];
+        float sig = 1.0f / (1.0f + expf(-g));
+        swiglu_out[n] = (g * sig) * u;
+    }
+}
+
+// 4-warp Split-K Q6_K GEMV/small-batch GEMM (grid: (out_dim, m), block: (32, 4)).
+__global__ void q6k_matvec_splitk_kernel(
     const uint8_t* __restrict__ blocks,
     const float* __restrict__ x,
     float* __restrict__ y,
@@ -321,9 +377,10 @@ __global__ void q6k_matvec_fast_kernel(
     int32_t in_dim,
     int32_t blocks_per_row
 ) {
-    int32_t n = static_cast<int32_t>(blockIdx.x) * 8 + static_cast<int32_t>(threadIdx.y);
+    int32_t n = static_cast<int32_t>(blockIdx.x);
     int32_t mi = static_cast<int32_t>(blockIdx.y);
     int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    int32_t wid = static_cast<int32_t>(threadIdx.y);  // 0..3
     if (mi >= m || n >= out_dim) return;
 
     const float* x_row = x + static_cast<size_t>(mi) * static_cast<size_t>(in_dim);
@@ -331,7 +388,7 @@ __global__ void q6k_matvec_fast_kernel(
     int32_t is = lane >> 4;
     float acc = 0.0f;
 
-    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+    for (int32_t sb = wid; sb < blocks_per_row; sb += 4) {
         const uint8_t* blk = blocks + (b_row_sb + static_cast<size_t>(sb)) * 210ULL;
         float d = load_f16_le(blk + 208);
         const float* x_sb = x_row + static_cast<size_t>(sb) * 256ULL;
@@ -367,8 +424,12 @@ __global__ void q6k_matvec_fast_kernel(
     }
 
     acc = warp_sum_bcast(acc);
-    if (lane == 0) {
-        y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] = acc;
+    __shared__ float warp_sums[4];
+    if (lane == 0) warp_sums[wid] = acc;
+    __syncthreads();
+    if (wid == 0 && lane == 0) {
+        y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] =
+            warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
     }
 }
 
@@ -673,7 +734,9 @@ struct GpuDenseRunner {
 
     static constexpr int32_t TILE_N = 4096;
     static constexpr int32_t FLASH_BKV = 512;
-    static constexpr int32_t DECODE_SPLITS = 32;
+    static constexpr int32_t DECODE_SPLITS = 64;
+    static constexpr int32_t MAX_VERIFY_K = 16;
+    float* d_logits_batch = nullptr;
 
     void invalidate_decode_graph() {
         if (decode_graph_exec) {
@@ -710,6 +773,7 @@ struct GpuDenseRunner {
         if (d_sm) cudaFree(d_sm);
         if (d_sl) cudaFree(d_sl);
         if (d_logits) cudaFree(d_logits);
+        if (d_logits_batch) cudaFree(d_logits_batch);
         if (d_pos) cudaFree(d_pos);
         if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
@@ -886,14 +950,14 @@ struct GpuDenseRunner {
         int32_t blocks_per_row = w.in_dim / 256;
         const uint8_t* d_blocks = static_cast<const uint8_t*>(w.d_ptr);
         if (m < 8) {
-            dim3 grid((w.out_dim + 7) / 8, m);
-            dim3 block(32, 8);
+            dim3 grid(w.out_dim, m);
+            dim3 block(32, 4);
             if (w.kind == DENSE_W_Q4K) {
-                q4k_matvec_fast_kernel<<<grid, block, 0, stream>>>(
+                q4k_matvec_splitk_kernel<<<grid, block, 0, stream>>>(
                     d_blocks, d_in, d_out, m, w.out_dim, w.in_dim, blocks_per_row
                 );
             } else {
-                q6k_matvec_fast_kernel<<<grid, block, 0, stream>>>(
+                q6k_matvec_splitk_kernel<<<grid, block, 0, stream>>>(
                     d_blocks, d_in, d_out, m, w.out_dim, w.in_dim, blocks_per_row
                 );
             }
@@ -981,9 +1045,19 @@ struct GpuDenseRunner {
             dense_add_residual_kernel<<<x_blocks, 256, 0, stream>>>(d_x, d_proj_out, dim);
 
             rmsnorm_fwd_kernel<<<1, 256, 0, stream>>>(d_x, l.d_ffn_norm, d_norm, nullptr, 1, dim, rms_eps);
-            if (!linear_gpu(l.w_gate, d_norm, d_gate, 1)) return false;
-            if (!linear_gpu(l.w_up, d_norm, d_up, 1)) return false;
-            swiglu_fwd_kernel<<<ffn_blocks, 256, 0, stream>>>(d_gate, d_up, d_swiglu, hidden_dim);
+            if (l.w_gate.kind == DENSE_W_Q4K && l.w_up.kind == DENSE_W_Q4K) {
+                dim3 mlp_grid(hidden_dim, 1);
+                dim3 mlp_block(32, 4);
+                q4k_gate_up_swiglu_splitk_kernel<<<mlp_grid, mlp_block, 0, stream>>>(
+                    static_cast<const uint8_t*>(l.w_gate.d_ptr),
+                    static_cast<const uint8_t*>(l.w_up.d_ptr),
+                    d_norm, d_swiglu, hidden_dim, dim, dim / 256
+                );
+            } else {
+                if (!linear_gpu(l.w_gate, d_norm, d_gate, 1)) return false;
+                if (!linear_gpu(l.w_up, d_norm, d_up, 1)) return false;
+                swiglu_fwd_kernel<<<ffn_blocks, 256, 0, stream>>>(d_gate, d_up, d_swiglu, hidden_dim);
+            }
             if (!linear_gpu(l.w_down, d_swiglu, d_proj_out, 1)) return false;
             dense_add_residual_kernel<<<x_blocks, 256, 0, stream>>>(d_x, d_proj_out, dim);
         }
@@ -1239,7 +1313,16 @@ int32_t hsf_cuda_dense_forward_chunk(
         dense_add_residual_kernel<<<x_blocks, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, n_x);
     }
 
-    if (compute_logits && logits_out) {
+    if (compute_logits == 2 && logits_out && seq_q <= GpuDenseRunner::MAX_VERIFY_K) {
+        if (!r->d_logits_batch) {
+            if (cudaMalloc(&r->d_logits_batch, static_cast<size_t>(GpuDenseRunner::MAX_VERIFY_K) * static_cast<size_t>(r->vocab_size) * sizeof(float)) != cudaSuccess) {
+                return 0;
+            }
+        }
+        rmsnorm_fwd_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, r->d_final_norm, r->d_norm, nullptr, seq_q, r->dim, r->rms_eps);
+        if (!r->linear_gpu(r->lm_head, r->d_norm, r->d_logits_batch, seq_q)) return 0;
+        cudaMemcpyAsync(logits_out, r->d_logits_batch, static_cast<size_t>(seq_q) * static_cast<size_t>(r->vocab_size) * sizeof(float), cudaMemcpyDeviceToHost, r->stream);
+    } else if (compute_logits == 1 && logits_out) {
         const float* d_last_x = r->d_x + static_cast<size_t>(seq_q - 1) * r->dim;
         rmsnorm_fwd_kernel<<<1, 256, 0, r->stream>>>(d_last_x, r->d_final_norm, r->d_norm, nullptr, 1, r->dim, r->rms_eps);
         if (!r->linear_gpu(r->lm_head, r->d_norm, r->d_logits, 1)) return 0;

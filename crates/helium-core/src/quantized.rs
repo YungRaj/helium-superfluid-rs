@@ -634,6 +634,46 @@ impl QuantizedTransformer {
         self.forward_infer_embeddings(&x, seq_q, kv_cache)
     }
 
+    /// Run a single batched verification pass for `tokens` (`<= 16`) and return `[vocab_size]`
+    /// logits for **every** token position (used by speculative decoding).
+    pub fn forward_infer_verify(
+        &self,
+        tokens: &[i32],
+        kv_cache: &mut KvCache,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let seq_q = tokens.len();
+        if seq_q == 0 {
+            return Err("Empty token slice".into());
+        }
+        let pos_offset = kv_cache.len;
+        let seq_kv = pos_offset + seq_q;
+        if seq_kv > kv_cache.max_seq_len {
+            return Err(format!(
+                "Sequence length {seq_kv} exceeds max_seq_len {}",
+                kv_cache.max_seq_len
+            ));
+        }
+        if seq_q <= 16
+            && helium_kernels::get_backend() == helium_kernels::DeviceBackend::Cuda
+            && helium_kernels::cuda_available()
+        {
+            if let Some(mu) = self.gpu_runner.get_or_init(|| self.try_init_gpu_runner()) {
+                let x = self.embed_tokens(tokens);
+                let mut runner = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(flat) = runner.forward_verify(&x, seq_q, pos_offset) {
+                    kv_cache.len = seq_kv;
+                    let v = self.config.vocab_size;
+                    return Ok((0..seq_q).map(|i| flat[i * v..(i + 1) * v].to_vec()).collect());
+                }
+            }
+        }
+        let mut all = Vec::with_capacity(seq_q);
+        for &tok in tokens {
+            all.push(self.forward_infer(&[tok], kv_cache)?);
+        }
+        Ok(all)
+    }
+
     /// Default prefill chunk size (in tokens) to bound peak activation memory on long prompts.
     pub const PREFILL_CHUNK_SIZE: usize = 512;
 

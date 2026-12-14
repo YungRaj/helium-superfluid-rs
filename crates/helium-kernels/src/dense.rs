@@ -1854,6 +1854,231 @@ pub fn vec_axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
     unsafe { hsf_vec_axpy(alpha, x.as_ptr(), y.as_mut_ptr(), n as i32) };
 }
 
+unsafe extern "C" {
+    fn hsf_cuda_dense_create(
+        n_layers: i32,
+        dim: i32,
+        hidden_dim: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        vocab_size: i32,
+        max_seq_len: i32,
+        rms_eps: f32,
+        rope_theta: f32,
+    ) -> *mut std::ffi::c_void;
+    fn hsf_cuda_dense_upload_layer(
+        handle: *mut std::ffi::c_void,
+        layer_idx: i32,
+        attn_norm: *const f32,
+        ffn_norm: *const f32,
+        bq: *const f32,
+        bk: *const f32,
+        bv: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        wq_kind: i32,
+        wq_ptr: *const std::ffi::c_void,
+        wk_kind: i32,
+        wk_ptr: *const std::ffi::c_void,
+        wv_kind: i32,
+        wv_ptr: *const std::ffi::c_void,
+        wo_kind: i32,
+        wo_ptr: *const std::ffi::c_void,
+        wg_kind: i32,
+        wg_ptr: *const std::ffi::c_void,
+        wu_kind: i32,
+        wu_ptr: *const std::ffi::c_void,
+        wd_kind: i32,
+        wd_ptr: *const std::ffi::c_void,
+    ) -> i32;
+    fn hsf_cuda_dense_upload_head(
+        handle: *mut std::ffi::c_void,
+        final_norm: *const f32,
+        lm_kind: i32,
+        lm_ptr: *const std::ffi::c_void,
+    ) -> i32;
+    fn hsf_cuda_dense_forward_chunk(
+        handle: *mut std::ffi::c_void,
+        hidden_embeds: *const f32,
+        seq_q: i32,
+        pos_offset: i32,
+        compute_logits: i32,
+        logits_out: *mut f32,
+    ) -> i32;
+    fn hsf_cuda_dense_destroy(handle: *mut std::ffi::c_void);
+}
+
+/// Weight encoding format for [`CudaDenseRunner`] linear projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum CudaDenseWeightKind {
+    /// Row-major FP32 weights.
+    F32 = 0,
+    /// Native GGUF `Q4_K` super-blocks (144 bytes / 256 elements).
+    Q4K = 1,
+    /// Native GGUF `Q6_K` super-blocks (210 bytes / 256 elements).
+    Q6K = 2,
+}
+
+/// 100% GPU-resident CUDA inference runner for dense quantized Transformers (GGUF `Q4_K`/`Q6_K`/`F32`).
+///
+/// Pins all layer weights, norms, biases, and KV-caches in GPU VRAM so prefill chunks and decode
+/// steps execute end-to-end on GPU with zero intermediate PCIe host<->device copies.
+pub struct CudaDenseRunner {
+    handle: *mut std::ffi::c_void,
+    vocab_size: usize,
+}
+
+// Safety: CudaDenseRunner owns an opaque CUDA handle synchronized via external Mutex.
+unsafe impl Send for CudaDenseRunner {}
+
+impl CudaDenseRunner {
+    /// Allocate a new GPU-resident dense runner for the given Transformer dimensions.
+    /// Returns `None` when CUDA is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n_layers: usize,
+        dim: usize,
+        hidden_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        vocab_size: usize,
+        max_seq_len: usize,
+        rms_eps: f32,
+        rope_theta: f32,
+    ) -> Option<Self> {
+        let handle = unsafe {
+            hsf_cuda_dense_create(
+                n_layers as i32,
+                dim as i32,
+                hidden_dim as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                vocab_size as i32,
+                max_seq_len as i32,
+                rms_eps,
+                rope_theta,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle, vocab_size })
+        }
+    }
+
+    /// Upload one decoder layer's norms, optional biases/QK-norms, and quantized projections to VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_layer(
+        &mut self,
+        layer_idx: usize,
+        attn_norm: &[f32],
+        ffn_norm: &[f32],
+        bq: Option<&[f32]>,
+        bk: Option<&[f32]>,
+        bv: Option<&[f32]>,
+        q_norm: Option<&[f32]>,
+        k_norm: Option<&[f32]>,
+        wq: (CudaDenseWeightKind, *const std::ffi::c_void),
+        wk: (CudaDenseWeightKind, *const std::ffi::c_void),
+        wv: (CudaDenseWeightKind, *const std::ffi::c_void),
+        wo: (CudaDenseWeightKind, *const std::ffi::c_void),
+        w_gate: (CudaDenseWeightKind, *const std::ffi::c_void),
+        w_up: (CudaDenseWeightKind, *const std::ffi::c_void),
+        w_down: (CudaDenseWeightKind, *const std::ffi::c_void),
+    ) -> bool {
+        let ok = unsafe {
+            hsf_cuda_dense_upload_layer(
+                self.handle,
+                layer_idx as i32,
+                attn_norm.as_ptr(),
+                ffn_norm.as_ptr(),
+                bq.map_or(std::ptr::null(), |s| s.as_ptr()),
+                bk.map_or(std::ptr::null(), |s| s.as_ptr()),
+                bv.map_or(std::ptr::null(), |s| s.as_ptr()),
+                q_norm.map_or(std::ptr::null(), |s| s.as_ptr()),
+                k_norm.map_or(std::ptr::null(), |s| s.as_ptr()),
+                wq.0 as i32,
+                wq.1,
+                wk.0 as i32,
+                wk.1,
+                wv.0 as i32,
+                wv.1,
+                wo.0 as i32,
+                wo.1,
+                w_gate.0 as i32,
+                w_gate.1,
+                w_up.0 as i32,
+                w_up.1,
+                w_down.0 as i32,
+                w_down.1,
+            )
+        };
+        ok != 0
+    }
+
+    /// Upload the final RMSNorm weights and `lm_head` projection to VRAM.
+    pub fn upload_head(
+        &mut self,
+        final_norm: &[f32],
+        lm_head: (CudaDenseWeightKind, *const std::ffi::c_void),
+    ) -> bool {
+        let ok = unsafe {
+            hsf_cuda_dense_upload_head(self.handle, final_norm.as_ptr(), lm_head.0 as i32, lm_head.1)
+        };
+        ok != 0
+    }
+
+    /// Execute one GPU-resident prefill chunk (`seq_q >= 1`) or decode step (`seq_q == 1`) at
+    /// `pos_offset`. When `compute_logits` is true, returns the final token's `[vocab_size]` logits.
+    pub fn forward_chunk(
+        &mut self,
+        hidden_embeds: &[f32],
+        seq_q: usize,
+        pos_offset: usize,
+        compute_logits: bool,
+    ) -> Option<Option<Vec<f32>>> {
+        if compute_logits {
+            let mut logits = vec![0.0f32; self.vocab_size];
+            let ok = unsafe {
+                hsf_cuda_dense_forward_chunk(
+                    self.handle,
+                    hidden_embeds.as_ptr(),
+                    seq_q as i32,
+                    pos_offset as i32,
+                    1,
+                    logits.as_mut_ptr(),
+                )
+            };
+            if ok != 0 { Some(Some(logits)) } else { None }
+        } else {
+            let ok = unsafe {
+                hsf_cuda_dense_forward_chunk(
+                    self.handle,
+                    hidden_embeds.as_ptr(),
+                    seq_q as i32,
+                    pos_offset as i32,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 { Some(None) } else { None }
+        }
+    }
+}
+
+impl Drop for CudaDenseRunner {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { hsf_cuda_dense_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

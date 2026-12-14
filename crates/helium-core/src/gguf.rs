@@ -2494,6 +2494,7 @@ pub fn load_gguf_quantized(
             layers,
             norm,
             lm_head,
+            gpu_runner: std::sync::OnceLock::new(),
         },
         tokenizer,
     ))

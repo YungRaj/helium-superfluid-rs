@@ -459,6 +459,8 @@ pub struct QuantizedTransformer {
     pub norm: Vec<f32>,
     /// Quantized LM head projection `[vocab_size, dim]`.
     pub lm_head: QuantLinear,
+    /// Lazily initialized 100% GPU-resident CUDA dense runner (active when CUDA backend is selected).
+    pub(crate) gpu_runner: std::sync::OnceLock<Option<std::sync::Mutex<helium_kernels::CudaDenseRunner>>>,
 }
 
 impl QuantizedTransformer {
@@ -494,6 +496,7 @@ impl QuantizedTransformer {
             layers,
             norm: m.norm.data.clone(),
             lm_head: QuantLinear::from_tensor(head_t, scheme),
+            gpu_runner: std::sync::OnceLock::new(),
         }
     }
 
@@ -539,6 +542,7 @@ impl QuantizedTransformer {
             layers,
             norm: m.norm.data.clone(),
             lm_head: QuantLinear::from_tensor_q4k(head_t),
+            gpu_runner: std::sync::OnceLock::new(),
         }
     }
 
@@ -680,7 +684,6 @@ impl QuantizedTransformer {
                 kv_cache.max_seq_len
             ));
         }
-        kv_cache.ensure_capacity(total_seq_kv);
 
         let step = chunk_size.max(1);
         let mut offset = 0usize;
@@ -696,6 +699,76 @@ impl QuantizedTransformer {
             offset += chunk_len;
         }
         unreachable!("seq_len > 0 guarantees at least one chunk")
+    }
+
+    fn cuda_weight_desc(w: &QuantLinear) -> Option<(helium_kernels::CudaDenseWeightKind, *const std::ffi::c_void)> {
+        match w {
+            QuantLinear::F32(l) => Some((
+                helium_kernels::CudaDenseWeightKind::F32,
+                l.data.as_ptr() as *const std::ffi::c_void,
+            )),
+            QuantLinear::Q4K(l) => Some((
+                helium_kernels::CudaDenseWeightKind::Q4K,
+                l.blocks.as_ptr() as *const std::ffi::c_void,
+            )),
+            QuantLinear::Q6K(l) => Some((
+                helium_kernels::CudaDenseWeightKind::Q6K,
+                l.blocks.as_ptr() as *const std::ffi::c_void,
+            )),
+            QuantLinear::Q8(_) | QuantLinear::Q4(_) => None,
+        }
+    }
+
+    fn try_init_gpu_runner(&self) -> Option<std::sync::Mutex<helium_kernels::CudaDenseRunner>> {
+        if helium_kernels::get_backend() != helium_kernels::DeviceBackend::Cuda
+            || !helium_kernels::cuda_available()
+        {
+            return None;
+        }
+        let cfg = &self.config;
+        let lm_desc = Self::cuda_weight_desc(&self.lm_head)?;
+        let mut runner = helium_kernels::CudaDenseRunner::new(
+            cfg.n_layers,
+            cfg.dim,
+            cfg.hidden_dim,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.vocab_size,
+            cfg.max_seq_len,
+            cfg.rms_norm_eps,
+            cfg.rope_theta,
+        )?;
+        for (i, l) in self.layers.iter().enumerate() {
+            let ok = runner.upload_layer(
+                i,
+                &l.attn_norm,
+                &l.ffn_norm,
+                l.bq.as_deref(),
+                l.bk.as_deref(),
+                l.bv.as_deref(),
+                l.q_norm.as_deref(),
+                l.k_norm.as_deref(),
+                Self::cuda_weight_desc(&l.wq)?,
+                Self::cuda_weight_desc(&l.wk)?,
+                Self::cuda_weight_desc(&l.wv)?,
+                Self::cuda_weight_desc(&l.wo)?,
+                Self::cuda_weight_desc(&l.w_gate)?,
+                Self::cuda_weight_desc(&l.w_up)?,
+                Self::cuda_weight_desc(&l.w_down)?,
+            );
+            if !ok {
+                return None;
+            }
+        }
+        if !runner.upload_head(&self.norm, lm_desc) {
+            return None;
+        }
+        eprintln!(
+            "[Helium CUDA] GPU-resident dense runner initialized ({} layers, dim={}, max_seq={})",
+            cfg.n_layers, cfg.dim, cfg.max_seq_len
+        );
+        Some(std::sync::Mutex::new(runner))
     }
 
     fn forward_infer_embeddings_single_chunk(
@@ -715,6 +788,19 @@ impl QuantizedTransformer {
                 kv_cache.max_seq_len
             ));
         }
+
+        if helium_kernels::get_backend() == helium_kernels::DeviceBackend::Cuda
+            && helium_kernels::cuda_available()
+        {
+            if let Some(mu) = self.gpu_runner.get_or_init(|| self.try_init_gpu_runner()) {
+                let mut runner = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(res) = runner.forward_chunk(hidden_embeds, seq_q, pos_offset, compute_logits) {
+                    kv_cache.len = seq_kv;
+                    return Ok(res);
+                }
+            }
+        }
+
         kv_cache.ensure_capacity(seq_kv);
 
         let q_dim = cfg.n_heads * cfg.head_dim;

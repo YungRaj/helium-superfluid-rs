@@ -2126,3 +2126,4 @@ int32_t helium_cuda_q6k_matmul(
 } // extern "C"
 
 #include "helium_cuda_trainer.cuh"
+#include "helium_cuda_dense_infer.cuh"

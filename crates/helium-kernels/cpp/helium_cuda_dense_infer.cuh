@@ -4725,10 +4725,10 @@ void* hsf_cuda_dense_create(
     } else {
         r->d_cublas_ws = nullptr;
     }
-    const char* kv_bf16_env = std::getenv("HSF_DENSE_KV_BF16");
-    bool force_bf16_kv = (kv_bf16_env && kv_bf16_env[0] == '1');
+    const char* kv_fp8_env = std::getenv("HSF_DENSE_KV_FP8");
+    bool want_fp8_kv = (kv_fp8_env && kv_fp8_env[0] == '1');
     int32_t group_size = (n_kv_heads > 0) ? (n_heads / n_kv_heads) : 0;
-    r->use_fp8_kv = !force_bf16_kv
+    r->use_fp8_kv = want_fp8_kv
         && attn_mma_supported(head_dim)
         && (n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 && group_size >= 1 && group_size <= 16);
     return static_cast<void*>(r);

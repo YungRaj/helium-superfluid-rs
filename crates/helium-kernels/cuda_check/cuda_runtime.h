@@ -86,6 +86,10 @@ __device__ int __shfl_xor_sync(unsigned, int, int, int = 32);
 __device__ int __shfl_sync(unsigned, int, int, int = 32);
 __device__ unsigned __ballot_sync(unsigned, int);
 __device__ int __popc(unsigned);
+__device__ int __dp4a(int, int, int);
+__device__ int __dp4a(unsigned, unsigned, int);
+__device__ int __float2int_rn(float);
+template <typename T> __device__ T __ldcg(const T*);
 // ---- helium_moe_ops.cu (GPU training runtime: device selection / peer copies) ----
 enum { cudaErrorPeerAccessAlreadyEnabled = 704 };
 extern "C" {

@@ -742,6 +742,29 @@ impl QuantizedTransformer {
         Some(next)
     }
 
+    /// Multi-step async GPU greedy decode (`n_steps <= 16` consecutive tokens with ONE host sync).
+    pub fn forward_decode_greedy_multi_gpu(
+        &self,
+        first_tok: i32,
+        n_steps: usize,
+        kv_cache: &mut KvCache,
+    ) -> Option<Vec<i32>> {
+        if helium_kernels::get_backend() != helium_kernels::DeviceBackend::Cuda
+            || !helium_kernels::cuda_available()
+        {
+            return None;
+        }
+        let pos_offset = kv_cache.len;
+        if n_steps == 0 || pos_offset + n_steps > kv_cache.max_seq_len {
+            return None;
+        }
+        let mu = self.gpu_runner.get_or_init(|| self.try_init_gpu_runner()).as_ref()?;
+        let mut runner = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let toks = runner.decode_greedy_multi(first_tok, pos_offset, n_steps)?;
+        kv_cache.len = pos_offset + n_steps;
+        Some(toks)
+    }
+
     /// Run a single batched verification pass for `tokens` (`<= 16`) and return `[vocab_size]`
     /// logits for **every** token position (used by speculative decoding).
     pub fn forward_infer_verify(

@@ -1,6 +1,7 @@
 // Apple Metal GPU compute backend for Helium Superfluid (SGEMM and elementwise kernels).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -89,7 +90,7 @@ kernel void sgemm_q4_0(
     uint lane = tid.x; // 0..31
     if (m >= p.M || n >= p.N) return;
 
-    uint half = lane >> 4;
+    uint hi_nibble = lane >> 4;
     uint byte_idx = lane & 15u;
     uint a_base = m * p.K;
     uint b_blk_base = n * p.blocksPerRow;
@@ -100,7 +101,7 @@ kernel void sgemm_q4_0(
         if (k < p.K) {
             uint blk_idx = b_blk_base + blk;
             uchar raw = B_packed[blk_idx * 16u + byte_idx];
-            int q = int(half ? (raw >> 4) : (raw & 0x0Fu)) - 8;
+            int q = int(hi_nibble ? (raw >> 4) : (raw & 0x0Fu)) - 8;
             float sc = B_scales[blk_idx];
             acc = fma(A[a_base + k], float(q) * sc, acc);
         }
@@ -133,8 +134,8 @@ kernel void q4k_matvec(
 
     for (uint sb = 0; sb < p.blocksPerRow; ++sb) {
         device const uchar* blk = blocks + (b_row_sb + sb) * 144u;
-        float d = float(as_type<half>(ushort(blk[0]) | (ushort(blk[1]) << 8)));
-        float dmin = float(as_type<half>(ushort(blk[2]) | (ushort(blk[3]) << 8)));
+        float d = float(as_type<half>(ushort(ushort(blk[0]) | (ushort(blk[1]) << 8))));
+        float dmin = float(as_type<half>(ushort(ushort(blk[2]) | (ushort(blk[3]) << 8))));
         device const uchar* sc = blk + 4u;
         device const uchar* qs = blk + 16u;
         uint x_sb = x_row + sb * 256u;
@@ -196,7 +197,7 @@ kernel void q6k_matvec(
 
     for (uint sb = 0; sb < p.blocksPerRow; ++sb) {
         device const uchar* blk = blocks + (b_row_sb + sb) * 210u;
-        float d = float(as_type<half>(ushort(blk[208u]) | (ushort(blk[209u]) << 8)));
+        float d = float(as_type<half>(ushort(ushort(blk[208u]) | (ushort(blk[209u]) << 8))));
         uint x_sb = x_row + sb * 256u;
         float sb_acc = 0.0f;
 
@@ -435,7 +436,13 @@ struct MetalContext {
             NSError* err = nil;
             NSString* src = [NSString stringWithUTF8String:kMetalSource];
             id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-            if (!lib) return;
+            if (!lib) {
+                if (err) {
+                    fprintf(stderr, "[Helium Metal] shader compile failed: %s\n",
+                            err.localizedDescription.UTF8String);
+                }
+                return;
+            }
 
             id<MTLFunction> fn = [lib newFunctionWithName:@"sgemm_tiled"];
             if (!fn) return;

@@ -50,15 +50,21 @@ pub enum QuantFormat {
     Q4_0,
     /// Native GGUF `Q4_K` (ggml type 12, 256-element super-blocks, 144 bytes/block = 4.50 bpw, ~7.1x smaller than FP32).
     Q4K,
+    /// Native GGUF `Q6_K` (ggml type 14, 256-element super-blocks, 210 bytes/block = 6.56 bpw, ~4.9x smaller than FP32).
+    Q6K,
+    /// Native IEEE-754 BF16 (`u16`) weights (16 bpw, 2x smaller than FP32, direct Tensor Core GEMM).
+    BF16,
 }
 
 impl QuantFormat {
-    /// Return the canonical lowercase label (`"q8_0"`, `"q4_0"`, or `"q4_k"`).
+    /// Return the canonical lowercase label (`"q8_0"`, `"q4_0"`, `"q4_k"`, `"q6_k"`, or `"bf16"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Q8_0 => "q8_0",
             Self::Q4_0 => "q4_0",
             Self::Q4K => "q4_k",
+            Self::Q6K => "q6_k",
+            Self::BF16 => "bf16",
         }
     }
 }
@@ -337,7 +343,69 @@ impl F32Linear {
     }
 }
 
-/// Quantized linear projection supporting `Q8_0`, `Q4_0`, native `Q4_K`, native `Q6_K`, and FP32 fallback.
+/// Row-major IEEE-754 BF16 (`u16`) linear weight matrix (2 bytes/weight, direct CUDA Tensor Core GEMM).
+#[derive(Clone, Debug)]
+pub struct Bf16Linear {
+    /// Raw IEEE-754 BF16 bit patterns `[out_dim, in_dim]`.
+    pub data: Vec<u16>,
+    /// Output feature dimension.
+    pub out_dim: usize,
+    /// Input feature dimension.
+    pub in_dim: usize,
+}
+
+impl Bf16Linear {
+    /// Convert a 2D FP32 `Tensor` into BF16 (`round-to-nearest-even`).
+    pub fn from_tensor(t: &Tensor) -> Self {
+        assert_eq!(t.shape.len(), 2);
+        let data = t.data.iter().map(|&f| Self::f32_to_bf16(f)).collect();
+        Self {
+            data,
+            out_dim: t.shape[0],
+            in_dim: t.shape[1],
+        }
+    }
+
+    /// Convert an `f32` to an IEEE-754 BF16 `u16` (round-to-nearest-even).
+    #[inline]
+    pub fn f32_to_bf16(f: f32) -> u16 {
+        let u = f.to_bits();
+        if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+            return ((u >> 16) | 0x0040) as u16;
+        }
+        let lsb = (u >> 16) & 1;
+        ((u.wrapping_add(0x7FFF).wrapping_add(lsb)) >> 16) as u16
+    }
+
+    /// Compute `out = x @ W^T` on CPU (fallback when CUDA is unavailable).
+    pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
+        assert_eq!(x.len(), rows * self.in_dim);
+        assert_eq!(out.len(), rows * self.out_dim);
+        let mut w_f32 = vec![0.0f32; self.out_dim * self.in_dim];
+        for (dst, &b) in w_f32.iter_mut().zip(self.data.iter()) {
+            *dst = f32::from_bits((b as u32) << 16);
+        }
+        helium_kernels::sgemm(
+            false,
+            true,
+            rows,
+            self.out_dim,
+            self.in_dim,
+            1.0,
+            x,
+            &w_f32,
+            0.0,
+            out,
+        );
+    }
+
+    /// Total memory footprint in bytes.
+    pub fn byte_size(&self) -> usize {
+        self.data.len() * 2
+    }
+}
+
+/// Quantized linear projection supporting `Q8_0`, `Q4_0`, native `Q4_K`, native `Q6_K`, `BF16`, and FP32 fallback.
 #[derive(Clone, Debug)]
 pub enum QuantLinear {
     /// Symmetric block-32 `Q8_0` linear weight matrix.
@@ -348,6 +416,8 @@ pub enum QuantLinear {
     Q4K(Q4KLinear),
     /// Native GGUF `Q6_K` (256-element super-block, 210 bytes/block) linear weight matrix.
     Q6K(Q6KLinear),
+    /// Native IEEE-754 BF16 (`u16`) linear weight matrix.
+    BF16(Bf16Linear),
     /// Unquantized FP32 linear weight matrix (fallback for mixed-quant GGUFs).
     F32(F32Linear),
 }
@@ -385,6 +455,11 @@ impl QuantLinear {
         matches!(self, Self::Q6K(_))
     }
 
+    /// Returns `true` if this projection is backed by native `BF16` weights.
+    pub fn is_bf16(&self) -> bool {
+        matches!(self, Self::BF16(_))
+    }
+
     /// Compute `out = x @ W^T`.
     pub fn matmul(&self, x: &[f32], rows: usize, out: &mut [f32]) {
         match self {
@@ -392,6 +467,7 @@ impl QuantLinear {
             Self::Q4(w) => w.matmul(x, rows, out),
             Self::Q4K(w) => w.matmul(x, rows, out),
             Self::Q6K(w) => w.matmul(x, rows, out),
+            Self::BF16(w) => w.matmul(x, rows, out),
             Self::F32(w) => w.matmul(x, rows, out),
         }
     }
@@ -403,6 +479,7 @@ impl QuantLinear {
             Self::Q4(w) => w.byte_size(),
             Self::Q4K(w) => w.byte_size(),
             Self::Q6K(w) => w.byte_size(),
+            Self::BF16(w) => w.byte_size(),
             Self::F32(w) => w.byte_size(),
         }
     }
@@ -743,20 +820,45 @@ impl QuantizedTransformer {
         unreachable!("seq_len > 0 guarantees at least one chunk")
     }
 
-    fn cuda_weight_desc(w: &QuantLinear) -> Option<(helium_kernels::CudaDenseWeightKind, *const std::ffi::c_void)> {
+    fn cuda_weight_buf(
+        w: &QuantLinear,
+    ) -> Option<(helium_kernels::CudaDenseWeightKind, *const std::ffi::c_void, Option<Vec<u8>>)> {
         match w {
             QuantLinear::F32(l) => Some((
                 helium_kernels::CudaDenseWeightKind::F32,
                 l.data.as_ptr() as *const std::ffi::c_void,
+                None,
             )),
             QuantLinear::Q4K(l) => Some((
                 helium_kernels::CudaDenseWeightKind::Q4K,
                 l.blocks.as_ptr() as *const std::ffi::c_void,
+                None,
             )),
             QuantLinear::Q6K(l) => Some((
                 helium_kernels::CudaDenseWeightKind::Q6K,
                 l.blocks.as_ptr() as *const std::ffi::c_void,
+                None,
             )),
+            QuantLinear::BF16(l) => Some((
+                helium_kernels::CudaDenseWeightKind::BF16,
+                l.data.as_ptr() as *const std::ffi::c_void,
+                None,
+            )),
+            QuantLinear::Q8(l) if l.in_dim % Q8_BLOCK_SIZE == 0 => {
+                let q_bytes = l.q.len();
+                let s_bytes = l.scales.len() * std::mem::size_of::<f32>();
+                let mut packed = Vec::with_capacity(q_bytes + s_bytes);
+                let q_u8 = unsafe {
+                    std::slice::from_raw_parts(l.q.as_ptr() as *const u8, q_bytes)
+                };
+                let s_u8 = unsafe {
+                    std::slice::from_raw_parts(l.scales.as_ptr() as *const u8, s_bytes)
+                };
+                packed.extend_from_slice(q_u8);
+                packed.extend_from_slice(s_u8);
+                let ptr = packed.as_ptr() as *const std::ffi::c_void;
+                Some((helium_kernels::CudaDenseWeightKind::Q8_0, ptr, Some(packed)))
+            }
             QuantLinear::Q8(_) | QuantLinear::Q4(_) => None,
         }
     }
@@ -768,7 +870,7 @@ impl QuantizedTransformer {
             return None;
         }
         let cfg = &self.config;
-        let lm_desc = Self::cuda_weight_desc(&self.lm_head)?;
+        let (lm_kind, lm_ptr, _lm_owned) = Self::cuda_weight_buf(&self.lm_head)?;
         let mut runner = helium_kernels::CudaDenseRunner::new(
             cfg.n_layers,
             cfg.dim,
@@ -782,6 +884,13 @@ impl QuantizedTransformer {
             cfg.rope_theta,
         )?;
         for (i, l) in self.layers.iter().enumerate() {
+            let (wq_k, wq_p, _wq_b) = Self::cuda_weight_buf(&l.wq)?;
+            let (wk_k, wk_p, _wk_b) = Self::cuda_weight_buf(&l.wk)?;
+            let (wv_k, wv_p, _wv_b) = Self::cuda_weight_buf(&l.wv)?;
+            let (wo_k, wo_p, _wo_b) = Self::cuda_weight_buf(&l.wo)?;
+            let (wg_k, wg_p, _wg_b) = Self::cuda_weight_buf(&l.w_gate)?;
+            let (wu_k, wu_p, _wu_b) = Self::cuda_weight_buf(&l.w_up)?;
+            let (wd_k, wd_p, _wd_b) = Self::cuda_weight_buf(&l.w_down)?;
             let ok = runner.upload_layer(
                 i,
                 &l.attn_norm,
@@ -791,24 +900,24 @@ impl QuantizedTransformer {
                 l.bv.as_deref(),
                 l.q_norm.as_deref(),
                 l.k_norm.as_deref(),
-                Self::cuda_weight_desc(&l.wq)?,
-                Self::cuda_weight_desc(&l.wk)?,
-                Self::cuda_weight_desc(&l.wv)?,
-                Self::cuda_weight_desc(&l.wo)?,
-                Self::cuda_weight_desc(&l.w_gate)?,
-                Self::cuda_weight_desc(&l.w_up)?,
-                Self::cuda_weight_desc(&l.w_down)?,
+                (wq_k, wq_p),
+                (wk_k, wk_p),
+                (wv_k, wv_p),
+                (wo_k, wo_p),
+                (wg_k, wg_p),
+                (wu_k, wu_p),
+                (wd_k, wd_p),
             );
             if !ok {
                 return None;
             }
         }
-        if !runner.upload_head(&self.norm, lm_desc) {
+        if !runner.upload_head(&self.norm, (lm_kind, lm_ptr)) {
             return None;
         }
         eprintln!(
-            "[Helium CUDA] GPU-resident dense runner initialized ({} layers, dim={}, max_seq={})",
-            cfg.n_layers, cfg.dim, cfg.max_seq_len
+            "[Helium CUDA] GPU-resident dense runner initialized ({} layers, dim={}, max_seq={}, format={})",
+            cfg.n_layers, cfg.dim, cfg.max_seq_len, self.format.as_str()
         );
         Some(std::sync::Mutex::new(runner))
     }

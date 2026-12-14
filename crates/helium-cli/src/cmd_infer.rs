@@ -220,7 +220,7 @@ fn try_load_native_quantized_gguf(
         return Ok(None);
     }
     let path = PathBuf::from(&gguf_path);
-    if !helium_core::gguf::gguf_is_quantized(&path)? {
+    if !helium_core::gguf::gguf_is_compact(&path)? {
         return Ok(None);
     }
     let (q, gt) = helium_core::QuantizedTransformer::from_gguf(&path)?;
@@ -261,7 +261,9 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         let (dq, _) = helium_core::QuantizedTransformer::from_gguf(&PathBuf::from(&draft_gguf))?;
         let d_params = dq.config.param_count();
         let d_model = match dq.format {
-            helium_core::quantized::QuantFormat::Q8_0 => helium_serve::ServeModel::Q8(dq),
+            helium_core::quantized::QuantFormat::Q8_0
+            | helium_core::quantized::QuantFormat::Q6K
+            | helium_core::quantized::QuantFormat::BF16 => helium_serve::ServeModel::Q8(dq),
             helium_core::quantized::QuantFormat::Q4_0
             | helium_core::quantized::QuantFormat::Q4K => helium_serve::ServeModel::Q4(dq),
         };
@@ -277,7 +279,9 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
     let (serve_model, tok) = if let Some((q, opt_tok)) = try_load_native_quantized_gguf(args)? {
         let tok = opt_tok.ok_or("GGUF file has no embedded tokenizer; pass --tok <path>")?;
         let sm = match q.format {
-            helium_core::quantized::QuantFormat::Q8_0 => helium_serve::ServeModel::Q8(q),
+            helium_core::quantized::QuantFormat::Q8_0
+            | helium_core::quantized::QuantFormat::Q6K
+            | helium_core::quantized::QuantFormat::BF16 => helium_serve::ServeModel::Q8(q),
             helium_core::quantized::QuantFormat::Q4_0
             | helium_core::quantized::QuantFormat::Q4K => helium_serve::ServeModel::Q4(q),
         };

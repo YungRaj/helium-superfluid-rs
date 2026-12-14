@@ -318,12 +318,11 @@ impl ServeModel {
         }
     }
 
-    /// Return a human-readable precision label (`"fp32"`, `"q8_0"`, or `"q4_0"`).
+    /// Return a human-readable precision label (`"fp32"`, `"bf16"`, `"q8_0"`, `"q6_k"`, `"q4_k"`, or `"q4_0"`).
     pub fn quant_label(&self) -> &'static str {
         match self {
             Self::Fp32(_) => "fp32",
-            Self::Q8(_) => "q8_0",
-            Self::Q4(_) => "q4_0",
+            Self::Q8(m) | Self::Q4(m) => m.quant_label(),
             Self::Vlm { model, .. } => model.quant_label(),
         }
     }

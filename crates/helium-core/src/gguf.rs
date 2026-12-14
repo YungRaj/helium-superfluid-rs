@@ -1855,6 +1855,18 @@ pub fn gguf_is_quantized(path: &Path) -> Result<bool, String> {
     Ok(infos.iter().any(|t| t.quant.is_block_quantized()))
 }
 
+/// Inspect a GGUF v2/v3 file header and return `true` if any tensor uses a compact format
+/// natively accelerated by `QuantizedTransformer` / `CudaDenseRunner` (block-quantized, `BF16`, or `F16`).
+pub fn gguf_is_compact(path: &Path) -> Result<bool, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut reader = CountingReader::new(BufReader::new(file));
+    let (tensor_count, _meta) = parse_gguf_preamble(&mut reader)?;
+    let infos = parse_gguf_tensor_infos(&mut reader, tensor_count)?;
+    Ok(infos.iter().any(|t| {
+        t.quant.is_block_quantized() || matches!(t.quant, GgufQuant::BF16 | GgufQuant::F16)
+    }))
+}
+
 /// Load a `Transformer` (and optional embedded `GgufTokenizer`) from a GGUF v2/v3 file.
 ///
 /// Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and `Q4_K` tensors and Llama / Qwen2 / Qwen3 / Mistral
@@ -2240,6 +2252,29 @@ fn read_gguf_quant_linear<R: Read + Seek>(
             };
             Ok(QuantLinear::Q8(Q8Linear::from_tensor(&t)))
         }
+        GgufQuant::BF16 => {
+            let mut data = Vec::with_capacity(out_dim * in_dim);
+            for chunk in raw.chunks_exact(2) {
+                data.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            Ok(QuantLinear::BF16(crate::quantized::Bf16Linear {
+                data,
+                out_dim,
+                in_dim,
+            }))
+        }
+        GgufQuant::F16 => {
+            let mut data = Vec::with_capacity(out_dim * in_dim);
+            for chunk in raw.chunks_exact(2) {
+                let f = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                data.push(crate::quantized::Bf16Linear::f32_to_bf16(f));
+            }
+            Ok(QuantLinear::BF16(crate::quantized::Bf16Linear {
+                data,
+                out_dim,
+                in_dim,
+            }))
+        }
         other => {
             let data = decode_tensor_bytes(&raw, other, out_dim * in_dim)
                 .map_err(|e| format!("Failed to decode GGUF tensor '{name}': {e}"))?;
@@ -2378,11 +2413,17 @@ pub fn load_gguf_quantized(
     .data;
 
     let mut saw_q4k = false;
+    let mut saw_q6k = false;
     let mut saw_q4 = false;
+    let mut saw_q8 = false;
+    let mut saw_bf16 = false;
     let mut track = |w: &QuantLinear| match w {
         QuantLinear::Q4K(_) => saw_q4k = true,
+        QuantLinear::Q6K(_) => saw_q6k = true,
         QuantLinear::Q4(_) => saw_q4 = true,
-        _ => {}
+        QuantLinear::Q8(_) => saw_q8 = true,
+        QuantLinear::BF16(_) => saw_bf16 = true,
+        QuantLinear::F32(_) => {}
     };
 
     let mut layers = Vec::with_capacity(n_layers);
@@ -2477,11 +2518,17 @@ pub fn load_gguf_quantized(
         QuantFormat::Q4K
     } else if saw_q4 {
         QuantFormat::Q4_0
+    } else if saw_q6k {
+        QuantFormat::Q6K
+    } else if saw_q8 {
+        QuantFormat::Q8_0
+    } else if saw_bf16 {
+        QuantFormat::BF16
     } else {
         QuantFormat::Q8_0
     };
     let scheme = match format {
-        QuantFormat::Q8_0 => QuantScheme::Q8_0,
+        QuantFormat::Q8_0 | QuantFormat::Q6K | QuantFormat::BF16 => QuantScheme::Q8_0,
         QuantFormat::Q4_0 | QuantFormat::Q4K => QuantScheme::Q4_0,
     };
 

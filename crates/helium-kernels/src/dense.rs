@@ -1919,9 +1919,13 @@ pub enum CudaDenseWeightKind {
     Q4K = 1,
     /// Native GGUF `Q6_K` super-blocks (210 bytes / 256 elements).
     Q6K = 2,
+    /// Contiguous `Q8_0` (`q[out_dim, in_dim]` i8 followed by `scales[out_dim, in_dim/32]` f32).
+    Q8_0 = 3,
+    /// Row-major IEEE-754 BF16 (`u16`) weights (zero-dequant direct Tensor Core prefill + 128-bit GEMV).
+    BF16 = 4,
 }
 
-/// 100% GPU-resident CUDA inference runner for dense quantized Transformers (GGUF `Q4_K`/`Q6_K`/`F32`).
+/// 100% GPU-resident CUDA inference runner for dense quantized Transformers (GGUF `Q4_K`/`Q6_K`/`Q8_0`/`BF16`/`F32`).
 ///
 /// Pins all layer weights, norms, biases, and KV-caches in GPU VRAM so prefill chunks and decode
 /// steps execute end-to-end on GPU with zero intermediate PCIe host<->device copies.

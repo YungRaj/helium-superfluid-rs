@@ -34,12 +34,48 @@ fn dense_infer_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Prefill `hist` with automatic longest-prefix KV-cache reuse across turns.
+/// Acquire `dense_infer_lock()`, optionally flushing SSE `: keepalive\n\n` pings
+/// every 5 seconds while waiting so queued streaming clients never hit idle timeouts
+/// and disconnected clients abort immediately without piling up behind active work.
+fn acquire_dense_infer_lock(
+    mut keepalive_stream: Option<&mut TcpStream>,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let mut waited_ticks = 0usize;
+    loop {
+        match dense_infer_lock().try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                waited_ticks += 1;
+                if waited_ticks % 50 == 0 {
+                    if let Some(ref mut s) = keepalive_stream {
+                        if s.write_all(b": keepalive\n\n").is_err() || s.flush().is_err() {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const PREFILL_CHUNK_TOKENS: usize = 512;
+
+enum PrefillError {
+    Model(String),
+    ClientDisconnected,
+}
+
+/// Prefill `hist` in 512-token chunks with automatic longest-prefix KV-cache reuse across turns.
+/// Invokes `on_chunk(prefilled_so_far, total_new)` after each intermediate chunk; returning
+/// `false` aborts prefill immediately (saving partial prefix progress to cache so retries resume).
 /// Returns `(kv, logits, reused_tokens, prefilled_tokens)`.
 fn prefill_with_prefix_cache(
     state: &ServeState,
     hist: &[i32],
-) -> Result<(KvCache, Vec<f32>, usize, usize), String> {
+    mut on_chunk: impl FnMut(usize, usize) -> bool,
+) -> Result<(KvCache, Vec<f32>, usize, usize), PrefillError> {
     let mut kv_opt: Option<(KvCache, usize)> = None;
     if let Ok(guard) = dense_prefix_cache().lock() {
         if let Some(ref entry) = *guard {
@@ -66,7 +102,30 @@ fn prefill_with_prefix_cache(
         None => (KvCache::new(state.model.config()), 0),
     };
     let suffix = &hist[reused..];
-    let logits = state.model.forward_infer(suffix, &mut kv)?;
+    let total_new = suffix.len();
+    let mut logits = Vec::new();
+    let mut done = 0usize;
+    while done < total_new {
+        let end = (done + PREFILL_CHUNK_TOKENS).min(total_new);
+        logits = state
+            .model
+            .forward_infer(&suffix[done..end], &mut kv)
+            .map_err(PrefillError::Model)?;
+        done = end;
+        if done < total_new && !on_chunk(done, total_new) {
+            let cached_len = reused + done;
+            if cached_len >= 32 {
+                if let Ok(mut guard) = dense_prefix_cache().lock() {
+                    *guard = Some(DensePrefixEntry {
+                        model_id: state.model_id.clone(),
+                        tokens: hist[..cached_len].to_vec(),
+                        kv,
+                    });
+                }
+            }
+            return Err(PrefillError::ClientDisconnected);
+        }
+    }
 
     if hist.len() >= 32 {
         if let Ok(mut guard) = dense_prefix_cache().lock() {
@@ -77,7 +136,7 @@ fn prefill_with_prefix_cache(
             });
         }
     }
-    Ok((kv, logits, reused, suffix.len()))
+    Ok((kv, logits, reused, total_new))
 }
 
 pub mod engine;
@@ -909,9 +968,27 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         let _ = stream.flush();
     }
 
-    let _infer_guard = dense_infer_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_infer_guard) = acquire_dense_infer_lock(if is_stream { Some(stream) } else { None }) else {
+        eprintln!("[Helium Serve] /v1/responses client disconnected while queued; aborting");
+        return;
+    };
     let t_pre = std::time::Instant::now();
-    let (mut kv, mut logits, reused, new_prefill) = match prefill_with_prefix_cache(state, &hist) {
+    let (mut kv, mut logits, reused, new_prefill) = match prefill_with_prefix_cache(
+        state,
+        &hist,
+        |done, total| {
+            if !is_stream {
+                return true;
+            }
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                eprintln!(
+                    "[Helium Serve] /v1/responses client disconnected during prefill ({done}/{total} new tok); aborting"
+                );
+                return false;
+            }
+            true
+        },
+    ) {
         Ok(v) => {
             if v.2 > 0 {
                 eprintln!(
@@ -929,7 +1006,10 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             }
             v
         }
-        Err(e) => {
+        Err(PrefillError::ClientDisconnected) => {
+            return;
+        }
+        Err(PrefillError::Model(e)) => {
             eprintln!("[Helium Serve] /v1/responses prefill error: {e}");
             if is_stream {
                 let fail_ev = format!(

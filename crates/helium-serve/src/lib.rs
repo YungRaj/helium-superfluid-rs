@@ -941,10 +941,19 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         .unwrap_or(42);
     let mut rng = Rng::new(seed);
     let mut hist = state.tok.encode(&prompt);
-    let max_ctx = state.model.config().max_seq_len.saturating_sub(1).max(1);
-    if hist.len() > max_ctx {
-        let drop_n = hist.len() - max_ctx;
-        hist.drain(0..drop_n);
+    let max_seq = state.model.config().max_seq_len.max(2);
+    // Reserve output headroom so a full-context prompt never leaves only 1 token for generation.
+    let reserve_out = max_tokens.min(4096).min(max_seq / 4).max(1);
+    let max_prompt_tokens = max_seq.saturating_sub(reserve_out).max(1);
+    if hist.len() > max_prompt_tokens {
+        // Middle-out truncation: preserve the system prompt/tools at the start and the
+        // most recent user/tool messages at the end.
+        let keep_head = (max_prompt_tokens / 3).min(hist.len());
+        let keep_tail = max_prompt_tokens.saturating_sub(keep_head);
+        let drop_end = hist.len().saturating_sub(keep_tail);
+        if drop_end > keep_head {
+            hist.drain(keep_head..drop_end);
+        }
     }
     if hist.is_empty() {
         hist.push(state.tok.bos_id());

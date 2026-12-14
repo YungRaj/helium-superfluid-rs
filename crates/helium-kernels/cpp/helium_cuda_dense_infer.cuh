@@ -253,6 +253,288 @@ __global__ void dense_swiglu_split_to_bf16_kernel(
     out_bf16[idx] = f32_to_bf16_u16((g * sig) * u);
 }
 
+// Fused ResidualAdd (x += bf16(proj_bf16)) + RMSNorm -> BF16 output (enables BF16->BF16 WGMMA on wo & w_down).
+__global__ void dense_residual_bf16_rmsnorm_to_bf16_kernel(
+    float* __restrict__ x,
+    const uint16_t* __restrict__ proj_bf16,
+    const float* __restrict__ w,
+    uint16_t* __restrict__ out_bf16,
+    int rows, int dim, float eps
+) {
+    int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    int tid = static_cast<int>(threadIdx.x);
+    int bdim = static_cast<int>(blockDim.x);
+    float* xr = x + static_cast<size_t>(r) * dim;
+    const uint16_t* pr = proj_bf16 + static_cast<size_t>(r) * dim;
+    uint16_t* orow = out_bf16 + static_cast<size_t>(r) * dim;
+
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += bdim) {
+        float v = xr[i] + bf16_u16_to_f32(pr[i]);
+        xr[i] = v;
+        ss += v * v;
+    }
+    ss = warp_sum_bcast(ss);
+    __shared__ float smem[8];
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        int nw = bdim >> 5;
+        for (int k = 0; k < nw; ++k) tot += smem[k];
+        smem[0] = rsqrtf(tot / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (int i = tid; i < dim; i += bdim) {
+        orow[i] = f32_to_bf16_u16(xr[i] * inv * w[i]);
+    }
+}
+
+__global__ void dense_add_residual_bf16_kernel(float* __restrict__ dst, const uint16_t* __restrict__ src_bf16, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] += bf16_u16_to_f32(src_bf16[idx]);
+    }
+}
+
+// Indirect GPU embedding lookup from BF16 tok_embeddings (runs inside CUDA Graph, zero H2D embed copy!).
+__global__ void dense_embed_lookup_indirect_kernel(
+    const uint16_t* __restrict__ tok_embd_bf16,
+    const int32_t* __restrict__ d_tok,
+    float* __restrict__ d_x,
+    int32_t dim, int32_t vocab_size, float embed_scale
+) {
+    int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= dim) return;
+    int32_t tid = *d_tok;
+    if (tid < 0) tid = 0;
+    if (tid >= vocab_size) tid = vocab_size - 1;
+    d_x[i] = bf16_u16_to_f32(tok_embd_bf16[static_cast<size_t>(tid) * static_cast<size_t>(dim) + static_cast<size_t>(i)]) * embed_scale;
+}
+
+// 2-stage parallel GPU argmax over vocab_size logits (~15 us, eliminates 608 KB D2H logit copy on greedy decode!).
+static constexpr int32_t ARGMAX_BLOCKS = 256;
+
+__global__ void dense_argmax_stage1_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs,
+    int32_t vocab_size
+) {
+    int32_t tid = static_cast<int32_t>(threadIdx.x);
+    int32_t bid = static_cast<int32_t>(blockIdx.x);
+    int32_t stride = static_cast<int32_t>(gridDim.x) * static_cast<int32_t>(blockDim.x);
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int32_t i = bid * static_cast<int32_t>(blockDim.x) + tid; i < vocab_size; i += stride) {
+        float v = logits[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    // Warp reduce
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    int32_t wid = tid >> 5;
+    int32_t lane = tid & 31;
+    if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sv[lane] : -1e38f;
+        int32_t idx = (lane < 8) ? si[lane] : 0;
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) { block_vals[bid] = v; block_idxs[bid] = idx; }
+    }
+}
+
+__global__ void dense_argmax_stage2_kernel(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idxs,
+    int32_t* __restrict__ d_out_tok
+) {
+    int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..255
+    float best_v = block_vals[tid];
+    int32_t best_i = block_idxs[tid];
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    int32_t wid = tid >> 5;
+    int32_t lane = tid & 31;
+    if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sv[lane] : -1e38f;
+        int32_t idx = (lane < 8) ? si[lane] : 0;
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) { *d_out_tok = idx; }
+    }
+}
+
+// Load-time repack of raw 210-byte GGUF Q6_K super-blocks into 16-byte-aligned 288-byte GPU-native blocks:
+//   bytes   0..255: int8_t qs[256] (unpacked signed 6-bit weights in [-32, 31], 100% 16-byte aligned)
+//   bytes 256..287: uint16_t d_sc[16] (pre-multiplied BF16(d * sc[0..15]) for all 16 sub-blocks of 16 weights)
+// Enables pure hardware __dp4a on Q6_K (including Q4_K_M's 640 MB Q6_K lm_head!).
+__global__ void q6k_repack_210_to_288_kernel(
+    const uint8_t* __restrict__ raw210,
+    uint8_t* __restrict__ dst288,
+    size_t total_sb
+) {
+    size_t sb = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (sb >= total_sb) return;
+    const uint8_t* blk = raw210 + sb * 210ULL;
+    int8_t* dst_q = reinterpret_cast<int8_t*>(dst288 + sb * 288ULL);
+    uint16_t* dst_sc = reinterpret_cast<uint16_t*>(dst288 + sb * 288ULL + 256ULL);
+
+    float d = load_f16_le(blk + 208);
+    for (int j = 0; j < 16; ++j) {
+        dst_sc[j] = f32_to_bf16_u16(d * static_cast<float>(static_cast<int8_t>(blk[192 + j])));
+    }
+    for (int half_idx = 0; half_idx < 2; ++half_idx) {
+        const uint8_t* ql = blk + half_idx * 64;
+        const uint8_t* qh = blk + 128 + half_idx * 32;
+        int8_t* dq = dst_q + half_idx * 128;
+        for (int l = 0; l < 32; ++l) {
+            uint8_t ql0 = ql[l];
+            uint8_t ql1 = ql[l + 32];
+            uint8_t qhv = qh[l];
+            dq[l]      = static_cast<int8_t>(static_cast<int32_t>((ql0 & 0x0Fu) | ((qhv & 3u) << 4)) - 32);
+            dq[l + 32] = static_cast<int8_t>(static_cast<int32_t>((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32);
+            dq[l + 64] = static_cast<int8_t>(static_cast<int32_t>((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32);
+            dq[l + 96] = static_cast<int8_t>(static_cast<int32_t>((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32);
+        }
+    }
+}
+
+__global__ void q6k_repacked_dequant_rows_bf16_kernel(
+    const uint8_t* __restrict__ blocks288,
+    uint16_t* __restrict__ w_tile_bf16,
+    int32_t row_start, int32_t tn, int32_t blocks_per_row
+) {
+    int32_t sb_idx = static_cast<int32_t>(blockIdx.x);
+    int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    if (sb_idx >= tn * blocks_per_row) return;
+    int32_t r = sb_idx / blocks_per_row;
+    int32_t sb = sb_idx % blocks_per_row;
+    size_t src_sb = static_cast<size_t>(row_start + r) * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(sb);
+    const uint8_t* blk = blocks288 + src_sb * 288ULL;
+    const int8_t* qs = reinterpret_cast<const int8_t*>(blk);
+    const uint16_t* d_sc = reinterpret_cast<const uint16_t*>(blk + 256);
+    uint16_t* dst = w_tile_bf16 + (static_cast<size_t>(r) * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(sb)) * 256ULL;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int idx = k * 32 + lane;
+        float sc = bf16_u16_to_f32(d_sc[idx >> 4]);
+        dst[idx] = f32_to_bf16_u16(static_cast<float>(qs[idx]) * sc);
+    }
+}
+
+// Hardware __dp4a dot product of 1 repacked 288-byte Q6_K super-block with Q8_1 activations across 1 warp.
+__device__ __forceinline__ float q6k_repacked_dp4a_superblock_dot(
+    const uint8_t* __restrict__ blk288,
+    const int8_t* __restrict__ x_q8_sb,
+    const float2* __restrict__ x_ds_sb,
+    int32_t lane
+) {
+    const int32_t* w32 = reinterpret_cast<const int32_t*>(blk288);
+    const int32_t* x32 = reinterpret_cast<const int32_t*>(x_q8_sb);
+    const uint16_t* d_sc = reinterpret_cast<const uint16_t*>(blk288 + 256);
+
+    // First 128 elements (lanes 0..31 load 4 bytes each -> 128B coalesced)
+    int32_t w0 = __ldcg(w32 + lane);
+    int32_t x0 = x32[lane];
+    float sc0 = bf16_u16_to_f32(__ldcg(d_sc + (lane >> 2)));
+    float dx0 = x_ds_sb[lane >> 3].x;
+    float acc = (sc0 * dx0) * static_cast<float>(__dp4a(w0, x0, 0));
+
+    // Second 128 elements
+    int32_t w1 = __ldcg(w32 + 32 + lane);
+    int32_t x1 = x32[32 + lane];
+    float sc1 = bf16_u16_to_f32(__ldcg(d_sc + 8 + (lane >> 2)));
+    float dx1 = x_ds_sb[4 + (lane >> 3)].x;
+    acc += (sc1 * dx1) * static_cast<float>(__dp4a(w1, x1, 0));
+    return acc;
+}
+
+__global__ void q6k_repacked_dp4a_matvec_4row_kernel(
+    const uint8_t* __restrict__ blocks288,
+    const int8_t* __restrict__ x_q8,
+    const float2* __restrict__ x_ds,
+    float* __restrict__ y,
+    int32_t m, int32_t out_dim, int32_t in_dim, int32_t blocks_per_row
+) {
+    int32_t lane = static_cast<int32_t>(threadIdx.x);
+    int32_t wid = static_cast<int32_t>(threadIdx.y);
+    int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wid;
+    int32_t mi = static_cast<int32_t>(blockIdx.y);
+    if (mi >= m || n >= out_dim) return;
+
+    const int8_t* xq_row = x_q8 + static_cast<size_t>(mi) * static_cast<size_t>(in_dim);
+    const float2* xds_row = x_ds + static_cast<size_t>(mi) * static_cast<size_t>(in_dim >> 5);
+    const uint8_t* b_row = blocks288 + static_cast<size_t>(n) * static_cast<size_t>(blocks_per_row) * 288ULL;
+    float acc = 0.0f;
+    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+        acc += q6k_repacked_dp4a_superblock_dot(
+            b_row + static_cast<size_t>(sb) * 288ULL,
+            xq_row + static_cast<size_t>(sb) * 256ULL,
+            xds_row + static_cast<size_t>(sb) * 8ULL,
+            lane
+        );
+    }
+    acc = warp_sum_32(acc);
+    if (lane == 0) y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] = acc;
+}
+
+__global__ void q6k_repacked_dp4a_gate_up_swiglu_4row_kernel(
+    const uint8_t* __restrict__ g_blocks288,
+    const uint8_t* __restrict__ u_blocks288,
+    const int8_t* __restrict__ x_q8,
+    const float2* __restrict__ x_ds,
+    float* __restrict__ swiglu_out,
+    int32_t hidden_dim, int32_t in_dim, int32_t blocks_per_row
+) {
+    int32_t lane = static_cast<int32_t>(threadIdx.x);
+    int32_t wid = static_cast<int32_t>(threadIdx.y);
+    int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wid;
+    if (n >= hidden_dim) return;
+
+    size_t row_off = static_cast<size_t>(n) * static_cast<size_t>(blocks_per_row) * 288ULL;
+    const uint8_t* gb_row = g_blocks288 + row_off;
+    const uint8_t* ub_row = u_blocks288 + row_off;
+    float g_acc = 0.0f, u_acc = 0.0f;
+    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const int8_t* xq_sb = x_q8 + static_cast<size_t>(sb) * 256ULL;
+        const float2* xds_sb = x_ds + static_cast<size_t>(sb) * 8ULL;
+        size_t off = static_cast<size_t>(sb) * 288ULL;
+        g_acc += q6k_repacked_dp4a_superblock_dot(gb_row + off, xq_sb, xds_sb, lane);
+        u_acc += q6k_repacked_dp4a_superblock_dot(ub_row + off, xq_sb, xds_sb, lane);
+    }
+    g_acc = warp_sum_32(g_acc);
+    u_acc = warp_sum_32(u_acc);
+    if (lane == 0) {
+        float sig = 1.0f / (1.0f + expf(-g_acc));
+        swiglu_out[n] = (g_acc * sig) * u_acc;
+    }
+}
+
 // Native BF16->BF16 fused split + SwiGLU from BF16 Gate+Up GEMM output (half HBM traffic + faster Hopper WGMMA).
 __global__ void dense_swiglu_split_bf16_to_bf16_kernel(
     const uint16_t* __restrict__ gate_up_bf16,
@@ -2656,8 +2938,16 @@ struct GpuDenseRunner {
 
     // CUDA Graph decode state (invalidated whenever any layer's KV-cache reallocates)
     int32_t* d_pos = nullptr;
+    int32_t* d_cur_tok = nullptr;
+    int32_t* d_next_tok = nullptr;
+    float* d_argmax_vals = nullptr;
+    int32_t* d_argmax_idxs = nullptr;
+    uint16_t* d_tok_embd_bf16 = nullptr;
+    float embed_scale = 1.0f;
     cudaGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_valid = false;
+    cudaGraphExec_t decode_greedy_graph_exec = nullptr;
+    bool decode_greedy_graph_valid = false;
 
     // Persistent activation & attention scratch buffers (grown on demand for chunk seq_q)
     int32_t max_chunk = 0;
@@ -2675,6 +2965,7 @@ struct GpuDenseRunner {
     float* d_swiglu = nullptr;
     uint16_t* d_qkv_bf16 = nullptr;
     uint16_t* d_gate_up_bf16 = nullptr;
+    uint16_t* d_proj_out_bf16 = nullptr;
 
     // cuBLAS 32 MB workspace for Hopper WGMMA ping-pong/split-K algorithms + Q8_1 __dp4a scratch
     void* d_cublas_ws = nullptr;
@@ -2703,7 +2994,7 @@ struct GpuDenseRunner {
 
     static constexpr int32_t TILE_N = 4096;
     static constexpr int32_t FLASH_BKV = 512;
-    static constexpr int32_t DECODE_SPLITS = 64;
+    static constexpr int32_t DECODE_SPLITS = 32;
     static constexpr int32_t MAX_VERIFY_K = 16;
     float* d_logits_batch = nullptr;
 
@@ -2713,6 +3004,11 @@ struct GpuDenseRunner {
             decode_graph_exec = nullptr;
         }
         decode_graph_valid = false;
+        if (decode_greedy_graph_exec) {
+            cudaGraphExecDestroy(decode_greedy_graph_exec);
+            decode_greedy_graph_exec = nullptr;
+        }
+        decode_greedy_graph_valid = false;
     }
 
     ~GpuDenseRunner() {
@@ -2758,6 +3054,11 @@ struct GpuDenseRunner {
         if (d_logits) cudaFree(d_logits);
         if (d_logits_batch) cudaFree(d_logits_batch);
         if (d_pos) cudaFree(d_pos);
+        if (d_cur_tok) cudaFree(d_cur_tok);
+        if (d_next_tok) cudaFree(d_next_tok);
+        if (d_argmax_vals) cudaFree(d_argmax_vals);
+        if (d_argmax_idxs) cudaFree(d_argmax_idxs);
+        if (d_tok_embd_bf16) cudaFree(d_tok_embd_bf16);
         if (d_x_q8) cudaFree(d_x_q8);
         if (d_x_ds) cudaFree(d_x_ds);
         if (d_cublas_ws) cudaFree(d_cublas_ws);
@@ -2775,7 +3076,7 @@ struct GpuDenseRunner {
         for (auto* p : fptrs) {
             if (*p) { cudaFree(*p); *p = nullptr; }
         }
-        uint16_t** bptrs[] = { &d_qh_bf16, &d_kt_bf16, &d_vt_bf16, &d_p_bf16, &d_qkv_bf16, &d_gate_up_bf16 };
+        uint16_t** bptrs[] = { &d_qh_bf16, &d_kt_bf16, &d_vt_bf16, &d_p_bf16, &d_qkv_bf16, &d_gate_up_bf16, &d_proj_out_bf16 };
         for (auto* p : bptrs) {
             if (*p) { cudaFree(*p); *p = nullptr; }
         }
@@ -2784,7 +3085,11 @@ struct GpuDenseRunner {
 
     bool ensure_scratch(int32_t seq_q) {
         if (!d_pos) {
-            if (cudaMalloc(&d_pos, sizeof(int32_t)) != cudaSuccess) return false;
+            if (cudaMalloc(&d_pos, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_cur_tok, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_next_tok, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_argmax_vals, ARGMAX_BLOCKS * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_argmax_idxs, ARGMAX_BLOCKS * sizeof(int32_t)) != cudaSuccess) return false;
         }
         if (!d_logits) {
             if (cudaMalloc(&d_logits, static_cast<size_t>(vocab_size) * sizeof(float)) != cudaSuccess) return false;
@@ -2828,6 +3133,7 @@ struct GpuDenseRunner {
             !alloc_f(d_swiglu, static_cast<size_t>(cap) * hidden_dim) ||
             !alloc_b(d_qkv_bf16, static_cast<size_t>(cap) * (q_dim + 2 * kv_dim)) ||
             !alloc_b(d_gate_up_bf16, static_cast<size_t>(cap) * (2 * static_cast<size_t>(hidden_dim))) ||
+            !alloc_b(d_proj_out_bf16, static_cast<size_t>(cap) * dim) ||
             !alloc_b(d_qh_bf16, static_cast<size_t>(n_heads) * cap * head_dim) ||
             !alloc_f(d_oh, static_cast<size_t>(n_heads) * cap * head_dim) ||
             !alloc_b(d_kt_bf16, static_cast<size_t>(n_kv_heads) * FLASH_BKV * head_dim) ||
@@ -2938,7 +3244,27 @@ struct GpuDenseRunner {
             return true;
         } else if (kind == DENSE_W_Q6K) {
             if ((in_dim % 256) != 0) return false;
-            bytes = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 256) * 210ULL;
+            size_t total_sb = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 256);
+            size_t raw_bytes = total_sb * 210ULL;
+            size_t repacked_bytes = total_sb * 288ULL;
+            uint8_t* d_raw = nullptr;
+            if (cudaMalloc(&d_raw, raw_bytes) != cudaSuccess) return false;
+            if (cudaMemcpy(d_raw, src, raw_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(d_raw);
+                return false;
+            }
+            if (cudaMalloc(&w.d_ptr, repacked_bytes) != cudaSuccess) {
+                cudaFree(d_raw);
+                w.d_ptr = nullptr;
+                return false;
+            }
+            size_t grid = (total_sb + 255ULL) / 256ULL;
+            q6k_repack_210_to_288_kernel<<<static_cast<unsigned int>(grid), 256>>>(
+                d_raw, static_cast<uint8_t*>(w.d_ptr), total_sb
+            );
+            cudaDeviceSynchronize();
+            cudaFree(d_raw);
+            return true;
         } else if (kind == DENSE_W_Q8_0) {
             if ((in_dim % 32) != 0) return false;
             size_t q_bytes = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim);
@@ -3013,7 +3339,7 @@ struct GpuDenseRunner {
                         d_blocks, d_w_tile_bf16, n0, tn, blocks_per_row
                     );
                 } else {
-                    q6k_dequant_rows_bf16_kernel<<<total_sb, 32, 0, stream>>>(
+                    q6k_repacked_dequant_rows_bf16_kernel<<<total_sb, 32, 0, stream>>>(
                         d_blocks, d_w_tile_bf16, n0, tn, blocks_per_row
                     );
                 }
@@ -3083,10 +3409,14 @@ struct GpuDenseRunner {
                     static_cast<const uint8_t*>(w.d_ptr), d_x_q8, d_x_ds, d_out, m, w.out_dim, w.in_dim, w.in_dim / 256
                 );
             } else {
+                int32_t q8_blocks = w.in_dim / 32;
+                dense_quantize_q8_1_kernel<<<m * q8_blocks, 32, 0, stream>>>(
+                    d_in, d_x_q8, d_x_ds, m, w.in_dim
+                );
                 dim3 grid((w.out_dim + 3) / 4, m);
                 dim3 block(32, 4);
-                q6k_matvec_4row_kernel<<<grid, block, 0, stream>>>(
-                    static_cast<const uint8_t*>(w.d_ptr), d_in, d_out, m, w.out_dim, w.in_dim, w.in_dim / 256
+                q6k_repacked_dp4a_matvec_4row_kernel<<<grid, block, 0, stream>>>(
+                    static_cast<const uint8_t*>(w.d_ptr), d_x_q8, d_x_ds, d_out, m, w.out_dim, w.in_dim, w.in_dim / 256
                 );
             }
             return true;
@@ -3213,12 +3543,13 @@ struct GpuDenseRunner {
                     d_x_q8, d_x_ds, d_swiglu, hidden_dim, dim, dim / 256
                 );
             } else if (l.w_gate.kind == DENSE_W_Q6K && l.w_up.kind == DENSE_W_Q6K) {
+                dense_quantize_q8_1_kernel<<<dim / 32, 32, 0, stream>>>(d_norm, d_x_q8, d_x_ds, 1, dim);
                 dim3 mlp_grid((hidden_dim + 3) / 4, 1);
                 dim3 mlp_block(32, 4);
-                q6k_gate_up_swiglu_4row_kernel<<<mlp_grid, mlp_block, 0, stream>>>(
+                q6k_repacked_dp4a_gate_up_swiglu_4row_kernel<<<mlp_grid, mlp_block, 0, stream>>>(
                     static_cast<const uint8_t*>(l.w_gate.d_ptr),
                     static_cast<const uint8_t*>(l.w_up.d_ptr),
-                    d_norm, d_swiglu, hidden_dim, dim, dim / 256
+                    d_x_q8, d_x_ds, d_swiglu, hidden_dim, dim, dim / 256
                 );
             } else if (l.w_gate.kind == DENSE_W_Q8_0 && l.w_up.kind == DENSE_W_Q8_0) {
                 dense_quantize_q8_1_kernel<<<dim / 32, 32, 0, stream>>>(d_norm, d_x_q8, d_x_ds, 1, dim);
@@ -3467,6 +3798,107 @@ int32_t hsf_cuda_dense_upload_head(
     return 1;
 }
 
+int32_t hsf_cuda_dense_upload_embeddings(
+    void* handle, const float* tok_embd_f32, float embed_scale
+) {
+    auto* r = static_cast<GpuDenseRunner*>(handle);
+    if (!r || !tok_embd_f32) return 0;
+    if (r->d_tok_embd_bf16) {
+        cudaFree(r->d_tok_embd_bf16);
+        r->d_tok_embd_bf16 = nullptr;
+    }
+    r->embed_scale = embed_scale;
+    size_t total_elems = static_cast<size_t>(r->vocab_size) * static_cast<size_t>(r->dim);
+    if (cudaMalloc(&r->d_tok_embd_bf16, total_elems * sizeof(uint16_t)) != cudaSuccess) {
+        r->d_tok_embd_bf16 = nullptr;
+        return 0;
+    }
+    // Convert in 16M-float (~64 MB) chunks on GPU so peak extra VRAM stays tiny.
+    constexpr size_t CHUNK_ELEMS = 16ULL << 20;
+    float* d_tmp = nullptr;
+    if (cudaMalloc(&d_tmp, std::min(total_elems, CHUNK_ELEMS) * sizeof(float)) != cudaSuccess) {
+        cudaFree(r->d_tok_embd_bf16);
+        r->d_tok_embd_bf16 = nullptr;
+        return 0;
+    }
+    for (size_t off = 0; off < total_elems; off += CHUNK_ELEMS) {
+        size_t n = std::min(CHUNK_ELEMS, total_elems - off);
+        if (cudaMemcpy(d_tmp, tok_embd_f32 + off, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(d_tmp);
+            cudaFree(r->d_tok_embd_bf16);
+            r->d_tok_embd_bf16 = nullptr;
+            return 0;
+        }
+        int blocks = static_cast<int>((n + 255ULL) / 256ULL);
+        dense_f32_to_bf16_kernel<<<blocks, 256, 0, r->stream>>>(d_tmp, r->d_tok_embd_bf16 + off, static_cast<int>(n));
+    }
+    cudaStreamSynchronize(r->stream);
+    cudaFree(d_tmp);
+    return 1;
+}
+
+// Zero-logit-copy single-token greedy decode inside ONE CUDA Graph:
+//   4-byte H2D (cur_tok, pos) -> GPU BF16 embed -> all layers -> lm_head -> GPU 2-stage argmax -> 4-byte D2H (next_tok).
+// Eliminates the 608 KB D2H logit copy + CPU sampling + CPU embedding lookup on every decode step!
+int32_t hsf_cuda_dense_decode_greedy(
+    void* handle, int32_t cur_tok, int32_t pos_offset
+) {
+    auto* r = static_cast<GpuDenseRunner*>(handle);
+    if (!r || !r->d_tok_embd_bf16 || pos_offset < 0 || r->head_dim > 256) return -1;
+    int32_t seq_kv = pos_offset + 1;
+    if (seq_kv > r->max_seq_len) return -1;
+    if (!r->ensure_scratch(1)) return -1;
+    for (int32_t li = 0; li < r->n_layers; ++li) {
+        if (!r->ensure_kv_cap(r->layers[static_cast<size_t>(li)], seq_kv)) return -1;
+    }
+
+    cudaMemcpyAsync(r->d_cur_tok, &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+    cudaMemcpyAsync(r->d_pos, &pos_offset, sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+
+    if (!r->decode_greedy_graph_valid) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(r->stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            dense_embed_lookup_indirect_kernel<<<(r->dim + 255) / 256, 256, 0, r->stream>>>(
+                r->d_tok_embd_bf16, r->d_cur_tok, r->d_x, r->dim, r->vocab_size, r->embed_scale
+            );
+            bool ok = r->emit_decode_pass();
+            dense_argmax_stage1_kernel<<<ARGMAX_BLOCKS, 256, 0, r->stream>>>(
+                r->d_logits, r->d_argmax_vals, r->d_argmax_idxs, r->vocab_size
+            );
+            dense_argmax_stage2_kernel<<<1, ARGMAX_BLOCKS, 0, r->stream>>>(
+                r->d_argmax_vals, r->d_argmax_idxs, r->d_next_tok
+            );
+            cudaError_t end_err = cudaStreamEndCapture(r->stream, &graph);
+            if (ok && end_err == cudaSuccess && graph) {
+                if (cudaGraphInstantiate(&r->decode_greedy_graph_exec, graph, 0) == cudaSuccess) {
+                    r->decode_greedy_graph_valid = true;
+                }
+            }
+            if (graph) cudaGraphDestroy(graph);
+        }
+    }
+
+    if (r->decode_greedy_graph_valid && r->decode_greedy_graph_exec) {
+        cudaGraphLaunch(r->decode_greedy_graph_exec, r->stream);
+    } else {
+        dense_embed_lookup_indirect_kernel<<<(r->dim + 255) / 256, 256, 0, r->stream>>>(
+            r->d_tok_embd_bf16, r->d_cur_tok, r->d_x, r->dim, r->vocab_size, r->embed_scale
+        );
+        if (!r->emit_decode_pass()) return -1;
+        dense_argmax_stage1_kernel<<<ARGMAX_BLOCKS, 256, 0, r->stream>>>(
+            r->d_logits, r->d_argmax_vals, r->d_argmax_idxs, r->vocab_size
+        );
+        dense_argmax_stage2_kernel<<<1, ARGMAX_BLOCKS, 0, r->stream>>>(
+            r->d_argmax_vals, r->d_argmax_idxs, r->d_next_tok
+        );
+    }
+
+    int32_t next_tok = -1;
+    cudaMemcpyAsync(&next_tok, r->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, r->stream);
+    cudaStreamSynchronize(r->stream);
+    return next_tok;
+}
+
 int32_t hsf_cuda_dense_forward_chunk(
     void* handle,
     const float* hidden_embeds,
@@ -3543,12 +3975,15 @@ int32_t hsf_cuda_dense_forward_chunk(
         }
     }
 
+    bool prev_proj_is_bf16 = false;
     for (int32_t li = 0; li < r->n_layers; ++li) {
         auto& l = r->layers[static_cast<size_t>(li)];
         bool used_fused_qkv_bf16 = false;
         if (bf16_stream) {
             if (li == 0) {
                 dense_rmsnorm_to_bf16_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, l.d_attn_norm, r->d_act_bf16, seq_q, r->dim, r->rms_eps);
+            } else if (prev_proj_is_bf16) {
+                dense_residual_bf16_rmsnorm_to_bf16_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, r->d_proj_out_bf16, l.d_attn_norm, r->d_act_bf16, seq_q, r->dim, r->rms_eps);
             } else {
                 dense_residual_rmsnorm_to_bf16_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, l.d_attn_norm, r->d_act_bf16, seq_q, r->dim, r->rms_eps);
             }
@@ -3612,17 +4047,34 @@ int32_t hsf_cuda_dense_forward_chunk(
         }
 
         bool attn_wrote_bf16 = r->attention_prefill_gpu(l, seq_q, pos_offset, seq_kv, bf16_stream);
-        if (bf16_stream && attn_wrote_bf16) {
+        bool wo_is_bf16_out = false;
+        if (bf16_stream && attn_wrote_bf16 && l.wo.kind == DENSE_W_BF16) {
+            cublasGemmEx(
+                r->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                r->dim, seq_q, q_dim,
+                &one,
+                l.wo.d_ptr, CUDA_R_16BF, q_dim,
+                r->d_act_bf16, CUDA_R_16BF, q_dim,
+                &zero,
+                r->d_proj_out_bf16, CUDA_R_16BF, r->dim,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+            wo_is_bf16_out = true;
+        } else if (bf16_stream && attn_wrote_bf16) {
             if (!r->linear_gpu_bf16_in(l.wo, r->d_act_bf16, r->d_proj_out, seq_q)) return 0;
         } else {
             if (!r->linear_gpu(l.wo, r->d_attn_out, r->d_proj_out, seq_q)) return 0;
         }
 
         if (bf16_stream) {
-            dense_residual_rmsnorm_to_bf16_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, l.d_ffn_norm, r->d_act_bf16, seq_q, r->dim, r->rms_eps);
+            if (wo_is_bf16_out) {
+                dense_residual_bf16_rmsnorm_to_bf16_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, r->d_proj_out_bf16, l.d_ffn_norm, r->d_act_bf16, seq_q, r->dim, r->rms_eps);
+            } else {
+                dense_residual_rmsnorm_to_bf16_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, l.d_ffn_norm, r->d_act_bf16, seq_q, r->dim, r->rms_eps);
+            }
             if (l.d_w_gate_up_bf16) {
                 int32_t gu_out = 2 * r->hidden_dim;
-                // Native BF16 output (half HBM write traffic + fastest Hopper WGMMA epilogue)
                 cublasGemmEx(
                     r->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                     gu_out, seq_q, r->dim,
@@ -3642,7 +4094,23 @@ int32_t hsf_cuda_dense_forward_chunk(
                 if (!r->linear_gpu_bf16_in(l.w_up, r->d_act_bf16, r->d_up, seq_q)) return 0;
                 dense_swiglu_to_bf16_kernel<<<ffn_blocks, 256, 0, r->stream>>>(r->d_gate, r->d_up, r->d_act_bf16, n_ffn);
             }
-            if (!r->linear_gpu_bf16_in(l.w_down, r->d_act_bf16, r->d_proj_out, seq_q)) return 0;
+            if (l.w_down.kind == DENSE_W_BF16) {
+                cublasGemmEx(
+                    r->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    r->dim, seq_q, r->hidden_dim,
+                    &one,
+                    l.w_down.d_ptr, CUDA_R_16BF, r->hidden_dim,
+                    r->d_act_bf16, CUDA_R_16BF, r->hidden_dim,
+                    &zero,
+                    r->d_proj_out_bf16, CUDA_R_16BF, r->dim,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+                prev_proj_is_bf16 = true;
+            } else {
+                if (!r->linear_gpu_bf16_in(l.w_down, r->d_act_bf16, r->d_proj_out, seq_q)) return 0;
+                prev_proj_is_bf16 = false;
+            }
         } else {
             dense_add_residual_kernel<<<x_blocks, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, n_x);
             rmsnorm_fwd_kernel<<<seq_q, 256, 0, r->stream>>>(r->d_x, l.d_ffn_norm, r->d_norm, nullptr, seq_q, r->dim, r->rms_eps);
@@ -3651,10 +4119,15 @@ int32_t hsf_cuda_dense_forward_chunk(
             swiglu_fwd_kernel<<<ffn_blocks, 256, 0, r->stream>>>(r->d_gate, r->d_up, r->d_swiglu, n_ffn);
             if (!r->linear_gpu(l.w_down, r->d_swiglu, r->d_proj_out, seq_q)) return 0;
             dense_add_residual_kernel<<<x_blocks, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, n_x);
+            prev_proj_is_bf16 = false;
         }
     }
     if (bf16_stream && r->n_layers > 0) {
-        dense_add_residual_kernel<<<x_blocks, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, n_x);
+        if (prev_proj_is_bf16) {
+            dense_add_residual_bf16_kernel<<<x_blocks, 256, 0, r->stream>>>(r->d_x, r->d_proj_out_bf16, n_x);
+        } else {
+            dense_add_residual_kernel<<<x_blocks, 256, 0, r->stream>>>(r->d_x, r->d_proj_out, n_x);
+        }
     }
 
     if (compute_logits == 2 && logits_out && seq_q <= GpuDenseRunner::MAX_VERIFY_K) {

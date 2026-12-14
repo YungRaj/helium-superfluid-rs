@@ -114,10 +114,17 @@ fn prefill_with_prefix_cache(
     let mut done = 0usize;
     while done < total_new {
         let end = (done + chunk_size).min(total_new);
-        logits = state
-            .model
-            .forward_infer(&suffix[done..end], &mut kv)
-            .map_err(PrefillError::Model)?;
+        if end < total_new {
+            state
+                .model
+                .forward_prefill_only(&suffix[done..end], &mut kv)
+                .map_err(PrefillError::Model)?;
+        } else {
+            logits = state
+                .model
+                .forward_infer(&suffix[done..end], &mut kv)
+                .map_err(PrefillError::Model)?;
+        }
         done = end;
         if done < total_new && !on_chunk(done, total_new) {
             let cached_len = reused + done;
@@ -287,6 +294,25 @@ impl ServeModel {
             Self::Fp32(m) => m.forward_infer_embeddings(hidden_embeds, seq_len, kv),
             Self::Q8(m) | Self::Q4(m) => m.forward_infer_embeddings(hidden_embeds, seq_len, kv),
             Self::Vlm { model, .. } => model.forward_infer_embeddings(hidden_embeds, seq_len, kv),
+        }
+    }
+
+    /// Prefill `tokens` into `kv` without computing `lm_head` logits (fast intermediate chunk path).
+    pub fn forward_prefill_only(&self, tokens: &[i32], kv: &mut KvCache) -> Result<(), String> {
+        match self {
+            Self::Q8(m) | Self::Q4(m) => m.forward_prefill_only(tokens, kv),
+            _ => {
+                let _ = self.forward_infer(tokens, kv)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Zero-logit-copy single-token greedy decode on GPU (returns `Some(next_tok)` when available).
+    pub fn forward_decode_greedy_gpu(&self, token: i32, kv: &mut KvCache) -> Option<i32> {
+        match self {
+            Self::Q8(m) | Self::Q4(m) => m.forward_decode_greedy_gpu(token, kv),
+            _ => None,
         }
     }
 
@@ -1318,11 +1344,17 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                 return;
             }
         } else {
-            for _ in 0..max_tokens {
+            let fast_greedy =
+                sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+            let mut next_tok_opt: Option<i32> = None;
+            for step in 0..max_tokens {
                 if kv.len >= state.model.config().max_seq_len {
                     break;
                 }
-                let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                let next_tok = match next_tok_opt.take() {
+                    Some(t) => t,
+                    None => sample_token(&logits, &hist, &sampler, &mut rng),
+                };
                 if stop_ids.contains(&next_tok) {
                     break;
                 }
@@ -1336,6 +1368,15 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                     &mut comp_tokens,
                 ) {
                     return;
+                }
+                if step + 1 >= max_tokens || kv.len >= state.model.config().max_seq_len {
+                    break;
+                }
+                if fast_greedy {
+                    if let Some(t) = state.model.forward_decode_greedy_gpu(next_tok, &mut kv) {
+                        next_tok_opt = Some(t);
+                        continue;
+                    }
                 }
                 let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                     break;
@@ -1390,17 +1431,32 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         let _ = stream.write_all(done_ev.as_bytes());
         let _ = stream.flush();
     } else {
+        let fast_greedy =
+            sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
         let mut gen_ids = Vec::new();
-        for _ in 0..max_tokens {
+        let mut next_tok_opt: Option<i32> = None;
+        for step in 0..max_tokens {
             if kv.len >= state.model.config().max_seq_len {
                 break;
             }
-            let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+            let next_tok = match next_tok_opt.take() {
+                Some(t) => t,
+                None => sample_token(&logits, &hist, &sampler, &mut rng),
+            };
             if stop_ids.contains(&next_tok) {
                 break;
             }
             hist.push(next_tok);
             gen_ids.push(next_tok);
+            if step + 1 >= max_tokens || kv.len >= state.model.config().max_seq_len {
+                break;
+            }
+            if fast_greedy {
+                if let Some(t) = state.model.forward_decode_greedy_gpu(next_tok, &mut kv) {
+                    next_tok_opt = Some(t);
+                    continue;
+                }
+            }
             let Ok(next_logits) = state.model.forward_infer(&[next_tok], &mut kv) else {
                 break;
             };

@@ -711,6 +711,37 @@ impl QuantizedTransformer {
         self.forward_infer_embeddings(&x, seq_q, kv_cache)
     }
 
+    /// Run incremental KV-cached prefill on `tokens` WITHOUT computing `lm_head` logits
+    /// (avoids wasted `lm_head` GEMM + 608 KB D2H copy on intermediate prefill chunks).
+    pub fn forward_prefill_only(&self, tokens: &[i32], kv_cache: &mut KvCache) -> Result<(), String> {
+        let seq_q = tokens.len();
+        if seq_q == 0 {
+            return Ok(());
+        }
+        let x = self.embed_tokens(tokens);
+        let _ = self.forward_infer_embeddings_single_chunk(&x, seq_q, kv_cache, false)?;
+        Ok(())
+    }
+
+    /// Zero-logit-copy single-token greedy decode step on GPU (returns `Some(next_tok)` when
+    /// GPU-resident embeddings + CUDA Graph argmax are available, `None` otherwise).
+    pub fn forward_decode_greedy_gpu(&self, token: i32, kv_cache: &mut KvCache) -> Option<i32> {
+        if helium_kernels::get_backend() != helium_kernels::DeviceBackend::Cuda
+            || !helium_kernels::cuda_available()
+        {
+            return None;
+        }
+        let pos_offset = kv_cache.len;
+        if pos_offset + 1 > kv_cache.max_seq_len {
+            return None;
+        }
+        let mu = self.gpu_runner.get_or_init(|| self.try_init_gpu_runner()).as_ref()?;
+        let mut runner = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let next = runner.decode_greedy(token, pos_offset)?;
+        kv_cache.len = pos_offset + 1;
+        Some(next)
+    }
+
     /// Run a single batched verification pass for `tokens` (`<= 16`) and return `[vocab_size]`
     /// logits for **every** token position (used by speculative decoding).
     pub fn forward_infer_verify(
@@ -915,6 +946,8 @@ impl QuantizedTransformer {
         if !runner.upload_head(&self.norm, (lm_kind, lm_ptr)) {
             return None;
         }
+        let emb_scale = if cfg.embed_scale { (cfg.dim as f32).sqrt() } else { 1.0 };
+        let _ = runner.upload_embeddings(&self.tok_embeddings, emb_scale);
         eprintln!(
             "[Helium CUDA] GPU-resident dense runner initialized ({} layers, dim={}, max_seq={}, format={})",
             cfg.n_layers, cfg.dim, cfg.max_seq_len, self.format.as_str()

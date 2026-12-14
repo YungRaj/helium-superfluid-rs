@@ -1898,6 +1898,16 @@ unsafe extern "C" {
         lm_kind: i32,
         lm_ptr: *const std::ffi::c_void,
     ) -> i32;
+    fn hsf_cuda_dense_upload_embeddings(
+        handle: *mut std::ffi::c_void,
+        tok_embd_f32: *const f32,
+        embed_scale: f32,
+    ) -> i32;
+    fn hsf_cuda_dense_decode_greedy(
+        handle: *mut std::ffi::c_void,
+        cur_tok: i32,
+        pos_offset: i32,
+    ) -> i32;
     fn hsf_cuda_dense_forward_chunk(
         handle: *mut std::ffi::c_void,
         hidden_embeds: *const f32,
@@ -2034,6 +2044,25 @@ impl CudaDenseRunner {
             hsf_cuda_dense_upload_head(self.handle, final_norm.as_ptr(), lm_head.0 as i32, lm_head.1)
         };
         ok != 0
+    }
+
+    /// Upload `tok_embeddings` (`[vocab_size, dim]` FP32) to VRAM as BF16 for zero-copy GPU decode.
+    pub fn upload_embeddings(&mut self, tok_embeddings: &[f32], embed_scale: f32) -> bool {
+        let ok = unsafe {
+            hsf_cuda_dense_upload_embeddings(self.handle, tok_embeddings.as_ptr(), embed_scale)
+        };
+        ok != 0
+    }
+
+    /// Execute one zero-logit-copy single-token greedy decode step inside a single CUDA Graph:
+    /// GPU BF16 embedding lookup -> all layers -> lm_head -> GPU argmax -> 4-byte token ID D2H.
+    pub fn decode_greedy(&mut self, cur_tok: i32, pos_offset: usize) -> Option<i32> {
+        let next = unsafe { hsf_cuda_dense_decode_greedy(self.handle, cur_tok, pos_offset as i32) };
+        if next >= 0 {
+            Some(next)
+        } else {
+            None
+        }
     }
 
     /// Execute one GPU-resident prefill chunk (`seq_q >= 1`) or decode step (`seq_q == 1`) at

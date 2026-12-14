@@ -301,6 +301,8 @@ int32_t hsf_cuda_attn_bench(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t
 void* hsf_cuda_dense_create(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, float) { return nullptr; }
 int32_t hsf_cuda_dense_upload_layer(void*, int32_t, const float*, const float*, const float*, const float*, const float*, const float*, const float*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*) { return 0; }
 int32_t hsf_cuda_dense_upload_head(void*, const float*, int32_t, const void*) { return 0; }
+int32_t hsf_cuda_dense_upload_embeddings(void*, const float*, float) { return 0; }
+int32_t hsf_cuda_dense_decode_greedy(void*, int32_t, int32_t) { return -1; }
 int32_t hsf_cuda_dense_forward_chunk(void*, const float*, int32_t, int32_t, int32_t, float*) { return 0; }
 void hsf_cuda_dense_destroy(void*) {}
 }

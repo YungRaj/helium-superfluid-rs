@@ -10,6 +10,8 @@ path = "src/main.rs"
 [features]
 # Real CUDA kernels for `helium moe --backend cuda` (Qwen3-MoE GPU runtime).
 cuda = ["helium-moe/cuda", "helium-kernels/cuda"]
+# Apple Silicon Metal GPU kernels (macOS only; no-op on other platforms).
+metal = ["helium-kernels/metal"]
 
 [dependencies]
 helium-kernels = { path = "../helium-kernels" }

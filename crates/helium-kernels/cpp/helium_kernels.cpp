@@ -91,15 +91,15 @@ public:
     int size() const { return num_threads_; }
 
     template <typename Fn>
-    void parallel_for(int32_t total, Fn&& fn) {
+    void parallel_for(int32_t total, Fn&& fn, int32_t min_parallel = 64) {
         if (total <= 0) return;
-        if (num_threads_ <= 1 || total < 64) {
+        if (num_threads_ <= 1 || total < min_parallel) {
             fn(0, total);
             return;
         }
         std::lock_guard<std::mutex> exec_lk(exec_mu_);
         int active = std::min(num_threads_, static_cast<int>(total));
-        std::latch done_latch(active);
+        std::latch done_latch(num_threads_);
 
         auto run_chunk = [&](int tid) {
             if (tid < active) {
@@ -109,8 +109,8 @@ public:
                 if (start < end) {
                     fn(start, end);
                 }
-                done_latch.count_down();
             }
+            done_latch.count_down();
         };
 
         {
@@ -1483,8 +1483,9 @@ void hsf_causal_gqa_fwd(
     if (seq_q >= 16) {
         constexpr int32_t BQ = 64;
         constexpr int32_t BKV = 256;
-        int32_t total_bh = batch * n_heads;
-        global_pool().parallel_for(total_bh, [&](int32_t bh0, int32_t bh1) {
+        int32_t n_q_blks = (seq_q + BQ - 1) / BQ;
+        int32_t total_tasks = batch * n_heads * n_q_blks;
+        global_pool().parallel_for(total_tasks, [&](int32_t t0, int32_t t1) {
             std::vector<float> q_blk(static_cast<size_t>(BQ) * head_dim);
             std::vector<float> k_blk(static_cast<size_t>(BKV) * head_dim);
             std::vector<float> v_blk(static_cast<size_t>(BKV) * head_dim);
@@ -1493,94 +1494,95 @@ void hsf_causal_gqa_fwd(
             std::vector<float> row_m(BQ);
             std::vector<float> row_l(BQ);
 
-            for (int32_t bh = bh0; bh < bh1; ++bh) {
+            for (int32_t task = t0; task < t1; ++task) {
+                int32_t qb = task % n_q_blks;
+                int32_t bh = task / n_q_blks;
                 int32_t b = bh / n_heads;
                 int32_t h = bh % n_heads;
                 int32_t kvh = h / group_size;
 
-                for (int32_t q0 = 0; q0 < seq_q; q0 += BQ) {
-                    int32_t bq = std::min(BQ, seq_q - q0);
-                    int32_t max_kv_blk = std::min(seq_kv, pos_offset + q0 + bq);
+                int32_t q0 = qb * BQ;
+                int32_t bq = std::min(BQ, seq_q - q0);
+                int32_t max_kv_blk = std::min(seq_kv, pos_offset + q0 + bq);
 
-                    // Pack Q_blk [bq, head_dim]
-                    for (int32_t i = 0; i < bq; ++i) {
-                        const float* qp = q + ((b * seq_q + q0 + i) * n_heads + h) * head_dim;
-                        std::memcpy(q_blk.data() + static_cast<size_t>(i) * head_dim, qp, sizeof(float) * head_dim);
-                    }
-                    std::fill(o_blk.begin(), o_blk.begin() + static_cast<size_t>(bq) * head_dim, 0.0f);
-                    std::fill(row_m.begin(), row_m.begin() + bq, -1e30f);
-                    std::fill(row_l.begin(), row_l.begin() + bq, 0.0f);
+                // Pack Q_blk [bq, head_dim]
+                for (int32_t i = 0; i < bq; ++i) {
+                    const float* qp = q + ((b * seq_q + q0 + i) * n_heads + h) * head_dim;
+                    std::memcpy(q_blk.data() + static_cast<size_t>(i) * head_dim, qp, sizeof(float) * head_dim);
+                }
+                std::fill(o_blk.begin(), o_blk.begin() + static_cast<size_t>(bq) * head_dim, 0.0f);
+                std::fill(row_m.begin(), row_m.begin() + bq, -1e30f);
+                std::fill(row_l.begin(), row_l.begin() + bq, 0.0f);
 
-                    for (int32_t k0 = 0; k0 < max_kv_blk; k0 += BKV) {
-                        int32_t bkv = std::min(BKV, max_kv_blk - k0);
-                        // Pack K_blk, V_blk [bkv, head_dim]
-                        for (int32_t j = 0; j < bkv; ++j) {
-                            const float* kp = k + ((b * seq_kv + k0 + j) * n_kv_heads + kvh) * head_dim;
-                            const float* vp = v + ((b * seq_kv + k0 + j) * n_kv_heads + kvh) * head_dim;
-                            std::memcpy(k_blk.data() + static_cast<size_t>(j) * head_dim, kp, sizeof(float) * head_dim);
-                            std::memcpy(v_blk.data() + static_cast<size_t>(j) * head_dim, vp, sizeof(float) * head_dim);
-                        }
-
-                        // S = scale * Q_blk @ K_blk^T  -> [bq, bkv]
-                        cblas_sgemm(
-                            CblasRowMajor, CblasNoTrans, CblasTrans,
-                            bq, bkv, head_dim,
-                            scale, q_blk.data(), head_dim, k_blk.data(), head_dim,
-                            0.0f, s_blk.data(), bkv
-                        );
-
-                        // Causal mask + online softmax per query row
-                        for (int32_t i = 0; i < bq; ++i) {
-                            int32_t q_pos = pos_offset + q0 + i;
-                            float* s_row = s_blk.data() + static_cast<size_t>(i) * bkv;
-                            int32_t valid = std::min(bkv, std::max(0, q_pos - k0 + 1));
-                            float blk_max = -1e30f;
-                            for (int32_t j = 0; j < valid; ++j) {
-                                if (s_row[j] > blk_max) blk_max = s_row[j];
-                            }
-                            float new_m = std::max(row_m[i], blk_max);
-                            float alpha = std::exp(row_m[i] - new_m);
-                            float sum_p = 0.0f;
-                            for (int32_t j = 0; j < valid; ++j) {
-                                float p = std::exp(s_row[j] - new_m);
-                                s_row[j] = p;
-                                sum_p += p;
-                            }
-                            for (int32_t j = valid; j < bkv; ++j) {
-                                s_row[j] = 0.0f;
-                            }
-                            if (alpha != 1.0f) {
-                                float* o_row = o_blk.data() + static_cast<size_t>(i) * head_dim;
-                                for (int32_t d = 0; d < head_dim; ++d) o_row[d] *= alpha;
-                            }
-                            row_l[i] = row_l[i] * alpha + sum_p;
-                            row_m[i] = new_m;
-                        }
-
-                        // O_blk += P @ V_blk  -> [bq, head_dim]
-                        cblas_sgemm(
-                            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                            bq, head_dim, bkv,
-                            1.0f, s_blk.data(), bkv, v_blk.data(), head_dim,
-                            1.0f, o_blk.data(), head_dim
-                        );
+                for (int32_t k0 = 0; k0 < max_kv_blk; k0 += BKV) {
+                    int32_t bkv = std::min(BKV, max_kv_blk - k0);
+                    // Pack K_blk, V_blk [bkv, head_dim]
+                    for (int32_t j = 0; j < bkv; ++j) {
+                        const float* kp = k + ((b * seq_kv + k0 + j) * n_kv_heads + kvh) * head_dim;
+                        const float* vp = v + ((b * seq_kv + k0 + j) * n_kv_heads + kvh) * head_dim;
+                        std::memcpy(k_blk.data() + static_cast<size_t>(j) * head_dim, kp, sizeof(float) * head_dim);
+                        std::memcpy(v_blk.data() + static_cast<size_t>(j) * head_dim, vp, sizeof(float) * head_dim);
                     }
 
-                    // Normalize and write out
+                    // S = scale * Q_blk @ K_blk^T  -> [bq, bkv]
+                    cblas_sgemm(
+                        CblasRowMajor, CblasNoTrans, CblasTrans,
+                        bq, bkv, head_dim,
+                        scale, q_blk.data(), head_dim, k_blk.data(), head_dim,
+                        0.0f, s_blk.data(), bkv
+                    );
+
+                    // Causal mask + online softmax per query row
                     for (int32_t i = 0; i < bq; ++i) {
-                        float inv_l = (row_l[i] > 0.0f) ? (1.0f / row_l[i]) : 0.0f;
-                        const float* o_row = o_blk.data() + static_cast<size_t>(i) * head_dim;
-                        float* dst = out + ((b * seq_q + q0 + i) * n_heads + h) * head_dim;
-                        for (int32_t d = 0; d < head_dim; ++d) {
-                            dst[d] = o_row[d] * inv_l;
+                        int32_t q_pos = pos_offset + q0 + i;
+                        float* s_row = s_blk.data() + static_cast<size_t>(i) * bkv;
+                        int32_t valid = std::min(bkv, std::max(0, q_pos - k0 + 1));
+                        float blk_max = -1e30f;
+                        for (int32_t j = 0; j < valid; ++j) {
+                            if (s_row[j] > blk_max) blk_max = s_row[j];
                         }
-                        if (lse) {
-                            lse[(b * n_heads + h) * seq_q + q0 + i] = row_m[i] + std::log(std::max(row_l[i], 1e-30f));
+                        float new_m = std::max(row_m[i], blk_max);
+                        float alpha = std::exp(row_m[i] - new_m);
+                        float sum_p = 0.0f;
+                        for (int32_t j = 0; j < valid; ++j) {
+                            float p = std::exp(s_row[j] - new_m);
+                            s_row[j] = p;
+                            sum_p += p;
                         }
+                        for (int32_t j = valid; j < bkv; ++j) {
+                            s_row[j] = 0.0f;
+                        }
+                        if (alpha != 1.0f) {
+                            float* o_row = o_blk.data() + static_cast<size_t>(i) * head_dim;
+                            for (int32_t d = 0; d < head_dim; ++d) o_row[d] *= alpha;
+                        }
+                        row_l[i] = row_l[i] * alpha + sum_p;
+                        row_m[i] = new_m;
+                    }
+
+                    // O_blk += P @ V_blk  -> [bq, head_dim]
+                    cblas_sgemm(
+                        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        bq, head_dim, bkv,
+                        1.0f, s_blk.data(), bkv, v_blk.data(), head_dim,
+                        1.0f, o_blk.data(), head_dim
+                    );
+                }
+
+                // Normalize and write out
+                for (int32_t i = 0; i < bq; ++i) {
+                    float inv_l = (row_l[i] > 0.0f) ? (1.0f / row_l[i]) : 0.0f;
+                    const float* o_row = o_blk.data() + static_cast<size_t>(i) * head_dim;
+                    float* dst = out + ((b * seq_q + q0 + i) * n_heads + h) * head_dim;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        dst[d] = o_row[d] * inv_l;
+                    }
+                    if (lse) {
+                        lse[(b * n_heads + h) * seq_q + q0 + i] = row_m[i] + std::log(std::max(row_l[i], 1e-30f));
                     }
                 }
             }
-        });
+        }, 2);
         return;
     }
 #endif
@@ -1627,7 +1629,7 @@ void hsf_causal_gqa_fwd(
                 lse[(b * n_heads + h) * seq_q + sq] = m + std::log(std::max(l, 1e-30f));
             }
         }
-    });
+    }, 2);
 }
 
 void hsf_causal_gqa_bwd(

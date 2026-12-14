@@ -973,10 +973,18 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         return;
     };
     let t_pre = std::time::Instant::now();
+    let mut last_pre_log = std::time::Instant::now();
     let (mut kv, mut logits, reused, new_prefill) = match prefill_with_prefix_cache(
         state,
         &hist,
         |done, total| {
+            if total >= 2048 && (done % 2048 == 0 || last_pre_log.elapsed().as_secs() >= 15) {
+                eprintln!(
+                    "[Helium Serve] /v1/responses prefill {done}/{total} new tok ({:.1}s)...",
+                    t_pre.elapsed().as_secs_f64()
+                );
+                last_pre_log = std::time::Instant::now();
+            }
             if !is_stream {
                 return true;
             }
@@ -1064,29 +1072,31 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             full_text.push_str(&piece);
             pending.push_str(&piece);
             if !buffering_tool {
+                let in_think = full_text.contains("<think>") && !full_text.contains("</think>");
                 let p_trim = pending.trim_start();
-                let partial_tool_tag = pending.ends_with('<')
-                    || pending.ends_with("<|")
-                    || pending.ends_with("<t")
-                    || pending.ends_with("<to")
-                    || pending.ends_with("<too")
-                    || pending.ends_with("<tool")
-                    || pending.ends_with("<tool_")
-                    || pending.ends_with("<tool_c")
-                    || pending.ends_with("<tool_ca")
-                    || pending.ends_with("<tool_cal")
-                    || pending.ends_with("<tool_call")
-                    || pending.ends_with('`');
-                if p_trim.starts_with('{')
-                    || pending.contains("<tool_call>")
-                    || pending.contains("<|tool_call|>")
-                    || pending.contains("[TOOL_CALLS]")
-                    || pending.contains("<|python_tag|>")
-                    || pending.contains("<｜tool")
-                    || pending.contains("```")
+                let partial_tool_tag = !in_think
+                    && (pending.ends_with('<')
+                        || pending.ends_with("<|")
+                        || pending.ends_with("<t")
+                        || pending.ends_with("<to")
+                        || pending.ends_with("<too")
+                        || pending.ends_with("<tool")
+                        || pending.ends_with("<tool_")
+                        || pending.ends_with("<tool_c")
+                        || pending.ends_with("<tool_ca")
+                        || pending.ends_with("<tool_cal")
+                        || pending.ends_with("<tool_call"));
+                if !in_think
+                    && (pending.contains("<tool_call>")
+                        || pending.contains("<|tool_call|>")
+                        || pending.contains("[TOOL_CALLS]")
+                        || pending.contains("<|python_tag|>")
+                        || pending.contains("<｜tool")
+                        || p_trim.starts_with("{\"name\"")
+                        || p_trim.starts_with("{\n  \"name\""))
                 {
                     buffering_tool = true;
-                } else if !partial_tool_tag && !p_trim.is_empty() {
+                } else if !partial_tool_tag && !pending.is_empty() {
                     let delta_ev = format!(
                         "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-hsf\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
                         json_escape(&pending)

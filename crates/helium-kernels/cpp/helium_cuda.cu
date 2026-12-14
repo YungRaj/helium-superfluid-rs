@@ -17,14 +17,53 @@ struct CachedWeight {
     bool dirty = false;
 };
 
+struct CachedRawWeight {
+    uint8_t* d_ptr = nullptr;
+    size_t bytes = 0;
+};
+
 struct CudaWorkspace {
     cublasHandle_t cublas = nullptr;
     void* bufs[10] = {nullptr};
     size_t caps[10] = {0};
     std::unordered_map<const float*, CachedWeight> weight_cache;
+    std::unordered_map<const uint8_t*, CachedRawWeight> raw_weight_cache;
     size_t cached_bytes = 0;
-    static constexpr size_t MAX_CACHE_BYTES = 12ULL * 1024ULL * 1024ULL * 1024ULL; // 12 GB cap
+    size_t max_cache_bytes = 0;
+    static constexpr size_t MAX_CACHE_BYTES = 12ULL * 1024ULL * 1024ULL * 1024ULL; // fallback cap
     std::mutex mu;
+
+    size_t cache_budget() {
+        if (max_cache_bytes == 0) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+                max_cache_bytes = (total_b * 3) / 4;
+            } else {
+                max_cache_bytes = MAX_CACHE_BYTES;
+            }
+        }
+        return max_cache_bytes;
+    }
+
+    uint8_t* get_or_cache_raw(const uint8_t* host_ptr, size_t bytes, int fallback_slot) {
+        auto it = raw_weight_cache.find(host_ptr);
+        if (it != raw_weight_cache.end() && it->second.bytes == bytes) {
+            return it->second.d_ptr;
+        }
+        if (cached_bytes + bytes <= cache_budget()) {
+            uint8_t* d_ptr = nullptr;
+            if (cudaMalloc(&d_ptr, bytes) == cudaSuccess) {
+                cudaMemcpy(d_ptr, host_ptr, bytes, cudaMemcpyHostToDevice);
+                raw_weight_cache[host_ptr] = CachedRawWeight{d_ptr, bytes};
+                cached_bytes += bytes;
+                return d_ptr;
+            }
+        }
+        uint8_t* d_tmp = get<uint8_t>(fallback_slot, bytes);
+        if (!d_tmp) return nullptr;
+        cudaMemcpy(d_tmp, host_ptr, bytes, cudaMemcpyHostToDevice);
+        return d_tmp;
+    }
 
     void init_cublas() {
         if (!cublas) {
@@ -882,6 +921,248 @@ __global__ void adamw_kernel(
     }
 }
 
+__device__ __forceinline__ float load_f16_le(const uint8_t* p) {
+    uint32_t bits = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+    uint32_t sign = (bits & 0x8000u) << 16;
+    uint32_t exp = (bits >> 10) & 0x1Fu;
+    uint32_t mant = bits & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return __uint_as_float(sign);
+        float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+        return sign ? -v : v;
+    }
+    if (exp == 31u) {
+        return __uint_as_float(sign | 0x7F800000u | (mant << 13));
+    }
+    return __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
+// Native GGUF Q4_K (256-elem super-blocks, 144 bytes/block) warp-per-row GEMV/small-batch GEMM.
+// Block dim: (32, 4), grid dim: ((out_dim + 3) / 4, m).
+__global__ void q4k_matvec_kernel(
+    const uint8_t* __restrict__ blocks,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim,
+    int32_t blocks_per_row
+) {
+    int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + static_cast<int32_t>(threadIdx.y);
+    int32_t mi = static_cast<int32_t>(blockIdx.y);
+    int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    if (mi >= m || n >= out_dim) return;
+
+    const float* x_row = x + static_cast<size_t>(mi) * static_cast<size_t>(in_dim);
+    size_t b_row_sb = static_cast<size_t>(n) * static_cast<size_t>(blocks_per_row);
+    float acc = 0.0f;
+
+    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const uint8_t* blk = blocks + (b_row_sb + static_cast<size_t>(sb)) * 144ULL;
+        float d = load_f16_le(blk);
+        float dmin = load_f16_le(blk + 2);
+        const uint8_t* sc = blk + 4;
+        const uint8_t* qs = blk + 16;
+        const float* x_sb = x_row + static_cast<size_t>(sb) * 256ULL;
+
+        #pragma unroll
+        for (int32_t g = 0; g < 4; ++g) {
+            int32_t j0 = 2 * g;
+            int32_t j1 = j0 + 1;
+            uint8_t sc0, m0, sc1, m1;
+            if (j0 < 4) {
+                sc0 = sc[j0] & 63u;
+                m0  = sc[j0 + 4] & 63u;
+                sc1 = sc[j1] & 63u;
+                m1  = sc[j1 + 4] & 63u;
+            } else {
+                sc0 = (sc[j0 + 4] & 0x0Fu) | ((sc[j0 - 4] >> 6) << 4);
+                m0  = (sc[j0 + 4] >> 4)    | ((sc[j0] >> 6) << 4);
+                sc1 = (sc[j1 + 4] & 0x0Fu) | ((sc[j1 - 4] >> 6) << 4);
+                m1  = (sc[j1 + 4] >> 4)    | ((sc[j1] >> 6) << 4);
+            }
+            float d1 = d * static_cast<float>(sc0);
+            float min1 = dmin * static_cast<float>(m0);
+            float d2 = d * static_cast<float>(sc1);
+            float min2 = dmin * static_cast<float>(m1);
+
+            uint8_t qbyte = qs[g * 32 + lane];
+            int32_t x_off = g * 64 + lane;
+            acc += x_sb[x_off] * (d1 * static_cast<float>(qbyte & 0x0Fu) - min1);
+            acc += x_sb[x_off + 32] * (d2 * static_cast<float>(qbyte >> 4) - min2);
+        }
+    }
+
+    acc = warp_sum_bcast(acc);
+    if (lane == 0) {
+        y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] = acc;
+    }
+}
+
+// Dequantize [tn, in_dim] Q4_K rows directly in VRAM into row-major FP32 w_tile[tn, in_dim].
+// 1 warp (32 threads) per 256-element super-block.
+__global__ void q4k_dequant_rows_kernel(
+    const uint8_t* __restrict__ blocks,
+    float* __restrict__ w_tile,
+    int32_t row_start,
+    int32_t tn,
+    int32_t blocks_per_row
+) {
+    int32_t sb_idx = static_cast<int32_t>(blockIdx.x);
+    int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    int32_t total_sb = tn * blocks_per_row;
+    if (sb_idx >= total_sb) return;
+
+    int32_t r = sb_idx / blocks_per_row;
+    int32_t sb = sb_idx % blocks_per_row;
+    size_t src_sb = (static_cast<size_t>(row_start + r) * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(sb));
+    const uint8_t* blk = blocks + src_sb * 144ULL;
+    float* dst = w_tile + (static_cast<size_t>(r) * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(sb)) * 256ULL;
+
+    float d = load_f16_le(blk);
+    float dmin = load_f16_le(blk + 2);
+    const uint8_t* sc = blk + 4;
+    const uint8_t* qs = blk + 16;
+
+    #pragma unroll
+    for (int32_t g = 0; g < 4; ++g) {
+        int32_t j0 = 2 * g;
+        int32_t j1 = j0 + 1;
+        uint8_t sc0, m0, sc1, m1;
+        if (j0 < 4) {
+            sc0 = sc[j0] & 63u;
+            m0  = sc[j0 + 4] & 63u;
+            sc1 = sc[j1] & 63u;
+            m1  = sc[j1 + 4] & 63u;
+        } else {
+            sc0 = (sc[j0 + 4] & 0x0Fu) | ((sc[j0 - 4] >> 6) << 4);
+            m0  = (sc[j0 + 4] >> 4)    | ((sc[j0] >> 6) << 4);
+            sc1 = (sc[j1 + 4] & 0x0Fu) | ((sc[j1 - 4] >> 6) << 4);
+            m1  = (sc[j1 + 4] >> 4)    | ((sc[j1] >> 6) << 4);
+        }
+        float d1 = d * static_cast<float>(sc0);
+        float min1 = dmin * static_cast<float>(m0);
+        float d2 = d * static_cast<float>(sc1);
+        float min2 = dmin * static_cast<float>(m1);
+
+        uint8_t qbyte = qs[g * 32 + lane];
+        int32_t off = g * 64 + lane;
+        dst[off]      = d1 * static_cast<float>(qbyte & 0x0Fu) - min1;
+        dst[off + 32] = d2 * static_cast<float>(qbyte >> 4) - min2;
+    }
+}
+
+// Native GGUF Q6_K (256-elem super-blocks, 210 bytes/block) warp-per-row GEMV/small-batch GEMM.
+__global__ void q6k_matvec_kernel(
+    const uint8_t* __restrict__ blocks,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim,
+    int32_t blocks_per_row
+) {
+    int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + static_cast<int32_t>(threadIdx.y);
+    int32_t mi = static_cast<int32_t>(blockIdx.y);
+    int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    if (mi >= m || n >= out_dim) return;
+
+    const float* x_row = x + static_cast<size_t>(mi) * static_cast<size_t>(in_dim);
+    size_t b_row_sb = static_cast<size_t>(n) * static_cast<size_t>(blocks_per_row);
+    int32_t is = lane >> 4; // 0 for 0..15, 1 for 16..31
+    float acc = 0.0f;
+
+    for (int32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const uint8_t* blk = blocks + (b_row_sb + static_cast<size_t>(sb)) * 210ULL;
+        float d = load_f16_le(blk + 208);
+        const float* x_sb = x_row + static_cast<size_t>(sb) * 256ULL;
+        float sb_acc = 0.0f;
+
+        #pragma unroll
+        for (int32_t half_idx = 0; half_idx < 2; ++half_idx) {
+            const uint8_t* ql = blk + half_idx * 64;
+            const uint8_t* qh = blk + 128 + half_idx * 32;
+            int32_t sc_off = 192 + half_idx * 8;
+            const float* x_h = x_sb + half_idx * 128;
+
+            uint8_t ql0 = ql[lane];
+            uint8_t ql1 = ql[lane + 32];
+            uint8_t qhv = qh[lane];
+
+            int32_t q1 = static_cast<int32_t>((ql0 & 0x0Fu) | ((qhv & 3u) << 4)) - 32;
+            int32_t q2 = static_cast<int32_t>((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
+            int32_t q3 = static_cast<int32_t>((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32;
+            int32_t q4 = static_cast<int32_t>((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32;
+
+            float s1 = static_cast<float>(static_cast<int8_t>(blk[sc_off + is]));
+            float s2 = static_cast<float>(static_cast<int8_t>(blk[sc_off + is + 2]));
+            float s3 = static_cast<float>(static_cast<int8_t>(blk[sc_off + is + 4]));
+            float s4 = static_cast<float>(static_cast<int8_t>(blk[sc_off + is + 6]));
+
+            sb_acc += x_h[lane]      * (s1 * static_cast<float>(q1));
+            sb_acc += x_h[lane + 32] * (s2 * static_cast<float>(q2));
+            sb_acc += x_h[lane + 64] * (s3 * static_cast<float>(q3));
+            sb_acc += x_h[lane + 96] * (s4 * static_cast<float>(q4));
+        }
+        acc += d * sb_acc;
+    }
+
+    acc = warp_sum_bcast(acc);
+    if (lane == 0) {
+        y[static_cast<size_t>(mi) * static_cast<size_t>(out_dim) + static_cast<size_t>(n)] = acc;
+    }
+}
+
+// Dequantize [tn, in_dim] Q6_K rows directly in VRAM into row-major FP32 w_tile[tn, in_dim].
+__global__ void q6k_dequant_rows_kernel(
+    const uint8_t* __restrict__ blocks,
+    float* __restrict__ w_tile,
+    int32_t row_start,
+    int32_t tn,
+    int32_t blocks_per_row
+) {
+    int32_t sb_idx = static_cast<int32_t>(blockIdx.x);
+    int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
+    int32_t total_sb = tn * blocks_per_row;
+    if (sb_idx >= total_sb) return;
+
+    int32_t r = sb_idx / blocks_per_row;
+    int32_t sb = sb_idx % blocks_per_row;
+    size_t src_sb = (static_cast<size_t>(row_start + r) * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(sb));
+    const uint8_t* blk = blocks + src_sb * 210ULL;
+    float* dst = w_tile + (static_cast<size_t>(r) * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(sb)) * 256ULL;
+
+    float d = load_f16_le(blk + 208);
+    int32_t is = lane >> 4;
+
+    #pragma unroll
+    for (int32_t half_idx = 0; half_idx < 2; ++half_idx) {
+        const uint8_t* ql = blk + half_idx * 64;
+        const uint8_t* qh = blk + 128 + half_idx * 32;
+        int32_t sc_off = 192 + half_idx * 8;
+        float* dst_h = dst + half_idx * 128;
+
+        uint8_t ql0 = ql[lane];
+        uint8_t ql1 = ql[lane + 32];
+        uint8_t qhv = qh[lane];
+
+        int32_t q1 = static_cast<int32_t>((ql0 & 0x0Fu) | ((qhv & 3u) << 4)) - 32;
+        int32_t q2 = static_cast<int32_t>((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
+        int32_t q3 = static_cast<int32_t>((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32;
+        int32_t q4 = static_cast<int32_t>((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32;
+
+        float s1 = d * static_cast<float>(static_cast<int8_t>(blk[sc_off + is]));
+        float s2 = d * static_cast<float>(static_cast<int8_t>(blk[sc_off + is + 2]));
+        float s3 = d * static_cast<float>(static_cast<int8_t>(blk[sc_off + is + 4]));
+        float s4 = d * static_cast<float>(static_cast<int8_t>(blk[sc_off + is + 6]));
+
+        dst_h[lane]      = s1 * static_cast<float>(q1);
+        dst_h[lane + 32] = s2 * static_cast<float>(q2);
+        dst_h[lane + 64] = s3 * static_cast<float>(q3);
+        dst_h[lane + 96] = s4 * static_cast<float>(q4);
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -1208,6 +1489,122 @@ int32_t hsf_cuda_cross_entropy_fwd_bwd(
     delete[] h_rl;
     if (loss_out) *loss_out = static_cast<float>(sum_loss / static_cast<double>(valid_count));
     if (dlogits && d_dlogits) cudaMemcpy(dlogits, d_dlogits, nl * sizeof(float), cudaMemcpyDeviceToHost);
+    return 1;
+}
+
+int32_t helium_cuda_q4k_matmul(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    if (m <= 0 || out_dim <= 0 || in_dim <= 0 || (in_dim % 256) != 0) return 0;
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+
+    int32_t blocks_per_row = in_dim / 256;
+    size_t weight_bytes = static_cast<size_t>(out_dim) * static_cast<size_t>(blocks_per_row) * 144ULL;
+    size_t nx = static_cast<size_t>(m) * static_cast<size_t>(in_dim);
+    size_t ny = static_cast<size_t>(m) * static_cast<size_t>(out_dim);
+
+    uint8_t* d_blocks = ws.get_or_cache_raw(blocks, weight_bytes, 5);
+    float* d_x = ws.get<float>(0, nx);
+    float* d_y = ws.get<float>(2, ny);
+    if (!d_blocks || !d_x || !d_y) return 0;
+
+    cudaMemcpy(d_x, x, nx * sizeof(float), cudaMemcpyHostToDevice);
+
+    if (m < 8) {
+        dim3 grid((out_dim + 3) / 4, m);
+        dim3 block(32, 4);
+        q4k_matvec_kernel<<<grid, block>>>(d_blocks, d_x, d_y, m, out_dim, in_dim, blocks_per_row);
+    } else {
+        ws.init_cublas();
+        constexpr int32_t TILE_N = 1024;
+        int32_t tile_n = std::min(TILE_N, out_dim);
+        float* d_w_tile = ws.get<float>(1, static_cast<size_t>(tile_n) * static_cast<size_t>(in_dim));
+        if (!d_w_tile) return 0;
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        for (int32_t n0 = 0; n0 < out_dim; n0 += TILE_N) {
+            int32_t tn = std::min(TILE_N, out_dim - n0);
+            int32_t total_sb = tn * blocks_per_row;
+            q4k_dequant_rows_kernel<<<total_sb, 32>>>(d_blocks, d_w_tile, n0, tn, blocks_per_row);
+            cublasGemmEx(
+                ws.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                tn, m, in_dim,
+                &alpha,
+                d_w_tile, CUDA_R_32F, in_dim,
+                d_x, CUDA_R_32F, in_dim,
+                &beta,
+                d_y + n0, CUDA_R_32F, out_dim,
+                CUBLAS_COMPUTE_32F_FAST_TF32,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+        }
+    }
+
+    cudaMemcpy(y, d_y, ny * sizeof(float), cudaMemcpyDeviceToHost);
+    return 1;
+}
+
+int32_t helium_cuda_q6k_matmul(
+    const uint8_t* blocks,
+    const float* x,
+    float* y,
+    int32_t m,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    if (m <= 0 || out_dim <= 0 || in_dim <= 0 || (in_dim % 256) != 0) return 0;
+    auto& ws = cuda_ws();
+    std::lock_guard<std::mutex> lk(ws.mu);
+
+    int32_t blocks_per_row = in_dim / 256;
+    size_t weight_bytes = static_cast<size_t>(out_dim) * static_cast<size_t>(blocks_per_row) * 210ULL;
+    size_t nx = static_cast<size_t>(m) * static_cast<size_t>(in_dim);
+    size_t ny = static_cast<size_t>(m) * static_cast<size_t>(out_dim);
+
+    uint8_t* d_blocks = ws.get_or_cache_raw(blocks, weight_bytes, 5);
+    float* d_x = ws.get<float>(0, nx);
+    float* d_y = ws.get<float>(2, ny);
+    if (!d_blocks || !d_x || !d_y) return 0;
+
+    cudaMemcpy(d_x, x, nx * sizeof(float), cudaMemcpyHostToDevice);
+
+    if (m < 8) {
+        dim3 grid((out_dim + 3) / 4, m);
+        dim3 block(32, 4);
+        q6k_matvec_kernel<<<grid, block>>>(d_blocks, d_x, d_y, m, out_dim, in_dim, blocks_per_row);
+    } else {
+        ws.init_cublas();
+        constexpr int32_t TILE_N = 1024;
+        int32_t tile_n = std::min(TILE_N, out_dim);
+        float* d_w_tile = ws.get<float>(1, static_cast<size_t>(tile_n) * static_cast<size_t>(in_dim));
+        if (!d_w_tile) return 0;
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        for (int32_t n0 = 0; n0 < out_dim; n0 += TILE_N) {
+            int32_t tn = std::min(TILE_N, out_dim - n0);
+            int32_t total_sb = tn * blocks_per_row;
+            q6k_dequant_rows_kernel<<<total_sb, 32>>>(d_blocks, d_w_tile, n0, tn, blocks_per_row);
+            cublasGemmEx(
+                ws.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                tn, m, in_dim,
+                &alpha,
+                d_w_tile, CUDA_R_32F, in_dim,
+                d_x, CUDA_R_32F, in_dim,
+                &beta,
+                d_y + n0, CUDA_R_32F, out_dim,
+                CUBLAS_COMPUTE_32F_FAST_TF32,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+        }
+    }
+
+    cudaMemcpy(y, d_y, ny * sizeof(float), cudaMemcpyDeviceToHost);
     return 1;
 }
 

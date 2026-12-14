@@ -54,6 +54,8 @@ int32_t hsf_cuda_causal_gqa_fwd(const float*, const float*, const float*, float*
 int32_t hsf_cuda_causal_gqa_bwd(const float*, const float*, const float*, const float*, const float*, const float*, float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
 int32_t hsf_cuda_cross_entropy_fwd_bwd(const float*, const int32_t*, float*, float*, int32_t*, int32_t, int32_t, int32_t);
 int32_t hsf_cuda_adamw_step(float*, const float*, float*, float*, int32_t, float, float, float, float, float, float, float, float);
+int32_t helium_cuda_q4k_matmul(const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
+int32_t helium_cuda_q6k_matmul(const uint8_t*, const float*, float*, int32_t, int32_t, int32_t);
 }
 #endif
 
@@ -1030,6 +1032,12 @@ void helium_q4k_matmul_f32(
     int32_t blocks_per_row = in_dim / 256;
     size_t row_bytes = static_cast<size_t>(blocks_per_row) * 144;
 
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available()) {
+        if (helium_cuda_q4k_matmul(blocks, x, y, m, out_dim, in_dim)) return;
+    }
+#endif
+
 #if defined(HELIUM_USE_ACCELERATE)
     // Tiled AMX/BLAS prefill: dequantize 256 output rows at a time into L2-resident scratch
     // and run cblas_sgemm so weights are read once instead of m times (~50-100x faster prefill).
@@ -1105,6 +1113,12 @@ void helium_q6k_matmul_f32(
 
     int32_t blocks_per_row = in_dim / 256;
     size_t row_bytes = static_cast<size_t>(blocks_per_row) * 210;
+
+#if defined(HELIUM_USE_CUDA)
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available()) {
+        if (helium_cuda_q6k_matmul(blocks, x, y, m, out_dim, in_dim)) return;
+    }
+#endif
 
 #if defined(HELIUM_USE_ACCELERATE)
     if (m >= 8) {
@@ -1471,7 +1485,8 @@ void hsf_causal_gqa_fwd(
     float scale
 ) {
 #if defined(HELIUM_USE_CUDA)
-    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available() && batch * seq_q * n_heads >= 1024) {
+    if (g_backend.load(std::memory_order_relaxed) == 2 && hsf_cuda_available()
+        && (batch * seq_q * n_heads >= 1024 || static_cast<int64_t>(batch) * seq_q * n_heads * seq_kv >= 32768)) {
         if (hsf_cuda_causal_gqa_fwd(q, k, v, out, lse, batch, seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset, scale)) return;
     }
 #endif

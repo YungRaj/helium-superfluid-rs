@@ -706,11 +706,72 @@ impl RagIndex {
             .collect())
     }
 
+    /// Split a multi-part question ("Explain A and B, and why C ...") into sub-queries so each part gets
+    /// its own retrieval. Returns the full query first, then the parts (only parts with >= 3 words).
+    fn sub_queries(query: &str) -> Vec<String> {
+        let mut parts: Vec<String> = vec![query.to_string()];
+        let lowered = query.replace('\n', " ");
+        let mut pieces: Vec<String> = vec![lowered];
+        for sep in [", and why ", " and why ", "; ", "? ", ", and how ", " and how ", ", and "] {
+            pieces = pieces
+                .iter()
+                .flat_map(|p| p.split(sep).map(|s| s.to_string()).collect::<Vec<_>>())
+                .collect();
+        }
+        for p in pieces {
+            let p = p.trim().trim_end_matches(['?', '.']).to_string();
+            if p.split_whitespace().count() >= 3 && !parts.contains(&p) {
+                parts.push(p);
+            }
+        }
+        parts
+    }
+
     /// Format top-k retrieved chunks into a compact context block for prompt augmentation.
     pub fn format_context(&self, query: &str, top_k: usize, max_total_chars: usize) -> String {
-        let hits = self.search(query, top_k);
-        if hits.is_empty() {
-            return String::new();
+        self.format_context_min(query, top_k, max_total_chars, 0.0).0
+    }
+
+    /// Like [`format_context`](Self::format_context), but returns an empty context when the best hit
+    /// scores below `min_score` (so off-topic questions get no injected context). Also returns the best
+    /// hit score for logging / threshold calibration.
+    pub fn format_context_min(
+        &self,
+        query: &str,
+        top_k: usize,
+        max_total_chars: usize,
+        min_score: f32,
+    ) -> (String, f32) {
+        // Retrieve separately for each part of a multi-part question, then interleave the ranked lists
+        // round-robin so every part is represented. Keep at most 2 chunks per source file so one long
+        // document cannot fill every slot.
+        let subs = Self::sub_queries(query);
+        let lists: Vec<Vec<RagHit>> = subs.iter().map(|q| self.search(q, (top_k * 4).max(16))).collect();
+        let best = lists.iter().filter_map(|l| l.first()).map(|h| h.score).fold(0.0f32, f32::max);
+        if lists.iter().all(|l| l.is_empty()) || best < min_score {
+            return (String::new(), best);
+        }
+        let mut per_source: HashMap<String, usize> = HashMap::new();
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut hits = Vec::with_capacity(top_k);
+        let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+        'outer: for rank in 0..max_len {
+            for l in &lists {
+                let Some(hit) = l.get(rank) else { continue };
+                if seen.contains(&hit.chunk.id) {
+                    continue;
+                }
+                let cnt = per_source.entry(hit.chunk.source.clone()).or_insert(0);
+                if *cnt >= 2 {
+                    continue;
+                }
+                *cnt += 1;
+                seen.insert(hit.chunk.id);
+                hits.push(hit.clone());
+                if hits.len() >= top_k {
+                    break 'outer;
+                }
+            }
         }
         let mut out = String::from("\n[Retrieved Context]\n");
         let mut used = out.len();
@@ -731,7 +792,7 @@ impl RagIndex {
             out.push_str(&entry);
         }
         out.push_str("[/Retrieved Context]\n");
-        out
+        (out, best)
     }
 
     /// Serializes the index to a binary `HSFRAG01` (hashed-only) or `HSFRAG02` (neural embeddings) file.
@@ -900,6 +961,55 @@ fn read_str<R: Read>(r: &mut R) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_format_context_caps_two_chunks_per_source() {
+        let dir = std::env::temp_dir().join(format!("hsf_rag_div_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One long doc about kalloc_type (many chunks) and one short doc about kfd PUAF.
+        let mut long = String::new();
+        for i in 0..12 {
+            long.push_str(&format!("Section {i}: kalloc_type zone heap isolation kalloc_type zone.\n\n"));
+            long.push_str(&"padding text for chunking. ".repeat(20));
+            long.push_str("\n\n");
+        }
+        std::fs::write(dir.join("sear_kalloc_type.md"), long).unwrap();
+        std::fs::write(dir.join("kfd_readme.md"), "kfd uses PUAF physical use-after-free to bypass kalloc_type zone isolation.").unwrap();
+        let idx = RagIndex::build_from_path(&dir, 400).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let ctx = idx.format_context("kalloc_type zone isolation and kfd PUAF", 6, 20_000);
+        assert!(ctx.contains("kfd_readme.md"), "second source must be retrieved:\n{ctx}");
+        assert!(ctx.matches("sear_kalloc_type.md").count() <= 2, "at most 2 chunks per file:\n{ctx}");
+    }
+
+    #[test]
+    fn test_format_context_multi_part_question_covers_each_part() {
+        let dir = std::env::temp_dir().join(format!("hsf_rag_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Many strong matches for the first half of the question...
+        for i in 0..6 {
+            std::fs::write(
+                dir.join(format!("heap_{i}.md")),
+                format!("kalloc_type ipc_kmsg data submap splitting heap UAF type confusion primitives note {i}."),
+            )
+            .unwrap();
+        }
+        // ...and one document for the second half.
+        std::fs::write(dir.join("kfd_puaf.md"), "A PUAF is a physical use-after-free: a dangling PTE to a freed physical page, as used by kfd.").unwrap();
+        let idx = RagIndex::build_from_path(&dir, 400).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let q = "Explain how kalloc_type and ipc_kmsg data-submap splitting neutralize classic XNU heap UAF/type-confusion primitives, and why a PUAF (like in kfd) bypasses kalloc_type";
+        let ctx = idx.format_context(q, 4, 20_000);
+        assert!(ctx.contains("kfd_puaf.md"), "the PUAF part of the question must get its own retrieval:\n{ctx}");
+        // Relevance threshold: an off-topic question gets no context; an on-topic one does.
+        let (on, best_on) = idx.format_context_min(q, 4, 20_000, 0.2);
+        assert!(!on.is_empty() && best_on >= 0.2, "on-topic best={best_on}");
+        let (off, best_off) = idx.format_context_min("Read Cargo.toml and list workspace crates", 4, 20_000, best_on);
+        assert!(off.is_empty(), "off-topic must be filtered (best={best_off}, threshold={best_on})");
+    }
 
     #[test]
     fn test_neural_rag_roundtrip_and_semantic_beats_lexical_mismatch() {

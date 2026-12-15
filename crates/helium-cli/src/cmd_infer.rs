@@ -166,6 +166,70 @@ fn tokenizer_to_gguf(tok: &Tokenizer, model_vocab_size: usize) -> GgufTokenizer 
     }
 }
 
+/// Merge a `helium moe` LoRA/QLoRA adapter (`adapter.safetensors`, `format=helium-moe-lora`) into a
+/// dense model's FP32 weights in place: `W[out, in] += (alpha / r) * B[out, r] @ A[r, in]`.
+/// Returns `(r, alpha, merged_module_count)`.
+pub(crate) fn merge_moe_lora_adapter(
+    model: &mut Transformer,
+    adapter_path: &std::path::Path,
+) -> Result<(usize, f32, usize), String> {
+    let f = helium_moe::st::StFile::open(adapter_path)?;
+    if f.metadata.get("format").map(String::as_str) != Some("helium-moe-lora") {
+        return Err(format!("{}: not a helium-moe-lora adapter", adapter_path.display()));
+    }
+    let r: usize = f.metadata.get("r").and_then(|s| s.parse().ok()).ok_or("adapter: missing r")?;
+    let alpha: f32 = f.metadata.get("alpha").and_then(|s| s.parse().ok()).ok_or("adapter: missing alpha")?;
+    let scale = alpha / r.max(1) as f32;
+    let mut merged = 0usize;
+    for (i, layer) in model.layers.iter_mut().enumerate() {
+        let targets: [(&str, &mut helium_core::Tensor); 7] = [
+            ("self_attn.q_proj", &mut layer.wq),
+            ("self_attn.k_proj", &mut layer.wk),
+            ("self_attn.v_proj", &mut layer.wv),
+            ("self_attn.o_proj", &mut layer.wo),
+            ("mlp.gate_proj", &mut layer.w_gate),
+            ("mlp.up_proj", &mut layer.w_up),
+            ("mlp.down_proj", &mut layer.w_down),
+        ];
+        for (suffix, w) in targets {
+            let base = format!("model.layers.{i}.{suffix}");
+            let (a_name, b_name) = (format!("{base}.lora_A"), format!("{base}.lora_B"));
+            if !f.tensors.contains_key(&a_name) || !f.tensors.contains_key(&b_name) {
+                continue;
+            }
+            let a = f.read_f32(&a_name)?;
+            let b = f.read_f32(&b_name)?;
+            let (out_dim, in_dim) = (w.shape[0], w.shape[1]);
+            if a.len() != r * in_dim || b.len() != out_dim * r {
+                return Err(format!(
+                    "LoRA shape mismatch on {base}: A has {} (want {}), B has {} (want {})",
+                    a.len(),
+                    r * in_dim,
+                    b.len(),
+                    out_dim * r
+                ));
+            }
+            for o in 0..out_dim {
+                let w_row = &mut w.data[o * in_dim..(o + 1) * in_dim];
+                for k in 0..r {
+                    let s = scale * b[o * r + k];
+                    if s != 0.0 {
+                        let a_row = &a[k * in_dim..(k + 1) * in_dim];
+                        for (wv, av) in w_row.iter_mut().zip(a_row) {
+                            *wv += s * av;
+                        }
+                    }
+                }
+            }
+            merged += 1;
+        }
+    }
+    if merged == 0 {
+        return Err(format!("no matching LoRA tensors in {}", adapter_path.display()));
+    }
+    Ok((r, alpha, merged))
+}
+
 pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <model.gguf>")?);
     let quant_str = get_arg(args, "--quant").unwrap_or_else(|| "q8_0".into());
@@ -173,7 +237,12 @@ pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
     let model_name = get_arg(args, "--name");
 
     let t0 = Instant::now();
-    let (model, step) = load_model_from_args(args)?;
+    let (mut model, step) = load_model_from_args(args)?;
+    if let Some(p) = get_arg(args, "--peft-adapter") {
+        let p = PathBuf::from(p);
+        let (r, alpha, n) = merge_moe_lora_adapter(&mut model, &p)?;
+        println!("[Helium Export-GGUF] merged LoRA {} (r={r}, alpha={alpha}, {n} modules)", p.display());
+    }
 
     let gguf_tok = if get_arg(args, "--tok").is_some()
         || get_arg(args, "--hf-dir").is_some()
@@ -1113,6 +1182,64 @@ mod tests {
     use super::*;
     use helium_core::{ActFn, KvCache};
     use helium_tokenizer::BpeTokenizer;
+
+    #[test]
+    fn test_merge_moe_lora_adapter_matches_reference() {
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 16,
+            hidden_dim: 32,
+            n_layers: 2,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 8,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: true,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut model = Transformer::new(cfg, 7).unwrap();
+        let base_down = model.layers[1].w_down.data.clone();
+        let base_k = model.layers[1].wk.data.clone();
+        let (r, alpha) = (2usize, 4.0f32);
+        let (out_d, in_d) = (model.layers[1].w_down.shape[0], model.layers[1].w_down.shape[1]);
+        let a: Vec<f32> = (0..r * in_d).map(|i| (i as f32 * 0.37).sin() * 0.1).collect();
+        let b: Vec<f32> = (0..out_d * r).map(|i| (i as f32 * 0.11).cos() * 0.1).collect();
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".to_string(), "helium-moe-lora".to_string());
+        meta.insert("r".to_string(), r.to_string());
+        meta.insert("alpha".to_string(), alpha.to_string());
+        meta.insert("targets".to_string(), "mlp".to_string());
+        let path = std::env::temp_dir().join(format!("hsf_merge_{}.safetensors", std::process::id()));
+        helium_moe::st::write_f32_tensors(
+            &path,
+            &[
+                ("model.layers.1.mlp.down_proj.lora_A".into(), vec![r, in_d], a.clone()),
+                ("model.layers.1.mlp.down_proj.lora_B".into(), vec![out_d, r], b.clone()),
+            ],
+            &meta,
+        )
+        .unwrap();
+        let (gr, ga, n) = merge_moe_lora_adapter(&mut model, &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((gr, n), (r, 1));
+        assert!((ga - alpha).abs() < 1e-6);
+        let s = alpha / r as f32;
+        for o in [0usize, out_d - 1] {
+            for c in [0usize, in_d / 2, in_d - 1] {
+                let delta: f32 = (0..r).map(|k| b[o * r + k] * a[k * in_d + c]).sum::<f32>() * s;
+                let got = model.layers[1].w_down.data[o * in_d + c];
+                assert!((got - (base_down[o * in_d + c] + delta)).abs() < 1e-6);
+            }
+        }
+        assert_eq!(model.layers[1].wk.data, base_k, "untargeted weights must be unchanged");
+    }
 
     #[test]
     fn test_cli_gguf_flag_auto_loads_model_and_embedded_tokenizer() {

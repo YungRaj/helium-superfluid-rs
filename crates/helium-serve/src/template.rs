@@ -678,12 +678,18 @@ fn extract_tagged_blocks(text: &str, open_tag: &str, close_tag: &str, out: &mut 
             }
             rest = &after[end + close_tag.len()..];
         } else {
-            // Unclosed tag: capture trailing reasoning/block cleanly
-            let inner = after.trim();
+            // Unclosed tag: treat the rest as reasoning, but stop at the first tool-call tag so a
+            // valid `<tool_call>` emitted without closing `</think>` is still parsed as a tool call.
+            let cut = ["<tool_call>", "<|tool_call|>"]
+                .iter()
+                .filter_map(|t| after.find(t))
+                .min()
+                .unwrap_or(after.len());
+            let inner = after[..cut].trim();
             if !inner.is_empty() {
                 out.push(inner.to_string());
             }
-            rest = "";
+            rest = &after[cut..];
             break;
         }
     }
@@ -1082,6 +1088,22 @@ mod tests {
         )
         .unwrap();
         j.as_arr().unwrap().to_vec()
+    }
+
+    #[test]
+    fn test_unclosed_think_does_not_swallow_tool_call() {
+        let raw = "<think> <tool_call> {\"name\": \"attempt_completion\", \"arguments\": {\"result\": \"done\"}} </tool_call>";
+        let p = parse_assistant_output(raw);
+        assert_eq!(p.tool_calls.len(), 1, "tool call must survive an unclosed <think>: {p:?}");
+        assert_eq!(p.tool_calls[0].name, "attempt_completion");
+        let raw2 = "<think>\nplanning the answer\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.c\"}}\n</tool_call>";
+        let p2 = parse_assistant_output(raw2);
+        assert_eq!(p2.tool_calls.len(), 1);
+        assert_eq!(p2.reasoning.as_deref(), Some("planning the answer"));
+        // Unclosed think with no tool call still becomes reasoning only.
+        let p3 = parse_assistant_output("<think>\nstill thinking");
+        assert!(p3.tool_calls.is_empty());
+        assert_eq!(p3.reasoning.as_deref(), Some("still thinking"));
     }
 
     fn sample_messages() -> Vec<NormalizedMessage> {

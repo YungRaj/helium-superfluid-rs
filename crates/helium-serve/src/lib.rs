@@ -855,8 +855,42 @@ fn normalize_chat_messages(messages: &[JsonValue]) -> Vec<NormalizedMessage> {
     out
 }
 
-/// Format an OpenAI Responses API (`/v1/responses`) request into a dialect-aware prompt string.
-fn format_responses_prompt(json: &JsonValue, dialect: ModelDialect) -> String {
+/// Extract the user's actual question for RAG retrieval: prefer Roo Code's `<task>` /
+/// `<user_message>` block and drop `<environment_details>` (open files, terminals, timestamps),
+/// which otherwise dominates BM25 scoring.
+fn extract_rag_query(raw: &str) -> String {
+    for (open, close) in [("<task>", "</task>"), ("<user_message>", "</user_message>")] {
+        if let Some(s) = raw.find(open) {
+            let after = &raw[s + open.len()..];
+            if let Some(e) = after.find(close) {
+                let inner = after[..e].trim();
+                if !inner.is_empty() {
+                    return inner.to_string();
+                }
+            }
+        }
+    }
+    let mut cleaned = raw.to_string();
+    while let Some(s) = cleaned.find("<environment_details>") {
+        match cleaned[s..].find("</environment_details>") {
+            Some(e) => cleaned.replace_range(s..s + e + "</environment_details>".len(), ""),
+            None => {
+                cleaned.truncate(s);
+                break;
+            }
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+/// Format an OpenAI Responses API (`/v1/responses`) request into a dialect-aware prompt string,
+/// optionally injecting top-k RAG context retrieved for the latest real user question.
+fn format_responses_prompt(
+    json: &JsonValue,
+    dialect: ModelDialect,
+    rag: Option<&RagIndex>,
+    rag_top_k: usize,
+) -> String {
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let tools: &[JsonValue] = json
         .get("tools")
@@ -951,13 +985,41 @@ fn format_responses_prompt(json: &JsonValue, dialect: ModelDialect) -> String {
         _ => {}
     }
 
-    let extra_system = if !tools.is_empty() {
-        Some("You have direct access to the provided tools. Never ask the user to run terminal commands or paste file contents—invoke the appropriate tool directly. Use attempt_completion when finished or ask_followup_question to ask the user if those tools are available.")
-    } else {
+    let mut extra_sys_parts: Vec<String> = Vec::new();
+    if let Some(idx) = rag {
+        // Skip tool-result turns and Roo Code's automated "[ERROR] You did not use a tool" nudges.
+        let question = messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == "user")
+            .map(|m| extract_rag_query(&m.content))
+            .find(|q| !q.is_empty() && !q.starts_with("[ERROR]"));
+        if let Some(q) = question {
+            // HSF_RAG_MIN_SCORE: skip injection when the best hit is below this hybrid score (off-topic).
+            let min_score: f32 = std::env::var("HSF_RAG_MIN_SCORE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let (ctx, best) = idx.format_context_min(&q, rag_top_k.max(1), 6000, min_score);
+            if ctx.is_empty() {
+                eprintln!("[Helium Serve] RAG skipped (best={best:.3} < min={min_score:.3}) for query: {:?}", q.chars().take(100).collect::<String>());
+            } else {
+                eprintln!(
+                    "[Helium Serve] RAG injected {} bytes (best={best:.3}) for query: {:?}",
+                    ctx.len(),
+                    q.chars().take(100).collect::<String>()
+                );
+                extra_sys_parts.push(ctx);
+            }
+        }
+    }
+    if !tools.is_empty() {
+        extra_sys_parts.push("You have direct access to the provided tools. Never ask the user to run terminal commands or paste file contents—invoke the appropriate tool directly. Use attempt_completion when finished or ask_followup_question to ask the user if those tools are available.".to_string());
+    }
+    let extra_system = if extra_sys_parts.is_empty() {
         None
+    } else {
+        Some(extra_sys_parts.join("\n\n"))
     };
 
-    template::format_prompt(dialect, &messages, tools, extra_system)
+    template::format_prompt(dialect, &messages, tools, extra_system.as_deref())
 }
 
 /// Resolve parsed tool calls for `/v1/responses`, applying the Roo Code plain-text fallback
@@ -999,8 +1061,22 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         return;
     };
 
+    if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = std::path::Path::new(&dir).join(format!("responses_{ts}.json"));
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, body).is_ok() {
+            eprintln!("[Helium Serve] dumped request body -> {}", path.display());
+        }
+    }
     let dialect = state.active_dialect();
-    let prompt = format_responses_prompt(&json, dialect);
+    let prompt = format_responses_prompt(&json, dialect, state.rag.as_ref(), state.rag_top_k);
+    if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+        let path = std::path::Path::new(&dir).join("last_prompt.txt");
+        let _ = std::fs::write(&path, &prompt);
+    }
     let max_tokens = json
         .get("max_output_tokens")
         .or_else(|| json.get("max_tokens"))
@@ -1189,10 +1265,11 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             full_text.push_str(&piece);
             pending.push_str(&piece);
             if !*buffering_tool {
-                let in_think = full_text.contains("<think>") && !full_text.contains("</think>");
+                // Tool-call tags are detected even inside an unclosed <think> block: models sometimes emit
+                // `<think>\n\n<tool_call>` without closing the think block, and that call must not be
+                // streamed to the client as visible text.
                 let p_trim = pending.trim_start();
-                let partial_tool_tag = !in_think
-                    && (pending.ends_with('<')
+                let partial_tool_tag = pending.ends_with('<')
                         || pending.ends_with("<|")
                         || pending.ends_with("<t")
                         || pending.ends_with("<to")
@@ -1202,15 +1279,14 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                         || pending.ends_with("<tool_c")
                         || pending.ends_with("<tool_ca")
                         || pending.ends_with("<tool_cal")
-                        || pending.ends_with("<tool_call"));
-                if !in_think
-                    && (pending.contains("<tool_call>")
+                        || pending.ends_with("<tool_call");
+                if pending.contains("<tool_call>")
                         || pending.contains("<|tool_call|>")
                         || pending.contains("[TOOL_CALLS]")
                         || pending.contains("<|python_tag|>")
                         || pending.contains("<｜tool")
                         || p_trim.starts_with("{\"name\"")
-                        || p_trim.starts_with("{\n  \"name\""))
+                        || p_trim.starts_with("{\n  \"name\"")
                 {
                     *buffering_tool = true;
                 } else if !partial_tool_tag && !pending.is_empty() {
@@ -1445,6 +1521,9 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         }
 
         let parsed = template::parse_assistant_output(&full_text);
+        if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+            let _ = std::fs::write(std::path::Path::new(&dir).join("last_output.txt"), &full_text);
+        }
         let text_esc = json_escape(&parsed.content);
         let resolved_calls =
             resolve_responses_tool_calls(&parsed, has_attempt_completion, has_ask_followup);
@@ -1549,6 +1628,9 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             }
         }
         let raw_text = state.tok.decode(&gen_ids);
+        if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+            let _ = std::fs::write(std::path::Path::new(&dir).join("last_output.txt"), &raw_text);
+        }
         let parsed = template::parse_assistant_output(&raw_text);
         let text_esc = json_escape(&parsed.content);
         let comp_tokens = gen_ids.len();
@@ -2759,5 +2841,36 @@ mod tests {
         let raw = send_http_request(state, bad_req);
         let (status, _) = split_http_response(&raw);
         assert!(status.contains("400 Bad Request"), "unexpected status: {status}");
+    }
+
+    #[test]
+    fn test_extract_rag_query_strips_roo_environment_details() {
+        let roo = "<task>How does kalloc_type work?</task>\n<environment_details>\n# VSCode Open Tabs\ncrates/x.rs\n</environment_details>";
+        assert_eq!(extract_rag_query(roo), "How does kalloc_type work?");
+        let no_task = "Explain PPL\n<environment_details>files...</environment_details>";
+        assert_eq!(extract_rag_query(no_task), "Explain PPL");
+        assert_eq!(extract_rag_query("plain question"), "plain question");
+    }
+
+    #[test]
+    fn test_format_responses_prompt_injects_rag_for_roo_task() {
+        let dir = std::env::temp_dir().join(format!("hsf_rag_resp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("kalloc_type.md"),
+            "XNU kalloc_type isolates kernel heap allocations by type signature into randomized bucketed zones.",
+        )
+        .unwrap();
+        std::fs::write(dir.join("vscode.md"), "VSCode Open Tabs lists editor files and terminals.").unwrap();
+        let idx = RagIndex::build_from_path(&dir, 1200).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let body = r#"{"instructions":"You are Roo.","input":[{"role":"user","content":[{"type":"input_text","text":"<task>How does kalloc_type isolate the kernel heap?</task>\n<environment_details>VSCode Open Tabs VSCode Open Tabs VSCode Open Tabs</environment_details>"}]}]}"#;
+        let json = parse_json(body).unwrap();
+        let prompt = format_responses_prompt(&json, ModelDialect::Qwen, Some(&idx), 2);
+        assert!(prompt.contains("randomized bucketed zones"), "RAG chunk missing:\n{prompt}");
+        let without = format_responses_prompt(&json, ModelDialect::Qwen, None, 2);
+        assert!(!without.contains("randomized bucketed zones"));
     }
 }

@@ -132,6 +132,32 @@ pub fn encode_sft_record(o: &FormatOpts, line: &str) -> Result<Example, String> 
 
 /// Load an SFT dataset: `.jsonl` records, or any other file as plain text (every token trained, split into
 /// windows of `window` tokens).
+/// Write the first `n` examples as decoded text, wrapping trained spans in `[[T]]...[[/T]]`, so the exact
+/// training string can be diffed against the serving prompt (`--dump-examples`).
+pub fn dump_examples(path: &std::path::Path, exs: &[Example], tok: &MoeTokenizer, n: usize) -> Result<(), String> {
+    let mut out = String::new();
+    for (i, ex) in exs.iter().take(n).enumerate() {
+        out.push_str(&format!("===== example {i} ({} tokens, {} targets) =====\n", ex.tokens.len(), ex.n_targets()));
+        let mut s = 0;
+        while s < ex.tokens.len() {
+            let t = ex.train[s];
+            let mut e = s;
+            while e < ex.tokens.len() && ex.train[e] == t {
+                e += 1;
+            }
+            let text = tok.decode(&ex.tokens[s..e]);
+            if t {
+                out.push_str(&format!("[[T]]{text}[[/T]]"));
+            } else {
+                out.push_str(&text);
+            }
+            s = e;
+        }
+        out.push_str("\n\n");
+    }
+    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn load_sft(path: &std::path::Path, o: &FormatOpts, window: usize) -> Result<(Vec<Example>, usize), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = Vec::new();

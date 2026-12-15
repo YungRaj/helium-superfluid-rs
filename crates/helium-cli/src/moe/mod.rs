@@ -1103,6 +1103,10 @@ impl WithEngine for SftCmd {
             fo.system = sys.as_deref();
             let (mut exs, skipped) = data::load_sft(&a.path("--data")?, &fo, seq + 1)?;
             println!("[sft] loaded {} examples ({skipped} skipped)", exs.len());
+            if let Some(p) = a.get("--dump-examples") {
+                data::dump_examples(Path::new(&p), &exs, &eng.tok, 3)?;
+                println!("[sft] wrote first rendered examples (targets wrapped in [[T]]...[[/T]]) -> {p}");
+            }
             let eval = match a.get("--eval-data") {
                 Some(p) => data::load_sft(Path::new(&p), &fo, seq + 1)?.0,
                 None => {

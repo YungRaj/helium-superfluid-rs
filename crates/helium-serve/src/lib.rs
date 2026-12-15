@@ -1019,7 +1019,8 @@ fn format_responses_prompt(
         Some(extra_sys_parts.join("\n\n"))
     };
 
-    template::format_prompt(dialect, &messages, tools, extra_system.as_deref())
+    let prompt = template::format_prompt(dialect, &messages, tools, extra_system.as_deref());
+    template::apply_thinking_switch(dialect, prompt, template::enable_thinking_flag(json))
 }
 
 /// Resolve parsed tool calls for `/v1/responses`, applying the Roo Code plain-text fallback
@@ -1722,6 +1723,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         Some(extra_sys_parts.join("\n\n"))
     };
     let prompt = template::format_prompt(dialect, &norm_messages, tools, extra_sys.as_deref());
+    let prompt = template::apply_thinking_switch(dialect, prompt, template::enable_thinking_flag(&json));
     let max_tokens = json
         .get("max_tokens")
         .or_else(|| json.get("max_completion_tokens"))

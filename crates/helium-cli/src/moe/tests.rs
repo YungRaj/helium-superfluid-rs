@@ -2,7 +2,7 @@
 //! tiny GPU-shaped fixture model (`helium_moe::gpu::selftest::gpu_tiny_config_json`) and the tiny byte-level
 //! fixture tokenizer.
 
-use super::algo::{GrpoConfig, LossNorm};
+use super::algo::{self, GrpoConfig, LossNorm};
 use super::data::{self, FormatOpts};
 use super::engine::{Engine, ModelOpts};
 use super::reward::Reward;
@@ -95,7 +95,7 @@ fn sft_loss_decreases_and_resumes() {
     drop(f);
     let (exs, skipped) = data::load_sft(&data_path, &fo(&eng), 48).unwrap();
     assert_eq!((exs.len(), skipped), (9, 0));
-    let c = train::SftCfg { opt: opt(16, 1e-2, Some(out.clone())), batch: 3, grad_accum: 2, seq: 48, pack: false, eval_every: 8, eval_max_batches: 0 };
+    let c = train::SftCfg { opt: opt(16, 1e-2, Some(out.clone())), batch: 3, grad_accum: 2, seq: 48, pack: false, eval_every: 8, eval_max_batches: 0, group_by_length: false, max_batch_tokens: 0 };
     let rep = train::sft(&mut eng, &c, &exs, &exs[..4]).unwrap();
     let first = rep.losses[0];
     let last3 = rep.losses[rep.losses.len() - 3..].iter().sum::<f32>() / 3.0;
@@ -118,6 +118,58 @@ fn sft_loss_decreases_and_resumes() {
     // packing mode trains too
     let cp = train::SftCfg { pack: true, opt: opt(2, 1e-2, None), ..c.clone() };
     train::sft(&mut eng, &cp, &exs, &[]).unwrap();
+    // length-grouped + token-budgeted batching trains and lowers the loss as well
+    let mut eng4 = engine(&[], 4, 48);
+    let cg = train::SftCfg { group_by_length: true, max_batch_tokens: 40, opt: opt(16, 1e-2, None), ..c.clone() };
+    let rg = train::sft(&mut eng4, &cg, &exs, &[]).unwrap();
+    let g_last3 = rg.losses[rg.losses.len() - 3..].iter().sum::<f32>() / 3.0;
+    assert!(g_last3 < 0.6 * rg.losses[0], "grouped sft loss did not decrease: {:?}", rg.losses);
+}
+
+fn plan_check(lens: &[usize], batch: usize, group: bool, max_tokens: usize, seed: u64) -> Vec<Vec<usize>> {
+    let plan = train::plan_batches(lens, batch, group, max_tokens, &mut algo::SplitMix(seed));
+    let mut seen: Vec<usize> = plan.iter().flatten().copied().collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..lens.len()).collect::<Vec<_>>(), "every row exactly once per epoch");
+    for b in &plan {
+        assert!(!b.is_empty() && b.len() <= batch, "batch size {} out of 1..={batch}", b.len());
+        let longest = b.iter().map(|&i| lens[i]).max().unwrap();
+        assert!(max_tokens == 0 || b.len() == 1 || b.len() * longest <= max_tokens, "token budget exceeded");
+    }
+    plan
+}
+
+fn padded_positions(lens: &[usize], plan: &[Vec<usize>]) -> usize {
+    plan.iter().map(|b| b.len() * b.iter().map(|&i| lens[i]).max().unwrap()).sum()
+}
+
+#[test]
+fn plan_batches_covers_rows_and_respects_limits() {
+    // bimodal lengths like the v2 iOS-security SFT mix: many ~150-token notes, some ~2,500-token diffs
+    let mut r = algo::SplitMix(7);
+    let lens: Vec<usize> = (0..2000).map(|_| if r.below(4) == 0 { 2000 + r.below(1000) } else { 100 + r.below(100) }).collect();
+    for seed in 0..5 {
+        let plain = plan_check(&lens, 8, false, 0, seed);
+        let grouped = plan_check(&lens, 8, true, 0, seed);
+        let budget = plan_check(&lens, 8, true, 8 * 1024, seed);
+        assert_eq!(plain.len(), 250);
+        assert_eq!(grouped.len(), 250, "grouping alone must not change the number of batches");
+        let real: usize = lens.iter().sum();
+        let (p, g) = (padded_positions(&lens, &plain), padded_positions(&lens, &grouped));
+        assert!(g * 2 < p, "grouping should more than halve padded positions ({p} -> {g})");
+        assert!((g as f64) < real as f64 * 1.10, "grouped padding overhead should be < 10% ({g} vs real {real})");
+        assert!(budget.len() > grouped.len(), "long rows must be split into smaller batches under the budget");
+    }
+    // grouped batches are shuffled: lengths of consecutive batches are not monotonic
+    let g = plan_check(&lens, 8, true, 0, 1);
+    let firsts: Vec<usize> = g.iter().map(|b| lens[b[0]]).collect();
+    assert!(firsts.windows(2).any(|w| w[0] < w[1]) && firsts.windows(2).any(|w| w[0] > w[1]));
+    // planned_steps matches the plan length / accumulation
+    assert_eq!(train::planned_steps(&lens, 8, 2, true, 0, 1.0, 3), 125);
+    assert_eq!(train::planned_steps(&lens, 8, 1, false, 0, 2.0, 3), 500);
+    // degenerate inputs
+    assert!(train::plan_batches(&[], 4, true, 0, &mut algo::SplitMix(0)).is_empty());
+    assert_eq!(plan_check(&[5000], 4, true, 100, 0), vec![vec![0]], "an over-budget row still trains alone");
 }
 
 #[test]

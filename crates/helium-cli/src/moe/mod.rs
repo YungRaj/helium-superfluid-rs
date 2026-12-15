@@ -46,6 +46,7 @@ COMMANDS
             (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
   sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
             [--batch 4] [--grad-accum 4] [--seq 2048] [--pack] [--train-on all|last] [--eval-every 50] [--save-every 100]
+            [--group-by-length] [--max-batch-tokens N]   (similar-length rows per batch; cap rows x len per batch)
   dpo       --data <pairs.jsonl> --out <dir> [--steps 100] [--pairs 2] [--grad-accum 4] [--seq 2048] [--beta 0.1]
             [--label-smoothing 0] [--ref init|base]
   grpo      --prompts <prompts.jsonl> --out <dir> --reward <exact | regex:<pat> | cmd:<program args>>
@@ -1125,14 +1126,26 @@ impl WithEngine for SftCmd {
         let o = ModelOpts::parse(a)?;
         let batch: usize = a.num("--batch", eng.max_batch)?;
         let accum: usize = a.num("--grad-accum", 1)?;
+        let group = a.has("--group-by-length");
+        let max_tokens: usize = a.num("--max-batch-tokens", 0)?;
         let mut opt = opt_cfg(a, 1e-4, 0, &o)?;
         if opt.steps == 0 {
             let epochs: f64 = a.num("--epochs", 1.0)?;
-            let rows = train::rows_of(&exs, seq, a.has("--pack")).len();
-            opt.steps = ((rows as f64 * epochs) / (batch * accum) as f64).ceil().max(1.0) as usize;
+            let lens: Vec<usize> = train::rows_of(&exs, seq, a.has("--pack")).iter().map(|r| r.0.len()).collect();
+            opt.steps = train::planned_steps(&lens, batch, accum, group, max_tokens, epochs, opt.seed);
         }
         exs.retain(|e| e.n_targets() > 0);
-        let c = train::SftCfg { opt, batch, grad_accum: accum, seq, pack: a.has("--pack"), eval_every: a.num("--eval-every", 50)?, eval_max_batches: a.num("--eval-batches", 0)? };
+        let c = train::SftCfg {
+            opt,
+            batch,
+            grad_accum: accum,
+            seq,
+            pack: a.has("--pack"),
+            eval_every: a.num("--eval-every", 50)?,
+            eval_max_batches: a.num("--eval-batches", 0)?,
+            group_by_length: group,
+            max_batch_tokens: max_tokens,
+        };
         train::sft(&mut eng, &c, &exs, &eval)
     }
 }
@@ -1534,6 +1547,8 @@ impl WithDeepSeekTrainer for DeepSeekSftCmd {
             pack: a.has("--pack"),
             eval_every: a.num("--eval-every", 50)?,
             eval_max_batches: a.num("--eval-batches", 0)?,
+            group_by_length: false, // DeepSeek path batches its own rows
+            max_batch_tokens: 0,
         };
         train::sft_deepseek(&mut trainer, &c, &exs, &eval)
     }

@@ -125,13 +125,67 @@ fn save_final<B: Backend>(eng: &Engine<B>, o: &OptCfg) -> Result<(), String> {
 #[derive(Clone, Debug)]
 pub struct SftCfg {
     pub opt: OptCfg,
-    /// Rows per micro-batch.
+    /// Rows per micro-batch (upper bound when `max_batch_tokens` is set).
     pub batch: usize,
     pub grad_accum: usize,
     pub seq: usize,
     pub pack: bool,
     pub eval_every: usize,
     pub eval_max_batches: usize,
+    /// Group rows of similar length into the same micro-batch (sorted inside shuffled windows), so a batch is
+    /// padded to roughly its own length instead of the longest random row.
+    pub group_by_length: bool,
+    /// If > 0, cap `rows x padded_len` per micro-batch (long rows get fewer rows; never more than `batch`).
+    pub max_batch_tokens: usize,
+}
+
+/// Rows sorted inside each window of `GROUP_WINDOW_BATCHES` batches (HF-style "megabatch" length grouping).
+pub const GROUP_WINDOW_BATCHES: usize = 64;
+
+/// One epoch of micro-batches as row indices.
+///
+/// * default: shuffled order cut into chunks of `batch` (the historical behaviour);
+/// * `group`: shuffle, then sort each window of `batch * 64` rows by length (longest first) before cutting, and
+///   shuffle the resulting batches so tasks stay mixed across steps;
+/// * `max_tokens > 0`: a batch also closes when `(rows + 1) * longest_row` would exceed the budget.
+///
+/// Every row appears exactly once; no batch exceeds `batch` rows (GPU buffers are sized for `batch x seq`).
+pub fn plan_batches(lens: &[usize], batch: usize, group: bool, max_tokens: usize, rng: &mut SplitMix) -> Vec<Vec<usize>> {
+    let batch = batch.max(1);
+    let mut idx: Vec<usize> = (0..lens.len()).collect();
+    rng.shuffle(&mut idx);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let window = if group { batch * GROUP_WINDOW_BATCHES } else { idx.len().max(1) };
+    for w in idx.chunks_mut(window) {
+        if group {
+            w.sort_by(|&a, &b| lens[b].cmp(&lens[a]).then(a.cmp(&b)));
+        }
+        let mut cur: Vec<usize> = Vec::with_capacity(batch);
+        let mut longest = 0usize;
+        for &i in w.iter() {
+            let l = longest.max(lens[i]);
+            let over_tokens = max_tokens > 0 && !cur.is_empty() && (cur.len() + 1) * l > max_tokens;
+            if cur.len() == batch || over_tokens {
+                out.push(std::mem::take(&mut cur));
+                longest = 0;
+            }
+            longest = longest.max(lens[i]);
+            cur.push(i);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if group {
+        rng.shuffle(&mut out);
+    }
+    out
+}
+
+/// Optimizer steps for `epochs` passes when batches come from [`plan_batches`].
+pub fn planned_steps(lens: &[usize], batch: usize, accum: usize, group: bool, max_tokens: usize, epochs: f64, seed: u64) -> usize {
+    let n = plan_batches(lens, batch, group, max_tokens, &mut SplitMix(seed ^ 0x5F7)).len();
+    ((n as f64 * epochs) / accum.max(1) as f64).ceil().max(1.0) as usize
 }
 
 #[derive(Clone, Debug, Default)]
@@ -168,7 +222,7 @@ pub fn rows_of(exs: &[Example], seq: usize, pack: bool) -> Vec<(Vec<u32>, Vec<i3
 }
 
 pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval: &[Example]) -> Result<SftReport, String> {
-    let mut rows = rows_of(train, c.seq, c.pack);
+    let rows = rows_of(train, c.seq, c.pack);
     let eval_rows_v = rows_of(eval, c.seq, c.pack);
     if rows.is_empty() {
         return Err("no trainable rows".into());
@@ -190,24 +244,35 @@ pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval:
         c.opt.min_lr
     );
     let mut rng = SplitMix(c.opt.seed ^ 0x5F7);
-    rng.shuffle(&mut rows);
+    let lens: Vec<usize> = rows.iter().map(|r| r.0.len()).collect();
+    let mut plan = plan_batches(&lens, c.batch, c.group_by_length, c.max_batch_tokens, &mut rng);
+    if c.group_by_length || c.max_batch_tokens > 0 {
+        let real: usize = lens.iter().sum();
+        let padded: usize = plan.iter().map(|b| b.len() * b.iter().map(|&i| lens[i]).max().unwrap_or(0)).sum();
+        println!(
+            "[sft] batching: {} micro-batches/epoch (group_by_length={}, max_batch_tokens={}) | padding {:.1}% of positions",
+            plan.len(),
+            c.group_by_length,
+            c.max_batch_tokens,
+            100.0 * (1.0 - real as f64 / padded.max(1) as f64)
+        );
+    }
     let mut cursor = 0usize;
     let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "sft")?;
     let mut rep = SftReport::default();
     let t0 = Instant::now();
     let mut tokens_seen = 0usize;
+    let mut real_seen = 0usize;
     for step in 0..c.opt.steps {
         let mut micro: Vec<RowBatch> = Vec::with_capacity(c.grad_accum);
         for _ in 0..c.grad_accum.max(1) {
-            let mut chunk = Vec::with_capacity(c.batch);
-            for _ in 0..c.batch.max(1) {
-                if cursor >= rows.len() {
-                    cursor = 0;
-                    rng.shuffle(&mut rows);
-                }
-                chunk.push(rows[cursor].clone());
-                cursor += 1;
+            if cursor >= plan.len() {
+                cursor = 0;
+                plan = plan_batches(&lens, c.batch, c.group_by_length, c.max_batch_tokens, &mut rng);
             }
+            let chunk: Vec<(Vec<u32>, Vec<i32>)> = plan[cursor].iter().map(|&i| rows[i].clone()).collect();
+            cursor += 1;
+            real_seen += chunk.iter().map(|r| r.0.len()).sum::<usize>();
             micro.push(pad_rows(&chunk, eng.pad_id, if c.pack { Some(c.seq) } else { None }));
         }
         let batches: Vec<Batch> = micro.iter().map(|b| Batch { tokens: &b.tokens, targets: &b.targets, batch: b.rows, seq: b.seq }).collect();
@@ -226,6 +291,8 @@ pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval:
                     ("lr", a.lr as f64),
                     ("targets", out.n_valid as f64),
                     ("tok_s", tokens_seen as f64 / el.max(1e-9)),
+                    ("real_tok_s", real_seen as f64 / el.max(1e-9)),
+                    ("pad_frac", 1.0 - real_seen as f64 / tokens_seen.max(1) as f64),
                 ],
                 true,
             );

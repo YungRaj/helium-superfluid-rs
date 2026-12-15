@@ -224,6 +224,25 @@ fn normalize_args_for_prompt(args: &str) -> String {
 }
 
 /// Render a prompt in the exact format expected by `dialect`, embedding full JSON tool schemas.
+/// Qwen3 hard switch for reasoning, as in the official chat template's `enable_thinking=false`: an empty
+/// `<think>\n\n</think>\n\n` block is placed right after the assistant generation header, so the model answers
+/// directly. Only applies to the Qwen dialect and only when the prompt ends with that header; `None` / `Some(true)`
+/// leave the prompt untouched (the model decides, which is the existing behaviour, e.g. for Roo Code).
+pub fn apply_thinking_switch(dialect: ModelDialect, mut prompt: String, enable_thinking: Option<bool>) -> String {
+    if dialect == ModelDialect::Qwen && enable_thinking == Some(false) && prompt.ends_with("<|im_start|>assistant\n") {
+        prompt.push_str("<think>\n\n</think>\n\n");
+    }
+    prompt
+}
+
+/// `chat_template_kwargs.enable_thinking` (vLLM / SGLang convention) or a top-level `enable_thinking`.
+pub fn enable_thinking_flag(json: &JsonValue) -> Option<bool> {
+    json.get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .or_else(|| json.get("enable_thinking"))
+        .and_then(JsonValue::as_bool)
+}
+
 pub fn format_prompt(
     dialect: ModelDialect,
     messages: &[NormalizedMessage],
@@ -1081,6 +1100,48 @@ mod tests {
     use super::*;
     use helium_tokenizer::{BpeTokenizer, HfTokenizer};
     use std::collections::HashMap;
+
+    #[test]
+    fn test_thinking_switch_matches_qwen3_template() {
+        let msgs = vec![NormalizedMessage { role: "user".into(), content: "2+2?".into(), tool_calls: vec![], tool_call_id: None, tool_name: None }];
+        let base = format_prompt(ModelDialect::Qwen, &msgs, &[], None);
+        assert!(base.ends_with("<|im_start|>assistant\n"));
+        // off -> empty think block appended (official Qwen3 enable_thinking=false rendering)
+        let off = apply_thinking_switch(ModelDialect::Qwen, base.clone(), Some(false));
+        assert_eq!(off, format!("{base}<think>\n\n</think>\n\n"));
+        // on / absent -> unchanged (model decides; existing behaviour for Roo Code)
+        assert_eq!(apply_thinking_switch(ModelDialect::Qwen, base.clone(), Some(true)), base);
+        assert_eq!(apply_thinking_switch(ModelDialect::Qwen, base.clone(), None), base);
+        // other dialects untouched
+        let ll = format_prompt(ModelDialect::Llama3, &msgs, &[], None);
+        assert_eq!(apply_thinking_switch(ModelDialect::Llama3, ll.clone(), Some(false)), ll);
+        // flag parsing: vLLM kwargs, top-level, absent
+        let j = |s: &str| parse_json(s).unwrap();
+        assert_eq!(enable_thinking_flag(&j(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#)), Some(false));
+        assert_eq!(enable_thinking_flag(&j(r#"{"enable_thinking":true}"#)), Some(true));
+        assert_eq!(enable_thinking_flag(&j(r#"{"model":"x"}"#)), None);
+    }
+
+    #[test]
+    fn test_thinking_switch_matches_qwen3_template() {
+        let msgs = vec![NormalizedMessage { role: "user".into(), content: "2+2?".into(), ..Default::default() }];
+        let base = format_prompt(ModelDialect::Qwen, &msgs, &[], None);
+        assert!(base.ends_with("<|im_start|>assistant\n"));
+        // off -> empty think block appended (official Qwen3 enable_thinking=false rendering)
+        let off = apply_thinking_switch(ModelDialect::Qwen, base.clone(), Some(false));
+        assert_eq!(off, format!("{base}<think>\n\n</think>\n\n"));
+        // on / absent -> unchanged (model decides; existing behaviour for Roo Code)
+        assert_eq!(apply_thinking_switch(ModelDialect::Qwen, base.clone(), Some(true)), base);
+        assert_eq!(apply_thinking_switch(ModelDialect::Qwen, base.clone(), None), base);
+        // other dialects untouched
+        let ll = format_prompt(ModelDialect::Llama3, &msgs, &[], None);
+        assert_eq!(apply_thinking_switch(ModelDialect::Llama3, ll.clone(), Some(false)), ll);
+        // flag parsing: vLLM kwargs, top-level, absent
+        let j = |s: &str| parse_json(s).unwrap();
+        assert_eq!(enable_thinking_flag(&j(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#)), Some(false));
+        assert_eq!(enable_thinking_flag(&j(r#"{"enable_thinking":true}"#)), Some(true));
+        assert_eq!(enable_thinking_flag(&j(r#"{"model":"x"}"#)), None);
+    }
 
     fn sample_tools() -> Vec<JsonValue> {
         let j = parse_json(

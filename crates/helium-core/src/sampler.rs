@@ -29,6 +29,25 @@ impl Default for SamplerConfig {
     }
 }
 
+/// Generation-only repetition penalty (HF / vLLM semantics: each *distinct* token in `generated` has its logit
+/// divided by `penalty` if positive, multiplied if negative). Unlike `SamplerConfig::repetition_penalty`, this
+/// applies under greedy decoding too, and callers pass only generated tokens, so prompt text (e.g. the option
+/// letters of a multiple-choice question) is never penalized.
+pub fn apply_generation_penalty(logits: &mut [f32], generated: &[i32], penalty: f32) {
+    if (penalty - 1.0).abs() < 1e-6 || !penalty.is_finite() || penalty <= 0.0 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(generated.len());
+    for &tok in generated {
+        if tok < 0 || !seen.insert(tok) {
+            continue;
+        }
+        if let Some(v) = logits.get_mut(tok as usize) {
+            *v = if *v > 0.0 { *v / penalty } else { *v * penalty };
+        }
+    }
+}
+
 /// Sample the next token ID from `logits` given prior `history` and `cfg`.
 pub fn sample_token(
     logits: &[f32],

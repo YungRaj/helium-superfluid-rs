@@ -40,7 +40,7 @@ pub use model::{
 pub use optim::{newton_schulz_5, AdamW, AdamWConfig, LrSchedule, MuonAdamW, OptimizerKind};
 pub use quantized::{Q4Linear, QuantLinear, QuantScheme, QuantizedTransformer};
 pub use rag::{RagChunk, RagHit, RagIndex};
-pub use sampler::{sample_token, SamplerConfig};
+pub use sampler::{apply_generation_penalty, sample_token, SamplerConfig};
 pub use tensor::{Rng, Tensor};
 pub use vision::{
     decode_base64, decode_jpeg, encode_base64, encode_jpeg_minimal, parse_data_uri, DataUri,

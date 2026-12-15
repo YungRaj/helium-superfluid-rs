@@ -1122,27 +1122,6 @@ mod tests {
         assert_eq!(enable_thinking_flag(&j(r#"{"model":"x"}"#)), None);
     }
 
-    #[test]
-    fn test_thinking_switch_matches_qwen3_template() {
-        let msgs = vec![NormalizedMessage { role: "user".into(), content: "2+2?".into(), ..Default::default() }];
-        let base = format_prompt(ModelDialect::Qwen, &msgs, &[], None);
-        assert!(base.ends_with("<|im_start|>assistant\n"));
-        // off -> empty think block appended (official Qwen3 enable_thinking=false rendering)
-        let off = apply_thinking_switch(ModelDialect::Qwen, base.clone(), Some(false));
-        assert_eq!(off, format!("{base}<think>\n\n</think>\n\n"));
-        // on / absent -> unchanged (model decides; existing behaviour for Roo Code)
-        assert_eq!(apply_thinking_switch(ModelDialect::Qwen, base.clone(), Some(true)), base);
-        assert_eq!(apply_thinking_switch(ModelDialect::Qwen, base.clone(), None), base);
-        // other dialects untouched
-        let ll = format_prompt(ModelDialect::Llama3, &msgs, &[], None);
-        assert_eq!(apply_thinking_switch(ModelDialect::Llama3, ll.clone(), Some(false)), ll);
-        // flag parsing: vLLM kwargs, top-level, absent
-        let j = |s: &str| parse_json(s).unwrap();
-        assert_eq!(enable_thinking_flag(&j(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#)), Some(false));
-        assert_eq!(enable_thinking_flag(&j(r#"{"enable_thinking":true}"#)), Some(true));
-        assert_eq!(enable_thinking_flag(&j(r#"{"model":"x"}"#)), None);
-    }
-
     fn sample_tools() -> Vec<JsonValue> {
         let j = parse_json(
             r#"[{"type":"function","function":{"name":"read_file","description":"Read a file from disk","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File path"}},"required":["path"]}}}]"#,

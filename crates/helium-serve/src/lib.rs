@@ -172,6 +172,49 @@ fn serve_dialect_override() -> &'static Mutex<Option<ModelDialect>> {
     DIALECT.get_or_init(|| Mutex::new(None))
 }
 
+fn serve_gen_penalty() -> &'static Mutex<Option<f32>> {
+    static PEN: OnceLock<Mutex<Option<f32>>> = OnceLock::new();
+    PEN.get_or_init(|| Mutex::new(None))
+}
+
+/// Server-wide default for the opt-in generation-only repetition penalty (`helium serve --repetition-penalty`).
+/// `None` (the default) keeps decoding unchanged. A request's own `repetition_penalty` field takes precedence.
+pub fn set_serve_repetition_penalty(penalty: Option<f32>) {
+    if let Ok(mut g) = serve_gen_penalty().lock() {
+        *g = penalty;
+    }
+}
+
+/// Tokens of recent *generated* output considered by the generation-only penalty.
+const GEN_PENALTY_WINDOW: usize = 256;
+
+/// Effective generation-only penalty for a request: its `repetition_penalty` (vLLM convention) or the server
+/// default; `None` when absent or 1.0. Values are clamped to [0.5, 2.0].
+fn gen_repetition_penalty(json: &JsonValue) -> Option<f32> {
+    let p = json
+        .get("repetition_penalty")
+        .and_then(JsonValue::as_f64)
+        .map(|v| v as f32)
+        .or_else(|| serve_gen_penalty().lock().ok().and_then(|g| *g));
+    p.filter(|v| v.is_finite() && *v > 0.0 && (*v - 1.0).abs() > 1e-6).map(|v| v.clamp(0.5, 2.0))
+}
+
+/// Next token, honouring the opt-in generation-only penalty (also under greedy decoding). Only tokens generated
+/// after `prompt_len` (last [`GEN_PENALTY_WINDOW`]) are penalized; with no penalty this is exactly `sample_token`.
+fn pick_token(logits: &[f32], hist: &[i32], prompt_len: usize, sampler: &SamplerConfig, gen_pen: Option<f32>, rng: &mut Rng) -> i32 {
+    match gen_pen {
+        None => sample_token(logits, hist, sampler, rng),
+        Some(p) => {
+            let start = prompt_len.max(hist.len().saturating_sub(GEN_PENALTY_WINDOW)).min(hist.len());
+            let mut l = logits.to_vec();
+            helium_core::apply_generation_penalty(&mut l, &hist[start..], p);
+            // the sampler's own (prompt-inclusive) penalty is replaced, not stacked
+            let cfg = SamplerConfig { repetition_penalty: 1.0, ..sampler.clone() };
+            sample_token(&l, hist, &cfg, rng)
+        }
+    }
+}
+
 /// Set or clear an explicit [`ModelDialect`] override for `helium-serve` HTTP endpoints.
 ///
 /// Pass `None` to restore automatic dialect detection per [`ServeState`].
@@ -1106,6 +1149,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         top_p,
         ..Default::default()
     };
+    let gen_pen = gen_repetition_penalty(&json);
 
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1244,6 +1288,9 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         }
         None
     });
+    if gen_pen.is_some() {
+        draft_kv_opt = None;
+    }
 
     if is_stream {
         let mut full_text = String::new();
@@ -1313,7 +1360,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         if let (Some((draft, spec_k)), Some(ref mut dkv)) = (draft_cfg.as_ref(), draft_kv_opt.as_mut()) {
             // Exact speculative decoding loop (lossless verification against target logits)
             if kv.len < state.model.config().max_seq_len && max_tokens > 0 {
-                let first_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                let first_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                 if !stop_ids.contains(&first_tok) {
                     if !emit_token(
                         first_tok,
@@ -1339,7 +1386,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                             .min(d_max_seq.saturating_sub(dkv.len + 2));
                         if k_step == 0 {
                             let Ok(nl) = state.model.forward_infer(&[cur_tok], &mut kv) else { break };
-                            let t = sample_token(&nl, &hist, &sampler, &mut rng);
+                            let t = pick_token(&nl, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                             if stop_ids.contains(&t) { break; }
                             if !emit_token(t, &mut hist, stream, &mut full_text, &mut pending, &mut buffering_tool, &mut comp_tokens) {
                                 client_gone = true;
@@ -1375,7 +1422,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                         let mut all_matched = true;
                         let mut stopped = false;
                         for j in 0..m {
-                            let t_j = sample_token(&all_logits[j], &hist, &sampler, &mut rng);
+                            let t_j = pick_token(&all_logits[j], &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                             if stop_ids.contains(&t_j) {
                                 kv.len = target_base + j + 1;
                                 dkv.len = draft_base + j + 1;
@@ -1407,7 +1454,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                             break;
                         }
                         if all_matched {
-                            let bonus = sample_token(&all_logits[m], &hist, &sampler, &mut rng);
+                            let bonus = pick_token(&all_logits[m], &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                             if stop_ids.contains(&bonus) {
                                 break;
                             }
@@ -1435,9 +1482,9 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             }
         } else {
             let fast_greedy =
-                sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+                sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6 && gen_pen.is_none();
             if fast_greedy && max_tokens > 0 && kv.len < state.model.config().max_seq_len {
-                let first_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                let first_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                 if !stop_ids.contains(&first_tok) {
                     if !emit_token(
                         first_tok,
@@ -1481,7 +1528,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                             }
                         } else {
                             let Ok(nl) = state.model.forward_infer(&[cur_tok], &mut kv) else { break };
-                            let t = sample_token(&nl, &hist, &sampler, &mut rng);
+                            let t = pick_token(&nl, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                             if stop_ids.contains(&t) { break; }
                             if !emit_token(t, &mut hist, stream, &mut full_text, &mut pending, &mut buffering_tool, &mut comp_tokens) {
                                 return;
@@ -1495,7 +1542,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                     if kv.len >= state.model.config().max_seq_len {
                         break;
                     }
-                    let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                    let next_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                     if stop_ids.contains(&next_tok) {
                         break;
                     }
@@ -1571,10 +1618,10 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         let _ = stream.flush();
     } else {
         let fast_greedy =
-            sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+            sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6 && gen_pen.is_none();
         let mut gen_ids = Vec::new();
         if fast_greedy && max_tokens > 0 && kv.len < state.model.config().max_seq_len {
-            let first_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+            let first_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
             if !stop_ids.contains(&first_tok) {
                 hist.push(first_tok);
                 gen_ids.push(first_tok);
@@ -1600,7 +1647,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                         }
                     } else {
                         let Ok(nl) = state.model.forward_infer(&[cur_tok], &mut kv) else { break };
-                        let t = sample_token(&nl, &hist, &sampler, &mut rng);
+                        let t = pick_token(&nl, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                         if stop_ids.contains(&t) { break; }
                         hist.push(t);
                         gen_ids.push(t);
@@ -1613,7 +1660,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                 if kv.len >= state.model.config().max_seq_len {
                     break;
                 }
-                let next_tok = sample_token(&logits, &hist, &sampler, &mut rng);
+                let next_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                 if stop_ids.contains(&next_tok) {
                     break;
                 }
@@ -1724,6 +1771,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
     };
     let prompt = template::format_prompt(dialect, &norm_messages, tools, extra_sys.as_deref());
     let prompt = template::apply_thinking_switch(dialect, prompt, template::enable_thinking_flag(&json));
+    if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+        // same debug hook as /v1/responses: lets train/serve parity be checked for chat requests too
+        let _ = std::fs::write(std::path::Path::new(&dir).join("last_prompt.txt"), &prompt);
+    }
     let max_tokens = json
         .get("max_tokens")
         .or_else(|| json.get("max_completion_tokens"))
@@ -1752,6 +1803,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         top_p,
         ..Default::default()
     };
+    let gen_pen = gen_repetition_penalty(&json);
 
     let _infer_guard = dense_infer_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut kv = KvCache::new(state.model.config());
@@ -1903,7 +1955,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             if let (Some(c), Some(v)) = (&constraint, &vocab) {
                 c.mask_logits(v, &mut logits);
             }
-            let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+            let next_tok = pick_token(&logits, &history, prompt_tokens, &sampler, gen_pen, &mut rng);
             if stop_ids.contains(&next_tok) {
                 break;
             }
@@ -1998,7 +2050,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             if let (Some(c), Some(v)) = (&constraint, &vocab) {
                 c.mask_logits(v, &mut logits);
             }
-            let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+            let next_tok = pick_token(&logits, &history, prompt_tokens, &sampler, gen_pen, &mut rng);
             if stop_ids.contains(&next_tok) {
                 break;
             }
@@ -2074,6 +2126,7 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
         temperature,
         ..Default::default()
     };
+    let gen_pen = gen_repetition_penalty(&json);
 
     let mut history = state.tok.encode(prompt);
     if history.is_empty() {
@@ -2098,7 +2151,7 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
         if kv.len >= state.model.config().max_seq_len {
             break;
         }
-        let next_tok = sample_token(&logits, &history, &sampler, &mut rng);
+        let next_tok = pick_token(&logits, &history, prompt_tokens, &sampler, gen_pen, &mut rng);
         if next_tok == eos {
             break;
         }
@@ -2244,6 +2297,43 @@ pub fn serve(addr: &str, state: ServeState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_generation_penalty_breaks_greedy_loop_and_spares_prompt() {
+        let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.05 };
+        let mut rng = Rng::new(1);
+        // token 7 slightly ahead of token 3: plain greedy repeats 7 forever (the 7B "0x0000000N" loop)
+        let logits = vec![0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 10.0];
+        let prompt = vec![1, 2];
+        let mut hist = prompt.clone();
+        for _ in 0..3 {
+            let t = pick_token(&logits, &hist, prompt.len(), &greedy, None, &mut rng);
+            hist.push(t);
+        }
+        assert_eq!(&hist[2..], &[7, 7, 7], "no penalty = unchanged greedy behaviour (sampler penalty ignored by greedy)");
+        // opt-in penalty: once 7 was generated, 10/1.2 = 8.33 < 9, so greedy moves on to 3
+        let mut hist = prompt.clone();
+        hist.push(pick_token(&logits, &hist, prompt.len(), &greedy, Some(1.2), &mut rng));
+        hist.push(pick_token(&logits, &hist, prompt.len(), &greedy, Some(1.2), &mut rng));
+        assert_eq!(&hist[2..], &[7, 3]);
+        // prompt tokens are never penalized: 7 in the prompt only, generation still picks 7
+        let hist2 = vec![7, 7, 7];
+        assert_eq!(pick_token(&logits, &hist2, hist2.len(), &greedy, Some(1.2), &mut rng), 7);
+    }
+
+    #[test]
+    fn test_generation_penalty_request_and_server_default() {
+        set_serve_repetition_penalty(None);
+        let j = |s: &str| parse_json(s).unwrap();
+        assert_eq!(gen_repetition_penalty(&j(r#"{"model":"x"}"#)), None, "default: off");
+        assert_eq!(gen_repetition_penalty(&j(r#"{"repetition_penalty":1.0}"#)), None, "1.0 = off");
+        assert_eq!(gen_repetition_penalty(&j(r#"{"repetition_penalty":1.15}"#)), Some(1.15));
+        assert_eq!(gen_repetition_penalty(&j(r#"{"repetition_penalty":9}"#)), Some(2.0), "clamped");
+        set_serve_repetition_penalty(Some(1.1));
+        assert_eq!(gen_repetition_penalty(&j(r#"{"model":"x"}"#)), Some(1.1), "server default applies");
+        assert_eq!(gen_repetition_penalty(&j(r#"{"repetition_penalty":1.3}"#)), Some(1.3), "request overrides");
+        set_serve_repetition_penalty(None);
+    }
 
     #[test]
     fn test_format_chatml_and_escape() {

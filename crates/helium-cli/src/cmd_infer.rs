@@ -322,6 +322,13 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         None => None,
     };
     helium_serve::set_serve_dialect(dialect_override);
+    // Opt-in generation-only repetition penalty (applies under greedy decoding too; prompt tokens never
+    // penalized). Absent = unchanged decoding. A request's own `repetition_penalty` overrides it.
+    let gen_penalty = match get_arg(args, "--repetition-penalty") {
+        Some(v) => Some(v.parse::<f32>().map_err(|e| format!("invalid --repetition-penalty '{v}': {e}"))?),
+        None => None,
+    };
+    helium_serve::set_serve_repetition_penalty(gen_penalty);
 
     if let Some(draft_gguf) = get_arg(args, "--draft-gguf") {
         let spec_tokens: usize = get_arg(args, "--spec-tokens")

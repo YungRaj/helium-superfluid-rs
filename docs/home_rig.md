@@ -91,6 +91,7 @@ With `96 GB` per GPU (`192 GB` total), the 94-layer `235B-A22B` NF4 weights (~67
   --devices 0,1 --split 47,47 --micro-batches 4 \
   --data artifacts/asan/rft_sft.jsonl \
   --eval-frac 0.05 \
+  --group-by-length --max-batch-tokens 8192 \
   --seq 2048 --batch 1 --grad-accum 16 \
   --epochs 2 --lr 1e-4 --warmup 20 --save-every 100 \
   --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o \
@@ -201,13 +202,28 @@ Drive your local 30B or 235B server directly with Helium's built-in ReAct coding
 
 ---
 
-## 6. Connecting `helium moe serve` to Agent Harnesses
+## 6. Connecting `helium serve` / `helium moe serve` to Agent Harnesses
 
-`helium moe serve` exposes a standard OpenAI-compatible HTTP/1.1 API (`/v1/chat/completions` with SSE streaming, `/v1/completions`, `/v1/models`, `/health`):
+Helium exposes a standard OpenAI-compatible HTTP/1.1 API (`/v1/chat/completions` with SSE streaming, `/v1/completions`, `/v1/models`, `/health`, plus `/v1/responses` on `helium serve` for dense GGUF/HF models with native RAG):
 
 - **Base URL**: `http://127.0.0.1:8080/v1` (or `:8090/v1` for 235B)
 - **API Key**: any non-empty placeholder (e.g. `OPENAI_API_KEY=local`)
-- **Model Name**: check `curl -s http://127.0.0.1:8080/v1/models` (or pass `models`)
+- **Model Name**: check `curl -s http://127.0.0.1:8080/v1/models` (or pass the configured `--model-id`)
+
+For dense specialized models trained with `helium moe sft`, you can merge the LoRA adapter into a single GGUF and serve it directly with relevance-gated RAG (`--rag-min-score`) and optional generation-only repetition guard (`--repetition-penalty`):
+
+```bash
+./target/release/helium export-gguf \
+  --hf-dir /data/hf/Qwen3-14B \
+  --peft-adapter runs/domain_sft/adapter.safetensors \
+  --quant q8_0 --out models/q14_specialized_q8_0.gguf
+
+./target/release/helium serve \
+  --gguf models/q14_specialized_q8_0.gguf \
+  --model-id helium-specialized \
+  --rag artifacts/domain_rag.hsfrag --rag-top-k 3 --rag-min-score 0.72 \
+  --port 8080
+```
 
 Quick smoke test with `curl`:
 
@@ -225,7 +241,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-Point any OpenAI-compatible agent harness (OpenCode, Cline, Continue, custom Rust/C++ agents, or `asan_bench eval`) at:
+Point any OpenAI-compatible agent harness (Roo Code, Cline, Continue, OpenCode, custom Rust/C++ agents, or `asan_bench eval`) at:
 
 ```bash
 export OPENAI_BASE_URL=http://127.0.0.1:8080/v1

@@ -75,7 +75,7 @@ supported for tiny test models), q/k per-head RMSNorm before rotate-half RoPE, v
    log softmax(logits)[tok], `lp_sampled` = 0.
 2. Repetition penalty (if `≠ 1` and a history is given): for each **distinct** token of
    `hist[r][0..hist_len[r])` (caller chooses the window; CPU uses the last 128): `l > 0 ? l / rp : l · rp`.
-   (CPU `sample_token` applies the factor once per *occurrence*; GPU follows HF: once per token.)
+   (Both CPU `sample_token` and GPU `hsf_sample` follow HF semantics: once per distinct token.)
 3. `z = l' · (1/T)`. NaN logits → −inf.
 4. Total order: z descending, then token id ascending (ties are resolved deterministically).
 5. top-k (`0 < k < V`): exactly the first k of the order (radix select over 64-bit keys `(ord(z), ~id)`).

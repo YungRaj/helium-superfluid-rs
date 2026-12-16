@@ -22,6 +22,16 @@ use std::path::{Path, PathBuf};
 
 /// Split text like the Qwen2/Qwen3 `Split` pre-tokenizer regex (see module docs).
 pub fn qwen_pretokenize(text: &str) -> Vec<&str> {
+    pretokenize_digits(text, 1)
+}
+
+/// Split text like the Llama-3 pre-tokenizer regex: identical to Qwen2's except `\p{N}{1,3}` (digits are
+/// grouped in runs of up to three).
+pub fn llama3_pretokenize(text: &str) -> Vec<&str> {
+    pretokenize_digits(text, 3)
+}
+
+fn pretokenize_digits(text: &str, max_digits: usize) -> Vec<&str> {
     let cs: Vec<(usize, char)> = text.char_indices().collect();
     let n = cs.len();
     let at = |i: usize| -> char { cs[i].1 };
@@ -62,9 +72,13 @@ pub fn qwen_pretokenize(text: &str) -> Vec<&str> {
                 end = Some(j);
             }
         }
-        // 3. \p{N}
+        // 3. \p{N} (Qwen2) / \p{N}{1,3} (Llama-3)
         if end.is_none() && is_n(c) {
-            end = Some(i + 1);
+            let mut j = i + 1;
+            while j < n && j - i < max_digits && is_n(at(j)) {
+                j += 1;
+            }
+            end = Some(j);
         }
         // 4. ' ?[^\s\p{L}\p{N}]+[\r\n]*'
         if end.is_none() {
@@ -116,6 +130,8 @@ pub struct MoeTokenizer {
     specials: Vec<(String, i32)>,
     all_specials_start_with_lt: bool,
     byte_level_hf: bool,
+    /// Llama-3 tokenizer (`<|begin_of_text|>`): digits are pre-tokenized in runs of up to three.
+    digits3: bool,
 }
 
 impl MoeTokenizer {
@@ -128,7 +144,8 @@ impl MoeTokenizer {
             ),
         };
         let all_lt = specials.iter().all(|(s, _)| s.starts_with('<'));
-        Self { inner, specials, all_specials_start_with_lt: all_lt, byte_level_hf }
+        let digits3 = specials.iter().any(|(s, _)| s == "<|begin_of_text|>");
+        Self { inner, specials, all_specials_start_with_lt: all_lt, byte_level_hf, digits3 }
     }
 
     /// Load from a `tokenizer.json`, an HF model dir, or a `.hsftok`.
@@ -189,7 +206,8 @@ impl MoeTokenizer {
                 out.push(id);
                 continue;
             }
-            for piece in qwen_pretokenize(seg) {
+            let pieces = if self.digits3 { llama3_pretokenize(seg) } else { qwen_pretokenize(seg) };
+            for piece in pieces {
                 if let Some(v) = cache.get(piece) {
                     out.extend_from_slice(v);
                 } else {
@@ -268,25 +286,41 @@ pub fn render_tools_system_block(tools_json: &[String]) -> String {
     out
 }
 
-/// Chat template (Qwen ChatML family).
+/// Template family: Qwen ChatML or Llama-3 header/eot format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TemplateFamily {
+    #[default]
+    ChatMl,
+    /// Llama-3 / 3.1 / 3.2 / 3.3 (`<|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>`).
+    Llama3,
+}
+
+/// Chat template (Qwen ChatML family or Llama-3).
 #[derive(Clone, Debug)]
 pub struct ChatTemplate {
     pub mode: ThinkMode,
     /// Where the template came from (for logs).
     pub source: String,
+    pub family: TemplateFamily,
 }
 
 impl Default for ChatTemplate {
     fn default() -> Self {
-        Self { mode: ThinkMode::Hybrid, source: "builtin qwen3".into() }
+        Self { mode: ThinkMode::Hybrid, source: "builtin qwen3".into(), family: TemplateFamily::ChatMl }
     }
 }
+
+/// System preamble the official Llama-3.1 template always emits.
+const LLAMA31_PREAMBLE: &str = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n";
 
 impl ChatTemplate {
     /// Detect from a `chat_template` Jinja string (as found in `tokenizer_config.json` or `chat_template.jinja`).
     pub fn from_jinja(t: &str, source: &str) -> Result<Self, String> {
+        if t.contains("<|start_header_id|>") && t.contains("<|eot_id|>") {
+            return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::Llama3 });
+        }
         if !t.contains("<|im_start|>") || !t.contains("<|im_end|>") {
-            return Err(format!("{source}: chat_template is not ChatML (<|im_start|>/<|im_end|>); only Qwen ChatML templates are supported"));
+            return Err(format!("{source}: chat_template is neither ChatML (<|im_start|>/<|im_end|>) nor Llama-3 (<|start_header_id|>/<|eot_id|>)"));
         }
         // the Jinja source contains the escape `\n` (backslash-n) inside string literals
         let opens_think = t.contains("assistant\\n<think>\\n'") || t.contains("assistant\n<think>\n'");
@@ -297,7 +331,7 @@ impl ChatTemplate {
         } else {
             ThinkMode::Off
         };
-        Ok(Self { mode, source: source.into() })
+        Ok(Self { mode, source: source.into(), family: TemplateFamily::ChatMl })
     }
 
     /// Look for `chat_template.jinja` or `tokenizer_config.json` (`chat_template`) in `dir`; fall back to the
@@ -337,6 +371,9 @@ impl ChatTemplate {
     /// * `add_generation_prompt`: append the assistant header (+ empty think block when
     ///   `enable_thinking == false` on a hybrid template, or `<think>\n` on a thinking-only template).
     pub fn render(&self, msgs: &[Msg], add_generation_prompt: bool, enable_thinking: bool, train_all_assistant: bool) -> Vec<(String, bool)> {
+        if self.family == TemplateFamily::Llama3 {
+            return self.render_llama3(msgs, add_generation_prompt, train_all_assistant);
+        }
         let mut seg: Vec<(String, bool)> = Vec::new();
         let mut push = |s: String, t: bool| {
             if s.is_empty() {
@@ -419,6 +456,44 @@ impl ChatTemplate {
     /// Prompt string for generation.
     pub fn prompt(&self, msgs: &[Msg], enable_thinking: bool) -> String {
         self.render(msgs, true, enable_thinking, false).into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// Llama-3.1 rendering (matches the official template without tools): `<|begin_of_text|>`, a system block
+    /// that always carries the date preamble, `<|start_header_id|>{role}<|end_header_id|>\n\n{content|trim}<|eot_id|>`
+    /// per turn (`tool` -> `ipython`). Assistant content + `<|eot_id|>` are the trainable targets.
+    fn render_llama3(&self, msgs: &[Msg], add_generation_prompt: bool, train_all_assistant: bool) -> Vec<(String, bool)> {
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        let (system, rest) = match msgs.first() {
+            Some(m) if m.role == "system" => (m.content.trim().to_string(), &msgs[1..]),
+            _ => (String::new(), msgs),
+        };
+        push(format!("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{LLAMA31_PREAMBLE}{system}<|eot_id|>"), false);
+        let n = rest.len();
+        for (i, m) in rest.iter().enumerate() {
+            match m.role.as_str() {
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    let (_, content) = split_think(&m.content);
+                    push("<|start_header_id|>assistant<|end_header_id|>\n\n".into(), false);
+                    push(format!("{}<|eot_id|>", content.trim()), trainable);
+                }
+                "tool" => push(format!("<|start_header_id|>ipython<|end_header_id|>\n\n{}<|eot_id|>", m.content.trim()), false),
+                role => push(format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", m.content.trim()), false),
+            }
+        }
+        if add_generation_prompt {
+            push("<|start_header_id|>assistant<|end_header_id|>\n\n".into(), false);
+        }
+        seg
     }
 
     /// Whether generated text for this prompt starts inside a think block (reasoning first).
@@ -649,6 +724,8 @@ mod tests {
         assert_eq!(qwen_pretokenize("I'm don't"), vec!["I", "'m", " don", "'t"]);
         assert_eq!(qwen_pretokenize("a  b"), vec!["a", " ", " b"]);
         assert_eq!(qwen_pretokenize("x 123"), vec!["x", " ", "1", "2", "3"]);
+        assert_eq!(llama3_pretokenize("x 1234567"), vec!["x", " ", "123", "456", "7"]);
+        assert_eq!(llama3_pretokenize("0x00000001 ok"), vec!["0", "x", "000", "000", "01", " ok"]);
         assert_eq!(qwen_pretokenize("hi!!\n\nok"), vec!["hi", "!!\n\n", "ok"]);
         assert_eq!(qwen_pretokenize("a\n\n  b"), vec!["a", "\n\n", " ", " b"]);
         assert_eq!(qwen_pretokenize("end  "), vec!["end", "  "]);
@@ -675,6 +752,47 @@ mod tests {
         assert_eq!(t.decode(&ids), "<|im_start|>user\nhi there<|im_end|>");
         let s = "Ünïcödé text — with 'quotes' and 42 numbers\n\n";
         assert_eq!(t.decode(&t.encode(s)), s);
+    }
+
+    #[test]
+    fn llama3_template_matches_official_render_and_masks() {
+        let t = ChatTemplate::from_jinja(
+            "{{- bos_token }}{%- set date_string = \"26 Jul 2024\" %}<|start_header_id|>system<|end_header_id|>...<|eot_id|>",
+            "llama31",
+        )
+        .unwrap();
+        assert_eq!(t.family, TemplateFamily::Llama3);
+        let msgs = [Msg::new("system", "S"), Msg::new("user", " U ")];
+        assert_eq!(
+            t.prompt(&msgs, false),
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\nS<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nU<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        // no system message: the official template still emits the dated system block
+        assert!(t.prompt(&[Msg::new("user", "hi")], false).starts_with("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge"));
+        // training render: only the assistant answer + <|eot_id|> are targets
+        let conv = [Msg::new("user", "q"), Msg::new("assistant", "a")];
+        let segs = t.render(&conv, false, false, true);
+        let trained: String = segs.iter().filter(|s| s.1).map(|s| s.0.as_str()).collect();
+        assert_eq!(trained, "a<|eot_id|>");
+        let all: String = segs.iter().map(|s| s.0.as_str()).collect();
+        assert!(all.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\na<|eot_id|>"));
+        // the generation prompt equals the training render's context prefix (train == serve)
+        let prefix: String = segs.iter().take_while(|s| !s.1).map(|s| s.0.as_str()).collect();
+        assert_eq!(prefix, t.prompt(&conv[..1], false));
+    }
+
+    /// Real Llama-3.1 tokenizer check (runs when HSF_LLAMA3_TOK points at its tokenizer.json).
+    #[test]
+    fn llama3_real_tokenizer_digits_and_specials() {
+        let Ok(p) = std::env::var("HSF_LLAMA3_TOK") else { return };
+        let tok = MoeTokenizer::load(Path::new(&p)).unwrap();
+        assert!(tok.digits3);
+        // ids from the reference Llama-3 tokenizer
+        assert_eq!(tok.encode("Hello world"), vec![9906, 1917]);
+        assert_eq!(tok.encode("<|begin_of_text|><|eot_id|>"), vec![128000, 128009]);
+        let ids = tok.encode(" 1234567");
+        assert_eq!(tok.decode(&ids), " 1234567");
+        assert_eq!(ids.len(), 4, "' ' + '123' + '456' + '7' -> {ids:?}");
     }
 
     #[test]
@@ -706,7 +824,7 @@ mod tests {
         assert!(ChatTemplate::from_jinja("[INST]", "x").is_err());
         // tool turns
         let m3 = vec![Msg::new("user", "q"), Msg::new("tool", "r1"), Msg::new("tool", "r2")];
-        let s: String = ChatTemplate { mode: ThinkMode::Off, source: String::new() }.render(&m3, false, true, true).into_iter().map(|x| x.0).collect();
+        let s: String = ChatTemplate { mode: ThinkMode::Off, source: String::new(), family: TemplateFamily::ChatMl }.render(&m3, false, true, true).into_iter().map(|x| x.0).collect();
         assert_eq!(s, "<|im_start|>user\nq<|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response><|im_end|>\n");
     }
 

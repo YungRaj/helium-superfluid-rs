@@ -4,7 +4,7 @@
 
 Train foundational models from scratch, specialize open-weight dense and MoE models (**7B–235B+**) into domain experts with continual pretraining (CPT), QLoRA SFT, preference alignment (DPO), multi-turn verifiable RL (GRPO), and hybrid RAG, quantize and run **GGUF / NF4 / MXFP4 / FP8** models on NVIDIA GPUs or Apple Silicon, and serve OpenAI-compatible APIs or autonomous coding agents — built entirely on `std`, C++20, CUDA/cuBLAS/cuBLASLt, Apple Metal/Accelerate, and Google TPU PJRT.
 
-> **307/307 tests passing** · **0 warnings** (macOS & Linux CUDA 12.8) · **0 Python files** · **0 third-party Rust crates**
+> **313/313 tests passing** · **0 warnings** (macOS & Linux CUDA 12.8) · **0 Python files** · **0 third-party Rust crates**
 
 ---
 

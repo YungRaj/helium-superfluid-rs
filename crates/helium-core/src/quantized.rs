@@ -765,6 +765,35 @@ impl QuantizedTransformer {
         Some(toks)
     }
 
+    /// Multi-step async GPU greedy decode with an optional generation-only repetition penalty
+    /// applied on-GPU inside the CUDA Graph (zero logit D2H copies).
+    pub fn forward_decode_greedy_multi_pen_gpu(
+        &self,
+        first_tok: i32,
+        n_steps: usize,
+        gen_hist: &[i32],
+        penalty: Option<f32>,
+        kv_cache: &mut KvCache,
+    ) -> Option<Vec<i32>> {
+        let Some(p) = penalty else {
+            return self.forward_decode_greedy_multi_gpu(first_tok, n_steps, kv_cache);
+        };
+        if helium_kernels::get_backend() != helium_kernels::DeviceBackend::Cuda
+            || !helium_kernels::cuda_available()
+        {
+            return None;
+        }
+        let pos_offset = kv_cache.len;
+        if n_steps == 0 || pos_offset + n_steps > kv_cache.max_seq_len {
+            return None;
+        }
+        let mu = self.gpu_runner.get_or_init(|| self.try_init_gpu_runner()).as_ref()?;
+        let mut runner = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let toks = runner.decode_greedy_multi_pen(first_tok, pos_offset, n_steps, gen_hist, p)?;
+        kv_cache.len = pos_offset + n_steps;
+        Some(toks)
+    }
+
     /// Run a single batched verification pass for `tokens` (`<= 16`) and return `[vocab_size]`
     /// logits for **every** token position (used by speculative decoding).
     pub fn forward_infer_verify(

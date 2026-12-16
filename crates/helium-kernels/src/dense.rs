@@ -1915,6 +1915,16 @@ unsafe extern "C" {
         n_steps: i32,
         out_toks: *mut i32,
     ) -> i32;
+    fn hsf_cuda_dense_decode_greedy_multi_pen(
+        handle: *mut std::ffi::c_void,
+        first_tok: i32,
+        pos_offset: i32,
+        n_steps: i32,
+        gen_hist: *const i32,
+        gen_hist_len: i32,
+        penalty: f32,
+        out_toks: *mut i32,
+    ) -> i32;
     fn hsf_cuda_dense_forward_chunk(
         handle: *mut std::ffi::c_void,
         hidden_embeds: *const f32,
@@ -2090,6 +2100,39 @@ impl CudaDenseRunner {
                 first_tok,
                 pos_offset as i32,
                 n_steps as i32,
+                out.as_mut_ptr(),
+            )
+        };
+        if got == n_steps as i32 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Execute `n_steps` (`<= 16`) consecutive greedy decode steps on GPU with an opt-in
+    /// generation-only repetition penalty applied inside the CUDA Graph (zero logit D2H copies).
+    pub fn decode_greedy_multi_pen(
+        &mut self,
+        first_tok: i32,
+        pos_offset: usize,
+        n_steps: usize,
+        gen_hist: &[i32],
+        penalty: f32,
+    ) -> Option<Vec<i32>> {
+        if n_steps == 0 || n_steps > 16 {
+            return None;
+        }
+        let mut out = vec![0i32; n_steps];
+        let got = unsafe {
+            hsf_cuda_dense_decode_greedy_multi_pen(
+                self.handle,
+                first_tok,
+                pos_offset as i32,
+                n_steps as i32,
+                gen_hist.as_ptr(),
+                gen_hist.len() as i32,
+                penalty,
                 out.as_mut_ptr(),
             )
         };

@@ -113,6 +113,54 @@ __global__ void dense_advance_step_kernel(
     *d_pos = (*d_pos) + 1;
 }
 
+// GPU-side generation-only repetition penalty (256-token sliding ring, once per distinct token,
+// race-free via shared-memory deduplication; bit-identical to CPU `apply_generation_penalty`).
+__global__ void dense_apply_gen_penalty_kernel(
+    float* __restrict__ logits,
+    const int32_t* __restrict__ pen_ring,
+    const int32_t* __restrict__ pen_len_ptr,
+    const float* __restrict__ pen_val_ptr,
+    int32_t vocab_size
+) {
+    __shared__ int32_t s_ring[256];
+    int tid = threadIdx.x;
+    int len = *pen_len_ptr;
+    if (len > 256) len = 256;
+    float pen = *pen_val_ptr;
+    if (tid < len) s_ring[tid] = pen_ring[tid];
+    __syncthreads();
+    if (tid >= len || pen == 1.0f || pen <= 0.0f) return;
+    int32_t tok = s_ring[tid];
+    if (tok < 0 || tok >= vocab_size) return;
+    for (int j = 0; j < tid; ++j) {
+        if (s_ring[j] == tok) return;
+    }
+    float v = logits[tok];
+    logits[tok] = (v > 0.0f) ? (v / pen) : (v * pen);
+}
+
+// GPU-side step advance with sliding-window generated-token ring update for penalized multi-step greedy decode.
+__global__ void dense_advance_step_pen_kernel(
+    int32_t* __restrict__ d_cur_tok,
+    const int32_t* __restrict__ d_next_tok,
+    int32_t* __restrict__ d_pos,
+    int32_t* __restrict__ d_out_ring,
+    int32_t* __restrict__ d_pen_ring,
+    int32_t* __restrict__ d_pen_len,
+    int32_t* __restrict__ d_pen_head,
+    int32_t step_idx
+) {
+    int32_t t = *d_next_tok;
+    d_out_ring[step_idx] = t;
+    *d_cur_tok = t;
+    *d_pos = (*d_pos) + 1;
+    int32_t head = *d_pen_head;
+    d_pen_ring[head & 255] = t;
+    *d_pen_head = (head + 1) & 255;
+    int32_t len = *d_pen_len;
+    if (len < 256) *d_pen_len = len + 1;
+}
+
 __global__ void dense_f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
@@ -3866,9 +3914,16 @@ struct GpuDenseRunner {
     bool decode_graph_valid = false;
     cudaGraphExec_t decode_greedy_graph_exec = nullptr;
     bool decode_greedy_graph_valid = false;
+    cudaGraphExec_t decode_greedy_pen_graph_exec = nullptr;
+    bool decode_greedy_pen_graph_valid = false;
     int32_t* d_out_ring = nullptr;
+    int32_t* d_pen_ring = nullptr;
+    int32_t* d_pen_len = nullptr;
+    int32_t* d_pen_head = nullptr;
+    float* d_pen_val = nullptr;
     bool use_fp8_kv = false;
     static constexpr int32_t MAX_MULTI_STEPS = 16;
+    static constexpr int32_t PEN_RING_CAP = 256;
 
     // Persistent activation & attention scratch buffers (grown on demand for chunk seq_q)
     int32_t max_chunk = 0;
@@ -3930,6 +3985,11 @@ struct GpuDenseRunner {
             decode_greedy_graph_exec = nullptr;
         }
         decode_greedy_graph_valid = false;
+        if (decode_greedy_pen_graph_exec) {
+            cudaGraphExecDestroy(decode_greedy_pen_graph_exec);
+            decode_greedy_pen_graph_exec = nullptr;
+        }
+        decode_greedy_pen_graph_valid = false;
     }
 
     ~GpuDenseRunner() {
@@ -3982,6 +4042,10 @@ struct GpuDenseRunner {
         if (d_cur_tok) cudaFree(d_cur_tok);
         if (d_next_tok) cudaFree(d_next_tok);
         if (d_out_ring) cudaFree(d_out_ring);
+        if (d_pen_ring) cudaFree(d_pen_ring);
+        if (d_pen_len) cudaFree(d_pen_len);
+        if (d_pen_head) cudaFree(d_pen_head);
+        if (d_pen_val) cudaFree(d_pen_val);
         if (d_argmax_vals) cudaFree(d_argmax_vals);
         if (d_argmax_idxs) cudaFree(d_argmax_idxs);
         if (d_tok_embd_bf16) cudaFree(d_tok_embd_bf16);
@@ -4015,6 +4079,10 @@ struct GpuDenseRunner {
                 cudaMalloc(&d_cur_tok, sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(&d_next_tok, sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(&d_out_ring, MAX_MULTI_STEPS * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_pen_ring, PEN_RING_CAP * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_pen_len, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_pen_head, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_pen_val, sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_argmax_vals, ARGMAX_BLOCKS * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_argmax_idxs, ARGMAX_BLOCKS * sizeof(int32_t)) != cudaSuccess) return false;
         }
@@ -4970,6 +5038,94 @@ int32_t hsf_cuda_dense_decode_greedy_multi(
         }
         dense_advance_step_kernel<<<1, 1, 0, r->stream>>>(
             r->d_cur_tok, r->d_next_tok, r->d_pos, r->d_out_ring, s
+        );
+    }
+
+    cudaMemcpyAsync(out_toks, r->d_out_ring, static_cast<size_t>(n_steps) * sizeof(int32_t), cudaMemcpyDeviceToHost, r->stream);
+    cudaStreamSynchronize(r->stream);
+    return n_steps;
+}
+
+// Multi-step async GPU greedy decode with generation-only repetition penalty (sliding 256-token ring on GPU,
+// zero logit D2H copies; preserves full CUDA Graph speed when `--repetition-penalty` is active).
+int32_t hsf_cuda_dense_decode_greedy_multi_pen(
+    void* handle, int32_t first_tok, int32_t pos_offset, int32_t n_steps,
+    const int32_t* gen_hist, int32_t gen_hist_len, float penalty, int32_t* out_toks
+) {
+    if (penalty <= 0.0f || fabsf(penalty - 1.0f) < 1e-6f) {
+        return hsf_cuda_dense_decode_greedy_multi(handle, first_tok, pos_offset, n_steps, out_toks);
+    }
+    auto* r = static_cast<GpuDenseRunner*>(handle);
+    if (!r || !r->d_tok_embd_bf16 || !out_toks || n_steps <= 0 || n_steps > GpuDenseRunner::MAX_MULTI_STEPS || pos_offset < 0 || r->head_dim > 256) {
+        return 0;
+    }
+    int32_t max_seq_kv = pos_offset + n_steps;
+    if (max_seq_kv > r->max_seq_len) return 0;
+    if (!r->ensure_scratch(1)) return 0;
+    for (int32_t li = 0; li < r->n_layers; ++li) {
+        if (!r->ensure_kv_cap(r->layers[static_cast<size_t>(li)], max_seq_kv)) return 0;
+    }
+
+    int32_t used = 0;
+    if (gen_hist && gen_hist_len > 0) {
+        int32_t start = gen_hist_len > GpuDenseRunner::PEN_RING_CAP ? (gen_hist_len - GpuDenseRunner::PEN_RING_CAP) : 0;
+        used = gen_hist_len - start;
+        cudaMemcpyAsync(r->d_pen_ring, gen_hist + start, static_cast<size_t>(used) * sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+    }
+    int32_t head = used & 255;
+    cudaMemcpyAsync(r->d_pen_len, &used, sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+    cudaMemcpyAsync(r->d_pen_head, &head, sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+    cudaMemcpyAsync(r->d_pen_val, &penalty, sizeof(float), cudaMemcpyHostToDevice, r->stream);
+    cudaMemcpyAsync(r->d_cur_tok, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+    cudaMemcpyAsync(r->d_pos, &pos_offset, sizeof(int32_t), cudaMemcpyHostToDevice, r->stream);
+
+    if (!r->decode_greedy_pen_graph_valid) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(r->stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            dense_embed_lookup_indirect_kernel<<<(r->dim + 255) / 256, 256, 0, r->stream>>>(
+                r->d_tok_embd_bf16, r->d_cur_tok, r->d_x, r->dim, r->vocab_size, r->embed_scale
+            );
+            bool ok = r->emit_decode_pass();
+            dense_apply_gen_penalty_kernel<<<1, 256, 0, r->stream>>>(
+                r->d_logits, r->d_pen_ring, r->d_pen_len, r->d_pen_val, r->vocab_size
+            );
+            dense_argmax_stage1_kernel<<<ARGMAX_BLOCKS, 256, 0, r->stream>>>(
+                r->d_logits, r->d_argmax_vals, r->d_argmax_idxs, r->vocab_size
+            );
+            dense_argmax_stage2_kernel<<<1, ARGMAX_BLOCKS, 0, r->stream>>>(
+                r->d_argmax_vals, r->d_argmax_idxs, r->d_next_tok
+            );
+            cudaError_t end_err = cudaStreamEndCapture(r->stream, &graph);
+            if (ok && end_err == cudaSuccess && graph) {
+                if (cudaGraphInstantiate(&r->decode_greedy_pen_graph_exec, graph, 0) == cudaSuccess) {
+                    r->decode_greedy_pen_graph_valid = true;
+                }
+            }
+            if (graph) cudaGraphDestroy(graph);
+        }
+    }
+
+    for (int32_t s = 0; s < n_steps; ++s) {
+        if (r->decode_greedy_pen_graph_valid && r->decode_greedy_pen_graph_exec) {
+            cudaGraphLaunch(r->decode_greedy_pen_graph_exec, r->stream);
+        } else {
+            dense_embed_lookup_indirect_kernel<<<(r->dim + 255) / 256, 256, 0, r->stream>>>(
+                r->d_tok_embd_bf16, r->d_cur_tok, r->d_x, r->dim, r->vocab_size, r->embed_scale
+            );
+            if (!r->emit_decode_pass()) return 0;
+            dense_apply_gen_penalty_kernel<<<1, 256, 0, r->stream>>>(
+                r->d_logits, r->d_pen_ring, r->d_pen_len, r->d_pen_val, r->vocab_size
+            );
+            dense_argmax_stage1_kernel<<<ARGMAX_BLOCKS, 256, 0, r->stream>>>(
+                r->d_logits, r->d_argmax_vals, r->d_argmax_idxs, r->vocab_size
+            );
+            dense_argmax_stage2_kernel<<<1, ARGMAX_BLOCKS, 0, r->stream>>>(
+                r->d_argmax_vals, r->d_argmax_idxs, r->d_next_tok
+            );
+        }
+        dense_advance_step_pen_kernel<<<1, 1, 0, r->stream>>>(
+            r->d_cur_tok, r->d_next_tok, r->d_pos, r->d_out_ring,
+            r->d_pen_ring, r->d_pen_len, r->d_pen_head, s
         );
     }
 

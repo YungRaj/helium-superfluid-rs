@@ -394,6 +394,23 @@ impl ServeModel {
         }
     }
 
+    /// Multi-step async GPU greedy decode with optional GPU-side generation-only repetition penalty.
+    pub fn forward_decode_greedy_multi_pen_gpu(
+        &self,
+        first_tok: i32,
+        n_steps: usize,
+        gen_hist: &[i32],
+        penalty: Option<f32>,
+        kv: &mut KvCache,
+    ) -> Option<Vec<i32>> {
+        match self {
+            Self::Q8(m) | Self::Q4(m) => {
+                m.forward_decode_greedy_multi_pen_gpu(first_tok, n_steps, gen_hist, penalty, kv)
+            }
+            _ => None,
+        }
+    }
+
     /// Build multimodal `[total_seq_len, dim]` embeddings by splicing visual embeddings at each
     /// `image_pad_id` placeholder position in `tokens`.
     pub fn build_multimodal_embeddings(
@@ -1507,7 +1524,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
             }
         } else {
             let fast_greedy =
-                sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6 && gen_pen.is_none();
+                sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
             if fast_greedy && max_tokens > 0 && kv.len < state.model.config().max_seq_len {
                 let first_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
                 if !stop_ids.contains(&first_tok) {
@@ -1527,7 +1544,8 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                     while comp_tokens < max_tokens && kv.len < max_seq {
                         let k = (max_tokens - comp_tokens).min(8).min(max_seq - kv.len);
                         let base_kv = kv.len;
-                        if let Some(toks) = state.model.forward_decode_greedy_multi_gpu(cur_tok, k, &mut kv) {
+                        let gen_start = prompt_tokens.max(hist.len().saturating_sub(GEN_PENALTY_WINDOW)).min(hist.len());
+                        if let Some(toks) = state.model.forward_decode_greedy_multi_pen_gpu(cur_tok, k, &hist[gen_start..], gen_pen, &mut kv) {
                             let mut stopped = false;
                             for (idx, &t) in toks.iter().enumerate() {
                                 if stop_ids.contains(&t) {
@@ -1643,7 +1661,7 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         let _ = stream.flush();
     } else {
         let fast_greedy =
-            sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6 && gen_pen.is_none();
+            sampler.temperature <= 0.0 && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
         let mut gen_ids = Vec::new();
         if fast_greedy && max_tokens > 0 && kv.len < state.model.config().max_seq_len {
             let first_tok = pick_token(&logits, &hist, prompt_tokens, &sampler, gen_pen, &mut rng);
@@ -1655,7 +1673,8 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
                 while gen_ids.len() < max_tokens && kv.len < max_seq {
                     let k = (max_tokens - gen_ids.len()).min(8).min(max_seq - kv.len);
                     let base_kv = kv.len;
-                    if let Some(toks) = state.model.forward_decode_greedy_multi_gpu(cur_tok, k, &mut kv) {
+                    let gen_start = prompt_tokens.max(hist.len().saturating_sub(GEN_PENALTY_WINDOW)).min(hist.len());
+                    if let Some(toks) = state.model.forward_decode_greedy_multi_pen_gpu(cur_tok, k, &hist[gen_start..], gen_pen, &mut kv) {
                         let mut stopped = false;
                         for (idx, &t) in toks.iter().enumerate() {
                             if stop_ids.contains(&t) {

@@ -1896,9 +1896,9 @@ int32_t hsf_mo_headnorm_rope_bwd(const float*, const float*, const float*, const
 int32_t hsf_mo_add_bias(float*, const float*, int32_t, int32_t) { return 0; }
 int32_t hsf_mo_swiglu_fwd(const float*, const float*, float*, int64_t) { return 0; }
 int32_t hsf_mo_swiglu_bwd(const float*, const float*, const float*, float*, float*, int64_t) { return 0; }
-int32_t hsf_mo_attn_fwd(const float*, const float*, const float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+int32_t hsf_mo_attn_fwd(const float*, const float*, const float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, float, const int32_t*) { return 0; }
 int32_t hsf_mo_attn_bwd(const float*, const float*, const float*, const float*, const float*, const float*, float*, float*, float*, float*,
-                        int32_t, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
+                        int32_t, int32_t, int32_t, int32_t, int32_t, float, const int32_t*) { return 0; }
 int32_t hsf_mo_lm_logits(const float*, const uint16_t*, float*, uint16_t*, int32_t, int32_t, int32_t) { return 0; }
 int32_t hsf_mo_lm_dx(const float*, const uint16_t*, float*, uint16_t*, int32_t, int32_t, int32_t, int32_t) { return 0; }
 int32_t hsf_mo_ce_rows(float*, const int32_t*, const float*, float*, float*, int32_t, int32_t, int32_t) { return 0; }

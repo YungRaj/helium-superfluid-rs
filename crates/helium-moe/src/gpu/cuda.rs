@@ -327,21 +327,25 @@ impl Backend for CudaBackend {
         self.t("hsf_moe_backward", || rc(unsafe { hk::hsf_moe_backward(&hw, &wsp, p(dy), p(dx), t, acc as i32) }, "hsf_moe_backward"))
     }
 
-    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult {
+    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, doc_ids: DPtr) -> BResult {
         self.t("hsf_mo_attn_fwd", || rc(
-            unsafe { hk::hsf_mo_attn_fwd(p(q), p(k), p(v), p(out), p(lse), i(b, "b")?, i(t, "t")?, i(nh, "nh")?, i(nkv, "nkv")?, i(hd, "hd")?, scale) },
+            unsafe {
+                hk::hsf_mo_attn_fwd(
+                    p(q), p(k), p(v), p(out), p(lse), i(b, "b")?, i(t, "t")?, i(nh, "nh")?, i(nkv, "nkv")?, i(hd, "hd")?, scale, p(doc_ids),
+                )
+            },
             "hsf_mo_attn_fwd",
         ))
     }
     fn attn_bwd(
         &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, dq: DPtr, dk: DPtr, dv: DPtr, dbuf: DPtr, b: usize, t: usize, nh: usize,
-        nkv: usize, hd: usize, scale: f32,
+        nkv: usize, hd: usize, scale: f32, doc_ids: DPtr,
     ) -> BResult {
         self.t("hsf_mo_attn_bwd", || rc(
             unsafe {
                 hk::hsf_mo_attn_bwd(
                     p(q), p(k), p(v), p(out), p(lse), p(dout), p(dq), p(dk), p(dv), p(dbuf), i(b, "b")?, i(t, "t")?, i(nh, "nh")?, i(nkv, "nkv")?,
-                    i(hd, "hd")?, scale,
+                    i(hd, "hd")?, scale, p(doc_ids),
                 )
             },
             "hsf_mo_attn_bwd",

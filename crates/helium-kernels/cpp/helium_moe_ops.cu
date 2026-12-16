@@ -269,24 +269,26 @@ int32_t hsf_mo_swiglu_bwd(const float* dact, const float* g, const float* u, flo
 }
 
 int32_t hsf_mo_attn_fwd(const float* q, const float* k, const float* v, float* out, float* lse,
-                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale) {
+                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale,
+                        const int32_t* doc_ids) {
     if (batch <= 0 || seq <= 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads || !q || !k || !v || !out || !lse) return -1;
     if (head_dim != 64 && head_dim != 128) return 0;
     if (!mo_has_device() || !mo_tc_ok()) return 0;
     mo_attn_attrs();
-    launch_attn_fwd_mma(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    launch_attn_fwd_mma(q, k, v, out, lse, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
     return mo_status();
 }
 
 int32_t hsf_mo_attn_bwd(const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
                         float* dq, float* dk, float* dv, float* dbuf,
-                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale) {
+                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale,
+                        const int32_t* doc_ids) {
     if (batch <= 0 || seq <= 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads) return -1;
     if (!q || !k || !v || !out || !lse || !dout || !dq || !dk || !dv || !dbuf) return -1;
     if (head_dim != 64 && head_dim != 128) return 0;
     if (!mo_has_device() || !mo_tc_ok()) return 0;
     mo_attn_attrs();
-    launch_attn_bwd_mma(q, k, v, out, lse, dout, dq, dk, dv, dbuf, batch, seq, n_heads, n_kv_heads, head_dim, scale);
+    launch_attn_bwd_mma(q, k, v, out, lse, dout, dq, dk, dv, dbuf, batch, seq, n_heads, n_kv_heads, head_dim, scale, doc_ids);
     return mo_status();
 }
 

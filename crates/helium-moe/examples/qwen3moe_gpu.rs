@@ -232,7 +232,7 @@ fn train_bench(args: &[String], lc: &LoraConfig) -> Result<(), String> {
         .collect();
     let targets: Vec<i32> = (0..b * t).map(|i| if (i + 1) % t == 0 { -100 } else { tokens[i + 1] as i32 }).collect();
     let mb = opts.micro_batches.max(1);
-    let batches: Vec<Batch> = (0..mb).map(|_| Batch { tokens: &tokens, targets: &targets, batch: b, seq: t }).collect();
+    let batches: Vec<Batch> = (0..mb).map(|_| Batch { tokens: &tokens, targets: &targets, batch: b, seq: t, doc_ids: None }).collect();
     let c = AdamWConfig { lr: 1e-4, ..Default::default() };
     for step in 0..steps {
         let ts = Instant::now();

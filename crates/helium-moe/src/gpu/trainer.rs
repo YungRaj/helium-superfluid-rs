@@ -146,12 +146,14 @@ pub struct PipeOut {
 }
 
 /// One micro-batch for [`GpuQwen3Moe::train_step`]. `targets` are pre-shifted labels (-100 = ignore).
+/// Optional `doc_ids` (`[batch * seq]`) blocks attention across distinct document IDs in packed rows.
 #[derive(Clone, Copy, Debug)]
 pub struct Batch<'a> {
     pub tokens: &'a [u32],
     pub targets: &'a [i32],
     pub batch: usize,
     pub seq: usize,
+    pub doc_ids: Option<&'a [i32]>,
 }
 
 /// Result of [`GpuQwen3Moe::forward_backward`].
@@ -283,6 +285,9 @@ struct Part {
     /// and dropped when generation needs the memory for its KV cache.
     cache_tried: bool,
     cache_allocs: Vec<DPtr>,
+    /// Optional per-micro-batch document IDs (`[micro_batches, max_tokens]` i32), lazily allocated only
+    /// when packed cross-document attention masking is used.
+    doc_ids: DPtr,
 }
 
 #[derive(Default)]
@@ -378,6 +383,8 @@ pub struct GpuQwen3Moe<B: Backend> {
     loaded_adapter_id: u64,
     /// Generation state (paged KV pools etc.), allocated on first use.
     genst: Option<generate::GenState>,
+    /// Whether micro-batch `m` has active cross-document attention masking uploaded into `part.doc_ids`.
+    doc_ids_active: Vec<bool>,
     /// When Some: expert selections of the last forward per layer (`set_capture_routing`).
     route_trace: std::cell::RefCell<Option<Vec<Option<Vec<usize>>>>>,
     /// Micro-batch whose stored-activation slots / token / target buffers the layer and head code addresses.
@@ -523,6 +530,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             lora_registry: LoraRegistry::new(),
             loaded_adapter_id: 0,
             genst: None,
+            doc_ids_active: vec![false; geo.micro_batches.max(1)],
             route_trace: std::cell::RefCell::new(None),
             mb: std::cell::Cell::new(0),
         };
@@ -830,7 +838,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             }
         }
         let nl = dl.len();
-        Ok(Part { dev, layers, dl, xs, w: wk, arena: ar, fresh: false, moe_cache: vec![0; nl], act_cache: vec![None; nl], moe_cache_bytes: 0, cache_tried: false, cache_allocs: Vec::new() })
+        Ok(Part { dev, layers, dl, xs, w: wk, arena: ar, fresh: false, moe_cache: vec![0; nl], act_cache: vec![None; nl], moe_cache_bytes: 0, cache_tried: false, cache_allocs: Vec::new(), doc_ids: 0 })
     }
 
     /// Per-layer MoE workspaces of a partition (see `Part::moe_cache`), allocated only when they fit with
@@ -1138,6 +1146,53 @@ impl<B: Backend> GpuQwen3Moe<B> {
         Ok(())
     }
 
+    /// Active per-token document-ID pointer for partition `pi` and the current micro-batch (`0` = standard causal).
+    fn cur_doc_ids(&self, pi: usize) -> DPtr {
+        let m = self.mb.get();
+        if m < self.doc_ids_active.len() && self.doc_ids_active[m] && self.parts[pi].doc_ids != 0 {
+            self.parts[pi].doc_ids + self.mb_off()
+        } else {
+            0
+        }
+    }
+
+    /// Lazily allocate per-partition `[micro_batches, max_tokens]` i32 buffers for packed document masking.
+    fn ensure_doc_ids_buf(&mut self) -> BResult {
+        let bytes = self.geo.micro_batches.max(1) * self.geo.max_tokens() * 4;
+        for pi in 0..self.parts.len() {
+            if self.parts[pi].doc_ids == 0 {
+                let dev = self.parts[pi].dev;
+                self.be.set_device(dev)?;
+                let ptr = self.be.alloc(bytes)?;
+                self.allocs.push(ptr);
+                self.parts[pi].doc_ids = ptr;
+            }
+        }
+        Ok(())
+    }
+
+    /// Upload optional `doc_ids` for micro-batch `m` to every partition (or disable masking for `m` when `None`).
+    fn set_mb_doc_ids(&mut self, m: usize, doc_ids: Option<&[i32]>, n: usize) -> BResult {
+        if m >= self.doc_ids_active.len() {
+            self.doc_ids_active.resize(m + 1, false);
+        }
+        let Some(dids) = doc_ids else {
+            self.doc_ids_active[m] = false;
+            return Ok(());
+        };
+        if dids.len() != n {
+            return Err(format!("doc_ids.len() {} != batch*seq {n}", dids.len()));
+        }
+        self.ensure_doc_ids_buf()?;
+        let off = (m * self.geo.max_tokens() * 4) as u64;
+        for pi in 0..self.parts.len() {
+            self.be.set_device(self.parts[pi].dev)?;
+            upload(&self.be, self.parts[pi].doc_ids + off, dids)?;
+        }
+        self.doc_ids_active[m] = true;
+        Ok(())
+    }
+
     /// Forward of layer `j` of partition `pi`: slot j -> slot j+1, leaving everything the backward needs in
     /// the partition's work buffers.
     fn layer_fwd(&self, pi: usize, j: usize, b: usize, t: usize, recompute: bool) -> BResult {
@@ -1153,7 +1208,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.lin_fwd(w, l, 2, w.h1, w.v, n, false)?;
         be.headnorm_rope_fwd(w.q_raw, l.q_norm, w.cos, w.sin, w.q, n, nh, hd, t, eps)?;
         be.headnorm_rope_fwd(w.k_raw, l.k_norm, w.cos, w.sin, w.k, n, nkv, hd, t, eps)?;
-        be.attn_fwd(w.q, w.k, w.v, w.attn, w.lse, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt())?;
+        be.attn_fwd(w.q, w.k, w.v, w.attn, w.lse, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), self.cur_doc_ids(pi))?;
         let cws = p.moe_cache[j];
         self.layer_tail(w, l, x, xo, n, if cws != 0 { cws } else { w.moe_ws }, recompute && cws != 0)
     }
@@ -1212,7 +1267,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         be.memset0(w.dq, n * c.q_dim() * 4)?;
         be.memset0(w.dk, n * c.kv_dim() * 4)?;
         be.memset0(w.dv, n * c.kv_dim() * 4)?;
-        be.attn_bwd(w.q, w.k, w.v, w.attn, w.lse, w.dattn, w.dq, w.dk, w.dv, w.dbuf, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt())?;
+        be.attn_bwd(w.q, w.k, w.v, w.attn, w.lse, w.dattn, w.dq, w.dk, w.dv, w.dbuf, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), self.cur_doc_ids(pi))?;
         // q / k buffers are dead now: reuse them for d(q_raw), d(k_raw)
         be.headnorm_rope_bwd(w.q_raw, l.q_norm, w.cos, w.sin, w.dq, w.q, n, nh, hd, t, eps)?;
         be.headnorm_rope_bwd(w.k_raw, l.k_norm, w.cos, w.sin, w.dk, w.k, n, nkv, hd, t, eps)?;
@@ -1396,9 +1451,19 @@ impl<B: Backend> GpuQwen3Moe<B> {
     pub fn forward_backward(
         &mut self, input: Input, targets: Option<&[i32]>, batch: usize, seq: usize, loss: TokenLoss, want_d_embeds: bool,
     ) -> BResult<FbOut> {
+        self.forward_backward_with_doc_ids(input, targets, None, batch, seq, loss, want_d_embeds)
+    }
+
+    /// Like [`Self::forward_backward`], with optional per-token `doc_ids` (`[batch * seq]`) to block
+    /// cross-document attention in packed rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_with_doc_ids(
+        &mut self, input: Input, targets: Option<&[i32]>, doc_ids: Option<&[i32]>, batch: usize, seq: usize, loss: TokenLoss, want_d_embeds: bool,
+    ) -> BResult<FbOut> {
         let is_ce = matches!(loss, TokenLoss::CrossEntropy | TokenLoss::CrossEntropyDenom(_));
         let n = self.check_shape(batch, seq)?;
         self.ensure_caches()?;
+        self.set_mb_doc_ids(0, doc_ids, n)?;
         self.run_forward(input, batch, seq)?;
         let (loss_v, n_valid, logp) = match loss {
             TokenLoss::CrossEntropy | TokenLoss::CrossEntropyDenom(_) => {
@@ -1468,7 +1533,13 @@ impl<B: Backend> GpuQwen3Moe<B> {
 
     /// Full logits `[batch*seq, vocab]` on the host (chunked device computation).
     pub fn forward_logits(&mut self, input: Input, batch: usize, seq: usize) -> BResult<Vec<f32>> {
+        self.forward_logits_with_doc_ids(input, None, batch, seq)
+    }
+
+    /// Full logits `[batch*seq, vocab]` with optional per-token `doc_ids` (`[batch * seq]`).
+    pub fn forward_logits_with_doc_ids(&mut self, input: Input, doc_ids: Option<&[i32]>, batch: usize, seq: usize) -> BResult<Vec<f32>> {
         let n = self.check_shape(batch, seq)?;
+        self.set_mb_doc_ids(0, doc_ids, n)?;
         self.run_forward(input, batch, seq)?;
         self.head_norm(n)?;
         self.head_logits_host(n)
@@ -1476,7 +1547,15 @@ impl<B: Backend> GpuQwen3Moe<B> {
 
     /// Per-token target log-probabilities (0 at ignored targets) without materializing logits.
     pub fn forward_logprobs(&mut self, input: Input, targets: &[i32], batch: usize, seq: usize) -> BResult<Vec<f32>> {
+        self.forward_logprobs_with_doc_ids(input, targets, None, batch, seq)
+    }
+
+    /// Per-token target log-probabilities with optional per-token `doc_ids` (`[batch * seq]`).
+    pub fn forward_logprobs_with_doc_ids(
+        &mut self, input: Input, targets: &[i32], doc_ids: Option<&[i32]>, batch: usize, seq: usize,
+    ) -> BResult<Vec<f32>> {
         let n = self.check_shape(batch, seq)?;
+        self.set_mb_doc_ids(0, doc_ids, n)?;
         self.run_forward(input, batch, seq)?;
         self.upload_targets(targets, n)?;
         self.head_norm(n)?;
@@ -1648,6 +1727,9 @@ impl<B: Backend> GpuQwen3Moe<B> {
         };
         self.ensure_caches()?;
         // ---- uploads for the whole call (streams idle here, so the pageable copies cost no overlap)
+        for (m, mb) in micro.iter().enumerate() {
+            self.set_mb_doc_ids(m, mb.doc_ids, mb.batch * mb.seq)?;
+        }
         self.be.set_device(self.parts[0].dev)?;
         for (m, mb) in micro.iter().enumerate() {
             let ids: Vec<i32> = mb.tokens.iter().map(|&x| x as i32).collect();

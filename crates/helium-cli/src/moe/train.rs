@@ -2,7 +2,9 @@
 
 use super::algo::{dpo_pair, group_advantages, grpo_loss_masked, lr_at, row_sums, GrpoConfig, SplitMix};
 use super::chat::{ChatTemplate, MoeTokenizer, Msg};
-use super::data::{example_row, pack_examples, pad_rows, DpoPair, Example, GrpoPrompt, RowBatch};
+use super::data::{
+    example_row, pack_examples, pack_examples_with_docs, pad_rows, pad_rows_with_docs, DpoPair, Example, GrpoPrompt, RowBatch,
+};
 use super::engine::Engine;
 use super::reward::{Reward, RewardSample, ToolInput, ToolReply, ToolRunner};
 use helium_core::SamplerConfig;
@@ -130,6 +132,8 @@ pub struct SftCfg {
     pub grad_accum: usize,
     pub seq: usize,
     pub pack: bool,
+    /// When packing (`pack == true`), block cross-document attention across packed example boundaries.
+    pub doc_mask: bool,
     pub eval_every: usize,
     pub eval_max_batches: usize,
     /// Group rows of similar length into the same micro-batch (sorted inside shuffled windows), so a batch is
@@ -194,15 +198,17 @@ pub struct SftReport {
     pub evals: Vec<(usize, f64)>,
 }
 
-/// Mean cross-entropy over all target tokens of `rows`.
-pub fn eval_rows<B: Backend>(eng: &mut Engine<B>, rows: &[(Vec<u32>, Vec<i32>)], batch: usize, max_batches: usize) -> Result<f64, String> {
+/// Mean cross-entropy over all target tokens of `rows` (with optional per-token document masks).
+pub fn eval_rows_with_docs<B: Backend>(
+    eng: &mut Engine<B>, rows: &[(Vec<u32>, Vec<i32>, Option<Vec<i32>>)], batch: usize, max_batches: usize,
+) -> Result<f64, String> {
     let (mut nll, mut n) = (0.0f64, 0usize);
     for (bi, chunk) in rows.chunks(batch.max(1)).enumerate() {
         if max_batches > 0 && bi >= max_batches {
             break;
         }
-        let b = pad_rows(chunk, eng.pad_id, None);
-        let lp = eng.logprobs(&b.tokens, &b.targets, b.rows, b.seq)?;
+        let b = pad_rows_with_docs(chunk, eng.pad_id, None);
+        let lp = eng.logprobs_with_doc_ids(&b.tokens, &b.targets, b.doc_ids.as_deref(), b.rows, b.seq)?;
         for (l, t) in lp.iter().zip(&b.targets) {
             if *t != -100 {
                 nll -= *l as f64;
@@ -211,6 +217,27 @@ pub fn eval_rows<B: Backend>(eng: &mut Engine<B>, rows: &[(Vec<u32>, Vec<i32>)],
         }
     }
     Ok(if n > 0 { nll / n as f64 } else { f64::NAN })
+}
+
+/// Mean cross-entropy over all target tokens of `rows`.
+pub fn eval_rows<B: Backend>(eng: &mut Engine<B>, rows: &[(Vec<u32>, Vec<i32>)], batch: usize, max_batches: usize) -> Result<f64, String> {
+    let wrapped: Vec<(Vec<u32>, Vec<i32>, Option<Vec<i32>>)> = rows.iter().map(|(i, t)| (i.clone(), t.clone(), None)).collect();
+    eval_rows_with_docs(eng, &wrapped, batch, max_batches)
+}
+
+pub fn rows_of_with_docs(exs: &[Example], seq: usize, pack: bool, doc_mask: bool) -> Vec<(Vec<u32>, Vec<i32>, Option<Vec<i32>>)> {
+    if pack {
+        pack_examples_with_docs(exs, seq)
+            .into_iter()
+            .map(|(inp, tg, d)| (inp, tg, if doc_mask { Some(d) } else { None }))
+            .collect()
+    } else {
+        exs.iter()
+            .map(|e| example_row(e, seq))
+            .filter(|r| r.1.iter().any(|&t| t != -100))
+            .map(|(inp, tg)| (inp, tg, None))
+            .collect()
+    }
 }
 
 pub fn rows_of(exs: &[Example], seq: usize, pack: bool) -> Vec<(Vec<u32>, Vec<i32>)> {
@@ -222,17 +249,22 @@ pub fn rows_of(exs: &[Example], seq: usize, pack: bool) -> Vec<(Vec<u32>, Vec<i3
 }
 
 pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval: &[Example]) -> Result<SftReport, String> {
-    let rows = rows_of(train, c.seq, c.pack);
-    let eval_rows_v = rows_of(eval, c.seq, c.pack);
+    let rows = rows_of_with_docs(train, c.seq, c.pack, c.doc_mask);
+    let eval_rows_v = rows_of_with_docs(eval, c.seq, c.pack, c.doc_mask);
     if rows.is_empty() {
         return Err("no trainable rows".into());
     }
     let truncated = train.iter().filter(|e| e.tokens.len() > c.seq + 1).count();
+    let mode_str = match (c.pack, c.doc_mask) {
+        (true, true) => "packed+doc_mask",
+        (true, false) => "packed",
+        (false, _) => "padded",
+    };
     println!(
         "[sft] {} examples -> {} rows ({}; {} truncated to {} tokens) | eval rows {} | micro {} x accum {} | steps {} | lr {:.2e} warmup {} cosine->{:.1e}",
         train.len(),
         rows.len(),
-        if c.pack { "packed" } else { "padded" },
+        mode_str,
         truncated,
         c.seq,
         eval_rows_v.len(),
@@ -270,12 +302,15 @@ pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval:
                 cursor = 0;
                 plan = plan_batches(&lens, c.batch, c.group_by_length, c.max_batch_tokens, &mut rng);
             }
-            let chunk: Vec<(Vec<u32>, Vec<i32>)> = plan[cursor].iter().map(|&i| rows[i].clone()).collect();
+            let chunk: Vec<(Vec<u32>, Vec<i32>, Option<Vec<i32>>)> = plan[cursor].iter().map(|&i| rows[i].clone()).collect();
             cursor += 1;
             real_seen += chunk.iter().map(|r| r.0.len()).sum::<usize>();
-            micro.push(pad_rows(&chunk, eng.pad_id, if c.pack { Some(c.seq) } else { None }));
+            micro.push(pad_rows_with_docs(&chunk, eng.pad_id, if c.pack { Some(c.seq) } else { None }));
         }
-        let batches: Vec<Batch> = micro.iter().map(|b| Batch { tokens: &b.tokens, targets: &b.targets, batch: b.rows, seq: b.seq }).collect();
+        let batches: Vec<Batch> = micro
+            .iter()
+            .map(|b| Batch { tokens: &b.tokens, targets: &b.targets, batch: b.rows, seq: b.seq, doc_ids: b.doc_ids.as_deref() })
+            .collect();
         let a = c.opt.adam(step);
         let out = eng.model.train_step(&batches, &a)?;
         tokens_seen += micro.iter().map(|b| b.rows * b.seq).sum::<usize>();
@@ -298,7 +333,7 @@ pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval:
             );
         }
         if !eval_rows_v.is_empty() && c.eval_every > 0 && ((step + 1) % c.eval_every == 0 || last) {
-            let l = eval_rows(eng, &eval_rows_v, c.batch, c.eval_max_batches)?;
+            let l = eval_rows_with_docs(eng, &eval_rows_v, c.batch, c.eval_max_batches)?;
             rep.evals.push((step + 1, l));
             metrics.log(&[("step", (step + 1) as f64), ("eval_loss", l), ("eval_ppl", l.exp())], true);
         }
@@ -755,7 +790,7 @@ pub fn grpo<B: Backend>(eng: &mut Engine<B>, c: &GrpoCfg, prompts: &[GrpoPrompt]
                 while g_start < micro.len() {
                     let g_end = (g_start + pipe_mb).min(micro.len());
                     let group = &micro[g_start..g_end];
-                    let batches: Vec<Batch> = group.iter().map(|(b, _)| Batch { tokens: &b.tokens, targets: &b.targets, batch: b.rows, seq: b.seq }).collect();
+                    let batches: Vec<Batch> = group.iter().map(|(b, _)| Batch { tokens: &b.tokens, targets: &b.targets, batch: b.rows, seq: b.seq, doc_ids: None }).collect();
                     let old_slice = &old[g_start..g_end];
                     let ref_slice = &refs[g_start..g_end];
                     let algo = c.algo;

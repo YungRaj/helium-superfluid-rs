@@ -95,7 +95,7 @@ fn sft_loss_decreases_and_resumes() {
     drop(f);
     let (exs, skipped) = data::load_sft(&data_path, &fo(&eng), 48).unwrap();
     assert_eq!((exs.len(), skipped), (9, 0));
-    let c = train::SftCfg { opt: opt(16, 1e-2, Some(out.clone())), batch: 3, grad_accum: 2, seq: 48, pack: false, eval_every: 8, eval_max_batches: 0, group_by_length: false, max_batch_tokens: 0 };
+    let c = train::SftCfg { opt: opt(16, 1e-2, Some(out.clone())), batch: 3, grad_accum: 2, seq: 48, pack: false, doc_mask: false, eval_every: 8, eval_max_batches: 0, group_by_length: false, max_batch_tokens: 0 };
     let rep = train::sft(&mut eng, &c, &exs, &exs[..4]).unwrap();
     let first = rep.losses[0];
     let last3 = rep.losses[rep.losses.len() - 3..].iter().sum::<f32>() / 3.0;
@@ -115,8 +115,8 @@ fn sft_loss_decreases_and_resumes() {
     assert!((l_resumed - l_trained).abs() < 1e-4, "resumed {l_resumed} vs trained {l_trained}");
     assert!((l_resumed - l_peft).abs() < 1e-4, "helium adapter {l_resumed} vs PEFT export {l_peft}");
     assert_eq!(eng2.model.adam_step_count(), 16, "optimizer state restored");
-    // packing mode trains too
-    let cp = train::SftCfg { pack: true, opt: opt(2, 1e-2, None), ..c.clone() };
+    // packing mode with cross-document attention masking trains cleanly too
+    let cp = train::SftCfg { pack: true, doc_mask: true, opt: opt(2, 1e-2, None), ..c.clone() };
     train::sft(&mut eng, &cp, &exs, &[]).unwrap();
     // length-grouped + token-budgeted batching trains and lowers the loss as well
     let mut eng4 = engine(&[], 4, 48);

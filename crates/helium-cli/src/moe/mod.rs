@@ -45,7 +45,7 @@ COMMANDS
   chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
             (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
   sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
-            [--batch 4] [--grad-accum 4] [--seq 2048] [--pack] [--train-on all|last] [--eval-every 50] [--save-every 100]
+            [--batch 4] [--grad-accum 4] [--seq 2048] [--pack [--no-doc-mask]] [--train-on all|last] [--eval-every 50] [--save-every 100]
             [--group-by-length] [--max-batch-tokens N]   (similar-length rows per batch; cap rows x len per batch)
   dpo       --data <pairs.jsonl> --out <dir> [--steps 100] [--pairs 2] [--grad-accum 4] [--seq 2048] [--beta 0.1]
             [--label-smoothing 0] [--ref init|base]
@@ -1141,6 +1141,7 @@ impl WithEngine for SftCmd {
             grad_accum: accum,
             seq,
             pack: a.has("--pack"),
+            doc_mask: a.has("--pack") && !a.has("--no-doc-mask"),
             eval_every: a.num("--eval-every", 50)?,
             eval_max_batches: a.num("--eval-batches", 0)?,
             group_by_length: group,
@@ -1545,6 +1546,7 @@ impl WithDeepSeekTrainer for DeepSeekSftCmd {
             grad_accum: accum,
             seq,
             pack: a.has("--pack"),
+            doc_mask: a.has("--pack") && !a.has("--no-doc-mask"),
             eval_every: a.num("--eval-every", 50)?,
             eval_max_batches: a.num("--eval-batches", 0)?,
             group_by_length: false, // DeepSeek path batches its own rows

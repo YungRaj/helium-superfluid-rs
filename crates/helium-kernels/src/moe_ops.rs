@@ -29,11 +29,11 @@ unsafe extern "C" {
     pub fn hsf_mo_swiglu_bwd(dact: *const f32, g: *const f32, u: *const f32, dg: *mut f32, du: *mut f32, n: i64) -> i32;
     pub fn hsf_mo_attn_fwd(
         q: *const f32, k: *const f32, v: *const f32, out: *mut f32, lse: *mut f32, batch: i32, seq: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32,
-        scale: f32,
+        scale: f32, doc_ids: *const i32,
     ) -> i32;
     pub fn hsf_mo_attn_bwd(
         q: *const f32, k: *const f32, v: *const f32, out: *const f32, lse: *const f32, dout: *const f32, dq: *mut f32, dk: *mut f32, dv: *mut f32,
-        dbuf: *mut f32, batch: i32, seq: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32, scale: f32,
+        dbuf: *mut f32, batch: i32, seq: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32, scale: f32, doc_ids: *const i32,
     ) -> i32;
     pub fn hsf_mo_lm_logits(hn: *const f32, w: *const u16, logits: *mut f32, scratch: *mut u16, rows: i32, hidden: i32, vocab: i32) -> i32;
     pub fn hsf_mo_lm_dx(dlogits: *const f32, w: *const u16, dhn: *mut f32, scratch: *mut u16, rows: i32, hidden: i32, vocab: i32, accumulate: i32) -> i32;

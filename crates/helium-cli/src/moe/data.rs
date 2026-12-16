@@ -286,6 +286,8 @@ pub fn encode_grpo_record(o: &FormatOpts, line: &str, enable_thinking: bool) -> 
 pub struct RowBatch {
     pub tokens: Vec<u32>,
     pub targets: Vec<i32>,
+    /// Optional per-position document IDs (`[rows * seq]`) for cross-document attention masking in packed rows.
+    pub doc_ids: Option<Vec<i32>>,
     pub rows: usize,
     pub seq: usize,
 }
@@ -316,15 +318,49 @@ pub fn pad_rows(rows: &[(Vec<u32>, Vec<i32>)], pad: u32, fixed: Option<usize>) -
     b
 }
 
-/// Packing: concatenate examples into a stream and cut fixed rows of `seq` positions (examples may straddle
-/// rows; attention is not masked between packed examples, as in standard HF packing).
-pub fn pack_examples(exs: &[Example], seq: usize) -> Vec<(Vec<u32>, Vec<i32>)> {
+/// Pad rows (optionally carrying per-position `doc_ids`) to a common length.
+pub fn pad_rows_with_docs(rows: &[(Vec<u32>, Vec<i32>, Option<Vec<i32>>)], pad: u32, fixed: Option<usize>) -> RowBatch {
+    let seq = fixed.unwrap_or_else(|| rows.iter().map(|r| r.0.len()).max().unwrap_or(1)).max(1);
+    let any_docs = rows.iter().any(|r| r.2.is_some());
+    let mut b = RowBatch {
+        rows: rows.len(),
+        seq,
+        doc_ids: if any_docs { Some(Vec::with_capacity(rows.len() * seq)) } else { None },
+        ..Default::default()
+    };
+    for (inp, tg, dids) in rows {
+        let n = inp.len().min(seq);
+        b.tokens.extend_from_slice(&inp[..n]);
+        b.targets.extend_from_slice(&tg[..n]);
+        b.tokens.extend(std::iter::repeat_n(pad, seq - n));
+        b.targets.extend(std::iter::repeat_n(-100, seq - n));
+        if let Some(out_d) = b.doc_ids.as_mut() {
+            if let Some(d) = dids {
+                out_d.extend_from_slice(&d[..n]);
+            } else {
+                out_d.extend(std::iter::repeat_n(0i32, n));
+            }
+            out_d.extend(std::iter::repeat_n(-1i32, seq - n));
+        }
+    }
+    b
+}
+
+/// Packing with per-token document IDs: concatenate examples into a stream and cut fixed rows of `seq`
+/// positions, recording each token's source example index as `doc_id` so attention can mask across document
+/// boundaries cleanly.
+pub fn pack_examples_with_docs(exs: &[Example], seq: usize) -> Vec<(Vec<u32>, Vec<i32>, Vec<i32>)> {
     let mut stream = Example::default();
-    for e in exs {
+    let mut docs: Vec<i32> = Vec::new();
+    for (doc_idx, e) in exs.iter().enumerate() {
+        if e.tokens.is_empty() {
+            continue;
+        }
         stream.tokens.extend_from_slice(&e.tokens);
         // the first token of each example is never a target of the previous example's last token
         stream.train.push(false);
         stream.train.extend_from_slice(&e.train[1..]);
+        docs.extend(std::iter::repeat_n(doc_idx as i32, e.tokens.len()));
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -333,7 +369,8 @@ pub fn pack_examples(exs: &[Example], seq: usize) -> Vec<(Vec<u32>, Vec<i32>)> {
         let ex = Example { tokens: stream.tokens[i..end].to_vec(), train: stream.train[i..end].to_vec() };
         let row = example_row(&ex, seq);
         if row.1.iter().any(|&t| t != -100) {
-            out.push(row);
+            let row_docs = docs[i..i + row.0.len()].to_vec();
+            out.push((row.0, row.1, row_docs));
         }
         i = end - 1;
         if end == stream.tokens.len() {
@@ -341,6 +378,11 @@ pub fn pack_examples(exs: &[Example], seq: usize) -> Vec<(Vec<u32>, Vec<i32>)> {
         }
     }
     out
+}
+
+/// Packing: concatenate examples into a stream and cut fixed rows of `seq` positions.
+pub fn pack_examples(exs: &[Example], seq: usize) -> Vec<(Vec<u32>, Vec<i32>)> {
+    pack_examples_with_docs(exs, seq).into_iter().map(|(inp, tg, _)| (inp, tg)).collect()
 }
 
 #[cfg(test)]
@@ -407,6 +449,17 @@ mod tests {
         assert_eq!(packed[0], (vec![1, 2, 3], vec![2, 3, -100]));
         assert_eq!(packed[1], (vec![4, 5, 6], vec![-100, 6, 7]));
         assert_eq!(packed[2], (vec![7], vec![8]));
+        // packed doc_ids preserve per-example boundaries and pad tail with -1
+        let packed_docs = pack_examples_with_docs(&[a.clone(), b.clone()], 4);
+        assert_eq!(packed_docs[0].0, vec![1, 2, 3, 4]);
+        assert_eq!(packed_docs[0].1, vec![2, 3, -100, -100]);
+        assert_eq!(packed_docs[0].2, vec![0, 0, 0, 1]);
+        assert_eq!(packed_docs[1].0, vec![5, 6, 7]);
+        assert_eq!(packed_docs[1].2, vec![1, 1, 1]);
+        let wrapped: Vec<(Vec<u32>, Vec<i32>, Option<Vec<i32>>)> =
+            packed_docs.into_iter().map(|(i, t, d)| (i, t, Some(d))).collect();
+        let pb_docs = pad_rows_with_docs(&wrapped, 0, Some(4));
+        assert_eq!(pb_docs.doc_ids.as_deref(), Some(&[0, 0, 0, 1, 1, 1, 1, -1][..]));
         // truncation
         assert_eq!(example_row(&b, 2), (vec![4, 5], vec![-100, 6]));
     }

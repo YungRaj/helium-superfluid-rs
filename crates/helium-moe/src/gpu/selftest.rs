@@ -373,7 +373,7 @@ pub fn run_selftest<B: Backend>(be: B, o: &SelftestOptions) -> Result<SelftestRe
     // a few real optimizer steps must reduce the loss
     {
         let c = AdamWConfig { lr: 5e-3, ..Default::default() };
-        let micro = [super::trainer::Batch { tokens: &tokens, targets: &targets, batch: b, seq: t }];
+        let micro = [super::trainer::Batch { tokens: &tokens, targets: &targets, batch: b, seq: t, doc_ids: None }];
         let first = g.train_step(&micro, &c)?.loss;
         let mut last = first;
         for _ in 0..4 {

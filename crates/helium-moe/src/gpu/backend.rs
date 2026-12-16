@@ -117,10 +117,12 @@ pub trait Backend {
     fn moe_topk(&self, w: &MoeDev, ws: DPtr, tokens: usize) -> BResult<Vec<i32>>;
 
     // ---- training runtime kernels (helium_moe_ops_api.h)
-    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult;
+    /// Causal GQA flash attention; `doc_ids` (`0` = standard causal, else `[b, t]` i32 device buffer
+    /// blocking attention across distinct document IDs for packed CPT/SFT).
+    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, doc_ids: DPtr) -> BResult;
     fn attn_bwd(
         &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, dq: DPtr, dk: DPtr, dv: DPtr, dbuf: DPtr, b: usize, t: usize, nh: usize,
-        nkv: usize, hd: usize, scale: f32,
+        nkv: usize, hd: usize, scale: f32, doc_ids: DPtr,
     ) -> BResult;
     fn embed(&self, table: DPtr, tokens: DPtr, x: DPtr, n: usize, hidden: usize, vocab: usize) -> BResult;
     fn rmsnorm_fwd(&self, x: DPtr, w: DPtr, y: DPtr, rows: usize, dim: usize, eps: f32) -> BResult;

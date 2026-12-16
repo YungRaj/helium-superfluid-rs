@@ -654,10 +654,11 @@ impl Backend for HostBackend {
         self.put(dx, &dxv, acc)
     }
 
-    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> BResult {
-        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.attn_fwd(q, k, v, out, lse, b, t, nh, nkv, hd, scale))); }
+    fn attn_fwd(&self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, b: usize, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, doc_ids: DPtr) -> BResult {
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.attn_fwd(q, k, v, out, lse, b, t, nh, nkv, hd, scale, doc_ids))); }
         let (qd, kd) = (nh * hd, nkv * hd);
         let (qv, kv, vv) = (self.rd::<f32>(q, b * t * qd)?, self.rd::<f32>(k, b * t * kd)?, self.rd::<f32>(v, b * t * kd)?);
+        let dids = if doc_ids != 0 { Some(self.rd::<i32>(doc_ids, b * t)?) } else { None };
         self.check(lse, b * nh * t * 4)?;
         let rep = nh / nkv;
         let mut o = vec![0.0f32; b * t * qd];
@@ -668,15 +669,25 @@ impl Backend for HostBackend {
                 let g = h / rep;
                 for i in 0..t {
                     let qi = &qv[(bi * t + i) * qd + h * hd..][..hd];
+                    let di = dids.as_ref().map(|d| d[bi * t + i]);
                     let mut m = f32::NEG_INFINITY;
                     for j in 0..=i {
+                        if let Some(d_i) = di {
+                            if dids.as_ref().unwrap()[bi * t + j] != d_i {
+                                sc[j] = f32::NEG_INFINITY;
+                                continue;
+                            }
+                        }
                         let kj = &kv[(bi * t + j) * kd + g * hd..][..hd];
                         sc[j] = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
                         m = m.max(sc[j]);
                     }
-                    let s: f32 = (0..=i).map(|j| (sc[j] - m).exp()).sum();
+                    let s: f32 = (0..=i).map(|j| if sc[j].is_finite() { (sc[j] - m).exp() } else { 0.0 }).sum();
                     let oi = &mut o[(bi * t + i) * qd + h * hd..][..hd];
                     for j in 0..=i {
+                        if !sc[j].is_finite() {
+                            continue;
+                        }
                         let p = (sc[j] - m).exp() / s;
                         let vj = &vv[(bi * t + j) * kd + g * hd..][..hd];
                         for (a, &bv) in oi.iter_mut().zip(vj) {
@@ -692,12 +703,13 @@ impl Backend for HostBackend {
     }
     fn attn_bwd(
         &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr, dq: DPtr, dk: DPtr, dv: DPtr, dbuf: DPtr, b: usize, t: usize, nh: usize,
-        nkv: usize, hd: usize, scale: f32,
+        nkv: usize, hd: usize, scale: f32, doc_ids: DPtr,
     ) -> BResult {
-        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.attn_bwd(q, k, v, out, lse, dout, dq, dk, dv, dbuf, b, t, nh, nkv, hd, scale))); }
+        if self.deferring() { return self.enqueue(Box::new(move |hb| hb.attn_bwd(q, k, v, out, lse, dout, dq, dk, dv, dbuf, b, t, nh, nkv, hd, scale, doc_ids))); }
         let (qd, kd) = (nh * hd, nkv * hd);
         let (qv, kv, vv) = (self.rd::<f32>(q, b * t * qd)?, self.rd::<f32>(k, b * t * kd)?, self.rd::<f32>(v, b * t * kd)?);
         let (ov, lv, dov) = (self.rd::<f32>(out, b * t * qd)?, self.rd::<f32>(lse, b * nh * t)?, self.rd::<f32>(dout, b * t * qd)?);
+        let dids = if doc_ids != 0 { Some(self.rd::<i32>(doc_ids, b * t)?) } else { None };
         self.check(dbuf, b * nh * t * 4)?;
         let (mut dqv, mut dkv, mut dvv) = (self.rd::<f32>(dq, b * t * qd)?, self.rd::<f32>(dk, b * t * kd)?, self.rd::<f32>(dv, b * t * kd)?);
         let rep = nh / nkv;
@@ -709,7 +721,13 @@ impl Backend for HostBackend {
                     let (qi, doi) = (&qv[r..r + hd], &dov[r..r + hd]);
                     let dsum: f32 = doi.iter().zip(&ov[r..r + hd]).map(|(a, b)| a * b).sum();
                     let li = lv[(bi * nh + h) * t + i];
+                    let di = dids.as_ref().map(|d| d[bi * t + i]);
                     for j in 0..=i {
+                        if let Some(d_i) = di {
+                            if dids.as_ref().unwrap()[bi * t + j] != d_i {
+                                continue;
+                            }
+                        }
                         let c = (bi * t + j) * kd + g * hd;
                         let (kj, vj) = (&kv[c..c + hd], &vv[c..c + hd]);
                         let p = (qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale - li).exp();

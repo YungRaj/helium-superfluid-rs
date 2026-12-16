@@ -53,12 +53,16 @@ int32_t hsf_mo_add_bias(float* y, const float* b, int32_t rows, int32_t dim);
 int32_t hsf_mo_swiglu_fwd(const float* g, const float* u, float* act, int64_t n);
 int32_t hsf_mo_swiglu_bwd(const float* dact, const float* g, const float* u, float* dg, float* du, int64_t n);
 /* Tensor-core causal GQA flash attention (helium_attn_mma.cuh): q/out [B, T, H, hd], k/v [B, T, KVH, hd],
- * lse [B, H, T]; head_dim 64 or 128; sm_80+. Backward ACCUMULATES into dq/dk/dv; dbuf is [B, H, T] scratch. */
+ * lse [B, H, T]; head_dim 64 or 128; sm_80+. Optional doc_ids [B, T] (NULL = standard causal; non-NULL
+ * masks attention across distinct document IDs for packed CPT/SFT). Backward ACCUMULATES into dq/dk/dv;
+ * dbuf is [B, H, T] scratch. */
 int32_t hsf_mo_attn_fwd(const float* q, const float* k, const float* v, float* out, float* lse,
-                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale);
+                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale,
+                        const int32_t* doc_ids);
 int32_t hsf_mo_attn_bwd(const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
                         float* dq, float* dk, float* dv, float* dbuf,
-                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale);
+                        int32_t batch, int32_t seq, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale,
+                        const int32_t* doc_ids);
 /* logits[rows, vocab] = hn[rows, hidden] W^T, W bf16 [vocab, hidden]. cuBLAS GemmEx (bf16 inputs, fp32
  * accumulate; hn rounded to bf16 into `scratch`) with an FP32 SIMT fallback. scratch: >= rows * max(hidden,
  * vocab) uint16 elements. */

@@ -379,7 +379,102 @@ fn micro_data(nm: usize, v: usize) -> Vec<(Vec<u32>, Vec<i32>, usize)> {
 }
 
 fn batches(d: &[(Vec<u32>, Vec<i32>, usize)]) -> Vec<super::Batch<'_>> {
-    d.iter().map(|(tk, tg, t)| super::Batch { tokens: tk, targets: tg, batch: 1, seq: *t }).collect()
+    d.iter().map(|(tk, tg, t)| super::Batch { tokens: tk, targets: tg, batch: 1, seq: *t, doc_ids: None }).collect()
+}
+
+#[test]
+fn doc_ids_isolates_packed_documents_and_matches_fd() {
+    let (w, mut m) = pipe_model(0, false, HostBackend::new(2), vec![0, 1], vec![2, 2], 2);
+    let v = w.config.vocab_size;
+    let doc_a: Vec<u32> = (0..5).map(|i| ((i * 11 + 3) % v) as u32).collect();
+    let doc_x: Vec<u32> = (0..5).map(|i| ((i * 29 + 17) % v) as u32).collect();
+    let doc_b: Vec<u32> = (0..5).map(|i| ((i * 19 + 7) % v) as u32).collect();
+    let mut seq1 = doc_a.clone();
+    seq1.extend_from_slice(&doc_b);
+    let mut seq2 = doc_x.clone();
+    seq2.extend_from_slice(&doc_b);
+    let doc_ids = vec![0i32, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+
+    // 1. With doc_ids: Doc B logits are invariant to replacing Doc A with completely different Doc X.
+    let logits1 = m.forward_logits_with_doc_ids(super::Input::Tokens(&seq1), Some(&doc_ids), 1, 10).unwrap();
+    let logits2 = m.forward_logits_with_doc_ids(super::Input::Tokens(&seq2), Some(&doc_ids), 1, 10).unwrap();
+    let b_diff = super::selftest::rel_rms(&logits1[5 * v..], &logits2[5 * v..]);
+    assert!(b_diff < 1e-5, "doc_ids must isolate Doc B logits from Doc A (rel_rms={b_diff})");
+
+    // 2. Without doc_ids: changing Doc A -> Doc X DOES change Doc B logits (sanity check against vacuous test).
+    let raw1 = m.forward_logits(super::Input::Tokens(&seq1), 1, 10).unwrap();
+    let raw2 = m.forward_logits(super::Input::Tokens(&seq2), 1, 10).unwrap();
+    let raw_diff = super::selftest::rel_rms(&raw1[5 * v..], &raw2[5 * v..]);
+    assert!(raw_diff > 1e-3, "unmasked packed sequences should leak across doc boundary (rel_rms={raw_diff})");
+
+    // 3. With targets only on Doc B, LoRA gradients through GPipe train_step/pipelined are also invariant.
+    let mut targets = vec![-100i32; 10];
+    for i in 5..9 {
+        targets[i] = seq1[i + 1] as i32;
+    }
+    m.zero_grad().unwrap();
+    let b1 = [super::Batch { tokens: &seq1, targets: &targets, batch: 1, seq: 10, doc_ids: Some(&doc_ids) }];
+    m.forward_backward_pipelined(&b1, super::PipeLoss::CrossEntropy).unwrap();
+    let g1 = m.lora_grads().unwrap().flatten();
+
+    m.zero_grad().unwrap();
+    let b2 = [super::Batch { tokens: &seq2, targets: &targets, batch: 1, seq: 10, doc_ids: Some(&doc_ids) }];
+    m.forward_backward_pipelined(&b2, super::PipeLoss::CrossEntropy).unwrap();
+    let g2 = m.lora_grads().unwrap().flatten();
+    let g_diff = super::selftest::rel_rms(&g1, &g2);
+    assert!(g_diff < 1e-5, "doc_ids must isolate Doc B LoRA gradients from Doc A (rel_rms={g_diff})");
+
+    // 4. Finite-difference gradient check with doc_ids active on multi-doc targets.
+    let mut full_tg = vec![-100i32; 10];
+    for i in 0..4 {
+        full_tg[i] = seq1[i + 1] as i32;
+    }
+    for i in 5..9 {
+        full_tg[i] = seq1[i + 1] as i32;
+    }
+    m.zero_grad().unwrap();
+    m.forward_backward_with_doc_ids(
+        super::Input::Tokens(&seq1),
+        Some(&full_tg),
+        Some(&doc_ids),
+        1,
+        10,
+        super::TokenLoss::CrossEntropy,
+        false,
+    )
+    .unwrap();
+    let analytic = m.lora_grads().unwrap().flatten();
+    let base_lora = m.lora().unwrap();
+    let flat = base_lora.flatten();
+    // Pick a non-zero analytic gradient index (first index with |g| > 1e-4).
+    let (idx, &ag) = analytic
+        .iter()
+        .enumerate()
+        .find(|(_, g)| g.abs() > 1e-4)
+        .expect("expected non-zero LoRA gradient");
+    let eps = 5e-3f32;
+    let mut eval_at = |val: f32| -> f64 {
+        let mut f = flat.clone();
+        f[idx] = val;
+        let mut ls = base_lora.zeros_like();
+        let mut pos = 0usize;
+        ls.for_each_mut(|_, a| {
+            let al = a.a.len();
+            a.a.copy_from_slice(&f[pos..pos + al]);
+            pos += al;
+            let bl = a.b.len();
+            a.b.copy_from_slice(&f[pos..pos + bl]);
+            pos += bl;
+        });
+        m.set_lora(&ls).unwrap();
+        let lp = m.forward_logprobs_with_doc_ids(super::Input::Tokens(&seq1), &full_tg, Some(&doc_ids), 1, 10).unwrap();
+        let valid = full_tg.iter().filter(|&&t| t != -100).count() as f64;
+        let s: f64 = lp.iter().zip(&full_tg).filter(|(_, t)| **t != -100).map(|(l, _)| -(*l as f64)).sum();
+        s / valid
+    };
+    let fd = ((eval_at(flat[idx] + eps) - eval_at(flat[idx] - eps)) / (2.0 * eps as f64)) as f32;
+    let rel = (ag - fd).abs() / ag.abs().max(fd.abs()).max(1e-6);
+    assert!(rel < 2e-2, "doc_ids analytic grad ({ag}) vs FD ({fd}), rel={rel}");
 }
 
 fn pipeline_vs_sequential(variant: u32, experts: bool, devices: Vec<usize>, split: Vec<usize>) {

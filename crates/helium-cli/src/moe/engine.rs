@@ -287,6 +287,13 @@ impl<B: Backend> Engine<B> {
         self.model.forward_logprobs(Input::Tokens(tokens), targets, rows, seq)
     }
 
+    /// Per-token target log-probs with optional cross-document attention mask (`doc_ids`).
+    pub fn logprobs_with_doc_ids(
+        &mut self, tokens: &[u32], targets: &[i32], doc_ids: Option<&[i32]>, rows: usize, seq: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.model.forward_logprobs_with_doc_ids(Input::Tokens(tokens), targets, doc_ids, rows, seq)
+    }
+
     /// Perplexity of a token stream over non-overlapping windows of `ctx` tokens (at most `max_windows`,
     /// 0 = all), `batch` windows per forward. Returns `(nll_sum, count, windows)`.
     pub fn stream_nll(&mut self, ids: &[i32], ctx: usize, max_windows: usize, batch: usize) -> Result<(f64, usize, usize), String> {

@@ -76,7 +76,13 @@ pub fn sample_token(
     // Repetition penalty on recent window
     if (cfg.repetition_penalty - 1.0).abs() > 1e-4 && !history.is_empty() {
         let window = history.len().saturating_sub(128);
+        // once per *distinct* token (HF / vLLM semantics): per-occurrence division compounded to penalty^k,
+        // crushing tokens a tool call needs repeatedly (`"`, `,`, `{`, newlines)
+        let mut seen = std::collections::HashSet::with_capacity(128);
         for &tok in &history[window..] {
+            if !seen.insert(tok) {
+                continue;
+            }
             if let Some(item) = scaled.get_mut(tok as usize) {
                 if item.1 > 0.0 {
                     item.1 /= cfg.repetition_penalty;

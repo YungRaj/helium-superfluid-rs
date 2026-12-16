@@ -172,6 +172,28 @@ fn serve_dialect_override() -> &'static Mutex<Option<ModelDialect>> {
     DIALECT.get_or_init(|| Mutex::new(None))
 }
 
+fn serve_rag_min() -> &'static Mutex<Option<f32>> {
+    static M: OnceLock<Mutex<Option<f32>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(None))
+}
+
+/// Minimum hybrid retrieval score for RAG injection (`helium serve --rag-min-score`); below it nothing is
+/// injected, so off-topic queries are not polluted with irrelevant chunks. `None` -> `HSF_RAG_MIN_SCORE` or 0.
+pub fn set_serve_rag_min_score(v: Option<f32>) {
+    if let Ok(mut g) = serve_rag_min().lock() {
+        *g = v;
+    }
+}
+
+fn rag_min_score() -> f32 {
+    serve_rag_min()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .or_else(|| std::env::var("HSF_RAG_MIN_SCORE").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(0.0)
+}
+
 fn serve_gen_penalty() -> &'static Mutex<Option<f32>> {
     static PEN: OnceLock<Mutex<Option<f32>>> = OnceLock::new();
     PEN.get_or_init(|| Mutex::new(None))
@@ -1039,7 +1061,7 @@ fn format_responses_prompt(
             .find(|q| !q.is_empty() && !q.starts_with("[ERROR]"));
         if let Some(q) = question {
             // HSF_RAG_MIN_SCORE: skip injection when the best hit is below this hybrid score (off-topic).
-            let min_score: f32 = std::env::var("HSF_RAG_MIN_SCORE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let min_score = rag_min_score();
             let (ctx, best) = idx.format_context_min(&q, rag_top_k.max(1), 6000, min_score);
             if ctx.is_empty() {
                 eprintln!("[Helium Serve] RAG skipped (best={best:.3} < min={min_score:.3}) for query: {:?}", q.chars().take(100).collect::<String>());
@@ -1144,9 +1166,12 @@ fn handle_responses(stream: &mut TcpStream, state: &ServeState, body: &str) {
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
+    // No prompt-inclusive repetition penalty by default (the core default 1.05 penalised prompt text and, at
+    // temperature > 0, every Roo Code request); use the opt-in generation-only `repetition_penalty` instead.
     let sampler = SamplerConfig {
         temperature,
         top_p,
+        repetition_penalty: 1.0,
         ..Default::default()
     };
     let gen_pen = gen_repetition_penalty(&json);
@@ -1755,8 +1780,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
             .map(|m| engine::extract_content_and_images(m.get("content")).0)
             .unwrap_or_default();
         if !last_user.is_empty() {
-            let ctx = idx.format_context(&last_user, state.rag_top_k.max(1), 1500);
-            if !ctx.is_empty() {
+            let min_score = rag_min_score();
+            let (ctx, best) = idx.format_context_min(&last_user, state.rag_top_k.max(1), 1500, min_score);
+            if ctx.is_empty() {
+                eprintln!("[Helium Serve] chat RAG skipped (best={best:.3} < min={min_score:.3})");
+            } else {
+                eprintln!("[Helium Serve] chat RAG injected {} bytes (best={best:.3})", ctx.len());
                 extra_sys_parts.push(ctx);
             }
         }
@@ -1798,9 +1827,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServeState, body: &st
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
+    // No prompt-inclusive repetition penalty by default (the core default 1.05 penalised prompt text and, at
+    // temperature > 0, every Roo Code request); use the opt-in generation-only `repetition_penalty` instead.
     let sampler = SamplerConfig {
         temperature,
         top_p,
+        repetition_penalty: 1.0,
         ..Default::default()
     };
     let gen_pen = gen_repetition_penalty(&json);
@@ -2124,6 +2156,7 @@ fn handle_completions(stream: &mut TcpStream, state: &ServeState, body: &str) {
     let temperature = json.get("temperature").and_then(JsonValue::as_f64).unwrap_or(0.7) as f32;
     let sampler = SamplerConfig {
         temperature,
+        repetition_penalty: 1.0,
         ..Default::default()
     };
     let gen_pen = gen_repetition_penalty(&json);
@@ -2297,6 +2330,20 @@ pub fn serve(addr: &str, state: ServeState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_repetition_penalty_counts_each_token_once() {
+        // 30 repeats of `"` (id 1) in recent history must not divide its logit by 1.05^30 (~4.3x)
+        let cfg = SamplerConfig { temperature: 1.0, top_k: 1, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.05 };
+        let mut rng = Rng::new(3);
+        let logits = vec![0.0, 10.0, 9.8];
+        let hist: Vec<i32> = std::iter::repeat_n(1, 30).collect();
+        // once-per-token: 10/1.05 = 9.52 < 9.8 -> token 2; per-occurrence would also pick 2, so check the margin case
+        assert_eq!(sample_token(&logits, &hist, &cfg, &mut rng), 2);
+        let logits2 = vec![0.0, 10.0, 9.0];
+        // once-per-token: 9.52 > 9.0 -> keeps the repeated JSON token; per-occurrence (2.3) would have lost it
+        assert_eq!(sample_token(&logits2, &hist, &cfg, &mut rng), 1);
+    }
 
     #[test]
     fn test_generation_penalty_breaks_greedy_loop_and_spares_prompt() {

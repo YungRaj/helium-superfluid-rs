@@ -329,6 +329,11 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         None => None,
     };
     helium_serve::set_serve_repetition_penalty(gen_penalty);
+    let rag_min = match get_arg(args, "--rag-min-score") {
+        Some(v) => Some(v.parse::<f32>().map_err(|e| format!("invalid --rag-min-score '{v}': {e}"))?),
+        None => None,
+    };
+    helium_serve::set_serve_rag_min_score(rag_min);
 
     if let Some(draft_gguf) = get_arg(args, "--draft-gguf") {
         let spec_tokens: usize = get_arg(args, "--spec-tokens")

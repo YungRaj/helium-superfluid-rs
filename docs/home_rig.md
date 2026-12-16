@@ -221,7 +221,7 @@ For dense specialized models trained with `helium moe sft`, you can merge the Lo
 ./target/release/helium serve \
   --gguf models/q14_specialized_q8_0.gguf \
   --model-id helium-specialized \
-  --rag artifacts/domain_rag.hsfrag --rag-top-k 3 --rag-min-score 0.72 \
+  --rag artifacts/domain_rag.hsfrag --rag-top-k 3 --rag-min-score 0.45 \
   --port 8080
 ```
 

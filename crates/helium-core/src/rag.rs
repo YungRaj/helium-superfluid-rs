@@ -124,10 +124,140 @@ pub fn tokenize_code_terms(text: &str) -> Vec<String> {
     terms
 }
 
+/// High-frequency English function words excluded from query BM25/dense weighting
+/// (unless a query contains only stopwords). Technical words like `read`, `write`, `use`, `list`,
+/// `check`, `type`, `data`, `file` are intentionally preserved.
+fn is_query_stopword(term: &str) -> bool {
+    matches!(
+        term,
+        "an" | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "do"
+            | "if"
+            | "in"
+            | "is"
+            | "it"
+            | "no"
+            | "of"
+            | "on"
+            | "or"
+            | "so"
+            | "to"
+            | "up"
+            | "we"
+            | "all"
+            | "and"
+            | "any"
+            | "are"
+            | "but"
+            | "can"
+            | "did"
+            | "for"
+            | "had"
+            | "has"
+            | "how"
+            | "its"
+            | "may"
+            | "not"
+            | "off"
+            | "our"
+            | "out"
+            | "the"
+            | "too"
+            | "was"
+            | "who"
+            | "why"
+            | "you"
+            | "also"
+            | "been"
+            | "both"
+            | "does"
+            | "each"
+            | "from"
+            | "have"
+            | "here"
+            | "into"
+            | "just"
+            | "like"
+            | "more"
+            | "most"
+            | "must"
+            | "only"
+            | "onto"
+            | "some"
+            | "such"
+            | "than"
+            | "that"
+            | "them"
+            | "then"
+            | "they"
+            | "this"
+            | "upon"
+            | "very"
+            | "were"
+            | "what"
+            | "when"
+            | "will"
+            | "with"
+            | "your"
+            | "about"
+            | "above"
+            | "after"
+            | "being"
+            | "below"
+            | "could"
+            | "other"
+            | "shall"
+            | "their"
+            | "there"
+            | "these"
+            | "those"
+            | "where"
+            | "which"
+            | "would"
+            | "before"
+            | "during"
+            | "please"
+            | "should"
+            | "between"
+            | "explain"
+            | "through"
+            | "describe"
+    )
+}
+
+/// Deduplicated content terms for a query, filtering stopwords unless doing so empties the query.
+fn query_content_terms(query: &str) -> Vec<String> {
+    let raw = tokenize_code_terms(query);
+    let mut seen = std::collections::HashSet::new();
+    let mut dedup_all = Vec::with_capacity(raw.len());
+    let mut filtered = Vec::with_capacity(raw.len());
+    for t in raw {
+        if seen.insert(t.clone()) {
+            if !is_query_stopword(&t) {
+                filtered.push(t.clone());
+            }
+            dedup_all.push(t);
+        }
+    }
+    if filtered.is_empty() {
+        dedup_all
+    } else {
+        filtered
+    }
+}
+
 /// Compute an L2-normalized signed feature-hashed embedding over code terms and character 4-grams.
 pub fn embed_code_text(text: &str) -> [f32; EMBED_DIM] {
     let mut vec = [0.0f32; EMBED_DIM];
-    for term in tokenize_code_terms(text) {
+    let terms = tokenize_code_terms(text);
+    let has_content = terms.iter().any(|t| !is_query_stopword(t));
+    for term in &terms {
+        if has_content && is_query_stopword(term) {
+            continue;
+        }
         let h = fnv1a64(term.as_bytes(), 0x11);
         let idx = (h as usize) % EMBED_DIM;
         let sign = if (h >> 32) & 1 == 0 { 1.0 } else { -1.0 };
@@ -588,17 +718,24 @@ impl RagIndex {
         Ok(())
     }
 
-    fn compute_bm25_scores(&self, query: &str) -> Vec<f32> {
+    /// Compute raw Okapi BM25 scores per chunk alongside the query's absolute IDF ceiling.
+    ///
+    /// Including out-of-vocabulary query terms in `query_idf_sum` prevents off-topic queries that
+    /// accidentally match one generic word from inflating to a high normalized score.
+    fn compute_bm25_scores(&self, query: &str) -> (Vec<f32>, f32) {
         let n_docs = self.chunks.len() as f32;
-        let q_terms = tokenize_code_terms(query);
+        let q_terms = query_content_terms(query);
         let mut bm25_scores = vec![0.0f32; self.chunks.len()];
+        let mut query_idf_sum = 0.0f32;
         let k1 = 1.5f32;
         let b = 0.75f32;
+        let oov_idf = ((n_docs + 0.5) / 0.5 + 1.0).ln();
 
         for term in &q_terms {
             if let Some(plist) = self.postings.get(term) {
                 let df = plist.len() as f32;
                 let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                query_idf_sum += idf;
                 for &(doc_id, tf) in plist {
                     let d = doc_id as usize;
                     let dl = self.doc_lens[d] as f32;
@@ -606,9 +743,22 @@ impl RagIndex {
                     let denom = tf_f + k1 * (1.0 - b + b * (dl / self.avg_doc_len));
                     bm25_scores[d] += idf * ((tf_f * (k1 + 1.0)) / denom);
                 }
+            } else {
+                query_idf_sum += oov_idf;
             }
         }
-        bm25_scores
+        (bm25_scores, query_idf_sum)
+    }
+
+    /// Map a raw BM25 score and query IDF ceiling into a strictly monotonic, absolutely-calibrated
+    /// `[0, 1)` relevance score (independent of `max_bm25` across hits).
+    #[inline]
+    fn normalize_bm25_absolute(bm25: f32, query_idf_sum: f32) -> f32 {
+        if bm25 <= 1e-6 || query_idf_sum <= 1e-6 {
+            return 0.0;
+        }
+        let ratio = bm25 / query_idf_sum;
+        1.0 - (-1.6 * ratio).exp()
     }
 
     /// Hybrid search combining Okapi BM25 + code n-gram vector cosine similarity.
@@ -617,17 +767,11 @@ impl RagIndex {
             return Vec::new();
         }
         let q_vec = embed_code_text(query);
-        let bm25_scores = self.compute_bm25_scores(query);
-
-        let max_bm25 = bm25_scores.iter().copied().fold(0.0f32, f32::max);
+        let (bm25_scores, query_idf_sum) = self.compute_bm25_scores(query);
         let mut scored: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(self.chunks.len());
 
         for i in 0..self.chunks.len() {
-            let norm_bm25 = if max_bm25 > 1e-6 {
-                bm25_scores[i] / max_bm25
-            } else {
-                0.0
-            };
+            let norm_bm25 = Self::normalize_bm25_absolute(bm25_scores[i], query_idf_sum);
             let dense = cosine_sim(&q_vec, &self.doc_vectors[i]).max(0.0);
             let hybrid = 0.65 * norm_bm25 + 0.35 * dense;
             if hybrid > 0.01 {
@@ -676,16 +820,11 @@ impl RagIndex {
         }
         l2_normalize(&mut q_vec);
 
-        let bm25_scores = self.compute_bm25_scores(query);
-        let max_bm25 = bm25_scores.iter().copied().fold(0.0f32, f32::max);
+        let (bm25_scores, query_idf_sum) = self.compute_bm25_scores(query);
         let mut scored: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(self.chunks.len());
 
         for i in 0..self.chunks.len() {
-            let norm_bm25 = if max_bm25 > 1e-6 {
-                bm25_scores[i] / max_bm25
-            } else {
-                0.0
-            };
+            let norm_bm25 = Self::normalize_bm25_absolute(bm25_scores[i], query_idf_sum);
             let dense = cosine_sim_slice(&q_vec, &self.neural_vectors[i]).max(0.0);
             let hybrid = 0.45 * norm_bm25 + 0.55 * dense;
             if hybrid > 0.01 {
@@ -758,6 +897,9 @@ impl RagIndex {
         'outer: for rank in 0..max_len {
             for l in &lists {
                 let Some(hit) = l.get(rank) else { continue };
+                if min_score > 0.0 && hit.score < min_score {
+                    continue;
+                }
                 if seen.contains(&hit.chunk.id) {
                     continue;
                 }
@@ -1009,6 +1151,73 @@ mod tests {
         assert!(!on.is_empty() && best_on >= 0.2, "on-topic best={best_on}");
         let (off, best_off) = idx.format_context_min("Read Cargo.toml and list workspace crates", 4, 20_000, best_on);
         assert!(off.is_empty(), "off-topic must be filtered (best={best_off}, threshold={best_on})");
+    }
+
+    #[test]
+    fn test_absolute_bm25_calibration_prevents_off_topic_inflation() {
+        let chunks = vec![
+            RagChunk {
+                id: 0,
+                source: "xnu_heap.md".into(),
+                kind: "doc".into(),
+                symbol: "kalloc_type".into(),
+                start_line: 1,
+                end_line: 10,
+                text: "kalloc_type isolates XNU kernel heap allocations into typed zones to mitigate use-after-free and type confusion. Also check the file header.".into(),
+            },
+            RagChunk {
+                id: 1,
+                source: "ipc_kmsg.md".into(),
+                kind: "doc".into(),
+                symbol: "ipc_kmsg".into(),
+                start_line: 1,
+                end_line: 10,
+                text: "ipc_kmsg data-submap splitting separates kernel pointers from user-controlled message buffers in Mach IPC.".into(),
+            },
+            RagChunk {
+                id: 2,
+                source: "pac.md".into(),
+                kind: "doc".into(),
+                symbol: "pac".into(),
+                start_line: 1,
+                end_line: 10,
+                text: "Pointer Authentication Codes (PAC) sign kernel pointers on Apple Silicon with cryptographic keys.".into(),
+            },
+        ];
+        let idx = RagIndex::from_chunks(chunks);
+
+        let on_hits = idx.search("kalloc_type XNU heap type confusion", 3);
+        assert!(!on_hits.is_empty());
+        assert_eq!(on_hits[0].chunk.source, "xnu_heap.md");
+        assert!(
+            on_hits[0].score > 0.50,
+            "on-topic query should score high (got {:.3})",
+            on_hits[0].score
+        );
+
+        // Shares only one generic word ("file") + stopwords with chunk 0; all key query terms are OOV.
+        let off_hits = idx.search("Write a Python script to parse a CSV file and plot a bar chart", 3);
+        let best_off = off_hits.first().map(|h| h.score).unwrap_or(0.0);
+        assert!(
+            best_off < 0.30,
+            "off-topic query must not inflate via max_bm25 (got {best_off:.3}, on_topic={:.3})",
+            on_hits[0].score
+        );
+        assert!(
+            on_hits[0].score - best_off > 0.30,
+            "expected wide calibrated margin between on-topic ({:.3}) and off-topic ({best_off:.3})",
+            on_hits[0].score
+        );
+
+        // Secondary low-scoring hits must also be dropped when min_score filters them out.
+        let (ctx, _) = idx.format_context_min(
+            "kalloc_type XNU heap type confusion",
+            3,
+            20_000,
+            0.40,
+        );
+        assert!(ctx.contains("xnu_heap.md"));
+        assert!(!ctx.contains("pac.md"), "unrelated secondary chunk should be filtered below min_score:\n{ctx}");
     }
 
     #[test]

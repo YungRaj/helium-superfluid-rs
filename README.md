@@ -162,7 +162,7 @@ helium rag index --data docs_corpus/ --out artifacts/domain_rag.hsfrag
 
 # Serve a specialized GGUF with OpenAI /v1/chat/completions + /v1/responses, native RAG gating & opt-in repetition guard
 helium serve --gguf models/q14_specialized_q8_0.gguf --model-id helium-specialized \
-  --rag artifacts/domain_rag.hsfrag --rag-top-k 3 --rag-min-score 0.72 \
+  --rag artifacts/domain_rag.hsfrag --rag-top-k 3 --rag-min-score 0.45 \
   --port 8080
 
 # Multi-GPU MoE OpenAI server with Dynamic Batching, Prefix KV-Cache, FP8 KV Cache, JSON Schema & Speculative Decoding

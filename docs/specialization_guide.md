@@ -112,7 +112,7 @@ helium serve \
   --model-id helium-specialized \
   --rag artifacts/domain_rag.hsfrag \
   --rag-top-k 3 \
-  --rag-min-score 0.72 \
+  --rag-min-score 0.45 \
   --port 8080
 ```
 

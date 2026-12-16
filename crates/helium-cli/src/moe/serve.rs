@@ -782,7 +782,17 @@ impl MoeChat {
         let req_think = req.enable_thinking.unwrap_or(self.default_think);
         let enabled = !constrained && req_think && self.tmpl.mode != ThinkMode::Off;
         let think = if constrained || !req_think { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
-        self.run(ids, &req.params, think, req.response_format.clone(), adapter, on_delta)
+        let res = self.run(ids, &req.params, think, req.response_format.clone(), adapter, on_delta)?;
+        if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+            // raw generated text (reasoning re-wrapped in <think>) for harnesses that grade tool-call format
+            let raw = match res.reasoning.as_deref() {
+                Some(r) if !r.is_empty() => format!("<think>\n{r}\n</think>\n\n{}", res.content),
+                _ => res.content.clone(),
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(std::path::Path::new(&dir).join("last_output.txt"), raw);
+        }
+        Ok(res)
     }
 
     pub fn complete_with_adapter(

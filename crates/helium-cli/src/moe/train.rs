@@ -112,6 +112,20 @@ fn save_ckpt<B: Backend>(eng: &Engine<B>, o: &OptCfg, step: usize) -> Result<(),
     Ok(())
 }
 
+fn save_best<B: Backend>(eng: &Engine<B>, o: &OptCfg, step: usize, eval_loss: f64) -> Result<(), String> {
+    if let Some(d) = &o.out_dir {
+        let p = d.join("best_adapter.safetensors");
+        eng.model.save_adapter(&p)?;
+        eng.model.export_peft(&d.join("best_peft"), &o.base_model_name)?;
+        println!(
+            "[moe] new best eval_loss={eval_loss:.4} (step {step}) -> saved {} and {}",
+            p.display(),
+            d.join("best_peft").display()
+        );
+    }
+    Ok(())
+}
+
 fn save_final<B: Backend>(eng: &Engine<B>, o: &OptCfg) -> Result<(), String> {
     if let Some(d) = &o.out_dir {
         let p = d.join("adapter.safetensors");
@@ -196,6 +210,8 @@ pub fn planned_steps(lens: &[usize], batch: usize, accum: usize, group: bool, ma
 pub struct SftReport {
     pub losses: Vec<f32>,
     pub evals: Vec<(usize, f64)>,
+    /// Best `(step, eval_loss)` observed across eval checkpoints (also saved to `best_adapter.safetensors`).
+    pub best_eval: Option<(usize, f64)>,
 }
 
 /// Mean cross-entropy over all target tokens of `rows` (with optional per-token document masks).
@@ -336,6 +352,10 @@ pub fn sft<B: Backend>(eng: &mut Engine<B>, c: &SftCfg, train: &[Example], eval:
             let l = eval_rows_with_docs(eng, &eval_rows_v, c.batch, c.eval_max_batches)?;
             rep.evals.push((step + 1, l));
             metrics.log(&[("step", (step + 1) as f64), ("eval_loss", l), ("eval_ppl", l.exp())], true);
+            if l.is_finite() && rep.best_eval.is_none_or(|(_, best)| l < best) {
+                rep.best_eval = Some((step + 1, l));
+                save_best(eng, &c.opt, step + 1, l)?;
+            }
         }
         if c.opt.save_every > 0 && (step + 1) % c.opt.save_every == 0 && !last {
             save_ckpt(eng, &c.opt, step + 1)?;

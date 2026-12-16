@@ -179,7 +179,8 @@ pub(crate) fn merge_moe_lora_adapter(
     }
     let r: usize = f.metadata.get("r").and_then(|s| s.parse().ok()).ok_or("adapter: missing r")?;
     let alpha: f32 = f.metadata.get("alpha").and_then(|s| s.parse().ok()).ok_or("adapter: missing alpha")?;
-    let scale = alpha / r.max(1) as f32;
+    let rslora = f.metadata.get("rslora").map(|s| s == "true").unwrap_or(false);
+    let scale = if rslora { alpha / (r.max(1) as f32).sqrt() } else { alpha / r.max(1) as f32 };
     let mut merged = 0usize;
     for (i, layer) in model.layers.iter_mut().enumerate() {
         let targets: [(&str, &mut helium_core::Tensor); 7] = [
@@ -1216,7 +1217,7 @@ mod tests {
             act_fn: ActFn::Silu,
             embed_scale: false,
         };
-        let mut model = Transformer::new(cfg, 7).unwrap();
+        let mut model = Transformer::new(cfg.clone(), 7).unwrap();
         let base_down = model.layers[1].w_down.data.clone();
         let base_k = model.layers[1].wk.data.clone();
         let (r, alpha) = (2usize, 4.0f32);
@@ -1251,6 +1252,30 @@ mod tests {
             }
         }
         assert_eq!(model.layers[1].wk.data, base_k, "untargeted weights must be unchanged");
+
+        // Verify rsLoRA adapters merge with alpha / sqrt(r) instead of alpha / r.
+        let mut model_rs = Transformer::new(model.config.clone(), 12).unwrap();
+        let base_down_rs = model_rs.layers[1].w_down.data.clone();
+        let mut meta_rs = std::collections::BTreeMap::new();
+        meta_rs.insert("format".into(), "helium-moe-lora".into());
+        meta_rs.insert("r".into(), r.to_string());
+        meta_rs.insert("alpha".into(), alpha.to_string());
+        meta_rs.insert("rslora".into(), "true".into());
+        let path_rs = std::env::temp_dir().join(format!("hsf_merge_rslora_{}.safetensors", std::process::id()));
+        helium_moe::st::write_f32_tensors(
+            &path_rs,
+            &[
+                ("model.layers.1.mlp.down_proj.lora_A".into(), vec![r, in_d], a.clone()),
+                ("model.layers.1.mlp.down_proj.lora_B".into(), vec![out_d, r], b.clone()),
+            ],
+            &meta_rs,
+        )
+        .unwrap();
+        merge_moe_lora_adapter(&mut model_rs, &path_rs).unwrap();
+        let _ = fs::remove_file(&path_rs);
+        let s_rs = alpha / (r as f32).sqrt();
+        let delta_rs: f32 = (0..r).map(|k| b[k] * a[k * in_d]).sum::<f32>() * s_rs;
+        assert!((model_rs.layers[1].w_down.data[0] - (base_down_rs[0] + delta_rs)).abs() < 1e-6);
     }
 
     #[test]

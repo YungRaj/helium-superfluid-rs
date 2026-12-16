@@ -46,6 +46,7 @@ impl ModelOpts {
         let r: usize = a.num("--lora-r", 16)?;
         let alpha: f32 = a.num("--lora-alpha", 2.0 * r as f32)?;
         let targets = LoraTargets::from_list(&a.get("--lora-targets").unwrap_or_else(|| "q,k,v,o".into()))?;
+        let rslora = a.has("--rslora");
         let default_backend = if cfg!(feature = "cuda") { "cuda" } else { "cpu" };
         let kv_f32 = a.has("--kv-f32");
         let kv_fp8 = a.has("--kv-fp8");
@@ -63,7 +64,7 @@ impl ModelOpts {
             split: a.list("--split")?,
             model,
             tokenizer,
-            lora: LoraConfig { r, alpha, targets },
+            lora: LoraConfig { r, alpha, targets, rslora },
             adapter: a.get("--adapter").map(PathBuf::from),
             quant,
             seed: a.num("--seed", 1234)?,
@@ -205,7 +206,7 @@ impl<B: Backend> Engine<B> {
             return Err(format!("draft model vocab ({}) != target model vocab ({})", dcfg.vocab_size, self.cfg.vocab_size));
         }
         let empty_targets = LoraTargets { q: false, k: false, v: false, o: false, dense_mlp: false, experts: false };
-        let dlora = LoraSet::new(&dcfg, LoraConfig { r: 1, alpha: 1.0, targets: empty_targets }, o.seed);
+        let dlora = LoraSet::new(&dcfg, LoraConfig { r: 1, alpha: 1.0, targets: empty_targets, rslora: false }, o.seed);
         let d_devs = o.draft_devices.clone().unwrap_or_else(|| vec![0]);
         let mut opts = GpuOptions::new(d_devs, max_batch.max(1), max_seq.max(2));
         opts.split = o.draft_split.clone();

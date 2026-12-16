@@ -103,6 +103,8 @@ fn sft_loss_decreases_and_resumes() {
     assert_eq!(rep.evals.len(), 2);
     assert!(rep.evals[1].1 < rep.evals[0].1 + 1e-9);
     assert!(out.join("adapter.safetensors").is_file() && out.join("peft/adapter_model.safetensors").is_file() && out.join("peft/adapter_config.json").is_file());
+    assert!(out.join("best_adapter.safetensors").is_file() && out.join("best_peft/adapter_model.safetensors").is_file(), "best eval checkpoint must be saved");
+    assert_eq!(rep.best_eval, Some(rep.evals[1]), "best_eval should track lowest eval_loss");
     assert!(std::fs::read_to_string(out.join("metrics.jsonl")).unwrap().contains("\"eval_loss\""));
     let rows = train::rows_of(&exs[..4], 48, false);
     let l_trained = train::eval_rows(&mut eng, &rows, 4, 0).unwrap();
@@ -1384,6 +1386,7 @@ fn serve_multi_lora_hot_swap_http_e2e() {
         r: 8,
         alpha: 16.0,
         targets: helium_moe::LoraTargets::default(),
+        rslora: false,
     };
     let make_adapter = |seed: u64, scale: f32| -> helium_moe::LoraSet {
         let mut set = helium_moe::LoraSet::new(&cfg, lc.clone(), seed);

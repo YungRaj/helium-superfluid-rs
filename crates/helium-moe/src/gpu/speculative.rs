@@ -348,7 +348,7 @@ mod tests {
         let w = gpu_tiny_weights(variant, seed).unwrap();
         let lora = LoraSet::new(
             &w.config,
-            LoraConfig { r: 4, alpha: 8.0, targets: LoraTargets { q: true, k: false, v: true, o: false, dense_mlp: false, experts: false } },
+            LoraConfig { r: 4, alpha: 8.0, targets: LoraTargets { q: true, k: false, v: true, o: false, dense_mlp: false, experts: false }, rslora: false },
             seed + 100,
         );
         let opts = GpuOptions::new(vec![0], 1, max_seq);

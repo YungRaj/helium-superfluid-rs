@@ -47,7 +47,7 @@ fn max_abs(b: &[f64]) -> f64 {
 }
 
 fn lora_all(cfg: &Qwen3MoeConfig, seed: u64) -> LoraSet {
-    let mut l = LoraSet::new(cfg, LoraConfig { r: 4, alpha: 8.0, targets: LoraTargets::all() }, seed);
+    let mut l = LoraSet::new(cfg, LoraConfig { r: 4, alpha: 8.0, targets: LoraTargets::all(), rslora: false }, seed);
     // non-zero B so every gradient path is exercised
     let mut rng = helium_core::Rng::new(seed ^ 0xabc);
     l.for_each_mut(|_, a| a.b.iter_mut().for_each(|x| *x = 0.2 * rng.next_normal()));
@@ -374,7 +374,7 @@ fn training_reduces_loss() {
     let cfg = w.config.clone();
     let (b, t) = (2, 8);
     let (toks, tg) = tokens_and_targets(&cfg, b, t, 99);
-    let mut lora = LoraSet::new(&cfg, LoraConfig { r: 8, alpha: 16.0, targets: LoraTargets::default() }, 1);
+    let mut lora = LoraSet::new(&cfg, LoraConfig { r: 8, alpha: 16.0, targets: LoraTargets::default(), rslora: false }, 1);
     let mut opt = LoraAdamW::new(&lora);
     let l0 = Qwen3MoeModel::new(&w, Some(&lora)).lm_loss(&toks, &tg, b, t).unwrap();
     for _ in 0..30 {
@@ -465,8 +465,9 @@ fn hsfq_convert_roundtrip() {
 fn adapter_save_load_and_peft_roundtrip() {
     let cfg = Qwen3MoeConfig::from_json_str(&tiny_config_json(0)).unwrap();
     let d = tmpdir("adapter");
-    for targets in [LoraTargets::default(), LoraTargets::all()] {
-        let mut lora = LoraSet::new(&cfg, LoraConfig { r: 4, alpha: 16.0, targets: targets.clone() }, 77);
+    for (targets, rslora) in [(LoraTargets::default(), false), (LoraTargets::all(), true)] {
+        let mut lora = LoraSet::new(&cfg, LoraConfig { r: 4, alpha: 16.0, targets: targets.clone(), rslora }, 77);
+        assert_eq!(lora.config.scale(), if rslora { 8.0 } else { 4.0 });
         lora.for_each_mut(|_, a| a.b.iter_mut().enumerate().for_each(|(i, x)| *x = i as f32 * 1e-3));
         // Helium format with optimizer state
         let mut opt = LoraAdamW::new(&lora);
@@ -489,6 +490,7 @@ fn adapter_save_load_and_peft_roundtrip() {
         assert_eq!(j.get("peft_type").unwrap().as_str(), Some("LORA"));
         assert_eq!(j.get("r").unwrap().as_usize(), Some(4));
         assert_eq!(j.get("lora_alpha").unwrap().as_f64(), Some(16.0));
+        assert_eq!(j.get("use_rslora").unwrap().as_bool(), Some(rslora));
         let st = helium_moe::st::StFile::open(&pd.join("adapter_model.safetensors")).unwrap();
         assert!(st.info("base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight").is_some());
         assert_eq!(st.info("base_model.model.model.layers.3.self_attn.o_proj.lora_B.weight").unwrap().shape, vec![64, 4]);
@@ -505,6 +507,21 @@ fn adapter_save_load_and_peft_roundtrip() {
         assert_eq!(back, lora);
         back.validate(&cfg).unwrap();
     }
+    // rsLoRA scaling (alpha / sqrt(r)) round-trips through both Helium and PEFT formats
+    let mut rs = LoraSet::new(&cfg, LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default(), rslora: true }, 99);
+    assert!((rs.config.scale() - 8.0).abs() < 1e-6, "rsLoRA scale should be 32/sqrt(16)=8, got {}", rs.config.scale());
+    rs.for_each_mut(|_, a| a.b.iter_mut().enumerate().for_each(|(i, x)| *x = (i % 5) as f32 * 1e-3));
+    let rsp = d.join("rslora_adapter.safetensors");
+    rs.save(&rsp, None).unwrap();
+    let (rs2, _) = LoraSet::load(&rsp, &cfg).unwrap();
+    assert_eq!(rs2, rs);
+    assert!(rs2.config.rslora);
+    let rspd = d.join("rslora_peft");
+    rs.export_peft(&rspd, "Qwen/Qwen3-30B-A3B").unwrap();
+    let rs_cfg = std::fs::read_to_string(rspd.join("adapter_config.json")).unwrap();
+    assert!(rs_cfg.contains("\"use_rslora\": true"));
+    let rs_back = LoraSet::import_peft(&rspd, &cfg).unwrap();
+    assert_eq!(rs_back, rs);
     std::fs::remove_dir_all(&d).ok();
 }
 

@@ -67,7 +67,7 @@ MODEL FLAGS (all commands except fixture/convert/plan)
   --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)   --quant nf4|mxfp4
   --backend cpu|cuda (default: cuda if built with --features cuda)   --devices 0[,1]   --split <layers,layers>
   --draft-model <hf_dir|model.hsfq>   --draft-devices 0[,1]   --draft-split <layers,layers>   --spec-k 4
-  --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o[,mlp,experts]   --adapter <adapter.safetensors|peft_dir>
+  --lora-r 16 --lora-alpha 32 --lora-targets q,k,v,o[,mlp,experts] [--rslora]   --adapter <adapter.safetensors|peft_dir>
   --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --kv-fp8   --max-seq N --max-batch N (work-buffer geometry)
 CHAT / DATA FLAGS
   --no-think (Qwen3 enable_thinking=false)   --raw (no chat template)   --system <text>
@@ -589,6 +589,7 @@ fn cmd_plan(a: &Args) -> Result<(), String> {
         r,
         alpha: a.num("--lora-alpha", 2.0 * r as f32)?,
         targets: helium_moe::LoraTargets::from_list(&a.get("--lora-targets").unwrap_or_else(|| "q,k,v,o".into()))?,
+        rslora: a.has("--rslora"),
     };
     let g = Geometry::new(&cfg, a.num("--batch", 1)?, a.num("--seq", 2048)?, a.num("--lm-chunk", 0)?)
         .with_micro_batches(a.num("--micro-batches", 1)?);

@@ -952,7 +952,7 @@ mod tests {
     use crate::lora::{LoraConfig, LoraTargets};
 
     fn lc() -> LoraConfig {
-        LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default() }
+        LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default(), rslora: false }
     }
 
     #[test]

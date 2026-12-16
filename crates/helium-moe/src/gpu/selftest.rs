@@ -151,7 +151,7 @@ pub fn test_lora(cfg: &crate::Qwen3MoeConfig, seed: u64) -> LoraSet {
 
 /// Like [`test_lora`], optionally with per-expert adapters on the sparse layers.
 pub fn test_lora_with(cfg: &crate::Qwen3MoeConfig, seed: u64, experts: bool) -> LoraSet {
-    let lc = LoraConfig { r: 8, alpha: 16.0, targets: LoraTargets { q: true, k: true, v: true, o: true, dense_mlp: true, experts } };
+    let lc = LoraConfig { r: 8, alpha: 16.0, targets: LoraTargets { q: true, k: true, v: true, o: true, dense_mlp: true, experts }, rslora: false };
     let mut set = LoraSet::new(cfg, lc, seed);
     let mut rng = lcg(seed ^ 0x5eed);
     set.for_each_mut(|_, a| {

@@ -84,7 +84,7 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r: usize = arg_num(&args, "--r", 16)?;
     let targets = LoraTargets::from_list(&arg_val(&args, "--targets").unwrap_or_else(|| "q,k,v,o".into()))?;
-    let lc = LoraConfig { r, alpha: 2.0 * r as f32, targets };
+    let lc = LoraConfig { r, alpha: 2.0 * r as f32, targets, rslora: false };
     match args.first().map(|s| s.as_str()) {
         Some("plan") => {
             let cfg = model_cfg(&arg_val(&args, "--model").unwrap_or_else(|| "30b".into()))?;

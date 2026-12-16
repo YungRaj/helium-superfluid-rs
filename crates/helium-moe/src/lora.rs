@@ -73,11 +73,17 @@ pub struct LoraConfig {
     pub r: usize,
     pub alpha: f32,
     pub targets: LoraTargets,
+    /// Rank-stabilized LoRA (`alpha / sqrt(r)` scaling instead of `alpha / r`) for high-rank adapters.
+    pub rslora: bool,
 }
 
 impl LoraConfig {
     pub fn scale(&self) -> f32 {
-        self.alpha / self.r as f32
+        if self.rslora {
+            self.alpha / (self.r as f32).sqrt()
+        } else {
+            self.alpha / self.r as f32
+        }
     }
 }
 
@@ -303,6 +309,9 @@ impl LoraSet {
         meta.insert("r".into(), self.config.r.to_string());
         meta.insert("alpha".into(), format!("{}", self.config.alpha));
         meta.insert("targets".into(), self.config.targets.to_list());
+        if self.config.rslora {
+            meta.insert("rslora".into(), "true".into());
+        }
         if let Some(s) = adam {
             meta.insert("adam_step".into(), s.step.to_string());
         }
@@ -318,7 +327,8 @@ impl LoraSet {
         let r: usize = f.metadata.get("r").and_then(|s| s.parse().ok()).ok_or("adapter: bad r")?;
         let alpha: f32 = f.metadata.get("alpha").and_then(|s| s.parse().ok()).ok_or("adapter: bad alpha")?;
         let targets = LoraTargets::from_list(f.metadata.get("targets").map(|s| s.as_str()).unwrap_or(""))?;
-        let cfg = LoraConfig { r, alpha, targets };
+        let rslora = f.metadata.get("rslora").map(|s| s == "true").unwrap_or(false);
+        let cfg = LoraConfig { r, alpha, targets, rslora };
         let mut set = LoraSet::zeros(model, cfg);
         let has_adam = f.metadata.contains_key("adam_step");
         let mut m = set.clone();
@@ -401,10 +411,11 @@ impl LoraSet {
         err?;
         w.finish()?;
         let cfg = format!(
-            "{{\n  \"peft_type\": \"LORA\",\n  \"task_type\": \"CAUSAL_LM\",\n  \"base_model_name_or_path\": {},\n  \"r\": {},\n  \"lora_alpha\": {},\n  \"lora_dropout\": 0.0,\n  \"bias\": \"none\",\n  \"fan_in_fan_out\": false,\n  \"use_rslora\": false,\n  \"use_dora\": false,\n  \"inference_mode\": true,\n  \"init_lora_weights\": true,\n  \"target_modules\": {}\n}}\n",
+            "{{\n  \"peft_type\": \"LORA\",\n  \"task_type\": \"CAUSAL_LM\",\n  \"base_model_name_or_path\": {},\n  \"r\": {},\n  \"lora_alpha\": {},\n  \"lora_dropout\": 0.0,\n  \"bias\": \"none\",\n  \"fan_in_fan_out\": false,\n  \"use_rslora\": {},\n  \"use_dora\": false,\n  \"inference_mode\": true,\n  \"init_lora_weights\": true,\n  \"target_modules\": {}\n}}\n",
             json_str(base_model_name),
             self.config.r,
             self.config.alpha,
+            self.config.rslora,
             self.peft_target_modules()
         );
         std::fs::write(dir.join("adapter_config.json"), cfg).map_err(|e| e.to_string())
@@ -418,9 +429,10 @@ impl LoraSet {
         if v.get("peft_type").and_then(|x| x.as_str()) != Some("LORA") {
             return Err("adapter_config.json: peft_type must be LORA".into());
         }
-        if v.get("use_rslora").and_then(|x| x.as_bool()).unwrap_or(false) || v.get("use_dora").and_then(|x| x.as_bool()).unwrap_or(false) {
-            return Err("adapter_config.json: rsLoRA / DoRA are not supported".into());
+        if v.get("use_dora").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return Err("adapter_config.json: DoRA is not supported".into());
         }
+        let rslora = v.get("use_rslora").and_then(|x| x.as_bool()).unwrap_or(false);
         let r = v.get("r").and_then(|x| x.as_usize()).ok_or("adapter_config.json: missing r")?;
         let alpha = v.get("lora_alpha").and_then(|x| x.as_f64()).ok_or("adapter_config.json: missing lora_alpha")? as f32;
         let f = StFile::open(&dir.join("adapter_model.safetensors"))?;
@@ -433,7 +445,7 @@ impl LoraSet {
             dense_mlp: has(&|k| !k.contains(".experts.") && (k.contains(".mlp.gate_proj.") || k.contains(".mlp.up_proj.") || k.contains(".mlp.down_proj."))),
             experts: has(&|k| k.contains(".mlp.experts.")),
         };
-        let mut set = LoraSet::zeros(model, LoraConfig { r, alpha, targets });
+        let mut set = LoraSet::zeros(model, LoraConfig { r, alpha, targets, rslora });
         let mut err = None;
         let mut used = 0usize;
         set.for_each_mut(|n, a| {
@@ -498,5 +510,81 @@ impl LoraAdamW {
             }
             i += 1;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rslora_scale_and_save_peft_roundtrip() {
+        let cfg = Qwen3MoeConfig::from_json_str(&crate::fixture::tiny_config_json(0)).unwrap();
+        let lc_std = LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default(), rslora: false };
+        let lc_rs = LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default(), rslora: true };
+        assert!((lc_std.scale() - 2.0).abs() < 1e-6);
+        assert!((lc_rs.scale() - 8.0).abs() < 1e-6, "rsLoRA scale should be alpha/sqrt(r)=32/4=8");
+
+        let mut set = LoraSet::new(&cfg, lc_rs, 42);
+        set.for_each_mut(|_, a| {
+            for (i, v) in a.b.iter_mut().enumerate() {
+                *v = ((i % 5) as f32 - 2.0) * 0.05;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("hsf_rslora_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hsf_path = dir.join("adapter.safetensors");
+        set.save(&hsf_path, None).unwrap();
+        let (loaded, _) = LoraSet::load(&hsf_path, &cfg).unwrap();
+        assert!(loaded.config.rslora);
+        assert_eq!(loaded.flatten(), set.flatten());
+
+        let peft_dir = dir.join("peft");
+        set.export_peft(&peft_dir, "tiny-base").unwrap();
+        let peft_cfg = std::fs::read_to_string(peft_dir.join("adapter_config.json")).unwrap();
+        assert!(peft_cfg.contains("\"use_rslora\": true"), "adapter_config.json:\n{peft_cfg}");
+        let imported = LoraSet::import_peft(&peft_dir, &cfg).unwrap();
+        assert!(imported.config.rslora);
+        assert_eq!(imported.flatten(), set.flatten());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rslora_scale_and_save_peft_roundtrip() {
+        let cfg = Qwen3MoeConfig::from_json_str(&crate::fixture::tiny_config_json(0)).unwrap();
+        let lc_std = LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default(), rslora: false };
+        let lc_rs = LoraConfig { r: 16, alpha: 32.0, targets: LoraTargets::default(), rslora: true };
+        assert!((lc_std.scale() - 2.0).abs() < 1e-6);
+        assert!((lc_rs.scale() - 8.0).abs() < 1e-6, "rsLoRA scale should be alpha/sqrt(r)=32/4=8");
+
+        let mut set = LoraSet::new(&cfg, lc_rs, 42);
+        set.for_each_mut(|_, a| {
+            for (i, v) in a.b.iter_mut().enumerate() {
+                *v = ((i % 5) as f32 - 2.0) * 0.05;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("hsf_rslora_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hsf_path = dir.join("adapter.safetensors");
+        set.save(&hsf_path, None).unwrap();
+        let (loaded, _) = LoraSet::load(&hsf_path, &cfg).unwrap();
+        assert!(loaded.config.rslora);
+        assert_eq!(loaded.flatten(), set.flatten());
+
+        let peft_dir = dir.join("peft");
+        set.export_peft(&peft_dir, "tiny-base").unwrap();
+        let peft_cfg = std::fs::read_to_string(peft_dir.join("adapter_config.json")).unwrap();
+        assert!(peft_cfg.contains("\"use_rslora\": true"), "adapter_config.json:\n{peft_cfg}");
+        let imported = LoraSet::import_peft(&peft_dir, &cfg).unwrap();
+        assert!(imported.config.rslora);
+        assert_eq!(imported.flatten(), set.flatten());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

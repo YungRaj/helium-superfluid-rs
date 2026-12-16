@@ -7,6 +7,28 @@
 use helium_core::json::{parse_json, JsonValue};
 use std::path::Path;
 
+/// RoPE frequency scaling configuration parsed from HF `rope_scaling` or `rope_parameters`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RopeScaling {
+    Default,
+    Linear {
+        factor: f64,
+    },
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_position_embeddings: usize,
+    },
+    Yarn {
+        factor: f64,
+        original_max_position_embeddings: usize,
+        beta_fast: f64,
+        beta_slow: f64,
+        attention_factor: f64,
+    },
+}
+
 /// Architecture hyper-parameters of a Qwen3-MoE or dense (Qwen3, Qwen2.5, Llama-3, Mistral) causal LM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen3MoeConfig {
@@ -31,6 +53,7 @@ pub struct Qwen3MoeConfig {
     pub mlp_only_layers: Vec<usize>,
     pub rms_norm_eps: f32,
     pub rope_theta: f64,
+    pub rope_scaling: RopeScaling,
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
     pub attention_bias: bool,
@@ -148,32 +171,94 @@ impl Qwen3MoeConfig {
                 (0, 0, 0, false, 1, vec![], 0.0)
             };
 
+        let max_position_embeddings = get_opt(&v, "max_position_embeddings")
+            .and_then(|x| x.as_usize())
+            .unwrap_or(32768);
+
         // RoPE: v5 uses `rope_parameters`, v4 uses `rope_theta` + `rope_scaling`.
         let mut rope_theta = None;
-        let mut rope_type = "default".to_string();
+        let mut rope_obj: Option<&JsonValue> = None;
         if let Some(rp) = get_opt(&v, "rope_parameters") {
             rope_theta = rp.get("rope_theta").and_then(|x| x.as_f64());
-            if let Some(t) = rp.get("rope_type").and_then(|x| x.as_str()) {
-                rope_type = t.to_string();
-            }
+            rope_obj = Some(rp);
         }
         if let Some(t) = get_opt(&v, "rope_theta").and_then(|x| x.as_f64()) {
             rope_theta.get_or_insert(t);
         }
         if let Some(rs) = get_opt(&v, "rope_scaling") {
-            let t = rs
-                .get("rope_type")
-                .or_else(|| rs.get("type"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("?");
-            rope_type = t.to_string();
-        }
-        if rope_type != "default" {
-            return Err(format!(
-                "config.json: rope type '{rope_type}' is not supported (only default RoPE; YaRN etc. TODO)"
-            ));
+            rope_obj = Some(rs);
         }
         let rope_theta = rope_theta.unwrap_or(10000.0);
+        let rope_type = rope_obj
+            .and_then(|o| o.get("rope_type").or_else(|| o.get("type")))
+            .and_then(|x| x.as_str())
+            .unwrap_or("default");
+        let rope_scaling = match rope_type {
+            "default" => RopeScaling::Default,
+            "linear" => {
+                let rs = rope_obj.unwrap();
+                let factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(format!("config.json: linear rope_scaling factor must be > 0, got {factor}"));
+                }
+                RopeScaling::Linear { factor }
+            }
+            "llama3" => {
+                let rs = rope_obj.unwrap();
+                let factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(8.0);
+                let low_freq_factor = rs.get("low_freq_factor").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                let high_freq_factor = rs.get("high_freq_factor").and_then(|x| x.as_f64()).unwrap_or(4.0);
+                let orig = rs
+                    .get("original_max_position_embeddings")
+                    .and_then(|x| x.as_usize())
+                    .unwrap_or(8192);
+                if !factor.is_finite() || factor < 1.0 || orig == 0 || high_freq_factor <= low_freq_factor || low_freq_factor <= 0.0 {
+                    return Err(format!(
+                        "config.json: invalid llama3 rope_scaling (factor={factor}, low={low_freq_factor}, high={high_freq_factor}, orig={orig})"
+                    ));
+                }
+                RopeScaling::Llama3 { factor, low_freq_factor, high_freq_factor, original_max_position_embeddings: orig }
+            }
+            "yarn" => {
+                let rs = rope_obj.unwrap();
+                let factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                if !factor.is_finite() || factor < 1.0 {
+                    return Err(format!("config.json: yarn rope_scaling factor must be >= 1, got {factor}"));
+                }
+                let orig = rs
+                    .get("original_max_position_embeddings")
+                    .and_then(|x| x.as_usize())
+                    .unwrap_or_else(|| ((max_position_embeddings as f64) / factor).round().max(1.0) as usize);
+                let beta_fast = rs.get("beta_fast").and_then(|x| x.as_f64()).unwrap_or(32.0);
+                let beta_slow = rs.get("beta_slow").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                let attention_factor = if let Some(af) = rs.get("attention_factor").and_then(|x| x.as_f64()) {
+                    af
+                } else if let Some(ms) = rs.get("mscale").and_then(|x| x.as_f64()) {
+                    let ms_all = rs.get("mscale_all_dim").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let get_m = |scale: f64, m: f64| if scale <= 1.0 { 1.0 } else { 0.1 * m * scale.ln() + 1.0 };
+                    if ms_all > 0.0 {
+                        get_m(factor, ms) / get_m(factor, ms_all)
+                    } else {
+                        get_m(factor, ms)
+                    }
+                } else if factor <= 1.0 {
+                    1.0
+                } else {
+                    0.1 * factor.ln() + 1.0
+                };
+                if orig == 0 || !attention_factor.is_finite() || attention_factor <= 0.0 {
+                    return Err(format!(
+                        "config.json: invalid yarn rope_scaling (factor={factor}, orig={orig}, attention_factor={attention_factor})"
+                    ));
+                }
+                RopeScaling::Yarn { factor, original_max_position_embeddings: orig, beta_fast, beta_slow, attention_factor }
+            }
+            other => {
+                return Err(format!(
+                    "config.json: rope type '{other}' is not supported (supported: default, linear, llama3, yarn)"
+                ));
+            }
+        };
 
         let eos_token_ids = match get_opt(&v, "eos_token_id") {
             Some(JsonValue::Array(a)) => a.iter().filter_map(|e| e.as_usize()).map(|x| x as u32).collect(),
@@ -198,9 +283,8 @@ impl Qwen3MoeConfig {
             mlp_only_layers,
             rms_norm_eps: get_opt(&v, "rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(1e-6) as f32,
             rope_theta,
-            max_position_embeddings: get_opt(&v, "max_position_embeddings")
-                .and_then(|x| x.as_usize())
-                .unwrap_or(32768),
+            rope_scaling,
+            max_position_embeddings,
             tie_word_embeddings: v.get("tie_word_embeddings").and_then(|x| x.as_bool()).unwrap_or(false),
             attention_bias: v.get("attention_bias").and_then(|x| x.as_bool()).unwrap_or(false),
             has_qk_norm,
@@ -258,6 +342,71 @@ impl Qwen3MoeConfig {
     /// True if the model has no MoE layers (pure dense model: `qwen3`, `qwen2`, `llama`, `mistral`).
     pub fn is_dense(&self) -> bool {
         self.num_experts == 0
+    }
+
+    /// RoPE inverse frequencies in `f64` (exact HF `transformers` semantics for default, linear, llama3, yarn).
+    pub fn rope_inv_freq_f64(&self) -> Vec<f64> {
+        let d = self.head_dim;
+        let half = d / 2;
+        let base = self.rope_theta;
+        let base_inv = |i: usize| 1.0 / base.powf((2 * i) as f64 / d as f64);
+        match self.rope_scaling {
+            RopeScaling::Default => (0..half).map(base_inv).collect(),
+            RopeScaling::Linear { factor } => (0..half).map(|i| base_inv(i) / factor).collect(),
+            RopeScaling::Llama3 { factor, low_freq_factor, high_freq_factor, original_max_position_embeddings } => {
+                let orig = original_max_position_embeddings as f64;
+                let low_wavelen = orig / low_freq_factor;
+                let high_wavelen = orig / high_freq_factor;
+                (0..half)
+                    .map(|i| {
+                        let inv_f = base_inv(i);
+                        let wavelen = 2.0 * std::f64::consts::PI / inv_f;
+                        if wavelen < high_wavelen {
+                            inv_f
+                        } else if wavelen > low_wavelen {
+                            inv_f / factor
+                        } else {
+                            let smooth = (orig / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                            (1.0 - smooth) * (inv_f / factor) + smooth * inv_f
+                        }
+                    })
+                    .collect()
+            }
+            RopeScaling::Yarn { factor, original_max_position_embeddings, beta_fast, beta_slow, .. } => {
+                let orig = original_max_position_embeddings as f64;
+                let find_corr = |num_rot: f64| -> f64 {
+                    (d as f64 * (orig / (num_rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
+                };
+                let low = find_corr(beta_fast).floor().max(0.0);
+                let high = find_corr(beta_slow).ceil().min((d - 1) as f64);
+                let span = (high - low).max(1e-3);
+                (0..half)
+                    .map(|i| {
+                        let inv_f = base_inv(i);
+                        let ramp = ((i as f64 - low) / span).clamp(0.0, 1.0);
+                        let extrap = 1.0 - ramp;
+                        (inv_f / factor) * (1.0 - extrap) + inv_f * extrap
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Attention softmax scale `(mscale^2) / sqrt(head_dim)` (`1 / sqrt(head_dim)` for default/linear/llama3).
+    pub fn attn_scale_f64(&self) -> f64 {
+        let base = 1.0 / (self.head_dim as f64).sqrt();
+        match self.rope_scaling {
+            RopeScaling::Yarn { attention_factor, .. } => base * attention_factor * attention_factor,
+            _ => base,
+        }
+    }
+
+    /// Attention softmax scale in `f32` (bit-identical to `1.0 / (head_dim as f32).sqrt()` for non-YaRN).
+    pub fn attn_scale(&self) -> f32 {
+        match self.rope_scaling {
+            RopeScaling::Yarn { .. } => self.attn_scale_f64() as f32,
+            _ => 1.0 / (self.head_dim as f32).sqrt(),
+        }
     }
 
     /// Whether `q_proj`, `k_proj`, `v_proj` have additive biases.
@@ -323,7 +472,7 @@ mod tests {
     fn rejects_unsupported() {
         let bad = [
             QWEN3_30B_A3B.replace("\"use_sliding_window\": false", "\"use_sliding_window\": true"),
-            QWEN3_30B_A3B.replace("\"rope_scaling\": null", "\"rope_scaling\": {\"rope_type\": \"yarn\", \"factor\": 4.0}"),
+            QWEN3_30B_A3B.replace("\"rope_scaling\": null", "\"rope_scaling\": {\"rope_type\": \"longrope\", \"factor\": 4.0}"),
             QWEN3_30B_A3B.replace("\"model_type\": \"qwen3_moe\"", "\"model_type\": \"qwen2_moe\""),
             QWEN3_30B_A3B.replace("\"hidden_act\": \"silu\"", "\"hidden_act\": \"gelu\""),
             QWEN3_30B_A3B.replace("\"num_experts_per_tok\": 8", "\"num_experts_per_tok\": 200"),
@@ -402,5 +551,54 @@ mod tests {
         assert!(!cm.has_qk_norm);
         assert!(!cm.has_qkv_bias());
         assert!(!cm.has_o_bias());
+    }
+
+    #[test]
+    fn parse_scaled_rope_llama3_linear_yarn() {
+        // Real Meta Llama-3.1-8B-Instruct RoPE scaling config
+        let llama31 = r#"{
+          "model_type": "llama", "vocab_size": 128256, "hidden_size": 4096, "intermediate_size": 14336,
+          "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+          "hidden_act": "silu", "rms_norm_eps": 1e-05, "rope_theta": 500000.0,
+          "max_position_embeddings": 131072, "tie_word_embeddings": false,
+          "rope_scaling": {
+            "factor": 8.0, "high_freq_factor": 4.0, "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192, "rope_type": "llama3"
+          }
+        }"#;
+        let c = Qwen3MoeConfig::from_json_str(llama31).unwrap();
+        assert_eq!(
+            c.rope_scaling,
+            RopeScaling::Llama3 { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position_embeddings: 8192 }
+        );
+        let inv = c.rope_inv_freq_f64();
+        assert_eq!(inv.len(), 64);
+        // High-frequency index 0 (wavelen = 2*pi << 8192/4 = 2048) is unscaled (1.0).
+        assert!((inv[0] - 1.0).abs() < 1e-12, "inv[0]={}", inv[0]);
+        // Low-frequency last index 63 (wavelen >> 8192) is divided by factor=8.0.
+        let base_last = 1.0 / 500000.0_f64.powf(126.0 / 128.0);
+        assert!((inv[63] - base_last / 8.0).abs() < 1e-12, "inv[63]={} vs {}", inv[63], base_last / 8.0);
+        assert_eq!(c.attn_scale(), 1.0 / (128.0f32).sqrt());
+
+        // Linear scaling
+        let lin_json = QWEN3_30B_A3B.replace("\"rope_scaling\": null", "\"rope_scaling\": {\"type\": \"linear\", \"factor\": 2.0}");
+        let cl = Qwen3MoeConfig::from_json_str(&lin_json).unwrap();
+        let inv_lin = cl.rope_inv_freq_f64();
+        assert!((inv_lin[0] - 0.5).abs() < 1e-12);
+
+        // YaRN scaling (factor=4.0 -> attention_factor = 0.1*ln(4) + 1.0)
+        let yarn_json = QWEN3_30B_A3B.replace(
+            "\"rope_scaling\": null",
+            "\"rope_scaling\": {\"rope_type\": \"yarn\", \"factor\": 4.0, \"original_max_position_embeddings\": 32768}",
+        );
+        let cy = Qwen3MoeConfig::from_json_str(&yarn_json).unwrap();
+        let expected_af = 0.1 * 4.0_f64.ln() + 1.0;
+        let expected_scale = (expected_af * expected_af / 128.0_f64.sqrt()) as f32;
+        assert!((cy.attn_scale() - expected_scale).abs() < 1e-6);
+        let inv_y = cy.rope_inv_freq_f64();
+        // Low index (high freq) stays near 1.0; high index (low freq) scales toward 1/factor.
+        assert!((inv_y[0] - 1.0).abs() < 1e-12);
+        let base_y_last = 1.0 / 1_000_000.0_f64.powf(126.0 / 128.0);
+        assert!(inv_y[63] < base_y_last * 0.5, "yarn low-freq must be compressed: {}", inv_y[63]);
     }
 }

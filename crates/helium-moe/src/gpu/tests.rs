@@ -477,6 +477,51 @@ fn doc_ids_isolates_packed_documents_and_matches_fd() {
     assert!(rel < 2e-2, "doc_ids analytic grad ({ag}) vs FD ({fd}), rel={rel}");
 }
 
+#[test]
+fn scaled_rope_llama3_and_yarn_match_cpu_and_f64_reference() {
+    use crate::config::RopeScaling;
+    use crate::reference::RefModel;
+    use crate::Qwen3MoeModel;
+
+    for (label, scaling) in [
+        (
+            "llama3",
+            RopeScaling::Llama3 { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position_embeddings: 8192 },
+        ),
+        (
+            "yarn",
+            RopeScaling::Yarn { factor: 4.0, original_max_position_embeddings: 64, beta_fast: 32.0, beta_slow: 1.0, attention_factor: 0.1 * 4.0_f64.ln() + 1.0 },
+        ),
+    ] {
+        let mut w = gpu_tiny_weights(0, 77).unwrap();
+        w.config.rope_scaling = scaling;
+        let lora = test_lora(&w.config, 4);
+        let v = w.config.vocab_size;
+        let tokens: Vec<u32> = [3, 17, 42, 9, 61, 88, 12, 5].into_iter().map(|x| (x % v) as u32).collect();
+        let targets: Vec<i32> = tokens[1..].iter().map(|&x| x as i32).chain(std::iter::once(-100)).collect();
+
+        let cpu = Qwen3MoeModel::new(&w, Some(&lora));
+        let cpu_out = cpu.lm_loss_and_grads(&tokens, &targets, 1, tokens.len()).unwrap();
+        let f64_ref = RefModel::new(&w);
+        let ref_out = f64_ref.run(&tokens, 1, tokens.len(), Some(&lora), Some(&targets), false);
+
+        let mut gpu = GpuQwen3Moe::with_backend(HostBackend::new(1), &w, &lora, &GpuOptions::new(vec![0], 1, 16)).unwrap();
+        gpu.zero_grad().unwrap();
+        let gpu_logits = gpu.forward_logits(super::Input::Tokens(&tokens), 1, tokens.len()).unwrap();
+        let gpu_loss = gpu.lm_loss_and_grads(&tokens, &targets, 1, tokens.len()).unwrap();
+        let gpu_grads = gpu.lora_grads().unwrap().flatten();
+
+        let ref_logits_f32: Vec<f32> = ref_out.logits.iter().map(|&v| v as f32).collect();
+        let l_err_cpu = super::selftest::rel_rms(&gpu_logits, &cpu_out.logits);
+        let l_err_ref = super::selftest::rel_rms(&gpu_logits, &ref_logits_f32);
+        let g_err_cpu = super::selftest::rel_rms(&gpu_grads, &cpu_out.grads.as_ref().unwrap().flatten());
+        assert!(l_err_cpu < 1e-5, "{label}: gpu vs cpu logits rel_rms={l_err_cpu}");
+        assert!(l_err_ref < 5e-4, "{label}: gpu vs f64 ref logits rel_rms={l_err_ref}");
+        assert!((gpu_loss - cpu_out.loss).abs() < 1e-5, "{label}: loss gpu={gpu_loss} cpu={}", cpu_out.loss);
+        assert!(g_err_cpu < 1e-5, "{label}: gpu vs cpu LoRA grads rel_rms={g_err_cpu}");
+    }
+}
+
 fn pipeline_vs_sequential(variant: u32, experts: bool, devices: Vec<usize>, split: Vec<usize>) {
     let nd = devices.iter().max().unwrap() + 1;
     let nm = 4;

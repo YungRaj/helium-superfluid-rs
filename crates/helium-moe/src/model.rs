@@ -55,10 +55,15 @@ pub fn rmsnorm_rows_bwd(x: &[f32], w: &[f32], inv: &[f32], dy: &[f32], rows: usi
 }
 
 /// RoPE inverse frequencies exactly as transformers computes them (f32).
+/// Supports default, linear, Llama-3.1+, and YaRN RoPE scaling.
 pub fn rope_inv_freq(cfg: &Qwen3MoeConfig) -> Vec<f32> {
-    let d = cfg.head_dim;
-    let base = cfg.rope_theta as f32;
-    (0..d / 2).map(|i| 1.0 / base.powf((2 * i) as f32 / d as f32)).collect()
+    if matches!(cfg.rope_scaling, crate::config::RopeScaling::Default) {
+        let d = cfg.head_dim;
+        let base = cfg.rope_theta as f32;
+        (0..d / 2).map(|i| 1.0 / base.powf((2 * i) as f32 / d as f32)).collect()
+    } else {
+        cfg.rope_inv_freq_f64().into_iter().map(|v| v as f32).collect()
+    }
 }
 
 /// cos/sin for one position: `[head_dim/2]` each (the full table duplicates them, rotate-half convention).
@@ -416,7 +421,7 @@ impl<'a> Qwen3MoeModel<'a> {
         }
         let lk = past + t;
         let rep = nh / nkv;
-        let scl = 1.0 / (hd as f32).sqrt();
+        let scl = c.attn_scale();
         let mut attn = vec![0.0f32; n * qd];
         let mut probs = if store { vec![0.0f32; b * nh * t * lk] } else { Vec::new() };
         let mut sc = vec![0.0f32; lk];
@@ -473,7 +478,7 @@ impl<'a> Qwen3MoeModel<'a> {
         let mut dattn = vec![0.0f32; n * qd];
         Lin { lin: &a.o_proj, lora: ll.and_then(|l| l.o.as_ref()), scale: s }.bwd(&ac.attn, d_o, n, &mut dattn, g.as_deref_mut().and_then(|g| gm(&mut g.o)));
         let rep = nh / nkv;
-        let scl = 1.0 / (hd as f32).sqrt();
+        let scl = c.attn_scale();
         let mut dq = vec![0.0f32; n * qd];
         let mut dk = vec![0.0f32; n * kd];
         let mut dv = vec![0.0f32; n * kd];

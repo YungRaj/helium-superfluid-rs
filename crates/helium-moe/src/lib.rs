@@ -28,7 +28,7 @@ pub mod reference;
 pub mod st;
 pub mod weights;
 
-pub use config::Qwen3MoeConfig;
+pub use config::{Qwen3MoeConfig, RopeScaling};
 pub use lora::{LoraAdamW, LoraAdapter, LoraConfig, LoraLayer, LoraSet, LoraTargets};
 pub use model::{cross_entropy, ForwardOut, KvCache, Qwen3MoeModel, TrainOut};
 pub use mxfp4::{MxFp4Tensor, MXFP4_BLOCK, MXFP4_CODEBOOK};

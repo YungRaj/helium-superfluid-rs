@@ -649,7 +649,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.lin_fwd(w, l, 2, w.h1, w.v, n, false)?;
         let kv = self.kv_dev(pi, j);
         be.rope_append(w.q, qd, b, nh, hd, l.q_norm, &kv, w.k_raw, kd, w.v, kd, l.k_norm, eps, gp.inv_freq)?;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = c.attn_scale();
         if decode {
             be.attn_decode(&kv, b, w.q, qd, w.attn, qd, nh, scale, splits, gp.ws, gp.ws_bytes)?;
         } else {

@@ -264,11 +264,12 @@ impl<'a> RefModel<'a> {
             let k = Self::linear(&mut t, &h1, n, &a.k_proj, find(format!("{p}.self_attn.k_proj")));
             let v = Self::linear(&mut t, &h1, n, &a.v_proj, find(format!("{p}.self_attn.v_proj")));
             // per-head norm then RoPE (rotate-half), computed independently in f64
+            let inv_freqs = c.rope_inv_freq_f64();
             let rope = |t: &mut Tape, xh: Vec<V>, pos: usize| -> Vec<V> {
                 let half = hd / 2;
                 let mut out = xh.clone();
                 for i in 0..half {
-                    let inv = 1.0 / c.rope_theta.powf((2 * i) as f64 / hd as f64);
+                    let inv = inv_freqs[i];
                     let ang = pos as f64 * inv;
                     let (cs, sn) = (ang.cos(), ang.sin());
                     let a1 = t.scale(xh[i], cs);
@@ -302,7 +303,7 @@ impl<'a> RefModel<'a> {
                 }
             }
             let mut attn = vec![V(0); n * nh * hd];
-            let scl = 1.0 / (hd as f64).sqrt();
+            let scl = c.attn_scale_f64();
             for b in 0..batch {
                 for hh in 0..nh {
                     let g = hh / (nh / nkv);

@@ -1208,7 +1208,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.lin_fwd(w, l, 2, w.h1, w.v, n, false)?;
         be.headnorm_rope_fwd(w.q_raw, l.q_norm, w.cos, w.sin, w.q, n, nh, hd, t, eps)?;
         be.headnorm_rope_fwd(w.k_raw, l.k_norm, w.cos, w.sin, w.k, n, nkv, hd, t, eps)?;
-        be.attn_fwd(w.q, w.k, w.v, w.attn, w.lse, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), self.cur_doc_ids(pi))?;
+        be.attn_fwd(w.q, w.k, w.v, w.attn, w.lse, b, t, nh, nkv, hd, c.attn_scale(), self.cur_doc_ids(pi))?;
         let cws = p.moe_cache[j];
         self.layer_tail(w, l, x, xo, n, if cws != 0 { cws } else { w.moe_ws }, recompute && cws != 0)
     }
@@ -1267,7 +1267,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
         be.memset0(w.dq, n * c.q_dim() * 4)?;
         be.memset0(w.dk, n * c.kv_dim() * 4)?;
         be.memset0(w.dv, n * c.kv_dim() * 4)?;
-        be.attn_bwd(w.q, w.k, w.v, w.attn, w.lse, w.dattn, w.dq, w.dk, w.dv, w.dbuf, b, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), self.cur_doc_ids(pi))?;
+        be.attn_bwd(w.q, w.k, w.v, w.attn, w.lse, w.dattn, w.dq, w.dk, w.dv, w.dbuf, b, t, nh, nkv, hd, c.attn_scale(), self.cur_doc_ids(pi))?;
         // q / k buffers are dead now: reuse them for d(q_raw), d(k_raw)
         be.headnorm_rope_bwd(w.q_raw, l.q_norm, w.cos, w.sin, w.dq, w.q, n, nh, hd, t, eps)?;
         be.headnorm_rope_bwd(w.k_raw, l.k_norm, w.cos, w.sin, w.dk, w.k, n, nkv, hd, t, eps)?;

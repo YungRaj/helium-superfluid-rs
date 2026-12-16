@@ -82,6 +82,8 @@ pub struct GenParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    /// Optional per-request repetition penalty (`None` = use server default / 1.0).
+    pub repetition_penalty: Option<f32>,
     pub seed: u64,
     /// Stop strings (generation ends before the first occurrence).
     pub stop: Vec<String>,
@@ -89,7 +91,7 @@ pub struct GenParams {
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { max_tokens: 256, temperature: 0.7, top_p: 0.95, top_k: 0, seed: 42, stop: Vec::new() }
+        Self { max_tokens: 256, temperature: 0.7, top_p: 0.95, top_k: 0, repetition_penalty: None, seed: 42, stop: Vec::new() }
     }
 }
 
@@ -175,6 +177,12 @@ pub fn parse_gen_params(json: &JsonValue, default_max: usize) -> GenParams {
         }),
         top_p: json.get("top_p").and_then(JsonValue::as_f64).map(|v| v as f32).unwrap_or(d.top_p),
         top_k: json.get("top_k").and_then(JsonValue::as_usize).unwrap_or(0),
+        repetition_penalty: json
+            .get("repetition_penalty")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.5, 2.0)),
         seed: json.get("seed").and_then(JsonValue::as_f64).map(|v| v as u64).unwrap_or(d.seed),
         stop: stop.into_iter().filter(|s| !s.is_empty()).collect(),
     }

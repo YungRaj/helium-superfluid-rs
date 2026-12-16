@@ -7,7 +7,7 @@
 //! pass and dispatches tokens/finish reasons back to each request's channel cleanly.
 
 use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, ThinkMode, ThinkSplitter};
-use super::data::augment_with_rag;
+use super::data::augment_with_rag_min;
 use super::engine::Engine;
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::vision::{decode_base64, RgbImage, VisionConfig, VisionEncoder};
@@ -440,6 +440,9 @@ pub struct MoeChat {
     pub default_think: bool,
     pub rag: Option<RagIndex>,
     pub rag_top_k: usize,
+    pub rag_max_chars: usize,
+    pub rag_min_score: f32,
+    pub default_repetition_penalty: f32,
     pub system: Option<String>,
     pub vision: Option<Arc<VisionEncoder>>,
     pub prefix_stats: Arc<PrefixCacheCounters>,
@@ -513,7 +516,8 @@ impl MoeChat {
             return Err(format!("prompt has {} tokens; context limit is {}", prompt_ids.len(), self.max_ctx));
         }
         let max_new = p.max_tokens.max(1).min(self.max_ctx - prompt_ids.len());
-        let sampler = SamplerConfig { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, min_p: 0.0, repetition_penalty: 1.0 };
+        let rep_pen = p.repetition_penalty.unwrap_or(self.default_repetition_penalty).clamp(0.5, 2.0);
+        let sampler = SamplerConfig { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, min_p: 0.0, repetition_penalty: rep_pen };
         let (etx, erx) = channel();
         self.tx
             .lock()
@@ -668,6 +672,8 @@ fn build_chat_prompt(
     system: Option<&str>,
     rag: Option<&RagIndex>,
     rag_top_k: usize,
+    rag_max_chars: usize,
+    rag_min_score: f32,
     tmpl: &ChatTemplate,
     default_think: bool,
     vision: Option<&VisionEncoder>,
@@ -735,13 +741,21 @@ fn build_chat_prompt(
             msgs.insert(0, Msg::new("system", &guidance));
         }
     }
-    augment_with_rag(&mut msgs, rag, rag_top_k, 1500);
+    let rag_best = augment_with_rag_min(&mut msgs, rag, rag_top_k, rag_max_chars, rag_min_score);
+    if rag.is_some() && rag_min_score > 0.0 && rag_best < rag_min_score {
+        eprintln!("[moe serve] RAG skipped (best={rag_best:.3} < min={rag_min_score:.3})");
+    }
     let think = if matches!(req.response_format, ResponseFormat::Text) {
         req.enable_thinking.unwrap_or(default_think)
     } else {
         false
     };
-    Ok(tmpl.prompt(&msgs, think))
+    let rendered = tmpl.prompt(&msgs, think);
+    if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(std::path::Path::new(&dir).join("last_prompt.txt"), &rendered);
+    }
+    Ok(rendered)
 }
 
 impl MoeChat {
@@ -756,6 +770,8 @@ impl MoeChat {
             self.system.as_deref(),
             self.rag.as_ref(),
             self.rag_top_k,
+            self.rag_max_chars,
+            self.rag_min_score,
             &self.tmpl,
             self.default_think,
             self.vision.as_deref(),
@@ -763,8 +779,9 @@ impl MoeChat {
         )?;
         let ids = self.tok.encode(&prompt);
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
-        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
-        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        let req_think = req.enable_thinking.unwrap_or(self.default_think);
+        let enabled = !constrained && req_think && self.tmpl.mode != ThinkMode::Off;
+        let think = if constrained || !req_think { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
         self.run(ids, &req.params, think, req.response_format.clone(), adapter, on_delta)
     }
 
@@ -1753,6 +1770,9 @@ pub struct DeepSeekChat {
     pub default_think: bool,
     pub rag: Option<RagIndex>,
     pub rag_top_k: usize,
+    pub rag_max_chars: usize,
+    pub rag_min_score: f32,
+    pub default_repetition_penalty: f32,
     pub system: Option<String>,
     pub vision: Option<Arc<VisionEncoder>>,
 }
@@ -1834,12 +1854,13 @@ impl DeepSeekChat {
             return Err(format!("prompt token {bad} out of range (vocab {vocab})"));
         }
         let max_new = p.max_tokens.max(1).min(self.max_ctx - prompt_ids.len());
+        let rep_pen = p.repetition_penalty.unwrap_or(self.default_repetition_penalty).clamp(0.5, 2.0);
         let sampler = SamplerConfig {
             temperature: p.temperature,
             top_k: p.top_k,
             top_p: p.top_p,
             min_p: 0.0,
-            repetition_penalty: 1.0,
+            repetition_penalty: rep_pen,
         };
         let prompt_u32: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
         let stops_u32: Vec<u32> = self.stops.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
@@ -1962,6 +1983,8 @@ impl DeepSeekChat {
             self.system.as_deref(),
             self.rag.as_ref(),
             self.rag_top_k,
+            self.rag_max_chars,
+            self.rag_min_score,
             &self.tmpl,
             self.default_think,
             self.vision.as_deref(),
@@ -1969,8 +1992,9 @@ impl DeepSeekChat {
         )?;
         let ids = self.tok.encode(&prompt);
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
-        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off;
-        let think = if constrained { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        let req_think = req.enable_thinking.unwrap_or(self.default_think);
+        let enabled = !constrained && req_think && self.tmpl.mode != ThinkMode::Off;
+        let think = if constrained || !req_think { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
         self.run(ids, &req.params, think, &req.response_format, adapter, on_delta)
     }
 

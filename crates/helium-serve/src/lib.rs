@@ -940,7 +940,7 @@ fn normalize_chat_messages(messages: &[JsonValue]) -> Vec<NormalizedMessage> {
 /// Extract the user's actual question for RAG retrieval: prefer Roo Code's `<task>` /
 /// `<user_message>` block and drop `<environment_details>` (open files, terminals, timestamps),
 /// which otherwise dominates BM25 scoring.
-fn extract_rag_query(raw: &str) -> String {
+pub fn extract_rag_query(raw: &str) -> String {
     for (open, close) in [("<task>", "</task>"), ("<user_message>", "</user_message>")] {
         if let Some(s) = raw.find(open) {
             let after = &raw[s + open.len()..];

@@ -71,7 +71,7 @@ MODEL FLAGS (all commands except fixture/convert/plan)
   --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --kv-fp8   --max-seq N --max-batch N (work-buffer geometry)
 CHAT / DATA FLAGS
   --no-think (Qwen3 enable_thinking=false)   --raw (no chat template)   --system <text>
-  --rag <index.hsfrag> [--rag-top-k 3] [--rag-max-chars 1500]   (chat / generate / serve / sft / dpo / grpo data)
+  --rag <index.hsfrag> [--rag-top-k 3] [--rag-max-chars 1500] [--rag-min-score 0.0]   (chat / generate / serve / sft / dpo / grpo data)
 SAMPLING  --temperature 0.7 --top-p 0.95 --top-k 0 --min-p 0 --repetition-penalty 1.0 (greedy: --temperature 0)
 OPTIMIZER --lr 1e-4 --min-lr 1e-5 --warmup 10 --weight-decay 0 --max-grad-norm 1.0 --log-every 1
 "#;
@@ -1719,6 +1719,10 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
     let (tok, tmpl, stops, registered_adapters) = rrx.recv().map_err(|_| "model worker exited during load")??;
     let cfg = o.config()?;
     let vision = load_moe_vision_encoder(a, cfg.hidden_size)?;
+    let rag_min_score: f32 = match a.get("--rag-min-score") {
+        Some(v) => v.parse().map_err(|e| format!("--rag-min-score '{v}': {e}"))?,
+        None => std::env::var("HSF_RAG_MIN_SCORE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+    };
     let engine = serve::MoeChat {
         tx: std::sync::Mutex::new(jtx),
         tok,
@@ -1732,6 +1736,9 @@ pub fn start_serve_engine(a: &Args) -> Result<(Arc<serve::MoeChat>, std::thread:
         default_think: !a.has("--no-think"),
         rag: load_rag(a)?,
         rag_top_k: a.num("--rag-top-k", 3)?,
+        rag_max_chars: a.num("--rag-max-chars", 1500)?,
+        rag_min_score,
+        default_repetition_penalty: a.num("--repetition-penalty", 1.0f32)?.clamp(0.5, 2.0),
         system: a.get("--system"),
         vision,
         prefix_stats,
@@ -1748,6 +1755,10 @@ pub fn start_deepseek_serve_engine(a: &Args) -> Result<Arc<serve::DeepSeekChat>,
     let max_ctx = a.num("--max-ctx", model.max_position_embeddings().min(32768))?;
     let registered_adapters = model.registered_adapters();
     let vision = load_moe_vision_encoder(a, model.hidden_size())?;
+    let rag_min_score: f32 = match a.get("--rag-min-score") {
+        Some(v) => v.parse().map_err(|e| format!("--rag-min-score '{v}': {e}"))?,
+        None => std::env::var("HSF_RAG_MIN_SCORE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+    };
     let engine = serve::DeepSeekChat {
         model,
         tok,
@@ -1759,6 +1770,9 @@ pub fn start_deepseek_serve_engine(a: &Args) -> Result<Arc<serve::DeepSeekChat>,
         default_think: !a.has("--no-think"),
         rag: load_rag(a)?,
         rag_top_k: a.num("--rag-top-k", 3)?,
+        rag_max_chars: a.num("--rag-max-chars", 1500)?,
+        rag_min_score,
+        default_repetition_penalty: a.num("--repetition-penalty", 1.0f32)?.clamp(0.5, 2.0),
         system: a.get("--system"),
         vision,
     };

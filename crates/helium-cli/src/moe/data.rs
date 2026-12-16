@@ -43,17 +43,34 @@ pub struct FormatOpts<'a> {
 
 /// Inject RAG context for the last user query into the system prompt (`--rag`).
 pub fn augment_with_rag(msgs: &mut Vec<Msg>, rag: Option<&RagIndex>, top_k: usize, max_chars: usize) {
-    let Some(idx) = rag else { return };
-    let Some(q) = msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()) else { return };
-    let ctx = idx.format_context(&q, top_k.max(1), max_chars);
+    let _ = augment_with_rag_min(msgs, rag, top_k, max_chars, 0.0);
+}
+
+/// Like [`augment_with_rag`], stripping IDE environment boilerplate from the query and skipping
+/// injection when the best hit scores below `min_score`. Returns the best hit score.
+pub fn augment_with_rag_min(
+    msgs: &mut Vec<Msg>,
+    rag: Option<&RagIndex>,
+    top_k: usize,
+    max_chars: usize,
+    min_score: f32,
+) -> f32 {
+    let Some(idx) = rag else { return 0.0 };
+    let Some(raw_q) = msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()) else {
+        return 0.0;
+    };
+    let clean_q = helium_serve::extract_rag_query(&raw_q);
+    let q = if clean_q.trim().is_empty() { raw_q } else { clean_q };
+    let (ctx, best) = idx.format_context_min(&q, top_k.max(1), max_chars, min_score);
     if ctx.is_empty() {
-        return;
+        return best;
     }
     if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
         sys.content = format!("{}\n\n{ctx}", sys.content);
     } else {
         msgs.insert(0, Msg::new("system", &ctx));
     }
+    best
 }
 
 fn with_system(mut msgs: Vec<Msg>, system: Option<&str>) -> Vec<Msg> {
@@ -462,5 +479,35 @@ mod tests {
         assert_eq!(pb_docs.doc_ids.as_deref(), Some(&[0, 0, 0, 1, 1, 1, 1, -1][..]));
         // truncation
         assert_eq!(example_row(&b, 2), (vec![4, 5], vec![-100, 6]));
+    }
+
+    #[test]
+    fn rag_min_score_and_roo_env_stripping() {
+        use helium_core::rag::RagChunk;
+        let idx = RagIndex::from_chunks(vec![RagChunk {
+            id: 0,
+            source: "kalloc.md".into(),
+            kind: "doc".into(),
+            symbol: "kalloc_type".into(),
+            start_line: 1,
+            end_line: 4,
+            text: "kalloc_type isolates XNU kernel heap allocations by type signature.".into(),
+        }]);
+        let mut on_msgs = vec![Msg::new(
+            "user",
+            "<task>\nHow does kalloc_type isolate XNU kernel heap allocations?\n</task>\n<environment_details>\nCargo.toml src/main.rs\n</environment_details>",
+        )];
+        let on_score = augment_with_rag_min(&mut on_msgs, Some(&idx), 2, 1500, 0.40);
+        assert!(on_score >= 0.40, "expected on-topic score >= 0.40, got {on_score}");
+        assert_eq!(on_msgs[0].role, "system");
+        assert!(on_msgs[0].content.contains("kalloc.md"));
+
+        let mut off_msgs = vec![Msg::new(
+            "user",
+            "<task>\nRead Cargo.toml and list all Rust workspace crates.\n</task>\n<environment_details>\nCargo.toml\n</environment_details>",
+        )];
+        let off_score = augment_with_rag_min(&mut off_msgs, Some(&idx), 2, 1500, 0.40);
+        assert!(off_score < 0.40, "expected off-topic score < 0.40, got {off_score}");
+        assert_eq!(off_msgs.len(), 1, "off-topic query must not inject a system RAG block");
     }
 }

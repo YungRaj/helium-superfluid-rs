@@ -1047,7 +1047,7 @@ fn moe_serve_response_format_json_constraint() {
     // JsonObject constraint (non-streaming + delta capture)
     let req_obj = ChatRequest {
         messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
-        params: GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 7, stop: Vec::new() },
+        params: GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 7, repetition_penalty: None, stop: Vec::new() },
         enable_thinking: Some(false),
         tools: Vec::new(),
         response_format: ResponseFormat::JsonObject,
@@ -1084,7 +1084,7 @@ fn moe_serve_response_format_json_constraint() {
     let schema = JsonSchema::from_json(&schema_json).unwrap();
     let req_schema = ChatRequest {
         messages: vec![ChatMessage { role: "user".into(), content: "status".into(), ..Default::default() }],
-        params: GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 9, stop: Vec::new() },
+        params: GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 9, repetition_penalty: None, stop: Vec::new() },
         enable_thinking: Some(false),
         tools: Vec::new(),
         response_format: ResponseFormat::JsonSchema { name: "status".into(), schema, strict: true },

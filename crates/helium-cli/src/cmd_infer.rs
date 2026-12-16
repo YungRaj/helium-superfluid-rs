@@ -231,6 +231,34 @@ pub(crate) fn merge_moe_lora_adapter(
     Ok((r, alpha, merged))
 }
 
+/// Replace every decoder linear (`q/k/v/o`, `gate/up/down`) with its NF4 quantize -> dequantize round trip,
+/// so the base weights a LoRA adapter is merged into are exactly the frozen NF4 weights it was trained
+/// against (`helium moe sft` on an NF4 `.hsfq`). Linears whose `in_dim` is not a multiple of 64 are left
+/// untouched (they were stored un-quantized during training too). Returns the number of linears converted.
+pub(crate) fn nf4_roundtrip_base(model: &mut Transformer) -> Result<usize, String> {
+    let mut n = 0usize;
+    for layer in model.layers.iter_mut() {
+        for w in [
+            &mut layer.wq,
+            &mut layer.wk,
+            &mut layer.wv,
+            &mut layer.wo,
+            &mut layer.w_gate,
+            &mut layer.w_up,
+            &mut layer.w_down,
+        ] {
+            let (out_dim, in_dim) = (w.shape[0], w.shape[1]);
+            if in_dim % helium_moe::NF4_BLOCK != 0 {
+                continue;
+            }
+            let q = helium_moe::Nf4Tensor::quantize(&w.data, out_dim, in_dim)?;
+            w.data = q.dequantize();
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <model.gguf>")?);
     let quant_str = get_arg(args, "--quant").unwrap_or_else(|| "q8_0".into());
@@ -239,6 +267,10 @@ pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
 
     let t0 = Instant::now();
     let (mut model, step) = load_model_from_args(args)?;
+    if has_flag(args, "--nf4-base") {
+        let n = nf4_roundtrip_base(&mut model)?;
+        println!("[Helium Export-GGUF] NF4 round-trip of {n} base linears (train/serve parity with NF4 QLoRA)");
+    }
     if let Some(p) = get_arg(args, "--peft-adapter") {
         let p = PathBuf::from(p);
         let (r, alpha, n) = merge_moe_lora_adapter(&mut model, &p)?;
@@ -1276,6 +1308,41 @@ mod tests {
         let s_rs = alpha / (r as f32).sqrt();
         let delta_rs: f32 = (0..r).map(|k| b[k] * a[k * in_d]).sum::<f32>() * s_rs;
         assert!((model_rs.layers[1].w_down.data[0] - (base_down_rs[0] + delta_rs)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_nf4_roundtrip_base_matches_training_weights() {
+        let cfg = ModelConfig {
+            vocab_size: 96,
+            dim: 128,
+            hidden_dim: 256,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            qk_norm: false,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut model = Transformer::new(cfg, 5).unwrap();
+        let orig = model.layers[1].w_down.data.clone();
+        let (o, i) = (model.layers[1].w_down.shape[0], model.layers[1].w_down.shape[1]);
+        let expected = helium_moe::Nf4Tensor::quantize(&orig, o, i).unwrap().dequantize();
+        let n = nf4_roundtrip_base(&mut model).unwrap();
+        assert_eq!(n, 14, "all 7 linears x 2 layers have in_dim % 64 == 0");
+        assert_eq!(model.layers[1].w_down.data, expected, "bit-identical to the NF4 weights used in training");
+        assert_ne!(model.layers[1].w_down.data, orig);
+        // idempotent: NF4 values re-quantize to themselves
+        let once = model.layers[0].wq.data.clone();
+        nf4_roundtrip_base(&mut model).unwrap();
+        assert_eq!(model.layers[0].wq.data, once);
     }
 
     #[test]

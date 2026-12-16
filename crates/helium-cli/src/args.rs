@@ -33,7 +33,7 @@ USAGE:
   helium dpo       (--ckpt <base.hsf> | --hf-dir <dir>) --data <pairs.jsonl> [--tok <tok>] --out <dpo.hsf>
   helium rag       index --data <path> --out <idx.hsfrag> | query --index <idx.hsfrag> --query <text>
   helium export-hf (--ckpt <adapted.hsf> | --hf-dir <dir> | --gguf <model.gguf>) --out <hf_dir> [--dtype bf16|fp32]
-  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok.hsftok|dir>] [--peft-adapter <adapter.safetensors>] --out <model.gguf> [--quant q4_k|q4_0|q8_0|f16|bf16|f32]
+  helium export-gguf (--ckpt <model.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok.hsftok|dir>] [--peft-adapter <adapter.safetensors> [--nf4-base]] --out <model.gguf> [--quant q4_k|q4_0|q8_0|f16|bf16|f32]
   helium serve     (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag> [--rag-min-score F]] [--repetition-penalty P] [--port 8080] [--quantize fp32|q8|q4]
   helium generate  (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>
   helium agent     (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--rag <idx.hsfrag>] [--quantize fp32|q8|q4] --prompt <text>

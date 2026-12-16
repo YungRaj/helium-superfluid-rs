@@ -156,6 +156,19 @@ pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
         .unwrap_or(4096)
         .min(16384);
     let rope_theta = root.get("rope_theta").and_then(JsonValue::as_f64).unwrap_or(10_000.0) as f32;
+    // The dense Transformer (helium serve / generate / export-gguf) only implements unscaled RoPE. Refuse
+    // scaled-RoPE checkpoints (Llama-3.1+ `llama3`, YaRN, linear) instead of silently serving wrong positions;
+    // `helium moe serve` / `helium moe generate` support them.
+    if let Some(rs) = root.get("rope_scaling").filter(|v| !matches!(v, JsonValue::Null)) {
+        let t = rs.get("rope_type").or_else(|| rs.get("type")).and_then(JsonValue::as_str).unwrap_or("?");
+        if t != "default" {
+            return Err(format!(
+                "{}: rope_scaling type '{t}' is not supported by the dense runtime (helium serve/generate/export-gguf); \
+                 use `helium moe serve --model <hf_dir|.hsfq>` which supports llama3/linear/yarn RoPE",
+                config_json_path.display()
+            ));
+        }
+    }
     let rms_norm_eps = root.get("rms_norm_eps").and_then(JsonValue::as_f64).unwrap_or(1e-6) as f32;
     let tie_word_embeddings = root
         .get("tie_word_embeddings")

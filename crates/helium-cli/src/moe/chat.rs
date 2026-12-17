@@ -779,6 +779,41 @@ mod tests {
         // the generation prompt equals the training render's context prefix (train == serve)
         let prefix: String = segs.iter().take_while(|s| !s.1).map(|s| s.0.as_str()).collect();
         assert_eq!(prefix, t.prompt(&conv[..1], false));
+
+        // Cross-crate parity: helium-serve's ModelDialect::Llama3 matches ChatTemplate::render_llama3 byte-for-byte
+        // both with and without a system message (including RAG-injected system context).
+        for case in [
+            vec![Msg::new("user", "  hello world  ")],
+            vec![Msg::new("system", " [Retrieved Context]\nfoo\n[/Retrieved Context] "), Msg::new("user", "question?")],
+            vec![
+                Msg::new("system", "Sys"),
+                Msg::new("user", "Q1"),
+                Msg::new("assistant", "A1"),
+                Msg::new("user", "Q2"),
+            ],
+        ] {
+            let norm: Vec<helium_serve::template::NormalizedMessage> = case
+                .iter()
+                .map(|m| helium_serve::template::NormalizedMessage {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_name: None,
+                })
+                .collect();
+            let serve_prompt = helium_serve::template::format_prompt(
+                helium_serve::template::ModelDialect::Llama3,
+                &norm,
+                &[],
+                None,
+            );
+            assert_eq!(
+                serve_prompt,
+                t.prompt(&case, false),
+                "helium-serve Llama3 template drifted from helium-moe training template"
+            );
+        }
     }
 
     /// Real Llama-3.1 tokenizer check (runs when HSF_LLAMA3_TOK points at its tokenizer.json).
@@ -793,6 +828,13 @@ mod tests {
         let ids = tok.encode(" 1234567");
         assert_eq!(tok.decode(&ids), " 1234567");
         assert_eq!(ids.len(), 4, "' ' + '123' + '456' + '7' -> {ids:?}");
+        // Cross-crate parity: dense runtime's Tokenizer::Hf matches MoeTokenizer token-for-token on Llama-3.1
+        for sample in [
+            "Hello world",
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nCVE-2026-112415: 0x00000001 don't fail 1234567<|eot_id|>",
+        ] {
+            assert_eq!(tok.inner.encode(sample), tok.encode(sample), "HfTokenizer vs MoeTokenizer drift on {sample:?}");
+        }
     }
 
     #[test]

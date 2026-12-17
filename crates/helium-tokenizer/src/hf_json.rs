@@ -297,6 +297,8 @@ impl HfTokenizer {
 
     /// Encode UTF-8 text into HuggingFace token IDs (splitting on added/special tokens first).
     pub fn encode(&self, text: &str) -> Vec<i32> {
+        let is_llama3 = !self.is_metaspace
+            && self.added_tokens.iter().any(|(s, _)| s == "<|begin_of_text|>");
         let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
@@ -318,18 +320,28 @@ impl HfTokenizer {
             match earliest {
                 Some((pos, len, id)) => {
                     if pos > 0 {
-                        out.extend(self.encode_bpe_segment(&rest[..pos]));
+                        self.encode_text_segment(&rest[..pos], is_llama3, &mut out);
                     }
                     out.push(id);
                     rest = &rest[pos + len..];
                 }
                 None => {
-                    out.extend(self.encode_bpe_segment(rest));
+                    self.encode_text_segment(rest, is_llama3, &mut out);
                     break;
                 }
             }
         }
         out
+    }
+
+    fn encode_text_segment(&self, seg: &str, is_llama3: bool, out: &mut Vec<i32>) {
+        if is_llama3 {
+            for piece in llama3_pretokenize(seg) {
+                out.extend(self.encode_bpe_segment(piece));
+            }
+        } else {
+            out.extend(self.encode_bpe_segment(seg));
+        }
     }
 
     fn encode_bpe_segment(&self, text: &str) -> Vec<i32> {
@@ -500,4 +512,91 @@ fn parse_json_str(b: &[u8], mut i: usize) -> Option<(String, usize)> {
         }
     }
     None
+}
+
+/// Llama-3 pre-tokenizer regex (GPT-4 / tiktoken `cl100k` variant with `\p{N}{1,3}` digit runs).
+/// Matches `helium-cli`'s `MoeTokenizer::llama3_pretokenize` so `helium serve --gguf` and `helium moe`
+/// produce identical token IDs on Llama-3 / 3.1 / 3.2 / 3.3 checkpoints.
+fn llama3_pretokenize(text: &str) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| -> char { cs[i].1 };
+    let off = |i: usize| -> usize { if i < n { cs[i].0 } else { text.len() } };
+    let is_l = |c: char| c.is_alphabetic();
+    let is_n = |c: char| c.is_numeric();
+    let is_s = |c: char| c.is_whitespace();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = at(i);
+        let mut end = None;
+        if c == '\'' {
+            for suf in ["s", "t", "re", "ve", "m", "ll", "d"] {
+                let k = suf.len();
+                let ok = (0..k).all(|j| {
+                    i + 1 + j < n && at(i + 1 + j).to_ascii_lowercase() == suf.as_bytes()[j] as char
+                });
+                if ok {
+                    end = Some(i + 1 + k);
+                    break;
+                }
+            }
+        }
+        if end.is_none() {
+            let start_letters = if is_l(c) {
+                Some(i)
+            } else if !is_nl(c) && !is_n(c) && i + 1 < n && is_l(at(i + 1)) {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(mut j) = start_letters {
+                while j < n && is_l(at(j)) {
+                    j += 1;
+                }
+                end = Some(j);
+            }
+        }
+        if end.is_none() && is_n(c) {
+            let mut j = i + 1;
+            while j < n && j - i < 3 && is_n(at(j)) {
+                j += 1;
+            }
+            end = Some(j);
+        }
+        if end.is_none() {
+            let p = |ch: char| !is_s(ch) && !is_l(ch) && !is_n(ch);
+            let j0 = if c == ' ' && i + 1 < n && p(at(i + 1)) { i + 1 } else { i };
+            if p(at(j0)) {
+                let mut j = j0;
+                while j < n && p(at(j)) {
+                    j += 1;
+                }
+                while j < n && is_nl(at(j)) {
+                    j += 1;
+                }
+                end = Some(j);
+            }
+        }
+        if end.is_none() && is_s(c) {
+            let mut run_end = i;
+            while run_end < n && is_s(at(run_end)) {
+                run_end += 1;
+            }
+            if let Some(last_nl) = (i..run_end).rev().find(|&j| is_nl(at(j))) {
+                end = Some(last_nl + 1);
+            } else if run_end == n {
+                end = Some(run_end);
+            } else if run_end - i >= 2 {
+                end = Some(run_end - 1);
+            } else {
+                end = Some(run_end);
+            }
+        }
+        let e = end.unwrap_or(i + 1).max(i + 1);
+        out.push(&text[off(i)..off(e)]);
+        i = e;
+    }
+    out
 }

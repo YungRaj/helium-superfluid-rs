@@ -253,6 +253,16 @@ unsafe extern "C" {
         pos: i32,
         theta: f32,
     );
+    pub fn helium_decode_rope_freqs_f32(
+        q: *mut f32,
+        k: *mut f32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos: i32,
+        theta: f32,
+        inv_freq: *const f32,
+    );
     /// Backend-dispatched decode SwiGLU (Metal when active, else CPU SIMD).
     pub fn helium_decode_swiglu_f32(
         gate: *const f32,
@@ -324,6 +334,18 @@ unsafe extern "C" {
         head_dim: i32,
         pos_offset: i32,
         theta: f32,
+    );
+    pub fn hsf_rope_fwd_freqs(
+        q: *mut f32,
+        k: *mut f32,
+        batch: i32,
+        seq_len: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        pos_offset: i32,
+        theta: f32,
+        inv_freq: *const f32,
     );
 
     /// Backward pass for Rotary Position Embeddings (RoPE) on `dq` and optionally `dk`.
@@ -1427,6 +1449,46 @@ pub fn decode_rope_f32(
     }
 }
 
+/// Fused single-token decode RoPE with optional precomputed inverse frequency array (`[head_dim / 2]`).
+pub fn decode_rope_freqs_f32(
+    q: &mut [f32],
+    k: Option<&mut [f32]>,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    theta: f32,
+    inv_freq: Option<&[f32]>,
+) {
+    assert_eq!(q.len(), n_heads * head_dim);
+    let k_ptr = match k {
+        Some(kb) => {
+            assert_eq!(kb.len(), n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let f_ptr = match inv_freq {
+        Some(f) => {
+            assert_eq!(f.len(), head_dim / 2);
+            f.as_ptr()
+        }
+        None => std::ptr::null(),
+    };
+    unsafe {
+        helium_decode_rope_freqs_f32(
+            q.as_mut_ptr(),
+            k_ptr,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos as i32,
+            theta,
+            f_ptr,
+        );
+    }
+}
+
 /// Fused decode SwiGLU `out = silu(gate) * up`.
 ///
 /// Dispatches to Apple Metal GPU when `DeviceBackend::Metal` is active, else CPU SIMD.
@@ -1606,6 +1668,50 @@ pub fn rope_fwd(
             head_dim as i32,
             pos_offset as i32,
             theta,
+        );
+    }
+}
+
+/// Applies forward RoPE in-place using an optional precomputed inverse frequency array (`[head_dim / 2]`).
+pub fn rope_fwd_freqs(
+    q: &mut [f32],
+    k: Option<&mut [f32]>,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    theta: f32,
+    inv_freq: Option<&[f32]>,
+) {
+    assert_eq!(q.len(), batch * seq_len * n_heads * head_dim);
+    let k_ptr = match k {
+        Some(kb) => {
+            assert_eq!(kb.len(), batch * seq_len * n_kv_heads * head_dim);
+            kb.as_mut_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let f_ptr = match inv_freq {
+        Some(f) => {
+            assert_eq!(f.len(), head_dim / 2);
+            f.as_ptr()
+        }
+        None => std::ptr::null(),
+    };
+    unsafe {
+        hsf_rope_fwd_freqs(
+            q.as_mut_ptr(),
+            k_ptr,
+            batch as i32,
+            seq_len as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            pos_offset as i32,
+            theta,
+            f_ptr,
         );
     }
 }
@@ -1903,6 +2009,12 @@ unsafe extern "C" {
         tok_embd_f32: *const f32,
         embed_scale: f32,
     ) -> i32;
+    fn hsf_cuda_dense_set_rope_freqs(
+        handle: *mut std::ffi::c_void,
+        inv_freq: *const f32,
+        half_dim: i32,
+        attn_scale: f32,
+    ) -> i32;
     fn hsf_cuda_dense_decode_greedy(
         handle: *mut std::ffi::c_void,
         cur_tok: i32,
@@ -2067,6 +2179,14 @@ impl CudaDenseRunner {
     pub fn upload_embeddings(&mut self, tok_embeddings: &[f32], embed_scale: f32) -> bool {
         let ok = unsafe {
             hsf_cuda_dense_upload_embeddings(self.handle, tok_embeddings.as_ptr(), embed_scale)
+        };
+        ok != 0
+    }
+
+    /// Upload custom RoPE inverse frequencies (`[head_dim / 2]`) and optional attention scale (for Llama-3.1 / linear / YaRN RoPE).
+    pub fn set_rope_freqs(&mut self, inv_freq: &[f32], attn_scale: f32) -> bool {
+        let ok = unsafe {
+            hsf_cuda_dense_set_rope_freqs(self.handle, inv_freq.as_ptr(), inv_freq.len() as i32, attn_scale)
         };
         ok != 0
     }

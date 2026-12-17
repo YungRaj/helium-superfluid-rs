@@ -680,7 +680,7 @@ __global__ void dense_qkv_post_rope_kv_bf16_kernel(
     uint16_t* __restrict__ v_cache_bf16,
     int seq_q, int pos_offset, const int32_t* __restrict__ d_pos,
     int n_heads, int n_kv_heads, int head_dim,
-    float rms_eps, float rope_theta
+    float rms_eps, float rope_theta, const float* __restrict__ rope_inv_freq
 ) {
     int total_h = n_heads + 2 * n_kv_heads;
     int bid = static_cast<int>(blockIdx.x);
@@ -735,7 +735,7 @@ __global__ void dense_qkv_post_rope_kv_bf16_kernel(
         for (int p = 0; p < 4; ++p) {
             int i = lane + p * 32;
             if (p < n_pairs && i < half_dim) {
-                float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                float freq = rope_inv_freq ? rope_inv_freq[i] : (1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                 float ang = fpos * freq;
                 float c = cosf(ang);
                 float s = sinf(ang);
@@ -781,7 +781,7 @@ __global__ void dense_qkv_post_rope_kv_bf16_kernel(
         for (int p = 0; p < 4; ++p) {
             int i = lane + p * 32;
             if (p < n_pairs && i < half_dim) {
-                float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                float freq = rope_inv_freq ? rope_inv_freq[i] : (1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                 float ang = fpos * freq;
                 float c = cosf(ang);
                 float s = sinf(ang);
@@ -1598,7 +1598,7 @@ __global__ void dense_qkv_post_rope_kv_fp8_kernel(
     float* __restrict__ v_scale,
     int seq_q, int pos_offset, const int32_t* __restrict__ d_pos,
     int n_heads, int n_kv_heads, int head_dim,
-    float rms_eps, float rope_theta
+    float rms_eps, float rope_theta, const float* __restrict__ rope_inv_freq
 ) {
     int total_h = n_heads + 2 * n_kv_heads;
     int bid = static_cast<int>(blockIdx.x);
@@ -1646,7 +1646,7 @@ __global__ void dense_qkv_post_rope_kv_fp8_kernel(
         for (int p = 0; p < 4; ++p) {
             int i = lane + p * 32;
             if (p < n_pairs && i < half_dim) {
-                float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                float freq = rope_inv_freq ? rope_inv_freq[i] : (1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                 float ang = fpos * freq;
                 float c = cosf(ang), s = sinf(ang);
                 d_q[out_base + i]            = v0[p] * c - v1[p] * s;
@@ -1687,7 +1687,7 @@ __global__ void dense_qkv_post_rope_kv_fp8_kernel(
         for (int p = 0; p < 4; ++p) {
             int i = lane + p * 32;
             if (p < n_pairs && i < half_dim) {
-                float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                float freq = rope_inv_freq ? rope_inv_freq[i] : (1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                 float ang = fpos * freq;
                 float c = cosf(ang), s = sinf(ang);
                 float r0 = v0[p] * c - v1[p] * s;
@@ -2103,7 +2103,8 @@ __global__ void dense_copy_kv_append_bf16_indirect_kernel(
 __global__ void dense_rope_decode_indirect_kernel(
     float* __restrict__ q, float* __restrict__ k,
     const int32_t* __restrict__ d_pos,
-    int n_heads, int n_kv_heads, int head_dim, float theta
+    int n_heads, int n_kv_heads, int head_dim, float theta,
+    const float* __restrict__ rope_inv_freq
 ) {
     int half_dim = head_dim >> 1;
     int total_pairs = (n_heads + n_kv_heads) * half_dim;
@@ -2113,7 +2114,7 @@ __global__ void dense_rope_decode_indirect_kernel(
     int h = gid / half_dim;
     int i = gid % half_dim;
     float pos = static_cast<float>(*d_pos);
-    float freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+    float freq = rope_inv_freq ? rope_inv_freq[i] : (1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
     float angle = pos * freq;
     float c = cosf(angle);
     float s = sinf(angle);
@@ -3895,6 +3896,8 @@ struct GpuDenseRunner {
     int32_t max_seq_len = 0;
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
+    float* d_rope_inv_freq = nullptr;
+    float attn_scale_override = 0.0f;
 
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas = nullptr;
@@ -4029,6 +4032,7 @@ struct GpuDenseRunner {
             if (l.d_v_scale) cudaFree(l.d_v_scale);
         }
         if (d_final_norm) cudaFree(d_final_norm);
+        if (d_rope_inv_freq) cudaFree(d_rope_inv_freq);
         free_w(lm_head);
         free_scratch();
         if (d_w_tile_bf16) cudaFree(d_w_tile_bf16);
@@ -4455,7 +4459,7 @@ struct GpuDenseRunner {
     bool emit_decode_pass() {
         int32_t q_dim = n_heads * head_dim;
         int32_t kv_dim = n_kv_heads * head_dim;
-        float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+        float scale = (attn_scale_override > 0.0f) ? attn_scale_override : (1.0f / sqrtf(static_cast<float>(head_dim)));
         int32_t x_blocks = (dim + 255) / 256;
         int32_t ffn_blocks = (hidden_dim + 255) / 256;
         int32_t kv_blocks = (kv_dim + 255) / 256;
@@ -4514,7 +4518,7 @@ struct GpuDenseRunner {
                     l.d_k_cache_fp8, l.d_k_scale,
                     l.d_v_cache_fp8, l.d_v_scale,
                     1, 0, d_pos,
-                    n_heads, n_kv_heads, head_dim, rms_eps, rope_theta
+                    n_heads, n_kv_heads, head_dim, rms_eps, rope_theta, d_rope_inv_freq
                 );
                 int32_t group_size = n_heads / n_kv_heads;
                 dim3 g_grid(n_kv_heads, DECODE_SPLITS);
@@ -4531,7 +4535,7 @@ struct GpuDenseRunner {
                         l.d_q_norm, l.d_k_norm,
                         l.d_k_cache, l.d_v_cache,
                         1, 0, d_pos,
-                        n_heads, n_kv_heads, head_dim, rms_eps, rope_theta
+                        n_heads, n_kv_heads, head_dim, rms_eps, rope_theta, d_rope_inv_freq
                     );
                 } else {
                     if (l.d_bq) dense_add_bias_rows_kernel<<<(q_dim + 255) / 256, 256, 0, stream>>>(d_q, l.d_bq, 1, q_dim);
@@ -4548,7 +4552,7 @@ struct GpuDenseRunner {
                     }
 
                     dense_rope_decode_indirect_kernel<<<rope_blocks, 256, 0, stream>>>(
-                        d_q, d_k, d_pos, n_heads, n_kv_heads, head_dim, rope_theta
+                        d_q, d_k, d_pos, n_heads, n_kv_heads, head_dim, rope_theta, d_rope_inv_freq
                     );
                     dense_copy_kv_append_bf16_indirect_kernel<<<kv_blocks, 256, 0, stream>>>(l.d_k_cache, d_k, d_pos, kv_dim);
                     dense_copy_kv_append_bf16_indirect_kernel<<<kv_blocks, 256, 0, stream>>>(l.d_v_cache, d_v, d_pos, kv_dim);
@@ -4633,7 +4637,7 @@ struct GpuDenseRunner {
 
     // Returns true if output was written directly into `d_act_bf16` (saving a dense_f32_to_bf16_kernel launch).
     bool attention_prefill_gpu(const GpuDenseLayer& l, int32_t seq_q, int32_t pos_offset, int32_t seq_kv, bool want_bf16_out) {
-        float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+        float scale = (attn_scale_override > 0.0f) ? attn_scale_override : (1.0f / sqrtf(static_cast<float>(head_dim)));
         if (use_fp8_kv) {
             if (seq_q >= 16) {
                 uint16_t* out_bf16 = nullptr;
@@ -4800,6 +4804,21 @@ void* hsf_cuda_dense_create(
         && attn_mma_supported(head_dim)
         && (n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 && group_size >= 1 && group_size <= 16);
     return static_cast<void*>(r);
+}
+
+int32_t hsf_cuda_dense_set_rope_freqs(void* handle, const float* inv_freq, int32_t half_dim, float attn_scale) {
+    auto* r = static_cast<GpuDenseRunner*>(handle);
+    if (!r) return 0;
+    r->invalidate_decode_graph();
+    r->attn_scale_override = attn_scale;
+    if (r->d_rope_inv_freq) {
+        cudaFree(r->d_rope_inv_freq);
+        r->d_rope_inv_freq = nullptr;
+    }
+    if (!inv_freq || half_dim <= 0) return 1;
+    if (half_dim != r->head_dim / 2) return 0;
+    if (!GpuDenseRunner::upload_f32_vec(inv_freq, half_dim, r->d_rope_inv_freq)) return 0;
+    return 1;
 }
 
 int32_t hsf_cuda_dense_upload_layer(
@@ -5259,7 +5278,7 @@ int32_t hsf_cuda_dense_forward_chunk(
                 l.d_k_cache_fp8, l.d_k_scale,
                 l.d_v_cache_fp8, l.d_v_scale,
                 seq_q, pos_offset, nullptr,
-                r->n_heads, r->n_kv_heads, r->head_dim, r->rms_eps, r->rope_theta
+                r->n_heads, r->n_kv_heads, r->head_dim, r->rms_eps, r->rope_theta, r->d_rope_inv_freq
             );
         } else if (r->head_dim <= 256 && (r->head_dim & 1) == 0) {
             int32_t total_qh = seq_q * (r->n_heads + 2 * r->n_kv_heads);
@@ -5270,7 +5289,7 @@ int32_t hsf_cuda_dense_forward_chunk(
                 l.d_q_norm, l.d_k_norm,
                 l.d_k_cache, l.d_v_cache,
                 seq_q, pos_offset, nullptr,
-                r->n_heads, r->n_kv_heads, r->head_dim, r->rms_eps, r->rope_theta
+                r->n_heads, r->n_kv_heads, r->head_dim, r->rms_eps, r->rope_theta, r->d_rope_inv_freq
             );
         } else {
             if (l.d_bq) dense_add_bias_rows_kernel<<<(seq_q * q_dim + 255) / 256, 256, 0, r->stream>>>(r->d_q, l.d_bq, seq_q, q_dim);
@@ -5288,7 +5307,7 @@ int32_t hsf_cuda_dense_forward_chunk(
                 cudaMemcpyAsync(r->d_k, r->d_k_tmp, static_cast<size_t>(seq_q) * kv_dim * sizeof(float), cudaMemcpyDeviceToDevice, r->stream);
             }
 
-            rope_kernel<<<seq_q, rope_block, 0, r->stream>>>(r->d_q, r->d_k, seq_q, seq_q, r->n_heads, r->n_kv_heads, r->head_dim, pos_offset, r->rope_theta, 0);
+            rope_kernel<<<seq_q, rope_block, 0, r->stream>>>(r->d_q, r->d_k, seq_q, seq_q, r->n_heads, r->n_kv_heads, r->head_dim, pos_offset, r->rope_theta, 0, r->d_rope_inv_freq);
             dense_copy_kv_append_bf16_kernel<<<kv_copy_blocks, 256, 0, r->stream>>>(l.d_k_cache, r->d_k, pos_offset, seq_q, kv_dim);
             dense_copy_kv_append_bf16_kernel<<<kv_copy_blocks, 256, 0, r->stream>>>(l.d_v_cache, r->d_v, pos_offset, seq_q, kv_dim);
         }

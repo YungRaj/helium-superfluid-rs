@@ -396,45 +396,48 @@ fn format_deepseek(sys_text: &str, conv: &[&NormalizedMessage], tool_jsons: &[St
     out
 }
 
+/// Official Meta Llama-3.1 system header preamble (matches `helium moe` `ChatTemplate::render_llama3`).
+pub const LLAMA31_PREAMBLE: &str = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n";
+
 fn format_llama3(sys_text: &str, conv: &[&NormalizedMessage], tool_jsons: &[String]) -> String {
-    let mut out = String::from("<|begin_of_text|>");
-    if !sys_text.is_empty() || !tool_jsons.is_empty() {
-        out.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
-        if !sys_text.is_empty() {
-            out.push_str(sys_text);
-        }
-        if !tool_jsons.is_empty() {
-            if !sys_text.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str("Environment: ipython\n\nYou have access to the following functions:\n");
-            for tj in tool_jsons {
-                out.push_str(tj);
-                out.push('\n');
-            }
-            out.push_str(
-                "To call a function, respond with:\n\
-                 <|python_tag|>{\"name\":\"<function-name>\",\"parameters\":<args-json-object>}<|eom_id|>",
-            );
-        }
-        out.push_str("<|eot_id|>");
+    let mut out = String::from("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n");
+    out.push_str(LLAMA31_PREAMBLE);
+    let sys_trimmed = sys_text.trim();
+    if !sys_trimmed.is_empty() {
+        out.push_str(sys_trimmed);
     }
+    if !tool_jsons.is_empty() {
+        if !sys_trimmed.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Environment: ipython\n\nYou have access to the following functions:\n");
+        for tj in tool_jsons {
+            out.push_str(tj);
+            out.push('\n');
+        }
+        out.push_str(
+            "To call a function, respond with:\n\
+             <|python_tag|>{\"name\":\"<function-name>\",\"parameters\":<args-json-object>}<|eom_id|>",
+        );
+    }
+    out.push_str("<|eot_id|>");
 
     for m in conv {
         match m.role.as_str() {
             "tool" => {
                 out.push_str("<|start_header_id|>ipython<|end_header_id|>\n\n");
-                out.push_str(&m.content);
+                out.push_str(m.content.trim());
                 out.push_str("<|eot_id|>");
             }
             "assistant" => {
                 out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-                if !m.content.is_empty() {
-                    out.push_str(&m.content);
+                let content = m.content.trim();
+                if !content.is_empty() {
+                    out.push_str(content);
                 }
                 if !m.tool_calls.is_empty() {
                     for (i, tc) in m.tool_calls.iter().enumerate() {
-                        if !m.content.is_empty() || i > 0 {
+                        if !content.is_empty() || i > 0 {
                             out.push('\n');
                         }
                         let args = normalize_args_for_prompt(&tc.arguments);
@@ -451,7 +454,7 @@ fn format_llama3(sys_text: &str, conv: &[&NormalizedMessage], tool_jsons: &[Stri
             role => {
                 out.push_str(&format!(
                     "<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>",
-                    m.content
+                    m.content.trim()
                 ));
             }
         }

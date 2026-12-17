@@ -302,6 +302,7 @@ void* hsf_cuda_dense_create(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t
 int32_t hsf_cuda_dense_upload_layer(void*, int32_t, const float*, const float*, const float*, const float*, const float*, const float*, const float*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*, int32_t, const void*) { return 0; }
 int32_t hsf_cuda_dense_upload_head(void*, const float*, int32_t, const void*) { return 0; }
 int32_t hsf_cuda_dense_upload_embeddings(void*, const float*, float) { return 0; }
+int32_t hsf_cuda_dense_set_rope_freqs(void*, const float*, int32_t, float) { return 0; }
 int32_t hsf_cuda_dense_decode_greedy(void*, int32_t, int32_t) { return -1; }
 int32_t hsf_cuda_dense_decode_greedy_multi(void*, int32_t, int32_t, int32_t, int32_t*) { return 0; }
 int32_t hsf_cuda_dense_decode_greedy_multi_pen(void*, int32_t, int32_t, int32_t, const int32_t*, int32_t, float, int32_t*) { return 0; }
@@ -1219,6 +1220,23 @@ void helium_decode_rope_f32(
     hsf_rope_fwd(q, k, 1, 1, n_heads, n_kv_heads, head_dim, pos, theta);
 }
 
+void helium_decode_rope_freqs_f32(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos,
+    float theta,
+    const float* inv_freq
+) {
+    if (!inv_freq) {
+        helium_decode_rope_f32(q, k, n_heads, n_kv_heads, head_dim, pos, theta);
+        return;
+    }
+    hsf_rope_fwd_freqs(q, k, 1, 1, n_heads, n_kv_heads, head_dim, pos, theta, inv_freq);
+}
+
 void helium_decode_swiglu_f32(
     const float* gate,
     const float* up,
@@ -1340,7 +1358,7 @@ void hsf_rmsnorm_bwd(
     });
 }
 
-void hsf_rope_fwd(
+void hsf_rope_fwd_freqs(
     float* q,
     float* k,
     int32_t batch,
@@ -1349,7 +1367,8 @@ void hsf_rope_fwd(
     int32_t n_kv_heads,
     int32_t head_dim,
     int32_t pos_offset,
-    float theta
+    float theta,
+    const float* inv_freq
 ) {
     int32_t half = head_dim / 2;
     int32_t total = batch * seq_len;
@@ -1361,7 +1380,9 @@ void hsf_rope_fwd(
             for (int32_t h = 0; h < n_heads; ++h) {
                 float* qh = q + (idx * n_heads + h) * head_dim;
                 for (int32_t i = 0; i < half; ++i) {
-                    float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                    float freq = inv_freq
+                        ? inv_freq[i]
+                        : (1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                     float angle = pos * freq;
                     float c = std::cos(angle);
                     float sn = std::sin(angle);
@@ -1375,7 +1396,9 @@ void hsf_rope_fwd(
                 for (int32_t h = 0; h < n_kv_heads; ++h) {
                     float* kh = k + (idx * n_kv_heads + h) * head_dim;
                     for (int32_t i = 0; i < half; ++i) {
-                        float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                        float freq = inv_freq
+                            ? inv_freq[i]
+                            : (1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                         float angle = pos * freq;
                         float c = std::cos(angle);
                         float sn = std::sin(angle);
@@ -1388,6 +1411,20 @@ void hsf_rope_fwd(
             }
         }
     });
+}
+
+void hsf_rope_fwd(
+    float* q,
+    float* k,
+    int32_t batch,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float theta
+) {
+    hsf_rope_fwd_freqs(q, k, batch, seq_len, n_heads, n_kv_heads, head_dim, pos_offset, theta, nullptr);
 }
 
 void hsf_rope_bwd(

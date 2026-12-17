@@ -2,7 +2,7 @@
 //! Maps Llama / Qwen2 / Qwen2.5 / Qwen3 / Gemma / Gemma2 / SmolLM2 into `helium_core::Transformer`,
 //! supporting both single-file `model.safetensors` and sharded `model.safetensors.index.json` directories.
 
-use crate::config::{ActFn, ModelConfig};
+use crate::config::{ActFn, ModelConfig, RopeScaling};
 use crate::json::{parse_json, JsonValue};
 use crate::model::Transformer;
 use std::collections::HashMap;
@@ -150,25 +150,106 @@ pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
     let n_heads = root.get("num_attention_heads").and_then(JsonValue::as_usize).ok_or("Missing num_attention_heads")?;
     let n_kv_heads = root.get("num_key_value_heads").and_then(JsonValue::as_usize).unwrap_or(n_heads);
     let head_dim = root.get("head_dim").and_then(JsonValue::as_usize).unwrap_or(dim / n_heads);
-    let max_seq_len = root
+    let raw_max_pos = root
         .get("max_position_embeddings")
         .and_then(JsonValue::as_usize)
-        .unwrap_or(4096)
-        .min(16384);
-    let rope_theta = root.get("rope_theta").and_then(JsonValue::as_f64).unwrap_or(10_000.0) as f32;
-    // The dense Transformer (helium serve / generate / export-gguf) only implements unscaled RoPE. Refuse
-    // scaled-RoPE checkpoints (Llama-3.1+ `llama3`, YaRN, linear) instead of silently serving wrong positions;
-    // `helium moe serve` / `helium moe generate` support them.
-    if let Some(rs) = root.get("rope_scaling").filter(|v| !matches!(v, JsonValue::Null)) {
-        let t = rs.get("rope_type").or_else(|| rs.get("type")).and_then(JsonValue::as_str).unwrap_or("?");
-        if t != "default" {
-            return Err(format!(
-                "{}: rope_scaling type '{t}' is not supported by the dense runtime (helium serve/generate/export-gguf); \
-                 use `helium moe serve --model <hf_dir|.hsfq>` which supports llama3/linear/yarn RoPE",
-                config_json_path.display()
-            ));
+        .unwrap_or(4096);
+    let max_seq_len = raw_max_pos.min(16384);
+    let rope_obj = root
+        .get("rope_scaling")
+        .filter(|v| !matches!(v, JsonValue::Null))
+        .or_else(|| root.get("rope_parameters").filter(|v| !matches!(v, JsonValue::Null)));
+    let rope_theta = root
+        .get("rope_theta")
+        .and_then(JsonValue::as_f64)
+        .or_else(|| rope_obj.and_then(|o| o.get("rope_theta")).and_then(JsonValue::as_f64))
+        .unwrap_or(10_000.0) as f32;
+    let rope_scaling = if let Some(rs) = rope_obj {
+        let t = rs
+            .get("rope_type")
+            .or_else(|| rs.get("type"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("default");
+        match t {
+            "default" => RopeScaling::Default,
+            "linear" => {
+                let factor = rs.get("factor").and_then(JsonValue::as_f64).unwrap_or(1.0);
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(format!("{}: invalid linear rope_scaling factor={factor}", config_json_path.display()));
+                }
+                RopeScaling::Linear { factor }
+            }
+            "llama3" => {
+                let factor = rs.get("factor").and_then(JsonValue::as_f64).unwrap_or(8.0);
+                let low_freq_factor = rs.get("low_freq_factor").and_then(JsonValue::as_f64).unwrap_or(1.0);
+                let high_freq_factor = rs.get("high_freq_factor").and_then(JsonValue::as_f64).unwrap_or(4.0);
+                let orig = rs
+                    .get("original_max_position_embeddings")
+                    .and_then(JsonValue::as_usize)
+                    .unwrap_or(8192);
+                if !factor.is_finite() || factor < 1.0 || orig == 0 || high_freq_factor <= low_freq_factor || low_freq_factor <= 0.0 {
+                    return Err(format!(
+                        "{}: invalid llama3 rope_scaling (factor={factor}, low={low_freq_factor}, high={high_freq_factor}, orig={orig})",
+                        config_json_path.display()
+                    ));
+                }
+                RopeScaling::Llama3 {
+                    factor,
+                    low_freq_factor,
+                    high_freq_factor,
+                    original_max_position_embeddings: orig,
+                }
+            }
+            "yarn" => {
+                let factor = rs.get("factor").and_then(JsonValue::as_f64).unwrap_or(1.0);
+                if !factor.is_finite() || factor < 1.0 {
+                    return Err(format!("{}: invalid yarn rope_scaling factor={factor}", config_json_path.display()));
+                }
+                let orig = rs
+                    .get("original_max_position_embeddings")
+                    .and_then(JsonValue::as_usize)
+                    .unwrap_or_else(|| ((raw_max_pos as f64) / factor).round().max(1.0) as usize);
+                let beta_fast = rs.get("beta_fast").and_then(JsonValue::as_f64).unwrap_or(32.0);
+                let beta_slow = rs.get("beta_slow").and_then(JsonValue::as_f64).unwrap_or(1.0);
+                let attention_factor = if let Some(af) = rs.get("attention_factor").and_then(JsonValue::as_f64) {
+                    af
+                } else if let Some(ms) = rs.get("mscale").and_then(JsonValue::as_f64) {
+                    let ms_all = rs.get("mscale_all_dim").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                    let get_m = |scale: f64, m: f64| if scale <= 1.0 { 1.0 } else { 0.1 * m * scale.ln() + 1.0 };
+                    if ms_all > 0.0 {
+                        get_m(factor, ms) / get_m(factor, ms_all)
+                    } else {
+                        get_m(factor, ms)
+                    }
+                } else if factor <= 1.0 {
+                    1.0
+                } else {
+                    0.1 * factor.ln() + 1.0
+                };
+                if orig == 0 || !attention_factor.is_finite() || attention_factor <= 0.0 {
+                    return Err(format!(
+                        "{}: invalid yarn rope_scaling (factor={factor}, orig={orig}, attention_factor={attention_factor})",
+                        config_json_path.display()
+                    ));
+                }
+                RopeScaling::Yarn {
+                    factor,
+                    original_max_position_embeddings: orig,
+                    beta_fast,
+                    beta_slow,
+                    attention_factor,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "{}: rope_scaling type '{other}' is not supported (supported: default, linear, llama3, yarn)",
+                    config_json_path.display()
+                ));
+            }
         }
-    }
+    } else {
+        RopeScaling::Default
+    };
     let rms_norm_eps = root.get("rms_norm_eps").and_then(JsonValue::as_f64).unwrap_or(1e-6) as f32;
     let tie_word_embeddings = root
         .get("tie_word_embeddings")
@@ -195,6 +276,7 @@ pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
         head_dim,
         max_seq_len,
         rope_theta,
+        rope_scaling,
         rms_norm_eps,
         qk_norm: model_type == "qwen3",
         tie_word_embeddings,
@@ -426,8 +508,32 @@ pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<()
         ("LlamaForCausalLM", "llama", "silu")
     };
 
+    let rope_scaling_json = match &cfg.rope_scaling {
+        RopeScaling::Default | RopeScaling::Custom { .. } => String::new(),
+        RopeScaling::Linear { factor } => format!(
+            "  \"rope_scaling\": {{\"rope_type\": \"linear\", \"factor\": {factor}}},\n"
+        ),
+        RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => format!(
+            "  \"rope_scaling\": {{\"rope_type\": \"llama3\", \"factor\": {factor}, \"low_freq_factor\": {low_freq_factor}, \"high_freq_factor\": {high_freq_factor}, \"original_max_position_embeddings\": {original_max_position_embeddings}}},\n"
+        ),
+        RopeScaling::Yarn {
+            factor,
+            original_max_position_embeddings,
+            beta_fast,
+            beta_slow,
+            attention_factor,
+        } => format!(
+            "  \"rope_scaling\": {{\"rope_type\": \"yarn\", \"factor\": {factor}, \"original_max_position_embeddings\": {original_max_position_embeddings}, \"beta_fast\": {beta_fast}, \"beta_slow\": {beta_slow}, \"attention_factor\": {attention_factor}}},\n"
+        ),
+    };
+
     let cfg_json = format!(
-        "{{\n  \"architectures\": [\"{arch}\"],\n  \"model_type\": \"{model_type}\",\n  \"vocab_size\": {},\n  \"hidden_size\": {},\n  \"intermediate_size\": {},\n  \"num_hidden_layers\": {},\n  \"num_attention_heads\": {},\n  \"num_key_value_heads\": {},\n  \"head_dim\": {},\n  \"max_position_embeddings\": {},\n  \"rope_theta\": {},\n  \"rms_norm_eps\": {},\n  \"tie_word_embeddings\": {},\n  \"attention_bias\": {},\n  \"hidden_act\": \"{hidden_act}\",\n  \"torch_dtype\": \"{}\"\n}}\n",
+        "{{\n  \"architectures\": [\"{arch}\"],\n  \"model_type\": \"{model_type}\",\n  \"vocab_size\": {},\n  \"hidden_size\": {},\n  \"intermediate_size\": {},\n  \"num_hidden_layers\": {},\n  \"num_attention_heads\": {},\n  \"num_key_value_heads\": {},\n  \"head_dim\": {},\n  \"max_position_embeddings\": {},\n  \"rope_theta\": {},\n{rope_scaling_json}  \"rms_norm_eps\": {},\n  \"tie_word_embeddings\": {},\n  \"attention_bias\": {},\n  \"hidden_act\": \"{hidden_act}\",\n  \"torch_dtype\": \"{}\"\n}}\n",
         cfg.vocab_size,
         cfg.dim,
         cfg.hidden_dim,

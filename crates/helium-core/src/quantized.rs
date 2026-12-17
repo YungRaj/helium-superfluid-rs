@@ -966,6 +966,11 @@ impl QuantizedTransformer {
             cfg.rms_norm_eps,
             cfg.rope_theta,
         )?;
+        if let Some(inv_freq) = cfg.rope_inv_freq_f32() {
+            if !runner.set_rope_freqs(&inv_freq, cfg.attn_scale()) {
+                return None;
+            }
+        }
         for (i, l) in self.layers.iter().enumerate() {
             let (wq_k, wq_p, _wq_b) = Self::cuda_weight_buf(&l.wq)?;
             let (wk_k, wk_p, _wk_b) = Self::cuda_weight_buf(&l.wk)?;
@@ -1041,7 +1046,8 @@ impl QuantizedTransformer {
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
+        let rope_freqs = cfg.rope_inv_freq_f32();
 
         let mut x = hidden_embeds.to_vec();
 
@@ -1103,9 +1109,9 @@ impl QuantizedTransformer {
             }
 
             if is_decode {
-                helium_kernels::decode_rope_f32(&mut q, Some(&mut k), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+                helium_kernels::decode_rope_freqs_f32(&mut q, Some(&mut k), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, rope_freqs.as_deref());
             } else {
-                helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+                helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, rope_freqs.as_deref());
             }
 
             let cache_off = pos_offset * kv_dim;
@@ -1192,7 +1198,8 @@ impl QuantizedTransformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
+        let rope_freqs = cfg.rope_inv_freq_f32();
 
         let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let mut x = self.embed_tokens(&i32_tokens);
@@ -1246,7 +1253,7 @@ impl QuantizedTransformer {
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, rope_freqs.as_deref());
             helium_kernels::causal_gqa_fwd(
                 &q,
                 &k,
@@ -1319,6 +1326,7 @@ mod tests {
             head_dim: 8,
             max_seq_len: 1024,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,

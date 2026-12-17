@@ -361,7 +361,8 @@ inline void launch_rmsnorm_bwd(
 
 __global__ void rope_kernel(
     float* q, float* k, int total, int seq_len,
-    int n_heads, int n_kv_heads, int head_dim, int pos_offset, float theta, int inverse
+    int n_heads, int n_kv_heads, int head_dim, int pos_offset, float theta, int inverse,
+    const float* __restrict__ inv_freq = nullptr
 ) {
     int idx = blockIdx.x;
     if (idx >= total) return;
@@ -372,7 +373,7 @@ __global__ void rope_kernel(
     for (int h = threadIdx.y; h < n_heads; h += blockDim.y) {
         float* qh = q + (idx * n_heads + h) * head_dim;
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
-            float freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+            float freq = inv_freq ? inv_freq[i] : (1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
             float angle = pos * freq;
             float c = cosf(angle);
             float sn = sinf(angle);
@@ -391,7 +392,7 @@ __global__ void rope_kernel(
         for (int h = threadIdx.y; h < n_kv_heads; h += blockDim.y) {
             float* kh = k + (idx * n_kv_heads + h) * head_dim;
             for (int i = threadIdx.x; i < half; i += blockDim.x) {
-                float freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                float freq = inv_freq ? inv_freq[i] : (1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)));
                 float angle = pos * freq;
                 float c = cosf(angle);
                 float sn = sinf(angle);

@@ -3,7 +3,7 @@
 //! Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, and `Q6_K`
 //! with 32-byte alignment and standard Llama / Qwen2 / Qwen3 / Mistral metadata + optional GPT-2 / SentencePiece tokenizer tables.
 
-use crate::config::{ActFn, ModelConfig};
+use crate::config::{ActFn, ModelConfig, RopeScaling};
 use crate::model::{BlockWeights, Transformer};
 use crate::quantized::{
     F32Linear, Q4KLinear, Q4Linear, Q6KLinear, Q8Linear, QuantBlock, QuantFormat, QuantLinear,
@@ -1215,6 +1215,62 @@ pub fn export_gguf(
         (format!("{arch}.vocab_size"), GgufValue::Uint32(cfg.vocab_size as u32)),
     ];
 
+    match &cfg.rope_scaling {
+        RopeScaling::Default => {}
+        RopeScaling::Linear { factor } => {
+            kvs.push((format!("{arch}.rope.scaling.type"), GgufValue::String("linear".into())));
+            kvs.push((format!("{arch}.rope.scaling.factor"), GgufValue::Float32(*factor as f32)));
+        }
+        RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => {
+            kvs.push((format!("{arch}.rope.scaling.type"), GgufValue::String("llama3".into())));
+            kvs.push((format!("{arch}.rope.scaling.factor"), GgufValue::Float32(*factor as f32)));
+            kvs.push((
+                format!("{arch}.rope.scaling.original_context_length"),
+                GgufValue::Uint32(*original_max_position_embeddings as u32),
+            ));
+            kvs.push((
+                format!("{arch}.rope.scaling.low_freq_factor"),
+                GgufValue::Float32(*low_freq_factor as f32),
+            ));
+            kvs.push((
+                format!("{arch}.rope.scaling.high_freq_factor"),
+                GgufValue::Float32(*high_freq_factor as f32),
+            ));
+        }
+        RopeScaling::Yarn {
+            factor,
+            original_max_position_embeddings,
+            beta_fast,
+            beta_slow,
+            attention_factor,
+        } => {
+            kvs.push((format!("{arch}.rope.scaling.type"), GgufValue::String("yarn".into())));
+            kvs.push((format!("{arch}.rope.scaling.factor"), GgufValue::Float32(*factor as f32)));
+            kvs.push((
+                format!("{arch}.rope.scaling.original_context_length"),
+                GgufValue::Uint32(*original_max_position_embeddings as u32),
+            ));
+            kvs.push((format!("{arch}.rope.scaling.beta_fast"), GgufValue::Float32(*beta_fast as f32)));
+            kvs.push((format!("{arch}.rope.scaling.beta_slow"), GgufValue::Float32(*beta_slow as f32)));
+            kvs.push((
+                format!("{arch}.rope.scaling.attn_factor"),
+                GgufValue::Float32(*attention_factor as f32),
+            ));
+        }
+        RopeScaling::Custom { inv_freq } => {
+            kvs.push((format!("{arch}.rope.scaling.type"), GgufValue::String("custom".into())));
+            kvs.push((
+                format!("{arch}.rope.scaling.inv_freq"),
+                GgufValue::Float32Array(inv_freq.clone()),
+            ));
+        }
+    }
+
     if let Some(tok) = tokenizer {
         kvs.push((
             "tokenizer.ggml.model".into(),
@@ -1585,6 +1641,106 @@ fn parse_gguf_tensor_infos<R: Read>(
     Ok(infos)
 }
 
+fn extract_gguf_rope_scaling<R: Read + Seek>(
+    meta: &HashMap<String, GgufValue>,
+    arch: &str,
+    tensor_map: &HashMap<&str, &GgufTensorInfo>,
+    r: &mut R,
+    data_start: u64,
+    head_dim: usize,
+    rope_theta: f32,
+) -> Result<RopeScaling, String> {
+    let scaling_type = meta
+        .get(&format!("{arch}.rope.scaling.type"))
+        .and_then(|v| v.as_str());
+    match scaling_type {
+        Some("linear") => {
+            let factor = meta
+                .get(&format!("{arch}.rope.scaling.factor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0) as f64;
+            return Ok(RopeScaling::Linear { factor });
+        }
+        Some("llama3") => {
+            let factor = meta
+                .get(&format!("{arch}.rope.scaling.factor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(8.0) as f64;
+            let low_freq_factor = meta
+                .get(&format!("{arch}.rope.scaling.low_freq_factor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0) as f64;
+            let high_freq_factor = meta
+                .get(&format!("{arch}.rope.scaling.high_freq_factor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(4.0) as f64;
+            let orig = meta
+                .get(&format!("{arch}.rope.scaling.original_context_length"))
+                .and_then(|v| v.as_usize())
+                .unwrap_or(8192);
+            return Ok(RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings: orig,
+            });
+        }
+        Some("yarn") => {
+            let factor = meta
+                .get(&format!("{arch}.rope.scaling.factor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0) as f64;
+            let orig = meta
+                .get(&format!("{arch}.rope.scaling.original_context_length"))
+                .and_then(|v| v.as_usize())
+                .unwrap_or(8192);
+            let beta_fast = meta
+                .get(&format!("{arch}.rope.scaling.beta_fast"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(32.0) as f64;
+            let beta_slow = meta
+                .get(&format!("{arch}.rope.scaling.beta_slow"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0) as f64;
+            let attention_factor = meta
+                .get(&format!("{arch}.rope.scaling.attn_factor"))
+                .and_then(|v| v.as_f32())
+                .map(|x| x as f64)
+                .unwrap_or_else(|| if factor <= 1.0 { 1.0 } else { 0.1 * factor.ln() + 1.0 });
+            return Ok(RopeScaling::Yarn {
+                factor,
+                original_max_position_embeddings: orig,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+            });
+        }
+        Some("custom") => {
+            if let Some(GgufValue::Float32Array(v)) = meta.get(&format!("{arch}.rope.scaling.inv_freq")) {
+                if v.len() == head_dim / 2 {
+                    return Ok(RopeScaling::Custom { inv_freq: v.clone() });
+                }
+            }
+        }
+        _ => {}
+    }
+    // External llama.cpp Llama-3.1 GGUFs store per-dim frequency divisors in `rope_freqs.weight` (`[head_dim/2]`).
+    if tensor_map.contains_key("rope_freqs.weight") {
+        let half = head_dim / 2;
+        let factors = read_gguf_tensor(r, data_start, tensor_map, "rope_freqs.weight", &[half])?;
+        let base = rope_theta as f64;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| {
+                let base_inv = 1.0 / base.powf((2 * i) as f64 / head_dim as f64);
+                let f = (factors.data[i] as f64).max(1e-12);
+                (base_inv / f) as f32
+            })
+            .collect();
+        return Ok(RopeScaling::Custom { inv_freq });
+    }
+    Ok(RopeScaling::Default)
+}
+
 fn extract_gguf_tokenizer(meta: &HashMap<String, GgufValue>) -> Option<GgufTokenizer> {
     let tokens = meta.get("tokenizer.ggml.tokens")?.as_string_array()?;
     if tokens.is_empty() {
@@ -1940,6 +2096,17 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
         .and_then(|v| v.as_f32())
         .unwrap_or(10_000.0);
 
+    let mut r = reader.inner;
+    let rope_scaling = extract_gguf_rope_scaling(
+        &meta,
+        arch,
+        &tensor_map,
+        &mut r,
+        data_start,
+        head_dim,
+        rope_theta,
+    )?;
+
     let tokenizer = extract_gguf_tokenizer(&meta);
 
     let vocab_size = tensor_map
@@ -1966,6 +2133,7 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
         head_dim,
         max_seq_len,
         rope_theta,
+        rope_scaling,
         rms_norm_eps,
         qk_norm,
         tie_word_embeddings,
@@ -1979,7 +2147,6 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
     let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
 
-    let mut r = reader.inner;
     let tok_embeddings = read_gguf_tensor(
         &mut r,
         data_start,
@@ -2363,6 +2530,17 @@ pub fn load_gguf_quantized(
         .and_then(|v| v.as_f32())
         .unwrap_or(10_000.0);
 
+    let mut r = reader.inner;
+    let rope_scaling = extract_gguf_rope_scaling(
+        &meta,
+        arch,
+        &tensor_map,
+        &mut r,
+        data_start,
+        head_dim,
+        rope_theta,
+    )?;
+
     let tokenizer = extract_gguf_tokenizer(&meta);
 
     let vocab_size = tensor_map
@@ -2389,6 +2567,7 @@ pub fn load_gguf_quantized(
         head_dim,
         max_seq_len,
         rope_theta,
+        rope_scaling,
         rms_norm_eps,
         qk_norm,
         tie_word_embeddings,
@@ -2402,7 +2581,6 @@ pub fn load_gguf_quantized(
     let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
 
-    let mut r = reader.inner;
     let tok_embeddings = read_gguf_tensor(
         &mut r,
         data_start,
@@ -2550,7 +2728,7 @@ pub fn load_gguf_quantized(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ActFn, ModelConfig};
+    use crate::config::{ActFn, ModelConfig, RopeScaling};
     use crate::tensor::Rng;
 
     fn read_u32(buf: &[u8], pos: &mut usize) -> u32 {
@@ -2681,6 +2859,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 128,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -2821,6 +3000,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 32,
             rope_theta: 1_000_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-6,
             qk_norm: false,
             tie_word_embeddings: true,
@@ -2899,6 +3079,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 128,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -3030,6 +3211,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 64,
             rope_theta: 1_000_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-6,
             qk_norm: false,
             tie_word_embeddings: true,
@@ -3205,6 +3387,7 @@ mod tests {
             head_dim: 64,
             max_seq_len: 64,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -3281,6 +3464,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 32,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: false,
             tie_word_embeddings: true,
@@ -3315,6 +3499,7 @@ mod tests {
             head_dim: 64,
             max_seq_len: 64,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -3499,6 +3684,7 @@ mod tests {
             head_dim: 64,
             max_seq_len: 64,
             rope_theta: 1_000_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-6,
             qk_norm: false,
             tie_word_embeddings: true,
@@ -3542,6 +3728,7 @@ mod tests {
             head_dim: 128, // explicit key_length != dim / n_heads (64)
             max_seq_len: 64,
             rope_theta: 1_000_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-6,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -3651,5 +3838,92 @@ mod tests {
             );
         }
         helium_kernels::set_backend(prev_backend);
+    }
+
+    #[test]
+    fn test_gguf_llama3_rope_scaling_roundtrip_and_forward() {
+        let llama3_rope = RopeScaling::Llama3 {
+            factor: 8.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: 8192,
+        };
+        let cfg = ModelConfig {
+            vocab_size: 64,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 32,
+            max_seq_len: 128,
+            rope_theta: 500_000.0,
+            rope_scaling: llama3_rope.clone(),
+            rms_norm_eps: 1e-5,
+            qk_norm: false,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        // Check Llama-3.1 frequency table differs from unscaled at low-frequency dims (large i)
+        let freqs = cfg.rope_inv_freq_f32().expect("llama3 inv_freq");
+        assert_eq!(freqs.len(), cfg.head_dim / 2);
+        let unscaled_last = (1.0f64 / 500_000.0f64.powf(30.0 / 32.0)) as f32;
+        assert!(
+            (freqs[15] - unscaled_last / 8.0).abs() < 1e-8,
+            "lowest-freq dim should scale by 1/8: got {} vs {}",
+            freqs[15],
+            unscaled_last / 8.0
+        );
+        assert!(
+            (freqs[0] - 1.0).abs() < 1e-6,
+            "highest-freq dim should remain unscaled (1.0): got {}",
+            freqs[0]
+        );
+
+        let model = Transformer::new(cfg.clone(), 77).unwrap();
+        let path = std::env::temp_dir().join(format!("hsf_llama3_rope_{}.gguf", std::process::id()));
+        export_gguf(&path, &model, None, GgufQuant::Q8_0, Some("llama31-test")).unwrap();
+
+        let (loaded_f32, _) = load_gguf(&path).unwrap();
+        assert_eq!(loaded_f32.config.rope_scaling, llama3_rope);
+        let (loaded_q, _) = load_gguf_quantized(&path).unwrap();
+        assert_eq!(loaded_q.config.rope_scaling, llama3_rope);
+
+        // Verify scaled RoPE produces materially different logits from unscaled RoPE (using a small theta/orig
+        // so low-frequency wavelengths rotate noticeably within a short 16-token sequence).
+        let mut short_cfg = cfg.clone();
+        short_cfg.rope_theta = 100.0;
+        short_cfg.rope_scaling = RopeScaling::Llama3 {
+            factor: 8.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: 32,
+        };
+        let short_model = Transformer::new(short_cfg, 77).unwrap();
+        let short_path = std::env::temp_dir().join(format!("hsf_llama3_rope_short_{}.gguf", std::process::id()));
+        export_gguf(&short_path, &short_model, None, GgufQuant::Q8_0, Some("llama31-short")).unwrap();
+        let (loaded_short, _) = load_gguf_quantized(&short_path).unwrap();
+        let toks = [1i32, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45];
+        let mut kv_scaled = crate::model::KvCache::new(&loaded_short.config);
+        let logits_scaled = loaded_short.forward_infer(&toks, &mut kv_scaled).unwrap();
+
+        let mut unscaled_q = loaded_short;
+        unscaled_q.config.rope_scaling = RopeScaling::Default;
+        let mut kv_unscaled = crate::model::KvCache::new(&unscaled_q.config);
+        let logits_unscaled = unscaled_q.forward_infer(&toks, &mut kv_unscaled).unwrap();
+
+        let max_diff = logits_scaled
+            .iter()
+            .zip(logits_unscaled.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-4, "expected llama3 RoPE scaling to affect logits, max_diff={max_diff}");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&short_path);
     }
 }

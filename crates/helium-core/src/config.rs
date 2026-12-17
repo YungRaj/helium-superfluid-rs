@@ -30,6 +30,33 @@ impl ActFn {
     }
 }
 
+/// RoPE frequency scaling configuration (HF `rope_scaling` / GGUF `{arch}.rope.scaling.*`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RopeScaling {
+    #[default]
+    Default,
+    Linear {
+        factor: f64,
+    },
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_position_embeddings: usize,
+    },
+    Yarn {
+        factor: f64,
+        original_max_position_embeddings: usize,
+        beta_fast: f64,
+        beta_slow: f64,
+        attention_factor: f64,
+    },
+    /// Explicit per-pair inverse frequencies (`[head_dim / 2]`), e.g. from external GGUF `rope_freqs.weight`.
+    Custom {
+        inv_freq: Vec<f32>,
+    },
+}
+
 /// Decoder-only Transformer architecture configuration (supports Helium, Llama, Qwen2/2.5/3, Gemma/2).
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
@@ -51,6 +78,8 @@ pub struct ModelConfig {
     pub max_seq_len: usize,
     /// Base RoPE rotary frequency `theta`.
     pub rope_theta: f32,
+    /// Optional RoPE frequency scaling (`llama3`, `linear`, `yarn`, or custom per-dim frequencies).
+    pub rope_scaling: RopeScaling,
     /// RMSNorm epsilon for numerical stability.
     pub rms_norm_eps: f32,
     /// Apply per-head RMSNorm to Q and K before RoPE.
@@ -97,6 +126,7 @@ impl ModelConfig {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
@@ -121,6 +151,7 @@ impl ModelConfig {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
@@ -145,6 +176,7 @@ impl ModelConfig {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
@@ -169,6 +201,7 @@ impl ModelConfig {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
@@ -193,6 +226,7 @@ impl ModelConfig {
             qkv_bias: true,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
@@ -217,6 +251,7 @@ impl ModelConfig {
             qkv_bias: false,
             act_fn: ActFn::GeluTanh,
             embed_scale: true,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
@@ -241,13 +276,96 @@ impl ModelConfig {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            rope_scaling: RopeScaling::Default,
         }
     }
 
     /// True if compatible with the fixed-layout GPU-resident CUDA fast path.
     /// Return `true` if this architecture is supported by the GPU-resident `CudaDeviceTrainer`.
     pub fn is_cuda_trainer_compatible(&self) -> bool {
-        self.n_experts <= 1 && self.act_fn == ActFn::Silu && !self.embed_scale && self.head_dim <= 256
+        self.n_experts <= 1
+            && self.act_fn == ActFn::Silu
+            && !self.embed_scale
+            && self.head_dim <= 256
+            && self.rope_scaling == RopeScaling::Default
+    }
+
+    /// RoPE inverse frequencies in `f64` (exact HF `transformers` semantics for default, linear, llama3, yarn).
+    pub fn rope_inv_freq_f64(&self) -> Vec<f64> {
+        let d = self.head_dim;
+        let half = d / 2;
+        let base = self.rope_theta as f64;
+        let base_inv = |i: usize| 1.0 / base.powf((2 * i) as f64 / d as f64);
+        match &self.rope_scaling {
+            RopeScaling::Default => (0..half).map(base_inv).collect(),
+            RopeScaling::Linear { factor } => (0..half).map(|i| base_inv(i) / *factor).collect(),
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                let orig = *original_max_position_embeddings as f64;
+                let low_wavelen = orig / *low_freq_factor;
+                let high_wavelen = orig / *high_freq_factor;
+                (0..half)
+                    .map(|i| {
+                        let inv_f = base_inv(i);
+                        let wavelen = 2.0 * std::f64::consts::PI / inv_f;
+                        if wavelen < high_wavelen {
+                            inv_f
+                        } else if wavelen > low_wavelen {
+                            inv_f / *factor
+                        } else {
+                            let smooth = (orig / wavelen - *low_freq_factor) / (*high_freq_factor - *low_freq_factor);
+                            (1.0 - smooth) * (inv_f / *factor) + smooth * inv_f
+                        }
+                    })
+                    .collect()
+            }
+            RopeScaling::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                ..
+            } => {
+                let orig = *original_max_position_embeddings as f64;
+                let find_corr = |num_rot: f64| -> f64 {
+                    (d as f64 * (orig / (num_rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
+                };
+                let low = find_corr(*beta_fast).floor().max(0.0);
+                let high = find_corr(*beta_slow).ceil().min((d - 1) as f64);
+                let span = (high - low).max(1e-3);
+                (0..half)
+                    .map(|i| {
+                        let inv_f = base_inv(i);
+                        let ramp = ((i as f64 - low) / span).clamp(0.0, 1.0);
+                        let extrap = 1.0 - ramp;
+                        (inv_f / *factor) * (1.0 - extrap) + inv_f * extrap
+                    })
+                    .collect()
+            }
+            RopeScaling::Custom { inv_freq } => inv_freq.iter().map(|&x| x as f64).collect(),
+        }
+    }
+
+    /// Precomputed `f32` inverse RoPE frequencies when non-default scaling is active (`None` for standard RoPE).
+    pub fn rope_inv_freq_f32(&self) -> Option<Vec<f32>> {
+        match &self.rope_scaling {
+            RopeScaling::Default => None,
+            RopeScaling::Custom { inv_freq } => Some(inv_freq.clone()),
+            _ => Some(self.rope_inv_freq_f64().into_iter().map(|x| x as f32).collect()),
+        }
+    }
+
+    /// Attention softmax scale (`1 / sqrt(head_dim)` for default/linear/llama3, `(mscale^2) / sqrt(head_dim)` for YaRN).
+    pub fn attn_scale(&self) -> f32 {
+        let base = 1.0 / (self.head_dim as f64).sqrt();
+        match self.rope_scaling {
+            RopeScaling::Yarn { attention_factor, .. } => (base * attention_factor * attention_factor) as f32,
+            _ => 1.0 / (self.head_dim as f32).sqrt(),
+        }
     }
 
     /// Number of parameter tensors per transformer block in `Transformer::params()`.
@@ -321,8 +439,31 @@ impl ModelConfig {
 
     /// Serialize `ModelConfig` to a JSON string.
     pub fn to_json(&self) -> String {
+        let rs_extra = match &self.rope_scaling {
+            RopeScaling::Default | RopeScaling::Custom { .. } => String::new(),
+            RopeScaling::Linear { factor } => {
+                format!(",\"rope_scaling_type\":\"linear\",\"rope_scaling_factor\":{factor}")
+            }
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => format!(
+                ",\"rope_scaling_type\":\"llama3\",\"rope_scaling_factor\":{factor},\"rope_scaling_low_freq_factor\":{low_freq_factor},\"rope_scaling_high_freq_factor\":{high_freq_factor},\"rope_scaling_orig_max_pos\":{original_max_position_embeddings}"
+            ),
+            RopeScaling::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+            } => format!(
+                ",\"rope_scaling_type\":\"yarn\",\"rope_scaling_factor\":{factor},\"rope_scaling_orig_max_pos\":{original_max_position_embeddings},\"rope_scaling_beta_fast\":{beta_fast},\"rope_scaling_beta_slow\":{beta_slow},\"rope_scaling_attn_factor\":{attention_factor}"
+            ),
+        };
         format!(
-            "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{},\"qkv_bias\":{},\"act_fn\":\"{}\",\"embed_scale\":{}}}",
+            "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{},\"qkv_bias\":{},\"act_fn\":\"{}\",\"embed_scale\":{}{}}}",
             self.vocab_size,
             self.dim,
             self.hidden_dim,
@@ -340,6 +481,7 @@ impl ModelConfig {
             self.qkv_bias,
             self.act_fn.as_str(),
             self.embed_scale,
+            rs_extra,
         )
     }
 
@@ -352,6 +494,25 @@ impl ModelConfig {
             let end = rest.find([',', '}']).unwrap_or(rest.len());
             Ok(rest[..end].trim().to_string())
         }
+        let rope_scaling = match extract(s, "rope_scaling_type").ok().as_deref().map(|v| v.trim_matches('"')) {
+            Some("linear") => RopeScaling::Linear {
+                factor: extract(s, "rope_scaling_factor").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            },
+            Some("llama3") => RopeScaling::Llama3 {
+                factor: extract(s, "rope_scaling_factor").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0),
+                low_freq_factor: extract(s, "rope_scaling_low_freq_factor").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                high_freq_factor: extract(s, "rope_scaling_high_freq_factor").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0),
+                original_max_position_embeddings: extract(s, "rope_scaling_orig_max_pos").ok().and_then(|v| v.parse().ok()).unwrap_or(8192),
+            },
+            Some("yarn") => RopeScaling::Yarn {
+                factor: extract(s, "rope_scaling_factor").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                original_max_position_embeddings: extract(s, "rope_scaling_orig_max_pos").ok().and_then(|v| v.parse().ok()).unwrap_or(8192),
+                beta_fast: extract(s, "rope_scaling_beta_fast").ok().and_then(|v| v.parse().ok()).unwrap_or(32.0),
+                beta_slow: extract(s, "rope_scaling_beta_slow").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                attention_factor: extract(s, "rope_scaling_attn_factor").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            },
+            _ => RopeScaling::Default,
+        };
         Ok(Self {
             vocab_size: extract(s, "vocab_size")?.parse().map_err(|e| format!("{e}"))?,
             dim: extract(s, "dim")?.parse().map_err(|e| format!("{e}"))?,
@@ -362,6 +523,7 @@ impl ModelConfig {
             head_dim: extract(s, "head_dim")?.parse().map_err(|e| format!("{e}"))?,
             max_seq_len: extract(s, "max_seq_len")?.parse().map_err(|e| format!("{e}"))?,
             rope_theta: extract(s, "rope_theta")?.parse().map_err(|e| format!("{e}"))?,
+            rope_scaling,
             rms_norm_eps: extract(s, "rms_norm_eps")?.parse().map_err(|e| format!("{e}"))?,
             qk_norm: extract(s, "qk_norm")?.parse().map_err(|e| format!("{e}"))?,
             tie_word_embeddings: extract(s, "tie_word_embeddings")?.parse().map_err(|e| format!("{e}"))?,

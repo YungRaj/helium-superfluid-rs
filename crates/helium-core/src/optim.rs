@@ -547,6 +547,7 @@ mod tests {
             head_dim: 8,
             max_seq_len: 32,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,

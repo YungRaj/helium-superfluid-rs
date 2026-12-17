@@ -31,7 +31,7 @@ pub mod tensor;
 /// Pure-Rust Vision / Multimodal (VLM) image decoder, ViT/SigLIP patch encoder, and projector.
 pub mod vision;
 
-pub use config::{ActFn, ModelConfig};
+pub use config::{ActFn, ModelConfig, RopeScaling};
 pub use gguf::{export_gguf, load_gguf, load_gguf_tokenizer, GgufQuant, GgufTokenizer};
 pub use model::{
     compute_doc_ids, compute_doc_ids_batch, layer_param_indices, splice_visual_embeddings,
@@ -127,6 +127,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -197,6 +198,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: true,
@@ -240,6 +242,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -309,6 +312,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 1_000_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-6,
             qk_norm: false,
             tie_word_embeddings: true,
@@ -349,6 +353,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-6,
             qk_norm: false,
             tie_word_embeddings: true,
@@ -468,6 +473,7 @@ mod tests {
             head_dim: 32,
             max_seq_len: 32,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -645,6 +651,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -778,6 +785,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -941,6 +949,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -1014,6 +1023,7 @@ mod tests {
             head_dim: 4,
             max_seq_len: 16,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -1125,6 +1135,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 32,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,

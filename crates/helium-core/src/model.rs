@@ -798,7 +798,8 @@ impl Transformer {
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
+        let rope_freqs = cfg.rope_inv_freq_f32();
 
         let mut x = hidden_embeds.to_vec();
 
@@ -853,7 +854,7 @@ impl Transformer {
                 k.copy_from_slice(&kn_out);
             }
 
-            helium_kernels::rope_fwd(
+            helium_kernels::rope_fwd_freqs(
                 &mut q,
                 Some(&mut k),
                 1,
@@ -863,6 +864,7 @@ impl Transformer {
                 cfg.head_dim,
                 pos_offset,
                 cfg.rope_theta,
+                rope_freqs.as_deref(),
             );
 
             // Write K, V into cache
@@ -935,7 +937,8 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
+        let rope_freqs = cfg.rope_inv_freq_f32();
 
         let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let mut x = self.embed_tokens(&i32_tokens);
@@ -972,7 +975,7 @@ impl Transformer {
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, rope_freqs.as_deref());
             helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, 1, seq_q, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
 
             helium_kernels::sgemm(false, true, seq_q, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
@@ -1032,7 +1035,8 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
+        let rope_freqs = cfg.rope_inv_freq_f32();
 
         let mut x = vec![0.0f32; rows * dim];
         embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
@@ -1067,7 +1071,7 @@ impl Transformer {
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd(&mut q, Some(&mut k), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, rope_freqs.as_deref());
             if let Some(ids) = doc_ids {
                 masked_causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, ids, batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale);
             } else {
@@ -1156,7 +1160,7 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
 
         let mut x = vec![0.0f32; rows * dim];
         embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
@@ -1409,7 +1413,8 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
+        let rope_freqs = cfg.rope_inv_freq_f32();
 
         let mut attn_norm_out = vec![0.0f32; rows * dim];
         let mut attn_inv_rms = vec![0.0f32; rows];
@@ -1468,7 +1473,7 @@ impl Transformer {
             k_rope.copy_from_slice(&k_raw);
         }
 
-        helium_kernels::rope_fwd(
+        helium_kernels::rope_fwd_freqs(
             &mut q_rope,
             Some(&mut k_rope),
             batch,
@@ -1478,6 +1483,7 @@ impl Transformer {
             cfg.head_dim,
             0,
             cfg.rope_theta,
+            rope_freqs.as_deref(),
         );
 
         let mut attn_out = vec![0.0f32; rows * q_dim];
@@ -1600,7 +1606,7 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let scale = cfg.attn_scale();
 
         let mut x = vec![0.0f32; rows * dim];
         embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
@@ -1763,6 +1769,7 @@ mod tests {
             head_dim: 8,
             max_seq_len: 32,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: true,
             tie_word_embeddings: false,
@@ -1821,6 +1828,7 @@ mod tests {
             head_dim: 16,
             max_seq_len: 131_072,
             rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
             rms_norm_eps: 1e-5,
             qk_norm: false,
             tie_word_embeddings: false,

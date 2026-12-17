@@ -158,6 +158,16 @@ void helium_decode_rope_f32(
     int32_t pos,
     float theta
 );
+void helium_decode_rope_freqs_f32(
+    float* q,
+    float* k,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos,
+    float theta,
+    const float* inv_freq
+);
 void helium_decode_swiglu_f32(
     const float* gate,
     const float* up,
@@ -230,6 +240,19 @@ void hsf_rope_fwd(
     int32_t head_dim,
     int32_t pos_offset,
     float theta
+);
+
+void hsf_rope_fwd_freqs(
+    float* q,
+    float* k,
+    int32_t batch,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t pos_offset,
+    float theta,
+    const float* inv_freq
 );
 
 void hsf_rope_bwd(

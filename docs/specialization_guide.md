@@ -9,8 +9,8 @@ This guide covers Helium Superfluid's end-to-end pipeline for taking an open-wei
 Each stage in Helium addresses a distinct bottleneck that no single technique solves on its own:
 
 1. **Continual Pretraining (CPT):** Builds domain vocabulary, subsystem fluency, and familiarity with primary technical artifacts (source code, advisories, patches, technical writeups) so downstream fine-tuning starts from a stronger internal representation.
-2. **Supervised Fine-Tuning (QLoRA SFT):** Turns passive domain exposure into structured task execution — patch comprehension, root-cause explanation, triage, and concise technical reasoning.
-3. **Agentic & RAG-Aware Trajectory SFT:** Teaches the model to stay schema-compliant under long system prompts, IDE tool definitions, and injected RAG context while preserving general coding tool use (replay of clean general coding trajectories prevents catastrophic regression).
+2. **Retrieval-Augmented Fine-Tuning (RAFT-SFT via QLoRA / rsLoRA):** Turns passive domain exposure into structured task execution *while* training directly against retrieved context (`--rag`, `--rag-top-k`, `--rag-min-score`, `--rag-prob`). Mixing retrieved-context rows (both oracle and distractor chunks) with closed-book rows teaches the model to ground answers in retrieved passages instead of overriding them with parametric guesses, while preserving general instruction-following.
+3. **Agentic Trajectory SFT:** Keeps the model schema-compliant under long system prompts, IDE tool definitions, and injected RAG context while preserving general coding tool use (replay of clean general coding trajectories prevents catastrophic regression).
 4. **Verifiable Multi-Turn RL (GRPO):** When tasks can be checked deterministically by an external compiler, sanitizer, test suite, or analysis harness (`--tool-cmd` / `--reward-cmd`), multi-turn RL teaches iterative hypothesis testing and self-repair directly against execution feedback.
 5. **Hybrid BM25 + Dense RAG (`.hsfrag`):** Supplies up-to-date, post-cutoff, or workspace-specific reference material at inference time without retraining the weights.
 
@@ -37,38 +37,39 @@ helium moe plan --model models/base_nf4.hsfq --seq 3072 --gpu-mem-gb 80
 
 ### 2. Continual Pretraining (CPT)
 
-Run raw packed language modeling over a decontaminated domain corpus. Keeping attention query/key projections frozen (`--lora-targets v,o,mlp`) is a practical default when preserving base attention routing and long-context behavior matters:
+Run raw packed language modeling with cross-document attention masking (`--pack`, enabled by default; opt out with `--no-doc-mask`) over a decontaminated domain corpus. Keeping attention query/key projections frozen (`--lora-targets v,o,mlp`) with calibrated rsLoRA (`--rslora`, scaling `alpha / sqrt(r)`) preserves base attention routing and long-context stability:
 
 ```bash
 helium moe sft \
   --model models/base_nf4.hsfq \
-  --data corpus/domain_cpt.txt --raw --pack \
+  --data corpus/domain_cpt.jsonl --raw --pack \
   --seq 2048 --batch 4 --grad-accum 8 --epochs 1 \
-  --lr 1e-4 --warmup 20 \
-  --lora-r 32 --lora-alpha 64 --lora-targets v,o,mlp \
+  --lr 3e-5 --warmup 10 \
+  --lora-r 32 --lora-alpha 16 --rslora --lora-targets v,o,mlp \
   --out runs/stage1_cpt
 ```
 
-### 3. Length-Grouped Domain + Agentic SFT
+### 3. Length-Grouped RAFT-SFT (Context-Grounded Fine-Tuning)
 
-Real-world SFT mixtures combine short Q&A items with long patch diffs and multi-turn IDE tool prompts. Enable `--group-by-length` and `--max-batch-tokens` so batches pack similarly sized examples together instead of wasting compute on padding tokens:
+Training closed-book SFT alone can cause a fine-tuned model to ignore retrieved documents at inference time in favor of memorized priors. Passing your pre-cutoff historical RAG index directly to `helium moe sft` with `--rag-prob` (RAFT dropout) and `--rag-min-score` injects retrieved context in the **exact same prompt format** as `helium serve` / `helium moe serve`, teaching the model both when to trust retrieved evidence and how to resist irrelevant distractors:
 
 ```bash
 helium moe sft \
   --model models/base_nf4.hsfq \
   --adapter runs/stage1_cpt/adapter.safetensors \
-  --data corpus/domain_and_agent_sft.jsonl --eval-frac 0.02 \
-  --group-by-length --max-batch-tokens 8192 \
-  --seq 3072 --batch 4 --grad-accum 8 --epochs 2 \
-  --lr 5e-5 --warmup 20 \
-  --lora-r 32 --lora-alpha 64 --lora-targets v,o,mlp \
-  --out runs/stage2_sft
+  --data corpus/domain_sft.jsonl --eval-frac 0.03 --eval-every 100 \
+  --rag artifacts/hist_rag.hsfrag --rag-top-k 4 --rag-min-score 0.45 --rag-prob 0.80 \
+  --group-by-length --seq 3072 --batch 4 --grad-accum 8 --epochs 1 \
+  --lr 4e-5 --lora-r 32 --lora-alpha 16 --rslora --lora-targets v,o,mlp \
+  --out runs/stage2_raft_sft
 ```
 
-Practical data-mixing practices:
-- **Include both domain and RAG-grounded trajectories** so the model learns when to use retrieved context and when to ignore irrelevant snippets.
-- **Mix in clean general-coding agent replay** (captured from the stock model on standard IDE prompts) so domain specialization does not degrade tool schemas or routine coding workflows.
-- **Monitor `real_tok_s` and `pad_frac`** in `runs/stage2_sft/metrics.jsonl` to confirm efficient batch packing.
+Practical data-mixing & calibration practices:
+- **Use native RAFT (`--rag` + `--rag-prob 0.75–0.85` + `--rag-min-score`)** with your historical training index so SFT reinforces RAG reading rather than overriding it. Verify byte-for-byte train/serve prompt parity with `--dump-examples` against `HSF_DUMP_REQUESTS`.
+- **Calibrate rsLoRA scaling (`alpha / sqrt(r)`):** with `--rslora` and `r=32`, `alpha=16` (`scale ≈ 2.83`) avoids over-aggressive updates that can collapse instruction following or formatting.
+- **Select `best_adapter.safetensors` / `best_peft/`:** `--eval-frac` + `--eval-every` automatically checkpoints the lowest-eval-loss adapter.
+- **Mix in clean general-coding replay** when adding IDE agent trajectories so domain specialization does not degrade tool schemas or routine coding workflows.
+- **Monitor `real_tok_s` and `pad_frac`** in `runs/stage2_raft_sft/metrics.jsonl` to confirm efficient batch packing.
 
 ### 4. Optional Multi-Turn Execution-Verified RL (`helium moe grpo`)
 
@@ -88,14 +89,15 @@ helium moe grpo \
 
 Prompt and tool-feedback tokens are automatically masked with `-100` during backpropagation so policy gradients update only on assistant turns.
 
-### 5. Merge Adapter & Export to GGUF
+### 5. Merge Adapter & Export to GGUF (with NF4 & Scaled-RoPE Parity)
 
-Fold the final Helium LoRA adapter directly into the base HuggingFace checkpoint and export a single self-contained GGUF for fast GPU or Apple Silicon serving:
+Fold the final Helium LoRA file (`best_adapter.safetensors`) or HuggingFace PEFT directory (`best_peft/`, including `use_rslora`) into the NF4-round-tripped base HuggingFace checkpoint (`--nf4-base`, matching the frozen weights used during QLoRA training) and export a self-contained GGUF with full `llama3` / `linear` / `yarn` RoPE scaling metadata for fast GPU or Apple Silicon serving:
 
 ```bash
 helium export-gguf \
   --hf-dir /path/to/base-hf-model \
-  --peft-adapter runs/stage2_sft/adapter.safetensors \
+  --nf4-base \
+  --peft-adapter runs/stage2_raft_sft/best_peft \
   --quant q8_0 \
   --out models/specialized_q8_0.gguf
 ```

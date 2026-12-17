@@ -166,20 +166,48 @@ fn tokenizer_to_gguf(tok: &Tokenizer, model_vocab_size: usize) -> GgufTokenizer 
     }
 }
 
-/// Merge a `helium moe` LoRA/QLoRA adapter (`adapter.safetensors`, `format=helium-moe-lora`) into a
-/// dense model's FP32 weights in place: `W[out, in] += (alpha / r) * B[out, r] @ A[r, in]`.
-/// Returns `(r, alpha, merged_module_count)`.
+/// Merge a `helium moe` LoRA/QLoRA adapter (`adapter.safetensors`, `format=helium-moe-lora`) or a
+/// HuggingFace PEFT directory (`adapter_config.json` + `adapter_model.safetensors`, supporting
+/// `use_rslora`) into a dense model's FP32 weights in place:
+/// `W[out, in] += scale * B[out, r] @ A[r, in]`. Returns `(r, alpha, merged_module_count)`.
 pub(crate) fn merge_moe_lora_adapter(
     model: &mut Transformer,
     adapter_path: &std::path::Path,
 ) -> Result<(usize, f32, usize), String> {
-    let f = helium_moe::st::StFile::open(adapter_path)?;
-    if f.metadata.get("format").map(String::as_str) != Some("helium-moe-lora") {
-        return Err(format!("{}: not a helium-moe-lora adapter", adapter_path.display()));
-    }
-    let r: usize = f.metadata.get("r").and_then(|s| s.parse().ok()).ok_or("adapter: missing r")?;
-    let alpha: f32 = f.metadata.get("alpha").and_then(|s| s.parse().ok()).ok_or("adapter: missing alpha")?;
-    let rslora = f.metadata.get("rslora").map(|s| s == "true").unwrap_or(false);
+    let peft_dir = if adapter_path.is_dir() {
+        Some(adapter_path.to_path_buf())
+    } else if adapter_path.file_name().and_then(|n| n.to_str()) == Some("adapter_model.safetensors")
+        && adapter_path.parent().is_some_and(|p| p.join("adapter_config.json").is_file())
+    {
+        adapter_path.parent().map(|p| p.to_path_buf())
+    } else {
+        None
+    };
+
+    let (f, r, alpha, rslora, is_peft) = if let Some(dir) = peft_dir {
+        let cfg_path = dir.join("adapter_config.json");
+        let cfg_text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+        let j = helium_core::json::parse_json(&cfg_text)?;
+        let r = j.get("r").and_then(|v| v.as_usize()).ok_or("adapter_config.json: missing r")?;
+        let alpha = j
+            .get("lora_alpha")
+            .and_then(|v| v.as_f64())
+            .ok_or("adapter_config.json: missing lora_alpha")? as f32;
+        let rslora = j.get("use_rslora").and_then(|v| v.as_bool()).unwrap_or(false);
+        let st_path = dir.join("adapter_model.safetensors");
+        let f = helium_moe::st::StFile::open(&st_path)?;
+        (f, r, alpha, rslora, true)
+    } else {
+        let f = helium_moe::st::StFile::open(adapter_path)?;
+        if f.metadata.get("format").map(String::as_str) != Some("helium-moe-lora") {
+            return Err(format!("{}: not a helium-moe-lora adapter or PEFT directory", adapter_path.display()));
+        }
+        let r: usize = f.metadata.get("r").and_then(|s| s.parse().ok()).ok_or("adapter: missing r")?;
+        let alpha: f32 = f.metadata.get("alpha").and_then(|s| s.parse().ok()).ok_or("adapter: missing alpha")?;
+        let rslora = f.metadata.get("rslora").map(|s| s == "true").unwrap_or(false);
+        (f, r, alpha, rslora, false)
+    };
     let scale = if rslora { alpha / (r.max(1) as f32).sqrt() } else { alpha / r.max(1) as f32 };
     let mut merged = 0usize;
     for (i, layer) in model.layers.iter_mut().enumerate() {
@@ -194,7 +222,17 @@ pub(crate) fn merge_moe_lora_adapter(
         ];
         for (suffix, w) in targets {
             let base = format!("model.layers.{i}.{suffix}");
-            let (a_name, b_name) = (format!("{base}.lora_A"), format!("{base}.lora_B"));
+            let (a_name, b_name) = if is_peft {
+                let peft_a = format!("base_model.model.{base}.lora_A.weight");
+                let peft_b = format!("base_model.model.{base}.lora_B.weight");
+                if f.tensors.contains_key(&peft_a) && f.tensors.contains_key(&peft_b) {
+                    (peft_a, peft_b)
+                } else {
+                    (format!("{base}.lora_A.weight"), format!("{base}.lora_B.weight"))
+                }
+            } else {
+                (format!("{base}.lora_A"), format!("{base}.lora_B"))
+            };
             if !f.tensors.contains_key(&a_name) || !f.tensors.contains_key(&b_name) {
                 continue;
             }
@@ -1408,5 +1446,75 @@ mod tests {
         let logits_q4 = q4.forward_infer(&ids, &mut kv_q4).unwrap();
         assert_eq!(logits_q4.len(), cfg.vocab_size);
         assert!(logits_q4.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_merge_peft_dir_rslora_matches_native_adapter() {
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 16,
+            max_seq_len: 64,
+            rope_theta: 500_000.0,
+            rope_scaling: Default::default(),
+            rms_norm_eps: 1e-5,
+            qk_norm: false,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+        };
+        let mut m_native = Transformer::new(cfg.clone(), 42).unwrap();
+        let mut m_peft = Transformer::new(cfg, 42).unwrap();
+        let (r, alpha) = (4usize, 8.0f32);
+        let (out_d, in_d) = (m_native.layers[0].w_down.shape[0], m_native.layers[0].w_down.shape[1]);
+        let a: Vec<f32> = (0..r * in_d).map(|i| (i as f32 * 0.23).sin() * 0.1).collect();
+        let b: Vec<f32> = (0..out_d * r).map(|i| (i as f32 * 0.17).cos() * 0.1).collect();
+
+        let dir = std::env::temp_dir().join(format!("hsf_peft_merge_test_{}", std::process::id()));
+        let peft_dir = dir.join("peft");
+        let _ = fs::create_dir_all(&peft_dir);
+        let native_path = dir.join("adapter.safetensors");
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".to_string(), "helium-moe-lora".to_string());
+        meta.insert("r".to_string(), r.to_string());
+        meta.insert("alpha".to_string(), alpha.to_string());
+        meta.insert("rslora".to_string(), "true".to_string());
+        helium_moe::st::write_f32_tensors(
+            &native_path,
+            &[
+                ("model.layers.0.mlp.down_proj.lora_A".into(), vec![r, in_d], a.clone()),
+                ("model.layers.0.mlp.down_proj.lora_B".into(), vec![out_d, r], b.clone()),
+            ],
+            &meta,
+        )
+        .unwrap();
+        fs::write(
+            peft_dir.join("adapter_config.json"),
+            r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_rslora":true}"#,
+        )
+        .unwrap();
+        helium_moe::st::write_f32_tensors(
+            &peft_dir.join("adapter_model.safetensors"),
+            &[
+                ("base_model.model.model.layers.0.mlp.down_proj.lora_A.weight".into(), vec![r, in_d], a),
+                ("base_model.model.model.layers.0.mlp.down_proj.lora_B.weight".into(), vec![out_d, r], b),
+            ],
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+
+        let (r1, a1, n1) = merge_moe_lora_adapter(&mut m_native, &native_path).unwrap();
+        let (r2, a2, n2) = merge_moe_lora_adapter(&mut m_peft, &peft_dir).unwrap();
+        assert_eq!((r1, a1, n1), (r2, a2, n2));
+        assert_eq!(n2, 1);
+        assert_eq!(m_native.layers[0].w_down.data, m_peft.layers[0].w_down.data);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

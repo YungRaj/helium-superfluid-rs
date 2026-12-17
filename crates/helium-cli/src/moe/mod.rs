@@ -71,7 +71,7 @@ MODEL FLAGS (all commands except fixture/convert/plan)
   --seed N   --lm-chunk N   --kv-page 16   --kv-f32   --kv-fp8   --max-seq N --max-batch N (work-buffer geometry)
 CHAT / DATA FLAGS
   --no-think (Qwen3 enable_thinking=false)   --raw (no chat template)   --system <text>
-  --rag <index.hsfrag> [--rag-top-k 3] [--rag-max-chars 1500] [--rag-min-score 0.0]   (chat / generate / serve / sft / dpo / grpo data)
+  --rag <index.hsfrag> [--rag-top-k 3] [--rag-max-chars 1500] [--rag-min-score 0.0] [--rag-prob 1.0]  (chat / generate / serve / sft / dpo / grpo)
 SAMPLING  --temperature 0.7 --top-p 0.95 --top-k 0 --min-p 0 --repetition-penalty 1.0 (greedy: --temperature 0)
 OPTIMIZER --lr 1e-4 --min-lr 1e-5 --warmup 10 --weight-decay 0 --max-grad-norm 1.0 --log-every 1
 "#;
@@ -692,6 +692,9 @@ fn format_opts<'a, B: Backend>(a: &'a Args, eng: &'a Engine<B>, rag: Option<&'a 
         rag,
         rag_top_k: a.num("--rag-top-k", 3).unwrap_or(3),
         rag_max_chars: a.num("--rag-max-chars", 1500).unwrap_or(1500),
+        rag_min_score: a.num("--rag-min-score", 0.0f32).unwrap_or(0.0),
+        rag_prob: a.num("--rag-prob", 1.0f64).unwrap_or(1.0).clamp(0.0, 1.0),
+        rag_seed: eng_seed(a),
         system: None,
     }
 }
@@ -716,7 +719,13 @@ fn render_prompt_ids(
         msgs.extend_from_slice(h);
     }
     msgs.push(Msg::new("user", user));
-    data::augment_with_rag(&mut msgs, rag, a.num("--rag-top-k", 3)?, a.num("--rag-max-chars", 1500)?);
+    let _ = data::augment_with_rag_min(
+        &mut msgs,
+        rag,
+        a.num("--rag-top-k", 3)?,
+        a.num("--rag-max-chars", 1500)?,
+        a.num("--rag-min-score", 0.0f32)?,
+    );
     Ok(tok.encode(&tmpl.prompt(&msgs, !a.has("--no-think"))))
 }
 
@@ -1494,6 +1503,9 @@ fn format_opts_raw<'a>(
         rag,
         rag_top_k: a.num("--rag-top-k", 3).unwrap_or(3),
         rag_max_chars: a.num("--rag-max-chars", 1500).unwrap_or(1500),
+        rag_min_score: a.num("--rag-min-score", 0.0f32).unwrap_or(0.0),
+        rag_prob: a.num("--rag-prob", 1.0f64).unwrap_or(1.0).clamp(0.0, 1.0),
+        rag_seed: eng_seed(a),
         system,
     }
 }

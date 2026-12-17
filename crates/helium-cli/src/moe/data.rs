@@ -38,10 +38,15 @@ pub struct FormatOpts<'a> {
     pub rag: Option<&'a RagIndex>,
     pub rag_top_k: usize,
     pub rag_max_chars: usize,
+    pub rag_min_score: f32,
+    /// Probability `[0, 1]` of augmenting each SFT record with RAG when `rag` is set (RAFT dropout).
+    pub rag_prob: f64,
+    pub rag_seed: u64,
     pub system: Option<&'a str>,
 }
 
 /// Inject RAG context for the last user query into the system prompt (`--rag`).
+#[allow(dead_code)]
 pub fn augment_with_rag(msgs: &mut Vec<Msg>, rag: Option<&RagIndex>, top_k: usize, max_chars: usize) {
     let _ = augment_with_rag_min(msgs, rag, top_k, max_chars, 0.0);
 }
@@ -84,13 +89,19 @@ fn with_system(mut msgs: Vec<Msg>, system: Option<&str>) -> Vec<Msg> {
 
 /// Tokenize a chat conversation (assistant-only targets).
 pub fn encode_chat(o: &FormatOpts, msgs: &[Msg]) -> Example {
+    encode_chat_with_rag_hit(o, msgs).0
+}
+
+fn encode_chat_with_rag_hit(o: &FormatOpts, msgs: &[Msg]) -> (Example, bool) {
     let mut m = with_system(msgs.to_vec(), o.system);
-    augment_with_rag(&mut m, o.rag, o.rag_top_k, o.rag_max_chars);
+    let before = m.first().map(|x| (x.role.clone(), x.content.len()));
+    let _ = augment_with_rag_min(&mut m, o.rag, o.rag_top_k, o.rag_max_chars, o.rag_min_score);
+    let injected = o.rag.is_some() && m.first().map(|x| (x.role.clone(), x.content.len())) != before;
     let mut ex = Example::default();
     for (s, t) in o.tmpl.render(&m, false, true, o.train_all_assistant) {
         ex.push(&o.tok.encode(&s), t);
     }
-    ex
+    (ex, injected)
 }
 
 fn message_or_text(v: &JsonValue) -> Option<String> {
@@ -124,17 +135,21 @@ pub fn prompt_messages(j: &JsonValue) -> Result<Vec<Msg>, String> {
 
 /// Parse one SFT JSONL record: `{"messages": [...]}`, `{"prompt", "completion"|"response"}` or `{"text"}`.
 pub fn encode_sft_record(o: &FormatOpts, line: &str) -> Result<Example, String> {
+    encode_sft_record_with_rag_hit(o, line).map(|(ex, _)| ex)
+}
+
+fn encode_sft_record_with_rag_hit(o: &FormatOpts, line: &str) -> Result<(Example, bool), String> {
     let j = parse_json(line).map_err(|e| format!("bad JSON: {e}"))?;
     if let Some(m) = j.get("messages") {
         let msgs = parse_messages(m)?;
         if !msgs.iter().any(|m| m.role == "assistant") {
             return Err("conversation has no assistant turn".into());
         }
-        return Ok(encode_chat(o, &msgs));
+        return Ok(encode_chat_with_rag_hit(o, &msgs));
     }
     if let Some(t) = j.get("text").and_then(JsonValue::as_str) {
         let ids = o.tok.encode(t);
-        return Ok(Example { train: vec![true; ids.len()], tokens: ids });
+        return Ok((Example { train: vec![true; ids.len()], tokens: ids }, false));
     }
     let p = j.get("prompt").and_then(JsonValue::as_str).ok_or("record needs messages, text, or prompt+completion")?;
     let c = j.get("completion").or_else(|| j.get("response")).and_then(JsonValue::as_str).ok_or("missing completion/response")?;
@@ -142,9 +157,24 @@ pub fn encode_sft_record(o: &FormatOpts, line: &str) -> Result<Example, String> 
         let mut ex = Example::default();
         ex.push(&o.tok.encode(p), false);
         ex.push(&o.tok.encode(c), true);
-        return Ok(ex);
+        return Ok((ex, false));
     }
-    Ok(encode_chat(o, &[Msg::new("user", p), Msg::new("assistant", c)]))
+    Ok(encode_chat_with_rag_hit(o, &[Msg::new("user", p), Msg::new("assistant", c)]))
+}
+
+fn rag_row_keep(seed: u64, row_idx: usize, prob: f64) -> bool {
+    if prob >= 1.0 {
+        return true;
+    }
+    if prob <= 0.0 {
+        return false;
+    }
+    // SplitMix64 mixing on (seed ^ row_idx) -> deterministic uniform [0, 1)
+    let mut z = seed.wrapping_add((row_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) < prob
 }
 
 /// Load an SFT dataset: `.jsonl` records, or any other file as plain text (every token trained, split into
@@ -181,12 +211,24 @@ pub fn load_sft(path: &std::path::Path, o: &FormatOpts, window: usize) -> Result
     let mut skipped = 0usize;
     let is_jsonl = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "jsonl" || e == "json") || raw.trim_start().starts_with('{');
     if is_jsonl {
+        let o_norag = FormatOpts { rag: None, ..o.clone() };
+        let (mut rag_injected, mut rag_low, mut rag_dropped) = (0usize, 0usize, 0usize);
         for (ln, line) in raw.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            match encode_sft_record(o, line) {
-                Ok(ex) if ex.n_targets() > 0 => out.push(ex),
+            let use_rag = o.rag.is_some() && rag_row_keep(o.rag_seed, ln, o.rag_prob);
+            if o.rag.is_some() && !use_rag {
+                rag_dropped += 1;
+            }
+            let opts = if use_rag { o } else { &o_norag };
+            match encode_sft_record_with_rag_hit(opts, line) {
+                Ok((ex, hit)) if ex.n_targets() > 0 => {
+                    if use_rag {
+                        if hit { rag_injected += 1; } else { rag_low += 1; }
+                    }
+                    out.push(ex);
+                }
                 Ok(_) => skipped += 1,
                 Err(e) => {
                     skipped += 1;
@@ -195,6 +237,15 @@ pub fn load_sft(path: &std::path::Path, o: &FormatOpts, window: usize) -> Result
                     }
                 }
             }
+        }
+        if o.rag.is_some() && !out.is_empty() {
+            eprintln!(
+                "[moe] rag-sft: injected {rag_injected}/{} (low_score={rag_low}, dropped_prob={rag_dropped}, top_k={}, min_score={:.2}, prob={:.2})",
+                out.len(),
+                o.rag_top_k,
+                o.rag_min_score,
+                o.rag_prob
+            );
         }
     } else {
         let ids = o.tok.encode(&raw);
@@ -286,7 +337,7 @@ pub fn encode_grpo_record(o: &FormatOpts, line: &str, enable_thinking: bool) -> 
     } else {
         let mut msgs = with_system(prompt_messages(&j)?, o.system);
         let user = msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
-        augment_with_rag(&mut msgs, o.rag, o.rag_top_k, o.rag_max_chars);
+        let _ = augment_with_rag_min(&mut msgs, o.rag, o.rag_top_k, o.rag_max_chars, o.rag_min_score);
         (o.tmpl.prompt(&msgs, enable_thinking), user)
     };
     let tokens = o.tok.encode(&text);
@@ -416,7 +467,7 @@ mod tests {
     fn sft_targets_only_assistant() {
         let t = tok();
         let tm = ChatTemplate::default();
-        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, system: None };
+        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None };
         let ex = encode_sft_record(&o, r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}"#).unwrap();
         let trained: Vec<i32> = ex.tokens.iter().zip(&ex.train).filter(|(_, t)| **t).map(|(x, _)| *x).collect();
         assert_eq!(t.decode(&trained), "yo<|im_end|>");
@@ -438,7 +489,7 @@ mod tests {
     fn dpo_and_grpo_records() {
         let t = tok();
         let tm = ChatTemplate::default();
-        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, system: None };
+        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None };
         let p = encode_dpo_record(&o, r#"{"prompt":"q","chosen":"good","rejected":[{"role":"user","content":"q"},{"role":"assistant","content":"bad"}]}"#).unwrap();
         let tr = |e: &Example| t.decode(&e.tokens.iter().zip(&e.train).filter(|(_, x)| **x).map(|(a, _)| *a).collect::<Vec<_>>());
         assert_eq!(tr(&p.chosen), "good<|im_end|>");
@@ -509,5 +560,49 @@ mod tests {
         let off_score = augment_with_rag_min(&mut off_msgs, Some(&idx), 2, 1500, 0.40);
         assert!(off_score < 0.40, "expected off-topic score < 0.40, got {off_score}");
         assert_eq!(off_msgs.len(), 1, "off-topic query must not inject a system RAG block");
+    }
+
+    #[test]
+    fn raft_sft_prob_and_min_score() {
+        use helium_core::rag::RagChunk;
+        let t = tok();
+        let tm = ChatTemplate::default();
+        let idx = RagIndex::from_chunks(vec![RagChunk {
+            id: 0,
+            source: "kalloc.md".into(),
+            kind: "doc".into(),
+            symbol: "kalloc_type".into(),
+            start_line: 1,
+            end_line: 4,
+            text: "kalloc_type isolates XNU kernel heap allocations by type signature.".into(),
+        }]);
+        let dir = std::env::temp_dir().join(format!("hsf_raft_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("raft.jsonl");
+        let mut lines = String::new();
+        for i in 0..20 {
+            lines.push_str(&format!(
+                "{{\"prompt\":\"How does kalloc_type isolate XNU kernel heap allocations ({i})?\",\"completion\":\"by type\"}}\n"
+            ));
+        }
+        std::fs::write(&p, lines).unwrap();
+        let base = FormatOpts {
+            tok: &t, tmpl: &tm, train_all_assistant: true, raw: false,
+            rag: Some(&idx), rag_top_k: 2, rag_max_chars: 1500,
+            rag_min_score: 0.40, rag_prob: 1.0, rag_seed: 42, system: None,
+        };
+        let count_rag = |exs: &[Example]| {
+            exs.iter().filter(|e| t.decode(&e.tokens).contains("kalloc.md")).count()
+        };
+        let (all, _) = load_sft(&p, &base, 512).unwrap();
+        assert_eq!(count_rag(&all), 20);
+        let (none, _) = load_sft(&p, &FormatOpts { rag_prob: 0.0, ..base.clone() }, 512).unwrap();
+        assert_eq!(count_rag(&none), 0);
+        let (high_thresh, _) = load_sft(&p, &FormatOpts { rag_min_score: 0.99, ..base.clone() }, 512).unwrap();
+        assert_eq!(count_rag(&high_thresh), 0);
+        let (mixed, _) = load_sft(&p, &FormatOpts { rag_prob: 0.5, ..base.clone() }, 512).unwrap();
+        let n_mixed = count_rag(&mixed);
+        assert!(n_mixed > 0 && n_mixed < 20, "expected mixed RAFT injection, got {n_mixed}/20");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

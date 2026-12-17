@@ -49,7 +49,7 @@ fn opt(steps: usize, lr: f32, out: Option<PathBuf>) -> OptCfg {
 }
 
 fn fo<'a>(eng: &'a Engine<HostBackend>) -> FormatOpts<'a> {
-    FormatOpts { tok: &eng.tok, tmpl: &eng.tmpl, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, system: None }
+    FormatOpts { tok: &eng.tok, tmpl: &eng.tmpl, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None }
 }
 
 #[test]

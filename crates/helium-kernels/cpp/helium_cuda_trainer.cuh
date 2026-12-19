@@ -829,6 +829,10 @@ struct CudaTrainerState {
     float rope_theta, rms_norm_eps;
     bool qk_norm, qkv_bias, tie_word_embeddings;
     bool use_bf16_gemm = true;
+    // lm_head (incl. tied input embeddings) GEMMs in BF16. Off by default: the logits / softmax
+    // cross-entropy path and, with tied embeddings, the embedding gradient are precision-sensitive,
+    // so they run in FP32/TF32. Opt in with HSF_LM_HEAD_BF16=1.
+    bool lm_head_bf16 = false;
     bool use_fp8_gemm = false;
     bool grad_checkpoint = false;
     cublasHandle_t cublas = nullptr;
@@ -1294,6 +1298,10 @@ void* hsf_cuda_trainer_create_zero1(
             st->use_fp8_gemm = false;
         }
     }
+    {
+        const char* lmh_env = std::getenv("HSF_LM_HEAD_BF16");
+        st->lm_head_bf16 = st->use_bf16_gemm && lmh_env && std::strcmp(lmh_env, "1") == 0;
+    }
 
     if (cublasCreate(&st->cublas) != CUBLAS_STATUS_SUCCESS) {
         hsf_cuda_trainer_destroy(st);
@@ -1523,10 +1531,11 @@ void* hsf_cuda_trainer_create_zero1(
     }
     st->prof.attn_name = attn_kernel_name(st->attn_kernel);
     std::printf(
-        "[cuda-trainer dev=%d] attention: %s | gemm: %s | lm_chunk: %d | grad_ckpt: %s | zero1: rank %d/%d (opt_vram=%.2f MB)\n",
+        "[cuda-trainer dev=%d] attention: %s | gemm: %s | lm_head: %s | lm_chunk: %d | grad_ckpt: %s | zero1: rank %d/%d (opt_vram=%.2f MB)\n",
         device_id,
         attn_kernel_name(st->attn_kernel),
         st->use_fp8_gemm ? "fp8 (cublasLt E4M3)" : (st->use_bf16_gemm ? "bf16" : "fp32"),
+        st->use_fp8_gemm ? "fp8" : (st->lm_head_bf16 ? "bf16" : "fp32"),
         st->lm_chunk,
         st->grad_checkpoint ? "on" : "off",
         st->zero_rank,
@@ -1672,7 +1681,7 @@ int32_t hsf_cuda_trainer_eval_loss_masked(
         if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, c, st->vocab_size, st->dim)) {
             launch_f32_to_fp8_e4m3(h_chunk, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(c) * st->dim);
             trainer_fwd_gemm_prequant(st, c, st->vocab_size, st->dim, h_chunk, true, head_idx, st->d_logits_chunk);
-        } else if (st->use_bf16_gemm) {
+        } else if (st->lm_head_bf16) {
             const uint16_t* h_bf16 = st->d_bf16_a + static_cast<size_t>(r0) * st->dim;
             if (st->use_fp8_gemm) {
                 launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * st->dim);
@@ -1756,7 +1765,7 @@ int32_t hsf_cuda_trainer_forward_backward_masked(
             launch_f32_to_fp8_e4m3(h_chunk, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(c) * dim);
             trainer_fwd_gemm_prequant(st, c, st->vocab_size, dim, h_chunk, true, head_idx, st->d_logits_chunk);
             cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
-            if (st->use_bf16_gemm) {
+            if (st->lm_head_bf16) {
                 launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
                 launch_f32_to_bf16(st->d_logits_chunk, st->d_bf16_b, static_cast<size_t>(c) * st->vocab_size);
                 dev_bgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_bf16_b, st->d_params_bf16[head_idx], 0.0f, dh_chunk);
@@ -1765,7 +1774,7 @@ int32_t hsf_cuda_trainer_forward_backward_masked(
                 dev_sgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_logits_chunk, st->d_params[head_idx], 0.0f, dh_chunk);
                 dev_sgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_logits_chunk, h_chunk, 1.0f, st->d_grads[head_idx]);
             }
-        } else if (st->use_bf16_gemm) {
+        } else if (st->lm_head_bf16) {
             const uint16_t* h_bf16 = st->d_bf16_a + static_cast<size_t>(r0) * dim;
             if (st->use_fp8_gemm) {
                 launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);

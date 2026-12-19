@@ -134,6 +134,7 @@ pub fn prompt_messages(j: &JsonValue) -> Result<Vec<Msg>, String> {
 }
 
 /// Parse one SFT JSONL record: `{"messages": [...]}`, `{"prompt", "completion"|"response"}` or `{"text"}`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn encode_sft_record(o: &FormatOpts, line: &str) -> Result<Example, String> {
     encode_sft_record_with_rag_hit(o, line).map(|(ex, _)| ex)
 }

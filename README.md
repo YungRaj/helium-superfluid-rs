@@ -100,6 +100,7 @@ head -c 4000000 /workspace/corpus/fineweb_edu/* > /tmp/val.txt
 - `--devices <0|0,1|auto>` — P2P multi-GPU Data Parallelism (with pinned-host fallback).
 - `--grad-checkpoint` — layer-wise GPU activation checkpointing for lower activation VRAM.
 - `HSF_FP8_GEMM=1` — opt-in FP8 `cublasLtMatmul` (`E4M3`) forward GEMMs on `sm_89+` (BF16 is default).
+- `HSF_LM_HEAD_BF16=1` — opt-in BF16 for the output head (and tied input embeddings). By default the head runs in FP32/TF32 while transformer layers stay BF16, keeping logits and tied-embedding gradients within `cuda-selftest` tolerance on all architectures (incl. Blackwell `sm_120`) at ~1% throughput cost.
 - `helium preflight --dry-run` / `helium cuda-selftest` / `HSF_CUDA_PROFILE=1` — safety & profiling gates.
 
 ---

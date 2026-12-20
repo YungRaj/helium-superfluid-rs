@@ -15,7 +15,7 @@ use crate::deepseek_v4::{
     fake_quant_fp4_e2m1_ue8m0, fake_quant_fp8_e4m3_ue8m0, hadamard_transform,
     rope_apply_interleaved, rope_apply_interleaved_bwd, rope_cs, sigmoid, silu,
     sqrtsoftplus, sqrtsoftplus_grad, v4_apply_attn_sink_fwd, v4_build_window_indices, v4_pick_name,
-    v4_rope_inv_freq_layer, v4_select_indexer_topk, v4_select_indexer_topk_prefill, CsaKvCache, CsaLoraLayer, DeepSeekV4Config,
+    v4_rope_inv_freq_layer, v4_select_indexer_topk, v4_select_indexer_topk_from_scores, v4_select_indexer_topk_prefill, CsaKvCache, CsaLoraLayer, DeepSeekV4Config,
     DeepSeekV4Lora, DeepSeekV4Model, HcHead, HcHeadSaved, HcSaved, HyperConnection, V4Compressor,
     V4CompressorSaved, V4ScoringFunc,
 };
@@ -5644,57 +5644,73 @@ fn v4_csa_forward_infer_inner<B: Backend>(
         } else {
             Vec::new()
         };
-        let (q_idx, w_idx, k_idx_all) = if let (Some(wq), Some(wp), Some(icomp)) =
+        let (q_idx, w_idx, gpu_scores, k_idx_all) = if let (Some(wq), Some(wp), Some(icomp)) =
             (&layer.idx_wq, &layer.idx_weights, &layer.idx_compressor)
         {
             let ih = cfg.index_n_heads;
             let id = cfg.index_head_dim;
             let ist = cache.as_deref_mut().and_then(|c| c.layers[global_li].idx_comp_state.as_mut());
             let (ki, n_ic, _) = icomp.forward_prefill_dev(be, scratch, d_x, x, n_tok, rope_inv_freq, qsim, ist, false)?;
+            let wscale = (id as f32).sqrt().recip() * (ih as f32).sqrt().recip();
             if cfg.index_topk > 0 && n_ic > cfg.index_topk {
-                let mut qi = if all_csa_dev && wq.is_device() {
-                    let d_qi = scratch.slot(be, 51, n_tok * ih * id * 4)?;
-                    let bf16_sc = scratch.ensure_bf16(be, n_tok * qr.max(ih * id) * 2)?;
-                    wq.forward_dev(be, bf16_sc, d_q_lat_norm, d_qi, n_tok)?;
-                    download(be, d_qi, n_tok * ih * id)?
-                } else if all_csa_dev {
-                    let qln: Vec<f32> = download(be, d_q_lat_norm, n_tok * qr)?;
-                    wq.forward(be, scratch, &qln, n_tok)?
+                let t_start = (cfg.index_topk + 1).saturating_mul(cr).saturating_sub(1).min(n_tok);
+                let n_active = n_tok - t_start;
+                if all_csa_dev && wq.is_device() && wp.is_device() && id.is_power_of_two() && id <= 1024 && n_active > 0 {
+                    let d_qi = scratch.slot(be, 51, n_active * ih * id * 4)?;
+                    let bf16_sc = scratch.ensure_bf16(be, n_active * qr.max(ih * id).max(h) * 2)?;
+                    wq.forward_dev(be, bf16_sc, d_q_lat_norm + (t_start * qr * 4) as u64, d_qi, n_active)?;
+                    be.ds_indexer_q_prep(d_qi, d_inv_freq, n_active, ih, id, rd, t_start, qsim)?;
+                    let d_wi = scratch.slot(be, 57, n_active * ih * 4)?;
+                    wp.forward_dev(be, bf16_sc, d_x + (t_start * h * 4) as u64, d_wi, n_active)?;
+                    let d_ki = scratch.upload_slot(be, 43, &ki[..n_ic * id])?;
+                    let d_sc = scratch.slot(be, 44, n_active * n_ic * 4)?;
+                    be.ds_indexer_scores(d_qi, d_wi, d_ki, d_sc, t_start, n_tok, cr, ih, id, n_ic, wscale)?;
+                    let sc: Vec<f32> = download(be, d_sc, n_active * n_ic)?;
+                    (None, None, Some((sc, t_start, n_ic)), ki)
                 } else {
-                    wq.forward(be, scratch, &q_lat_norm_host, n_tok)?
-                };
-                for t in 0..n_tok {
-                    rope_cs(rope_inv_freq, t, &mut cos, &mut sin);
-                    for head in 0..ih {
-                        let row = &mut qi[(t * ih + head) * id..(t * ih + head + 1) * id];
-                        rope_apply_interleaved(&mut row[id - rd..], &cos, &sin);
-                        hadamard_transform(row);
+                    let mut qi = if all_csa_dev && wq.is_device() {
+                        let d_qi = scratch.slot(be, 51, n_tok * ih * id * 4)?;
+                        let bf16_sc = scratch.ensure_bf16(be, n_tok * qr.max(ih * id) * 2)?;
+                        wq.forward_dev(be, bf16_sc, d_q_lat_norm, d_qi, n_tok)?;
+                        download(be, d_qi, n_tok * ih * id)?
+                    } else if all_csa_dev {
+                        let qln: Vec<f32> = download(be, d_q_lat_norm, n_tok * qr)?;
+                        wq.forward(be, scratch, &qln, n_tok)?
+                    } else {
+                        wq.forward(be, scratch, &q_lat_norm_host, n_tok)?
+                    };
+                    for t in 0..n_tok {
+                        rope_cs(rope_inv_freq, t, &mut cos, &mut sin);
+                        for head in 0..ih {
+                            let row = &mut qi[(t * ih + head) * id..(t * ih + head + 1) * id];
+                            rope_apply_interleaved(&mut row[id - rd..], &cos, &sin);
+                            hadamard_transform(row);
+                        }
                     }
+                    if qsim && id % 32 == 0 {
+                        fake_quant_fp4_e2m1_ue8m0(&mut qi);
+                    }
+                    let mut wi = if all_csa_dev && wp.is_device() {
+                        let d_wi = scratch.slot(be, 57, n_tok * ih * 4)?;
+                        let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(ih) * 2)?;
+                        wp.forward_dev(be, bf16_sc, d_x, d_wi, n_tok)?;
+                        download(be, d_wi, n_tok * ih)?
+                    } else if x.is_empty() && d_x != 0 {
+                        let xh: Vec<f32> = download(be, d_x, n_tok * h)?;
+                        wp.forward(be, scratch, &xh, n_tok)?
+                    } else {
+                        wp.forward(be, scratch, x, n_tok)?
+                    };
+                    for v in &mut wi {
+                        *v *= wscale;
+                    }
+                    (Some(qi), Some(wi), None, ki)
                 }
-                if qsim && id % 32 == 0 {
-                    fake_quant_fp4_e2m1_ue8m0(&mut qi);
-                }
-                let mut wi = if all_csa_dev && wp.is_device() {
-                    let d_wi = scratch.slot(be, 57, n_tok * ih * 4)?;
-                    let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(ih) * 2)?;
-                    wp.forward_dev(be, bf16_sc, d_x, d_wi, n_tok)?;
-                    download(be, d_wi, n_tok * ih)?
-                } else if x.is_empty() && d_x != 0 {
-                    let xh: Vec<f32> = download(be, d_x, n_tok * h)?;
-                    wp.forward(be, scratch, &xh, n_tok)?
-                } else {
-                    wp.forward(be, scratch, x, n_tok)?
-                };
-                let wscale = (id as f32).sqrt().recip() * (ih as f32).sqrt().recip();
-                for v in &mut wi {
-                    *v *= wscale;
-                }
-                (Some(qi), Some(wi), ki)
             } else {
-                (None, None, ki)
+                (None, None, None, ki)
             }
         } else {
-            (None, None, Vec::new())
+            (None, None, None, Vec::new())
         };
         if let Some(ref mut c) = cache {
             let lc = &mut c.layers[global_li];
@@ -5711,18 +5727,21 @@ fn v4_csa_forward_infer_inner<B: Backend>(
         let off = n_tok;
         let mut kv_cat = kv_new;
         kv_cat.extend_from_slice(&kv_comp);
+        let has_idx = gpu_scores.is_some() || (q_idx.is_some() && w_idx.is_some());
         let mut sels = Vec::with_capacity(n_tok);
         for t in 0..n_tok {
             let mut sel = Vec::new();
             v4_build_window_indices(win, t, false, &mut sel);
-            if cr > 0 && (q_idx.is_none() || w_idx.is_none()) {
+            if cr > 0 && !has_idx {
                 let avail = (t + 1) / cr;
                 sel.extend(off..off + avail);
             }
             sels.push(sel);
         }
         if cr > 0 {
-            if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
+            if let Some((ref sc, t_start, max_comp)) = gpu_scores {
+                v4_select_indexer_topk_from_scores(sc, t_start, cr, max_comp, cfg.index_topk, off, &mut sels);
+            } else if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
                 v4_select_indexer_topk_prefill(
                     qi, wi, &k_idx_all, cr, cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk, off, &mut sels,
                 );
@@ -9472,6 +9491,46 @@ mod tests {
         let got_so: Vec<f32> = download(be, d_so, st_in.len()).unwrap();
         assert!(max_diff(&got_sub, &ref_sub) < 1e-4);
         assert!(max_diff(&got_so, &ref_so) < 1e-4);
+
+        // 6. ds_indexer_q_prep + ds_indexer_scores vs CPU v4_select_indexer_topk_prefill (qsim=true, id=32)
+        let (it, icr, iih, iid, ird, itopk, ioff) = (16usize, 2usize, 4usize, 32usize, 8usize, 3usize, 100usize);
+        let imax_comp = it / icr;
+        let iinv: Vec<f32> = (0..ird / 2).map(|k| 1000.0f32.powf(-(2.0 * k as f32) / ird as f32)).collect();
+        let qi_raw: Vec<f32> = (0..it * iih * iid).map(|k| ((k as f32) * 0.173).sin()).collect();
+        let wi_raw: Vec<f32> = (0..it * iih).map(|k| ((k as f32) * 0.291).cos() + 0.5).collect();
+        let ki_raw: Vec<f32> = (0..imax_comp * iid).map(|k| ((k as f32) * 0.419).sin()).collect();
+        let iwscale = (iid as f32).sqrt().recip() * (iih as f32).sqrt().recip();
+        let mut qi_ref = qi_raw.clone();
+        let mut icos = vec![0.0f32; ird / 2];
+        let mut isin = vec![0.0f32; ird / 2];
+        for t in 0..it {
+            rope_cs(&iinv, t, &mut icos, &mut isin);
+            for h in 0..iih {
+                let row = &mut qi_ref[(t * iih + h) * iid..(t * iih + h + 1) * iid];
+                rope_apply_interleaved(&mut row[iid - ird..], &icos, &isin);
+                hadamard_transform(row);
+            }
+        }
+        fake_quant_fp4_e2m1_ue8m0(&mut qi_ref);
+        let wi_ref: Vec<f32> = wi_raw.iter().map(|&v| v * iwscale).collect();
+        let mut ref_sels = vec![Vec::new(); it];
+        v4_select_indexer_topk_prefill(&qi_ref, &wi_ref, &ki_raw, icr, iih, iid, itopk, ioff, &mut ref_sels);
+
+        let it_start = (itopk + 1) * icr - 1;
+        let in_act = it - it_start;
+        let d_iinv = sc.upload_slot(be, 24, &iinv).unwrap();
+        let d_qi = sc.upload_slot(be, 25, &qi_raw[it_start * iih * iid..]).unwrap();
+        be.ds_indexer_q_prep(d_qi, d_iinv, in_act, iih, iid, ird, it_start, true).unwrap();
+        let got_qi: Vec<f32> = download(be, d_qi, in_act * iih * iid).unwrap();
+        assert!(max_diff(&got_qi, &qi_ref[it_start * iih * iid..]) < 1e-4);
+        let d_wi = sc.upload_slot(be, 26, &wi_raw[it_start * iih..]).unwrap();
+        let d_ki = sc.upload_slot(be, 27, &ki_raw).unwrap();
+        let d_isc = sc.slot(be, 28, in_act * imax_comp * 4).unwrap();
+        be.ds_indexer_scores(d_qi, d_wi, d_ki, d_isc, it_start, it, icr, iih, iid, imax_comp, iwscale).unwrap();
+        let got_isc: Vec<f32> = download(be, d_isc, in_act * imax_comp).unwrap();
+        let mut got_sels = vec![Vec::new(); it];
+        v4_select_indexer_topk_from_scores(&got_isc, it_start, icr, imax_comp, itopk, ioff, &mut got_sels);
+        assert_eq!(got_sels, ref_sels);
 
         sc.free_all(be);
     }

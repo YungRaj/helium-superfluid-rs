@@ -1709,6 +1709,102 @@ impl Backend for HostBackend {
         }
         Ok(())
     }
+
+    fn ds_indexer_q_prep(
+        &self, qi: DPtr, inv_freq: DPtr, n_tok: usize, ih: usize, id: usize, rope_dim: usize, start_pos: usize, qsim: bool,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_indexer_q_prep(qi, inv_freq, n_tok, ih, id, rope_dim, start_pos, qsim)
+            }));
+        }
+        if n_tok == 0 || ih == 0 {
+            return Ok(());
+        }
+        let mut qv = self.rd::<f32>(qi, n_tok * ih * id)?;
+        let inv = if rope_dim > 0 && inv_freq != 0 {
+            Some(self.rd::<f32>(inv_freq, rope_dim / 2)?)
+        } else {
+            None
+        };
+        let scale = (id as f32).sqrt().recip();
+        for t in 0..n_tok {
+            let pos = (start_pos + t) as f64;
+            for h in 0..ih {
+                let row = &mut qv[(t * ih + h) * id..(t * ih + h + 1) * id];
+                if let Some(ref iv) = inv {
+                    let off = id - rope_dim;
+                    for k in 0..rope_dim / 2 {
+                        let a = pos * (iv[k] as f64);
+                        let (c, s) = (a.cos() as f32, a.sin() as f32);
+                        let (re, im) = (row[off + 2 * k], row[off + 2 * k + 1]);
+                        row[off + 2 * k] = re * c - im * s;
+                        row[off + 2 * k + 1] = re * s + im * c;
+                    }
+                }
+                let mut step = 1usize;
+                while step < id {
+                    let blk = step * 2;
+                    let mut i0 = 0usize;
+                    while i0 < id {
+                        for j in i0..i0 + step {
+                            let (u, v) = (row[j], row[j + step]);
+                            row[j] = u + v;
+                            row[j + step] = u - v;
+                        }
+                        i0 += blk;
+                    }
+                    step = blk;
+                }
+                for v in row.iter_mut() {
+                    *v *= scale;
+                }
+                if qsim && id % 32 == 0 {
+                    crate::deepseek_v4::fake_quant_fp4_e2m1_ue8m0(row);
+                }
+            }
+        }
+        self.wr(qi, &qv)
+    }
+
+    fn ds_indexer_scores(
+        &self, qi: DPtr, wi: DPtr, k_idx: DPtr, scores_out: DPtr,
+        t_start: usize, n_tok: usize, cr: usize, ih: usize, id: usize, max_comp: usize, wscale: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_indexer_scores(qi, wi, k_idx, scores_out, t_start, n_tok, cr, ih, id, max_comp, wscale)
+            }));
+        }
+        if n_tok <= t_start || max_comp == 0 {
+            return Ok(());
+        }
+        let n_active = n_tok - t_start;
+        let qv = self.rd::<f32>(qi, n_active * ih * id)?;
+        let wv = self.rd::<f32>(wi, n_active * ih)?;
+        let kv = self.rd::<f32>(k_idx, max_comp * id)?;
+        let mut out = vec![f32::NEG_INFINITY; n_active * max_comp];
+        for lt in 0..n_active {
+            let t = t_start + lt;
+            let avail = ((t + 1) / cr).min(max_comp);
+            for c in 0..avail {
+                let kc = &kv[c * id..(c + 1) * id];
+                let mut acc = 0.0f32;
+                for h in 0..ih {
+                    let qh = &qv[(lt * ih + h) * id..(lt * ih + h + 1) * id];
+                    let mut dot = 0.0f32;
+                    for d in 0..id {
+                        dot += qh[d] * kc[d];
+                    }
+                    if dot > 0.0 {
+                        acc += wv[lt * ih + h] * dot;
+                    }
+                }
+                out[lt * max_comp + c] = acc * wscale;
+            }
+        }
+        self.wr(scores_out, &out)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

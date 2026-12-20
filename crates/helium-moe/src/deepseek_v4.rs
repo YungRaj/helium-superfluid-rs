@@ -2125,6 +2125,49 @@ pub(crate) fn v4_select_indexer_topk(
     v4_indexer_select_from_dots(&dots, w_idx_row, n_comp, n_comp, ih, index_topk, offset, &mut scores, &mut ranked, out);
 }
 
+/// Select top-`index_topk` compressed block indices from precomputed GPU scores
+/// (`scores[(t - t_start) * max_comp + c]`) for `t in t_start..sels.len()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v4_select_indexer_topk_from_scores(
+    scores: &[f32],
+    t_start: usize,
+    cr: usize,
+    max_comp: usize,
+    index_topk: usize,
+    offset: usize,
+    sels: &mut [Vec<usize>],
+) {
+    let n_tok = sels.len();
+    for (t, sel) in sels[..t_start.min(n_tok)].iter_mut().enumerate() {
+        sel.extend(offset..offset + (t + 1) / cr);
+    }
+    if t_start >= n_tok {
+        return;
+    }
+    let cmp = |a: &(usize, f32), b: &(usize, f32)| {
+        b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0))
+    };
+    let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(max_comp);
+    for (lt, sel) in sels[t_start..].iter_mut().enumerate() {
+        let t = t_start + lt;
+        let avail = ((t + 1) / cr).min(max_comp);
+        if avail <= index_topk {
+            sel.extend(offset..offset + avail);
+            continue;
+        }
+        let row = &scores[lt * max_comp..lt * max_comp + avail];
+        ranked.clear();
+        ranked.extend(row.iter().copied().enumerate());
+        ranked.select_nth_unstable_by(index_topk, cmp);
+        ranked.truncate(index_topk);
+        ranked.sort_by(cmp);
+        sel.reserve(index_topk);
+        for &(c, _) in &ranked {
+            sel.push(offset + c);
+        }
+    }
+}
+
 /// Batched Lightning Indexer top-k selection for prefill: appends compressed block indices
 /// (`c + offset`) into `sels[t]` for each `t in 0..sels.len()`.
 #[allow(clippy::too_many_arguments)]

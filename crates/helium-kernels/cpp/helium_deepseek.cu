@@ -230,6 +230,20 @@ int32_t hsf_ds_mhc_mix(
     return 0;
 }
 
+int32_t hsf_ds_indexer_q_prep(
+    float* qi, const float* inv_freq, int32_t n_tok, int32_t ih, int32_t id, int32_t rope_dim, int32_t start_pos, int32_t qsim) {
+    (void)qi; (void)inv_freq; (void)n_tok; (void)ih; (void)id; (void)rope_dim; (void)start_pos; (void)qsim;
+    return 0;
+}
+
+int32_t hsf_ds_indexer_scores(
+    const float* qi, const float* wi, const float* k_idx, float* scores_out,
+    int32_t t_start, int32_t n_tok, int32_t cr, int32_t ih, int32_t id, int32_t max_comp, float wscale) {
+    (void)qi; (void)wi; (void)k_idx; (void)scores_out;
+    (void)t_start; (void)n_tok; (void)cr; (void)ih; (void)id; (void)max_comp; (void)wscale;
+    return 0;
+}
+
 }  // extern "C"
 
 #else
@@ -465,6 +479,138 @@ __global__ void ds_mhc_mix_kernel(
                 so[static_cast<int64_t>(i) * hidden + d] = acc;
             }
         }
+    }
+}
+__device__ __forceinline__ float ds_fq_e2m1(float x) {
+    const float ax = fabsf(x);
+    float mag;
+    if (ax <= 0.25f) mag = 0.0f;
+    else if (ax < 0.75f) mag = 0.5f;
+    else if (ax <= 1.25f) mag = 1.0f;
+    else if (ax < 1.75f) mag = 1.5f;
+    else if (ax <= 2.5f) mag = 2.0f;
+    else if (ax < 3.5f) mag = 3.0f;
+    else if (ax <= 5.0f) mag = 4.0f;
+    else mag = 6.0f;
+    return signbit(x) ? -mag : mag;
+}
+
+__global__ void ds_indexer_q_prep_kernel(
+    float* __restrict__ qi, const float* __restrict__ inv_freq,
+    int32_t ih, int32_t id, int32_t rope_dim, int32_t start_pos, int32_t qsim) {
+    extern __shared__ float sm[];
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int32_t t = static_cast<int32_t>(row / ih);
+    float* r = qi + row * id;
+    for (int32_t d = threadIdx.x; d < id; d += blockDim.x) {
+        sm[d] = r[d];
+    }
+    __syncthreads();
+    if (rope_dim > 0 && inv_freq != nullptr) {
+        const int32_t off = id - rope_dim;
+        const int32_t half = rope_dim >> 1;
+        const double pos = static_cast<double>(start_pos + t);
+        for (int32_t i = threadIdx.x; i < half; i += blockDim.x) {
+            const double a = pos * static_cast<double>(inv_freq[i]);
+            const float c = static_cast<float>(cos(a));
+            const float sn = static_cast<float>(sin(a));
+            const float re = sm[off + 2 * i];
+            const float im = sm[off + 2 * i + 1];
+            sm[off + 2 * i] = re * c - im * sn;
+            sm[off + 2 * i + 1] = re * sn + im * c;
+        }
+        __syncthreads();
+    }
+    // Normalized Sylvester Walsh-Hadamard transform (in-place, id is power of 2).
+    const int32_t pairs = id >> 1;
+    for (int32_t h = 1; h < id; h <<= 1) {
+        for (int32_t p = threadIdx.x; p < pairs; p += blockDim.x) {
+            const int32_t blk = p / h;
+            const int32_t j = blk * (h << 1) + (p % h);
+            const float u = sm[j];
+            const float v = sm[j + h];
+            sm[j] = u + v;
+            sm[j + h] = u - v;
+        }
+        __syncthreads();
+    }
+    const float scale = rsqrtf(static_cast<float>(id));
+    if (qsim && (id % 32 == 0)) {
+        const int32_t lane = threadIdx.x & 31;
+        const int32_t warp = threadIdx.x >> 5;
+        const int32_t nwarps = static_cast<int32_t>(blockDim.x) >> 5;
+        const int32_t nblks = id >> 5;
+        for (int32_t b = warp; b < nblks; b += nwarps) {
+            const int32_t d = (b << 5) + lane;
+            const float val = sm[d] * scale;
+            float amax = fabsf(val);
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            }
+            const float s_raw = amax / 6.0f;
+            uint32_t e = 1u;
+            if (s_raw > 0.0f) {
+                const uint32_t bits = __float_as_uint(s_raw);
+                const uint32_t exp = (bits >> 23) & 0xFFu;
+                const uint32_t mant = bits & 0x7FFFFFu;
+                if (exp >= 255u) e = 254u;
+                else if (exp > 0u) {
+                    const uint32_t ce = exp + (mant != 0u ? 1u : 0u);
+                    e = ce < 1u ? 1u : (ce > 254u ? 254u : ce);
+                }
+            }
+            const float s = __uint_as_float(e << 23);
+            const float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+            r[d] = ds_fq_e2m1(fminf(fmaxf(val * inv_s, -6.0f), 6.0f)) * s;
+        }
+    } else {
+        for (int32_t d = threadIdx.x; d < id; d += blockDim.x) {
+            r[d] = sm[d] * scale;
+        }
+    }
+}
+
+__global__ void ds_indexer_scores_kernel(
+    const float* __restrict__ qi, const float* __restrict__ wi,
+    const float* __restrict__ k_idx, float* __restrict__ scores_out,
+    int32_t t_start, int32_t cr, int32_t ih, int32_t id, int32_t max_comp, float wscale) {
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t warp = threadIdx.x >> 5;
+    const int32_t c = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+    const int32_t lt = static_cast<int32_t>(blockIdx.y);
+    if (c >= max_comp) return;
+    const int32_t t = t_start + lt;
+    const int32_t avail = (t + 1) / cr;
+    if (c >= avail) {
+        if (lane == 0) scores_out[static_cast<int64_t>(lt) * max_comp + c] = -INFINITY;
+        return;
+    }
+    float k_reg[16];
+    const float* kc = k_idx + static_cast<int64_t>(c) * id;
+    int32_t n_reg = 0;
+    for (int32_t d = lane; d < id && n_reg < 16; d += 32) {
+        k_reg[n_reg++] = kc[d];
+    }
+    const float* qt = qi + static_cast<int64_t>(lt) * ih * id;
+    const float* wt = wi + static_cast<int64_t>(lt) * ih;
+    float acc = 0.0f;
+    for (int32_t h = 0; h < ih; ++h) {
+        const float* qh = qt + static_cast<int64_t>(h) * id;
+        float dot = 0.0f;
+        int32_t j = 0;
+        for (int32_t d = lane; d < id; d += 32) {
+            const float kv = (j < 16) ? k_reg[j++] : kc[d];
+            dot += qh[d] * kv;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xffffffffu, dot, off);
+        }
+        if (lane == 0 && dot > 0.0f) {
+            acc += wt[h] * dot;
+        }
+    }
+    if (lane == 0) {
+        scores_out[static_cast<int64_t>(lt) * max_comp + c] = acc * wscale;
     }
 }
 }  // namespace
@@ -786,6 +932,37 @@ int32_t hsf_ds_mhc_mix(
     if (n_tok == 0 || hidden == 0) return 1;
     ds_mhc_mix_kernel<<<static_cast<unsigned>(n_tok), 256, 0, ds_stream()>>>(
         streams, h_pre, h_post, h_res, y, sub_in, streams_out, m, hidden);
+    return ds_status();
+}
+
+int32_t hsf_ds_indexer_q_prep(
+    float* qi, const float* inv_freq, int32_t n_tok, int32_t ih, int32_t id, int32_t rope_dim, int32_t start_pos, int32_t qsim) {
+    if (!qi || n_tok < 0 || ih <= 0 || id <= 0 || id > 1024 || (id & (id - 1)) != 0 || rope_dim < 0 || rope_dim > id || (rope_dim & 1)) {
+        return -1;
+    }
+    if (!ds_has_device()) return 0;
+    const int64_t rows = static_cast<int64_t>(n_tok) * ih;
+    if (rows == 0) return 1;
+    unsigned block = 32;
+    while (block < static_cast<unsigned>(id) && block < 256) block <<= 1;
+    const size_t smem = static_cast<size_t>(id) * sizeof(float);
+    ds_indexer_q_prep_kernel<<<static_cast<unsigned>(rows), block, smem, ds_stream()>>>(
+        qi, inv_freq, ih, id, rope_dim, start_pos, qsim);
+    return ds_status();
+}
+
+int32_t hsf_ds_indexer_scores(
+    const float* qi, const float* wi, const float* k_idx, float* scores_out,
+    int32_t t_start, int32_t n_tok, int32_t cr, int32_t ih, int32_t id, int32_t max_comp, float wscale) {
+    if (!qi || !wi || !k_idx || !scores_out || t_start < 0 || n_tok < t_start || cr <= 0 || ih <= 0 || id <= 0 || max_comp < 0) {
+        return -1;
+    }
+    if (!ds_has_device()) return 0;
+    const int32_t n_active = n_tok - t_start;
+    if (n_active == 0 || max_comp == 0) return 1;
+    const dim3 grid(static_cast<unsigned>((max_comp + 7) / 8), static_cast<unsigned>(n_active));
+    ds_indexer_scores_kernel<<<grid, 256, 0, ds_stream()>>>(
+        qi, wi, k_idx, scores_out, t_start, cr, ih, id, max_comp, wscale);
     return ds_status();
 }
 

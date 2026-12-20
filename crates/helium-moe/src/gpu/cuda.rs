@@ -709,6 +709,38 @@ impl Backend for CudaBackend {
             "hsf_ds_mhc_mix",
         ))
     }
+    fn ds_indexer_q_prep(
+        &self, qi: DPtr, inv_freq: DPtr, n_tok: usize, ih: usize, id: usize, rope_dim: usize, start_pos: usize, qsim: bool,
+    ) -> BResult {
+        if n_tok == 0 || ih == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_indexer_q_prep", || rc(
+            unsafe {
+                hk::hsf_ds_indexer_q_prep(
+                    p(qi), p(inv_freq), i(n_tok, "n_tok")?, i(ih, "ih")?, i(id, "id")?, i(rope_dim, "rope_dim")?, i(start_pos, "start_pos")?, qsim as i32,
+                )
+            },
+            "hsf_ds_indexer_q_prep",
+        ))
+    }
+    fn ds_indexer_scores(
+        &self, qi: DPtr, wi: DPtr, k_idx: DPtr, scores_out: DPtr,
+        t_start: usize, n_tok: usize, cr: usize, ih: usize, id: usize, max_comp: usize, wscale: f32,
+    ) -> BResult {
+        if n_tok <= t_start || max_comp == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_indexer_scores", || rc(
+            unsafe {
+                hk::hsf_ds_indexer_scores(
+                    p(qi), p(wi), p(k_idx), p(scores_out),
+                    i(t_start, "t_start")?, i(n_tok, "n_tok")?, i(cr, "cr")?, i(ih, "ih")?, i(id, "id")?, i(max_comp, "max_comp")?, wscale,
+                )
+            },
+            "hsf_ds_indexer_scores",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

@@ -285,6 +285,17 @@ pub trait Backend {
         &self, streams: DPtr, h_pre: DPtr, h_post: DPtr, h_res: DPtr, y: DPtr,
         sub_in: DPtr, streams_out: DPtr, n_tok: usize, m: usize, hidden: usize,
     ) -> BResult;
+    /// In-place interleaved RoPE on last `rope_dim` + normalized Walsh-Hadamard transform on `qi[n_tok, ih, id]`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_indexer_q_prep(
+        &self, qi: DPtr, inv_freq: DPtr, n_tok: usize, ih: usize, id: usize, rope_dim: usize, start_pos: usize, qsim: bool,
+    ) -> BResult;
+    /// Compute Lightning Indexer scores for active tokens `t in t_start..n_tok` into `scores_out[n_active, max_comp]`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_indexer_scores(
+        &self, qi: DPtr, wi: DPtr, k_idx: DPtr, scores_out: DPtr,
+        t_start: usize, n_tok: usize, cr: usize, ih: usize, id: usize, max_comp: usize, wscale: f32,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

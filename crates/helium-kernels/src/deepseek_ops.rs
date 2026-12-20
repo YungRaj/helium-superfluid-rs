@@ -164,6 +164,13 @@ unsafe extern "C" {
         streams: *const f32, h_pre: *const f32, h_post: *const f32, h_res: *const f32,
         y: *const f32, sub_in: *mut f32, streams_out: *mut f32, n_tok: i32, m: i32, hidden: i32,
     ) -> i32;
+    pub fn hsf_ds_indexer_q_prep(
+        qi: *mut f32, inv_freq: *const f32, n_tok: i32, ih: i32, id: i32, rope_dim: i32, start_pos: i32, qsim: i32,
+    ) -> i32;
+    pub fn hsf_ds_indexer_scores(
+        qi: *const f32, wi: *const f32, k_idx: *const f32, scores_out: *mut f32,
+        t_start: i32, n_tok: i32, cr: i32, ih: i32, id: i32, max_comp: i32, wscale: f32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

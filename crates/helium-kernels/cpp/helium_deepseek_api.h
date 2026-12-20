@@ -232,6 +232,16 @@ int32_t hsf_ds_row_dot_gather(
 int32_t hsf_ds_mhc_mix(
     const float* streams, const float* h_pre, const float* h_post, const float* h_res,
     const float* y, float* sub_in, float* streams_out, int32_t n_tok, int32_t m, int32_t hidden);
+/* In-place interleaved RoPE on last rope_dim elements + normalized Walsh-Hadamard transform
+ * (+ optional block-32 FP4 E2M1/UE8M0 fake-quant when qsim != 0) on qi[n_tok, ih, id] (id pow2 <= 1024). */
+int32_t hsf_ds_indexer_q_prep(
+    float* qi, const float* inv_freq, int32_t n_tok, int32_t ih, int32_t id, int32_t rope_dim, int32_t start_pos, int32_t qsim);
+/* Compute Lightning Indexer scores for active tokens t in [t_start, n_tok):
+ * scores_out[(t - t_start) * max_comp + c] = wscale * sum_h wi[t - t_start, h] * max(0, dot(qi[t - t_start, h], k_idx[c]))
+ * for c < (t + 1) / cr, else -INFINITY. */
+int32_t hsf_ds_indexer_scores(
+    const float* qi, const float* wi, const float* k_idx, float* scores_out,
+    int32_t t_start, int32_t n_tok, int32_t cr, int32_t ih, int32_t id, int32_t max_comp, float wscale);
 
 #ifdef __cplusplus
 }

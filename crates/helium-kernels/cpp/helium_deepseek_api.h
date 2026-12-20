@@ -197,6 +197,14 @@ int32_t hsf_ds_csa_attn_bwd(
     int32_t index_topk,
     float scale);
 
+/* Clamped SwiGLU forward: out[i] = silu(min(g[i], limit)) * clamp(u[i], -limit, limit) when limit > 0,
+ * else silu(g[i]) * u[i]. `out` may alias `g`. */
+int32_t hsf_ds_swiglu_clamped_fwd(const float* g, const float* u, float* out, int64_t n, float limit);
+/* Clamped SwiGLU backward matching `hsf_ds_swiglu_clamped_fwd`. */
+int32_t hsf_ds_swiglu_clamped_bwd(const float* dact, const float* g, const float* u, float* dg, float* du, int64_t n, float limit);
+/* Scaled in-place add: y[i] += alpha * x[i]. */
+int32_t hsf_ds_axpy(const float* x, float* y, int64_t n, float alpha);
+
 #ifdef __cplusplus
 }
 #endif

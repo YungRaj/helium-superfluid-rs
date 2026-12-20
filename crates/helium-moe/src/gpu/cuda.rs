@@ -2,7 +2,7 @@
 //! Requires the `cuda` feature (otherwise the C++ stubs report "unsupported" and [`CudaBackend::new`]
 //! fails because no device is visible).
 
-use super::backend::{as_bytes, as_bytes_mut, AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, SampleArgs};
+use super::backend::{AdamArgs, AttnBatchDev, BResult, Backend, DPtr, DStream, KvDev, MoeDev, MoeLoraDev, SampleArgs};
 use crate::weights::WeightQuantFormat;
 use helium_kernels as hk;
 use helium_kernels::decode_gpu as dg;
@@ -236,24 +236,10 @@ impl Backend for CudaBackend {
         if m == 0 {
             return Ok(());
         }
-        self.t("hsf_mxfp4_linear_bwd", || {
-            let w_dev = self.alloc(out * inp * 4)?;
-            let res = (|| {
-                rc(unsafe { hk::hsf_mxfp4_dequantize(p(codes), p(scales), p(w_dev), i(out, "out")?, i(inp, "in")?) }, "hsf_mxfp4_dequantize")?;
-                let mut w_host = vec![0.0f32; out * inp];
-                let mut dy_host = vec![0.0f32; m * out];
-                let mut dx_host = vec![0.0f32; m * inp];
-                self.d2h(as_bytes_mut(&mut w_host), w_dev)?;
-                self.d2h(as_bytes_mut(&mut dy_host), dy)?;
-                if acc {
-                    self.d2h(as_bytes_mut(&mut dx_host), dx)?;
-                }
-                hk::sgemm(false, false, m, inp, out, 1.0, &dy_host, &w_host, if acc { 1.0 } else { 0.0 }, &mut dx_host);
-                self.h2d(dx, as_bytes(&dx_host))
-            })();
-            self.free(w_dev);
-            res
-        })
+        self.t("hsf_mxfp4_gemm_bwd", || rc(
+            unsafe { hk::hsf_mxfp4_gemm_bwd(p(dy), p(codes), p(scales), p(dx), i(m, "m")?, i(inp, "in")?, i(out, "out")?, acc as i32) },
+            "hsf_mxfp4_gemm_bwd",
+        ))
     }
     fn lora_fwd(&self, x: DPtr, a: DPtr, b: DPtr, tmp: DPtr, y: DPtr, m: usize, inp: usize, out: usize, r: usize, scale: f32) -> BResult {
         if m == 0 {
@@ -603,6 +589,33 @@ impl Backend for CudaBackend {
                 )
             },
             "hsf_ds_csa_attn_bwd",
+        ))
+    }
+    fn ds_swiglu_clamped_fwd(&self, g: DPtr, u: DPtr, out: DPtr, n: usize, limit: f32) -> BResult {
+        if n == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_swiglu_clamped_fwd", || rc(
+            unsafe { hk::hsf_ds_swiglu_clamped_fwd(p(g), p(u), p(out), n as i64, limit) },
+            "hsf_ds_swiglu_clamped_fwd",
+        ))
+    }
+    fn ds_swiglu_clamped_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize, limit: f32) -> BResult {
+        if n == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_swiglu_clamped_bwd", || rc(
+            unsafe { hk::hsf_ds_swiglu_clamped_bwd(p(dact), p(g), p(u), p(dg), p(du), n as i64, limit) },
+            "hsf_ds_swiglu_clamped_bwd",
+        ))
+    }
+    fn ds_axpy(&self, x: DPtr, y: DPtr, n: usize, alpha: f32) -> BResult {
+        if n == 0 || alpha == 0.0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_axpy", || rc(
+            unsafe { hk::hsf_ds_axpy(p(x), p(y), n as i64, alpha) },
+            "hsf_ds_axpy",
         ))
     }
 }

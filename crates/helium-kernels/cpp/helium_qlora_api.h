@@ -142,6 +142,9 @@ int32_t hsf_mxfp4_dequantize(const uint8_t* codes, const uint8_t* scales, float*
 /* Y[m, n] (+)= X[m, k] @ W_mxfp4[n, k]^T (k % 32 == 0). */
 int32_t hsf_mxfp4_gemm_fwd(const float* x, const uint8_t* codes, const uint8_t* scales, float* y,
                            int32_t m, int32_t n, int32_t k, int32_t accumulate);
+/* dX[m, in_features] (+)= dY[m, out_features] @ W_mxfp4[out_features, in_features] (in_features % 32 == 0). */
+int32_t hsf_mxfp4_gemm_bwd(const float* dy, const uint8_t* codes, const uint8_t* scales, float* dx,
+                           int32_t m, int32_t in_features, int32_t out_features, int32_t accumulate);
 /* GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference. */
 int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out);
 
@@ -151,6 +154,7 @@ inline int32_t hsf_mxfp4_stub_unsupported(void) { return 0; }
 int32_t hsf_mxfp4_quantize(const float*, uint8_t*, uint8_t*, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
 int32_t hsf_mxfp4_dequantize(const uint8_t*, const uint8_t*, float*, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
 int32_t hsf_mxfp4_gemm_fwd(const float*, const uint8_t*, const uint8_t*, float*, int32_t, int32_t, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
+int32_t hsf_mxfp4_gemm_bwd(const float*, const uint8_t*, const uint8_t*, float*, int32_t, int32_t, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
 int32_t hsf_mxfp4_selftest(uint64_t, float*) { return hsf_mxfp4_stub_unsupported(); }
 #endif
 

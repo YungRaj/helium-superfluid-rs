@@ -13,7 +13,7 @@ use helium_core::json::{parse_json, JsonValue};
 use helium_core::vision::{decode_base64, RgbImage, VisionConfig, VisionEncoder};
 use helium_core::{RagIndex, Rng, SamplerConfig};
 use helium_moe::deepseek::DeepSeekV3Model;
-use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner};
+use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner};
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gpu::{Backend, HostBackend, Input};
 use helium_moe::{LinearFormat, LoraSet};
@@ -1393,13 +1393,27 @@ struct DsQuantReq {
 
 /// Thread-safe handle to a worker thread owning a quantized DeepSeek-V3 or DeepSeek-V4 `Backend` runner.
 pub struct DsQuantHandle {
-    tx: Mutex<Sender<DsQuantReq>>,
+    tx: Mutex<Option<Sender<DsQuantReq>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     vocab_size: usize,
     hidden_size: usize,
     model_type: String,
     kv_compression: f64,
     max_pos: usize,
     adapters: Vec<String>,
+}
+
+impl Drop for DsQuantHandle {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 impl DsQuantHandle {
@@ -1415,7 +1429,7 @@ impl DsQuantHandle {
     ) -> Result<Self, String> {
         let (rtx, rrx) = channel();
         let (jtx, jrx) = channel::<DsQuantReq>();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let loaded = if path.is_dir() {
                 DeepSeekV3BackendRunner::load_hf_dir(HostBackend::new(1), &path, LinearFormat::F32)
             } else {
@@ -1496,9 +1510,22 @@ impl DsQuantHandle {
                 }
             }
         });
-        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) =
-            rrx.recv().map_err(|_| "deepseek-v3 worker exited")??;
-        Ok(Self { tx: Mutex::new(jtx), vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters })
+        let init = rrx.recv().map_err(|_| "deepseek-v3 worker exited".to_string());
+        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) = match init {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => { let _ = worker.join(); return Err(e); }
+            Err(e) => { let _ = worker.join(); return Err(e); }
+        };
+        Ok(Self {
+            tx: Mutex::new(Some(jtx)),
+            worker: Mutex::new(Some(worker)),
+            vocab_size,
+            hidden_size,
+            model_type,
+            kv_compression,
+            max_pos,
+            adapters,
+        })
     }
 
     #[allow(dead_code)]
@@ -1511,19 +1538,71 @@ impl DsQuantHandle {
         adapters: Vec<(String, std::path::PathBuf)>,
         prefix_cache_mb: usize,
     ) -> Result<Self, String> {
+        Self::spawn_v4_with_backend(path, adapters, prefix_cache_mb, vec![0], None, LinearFormat::F32, || {
+            Ok(HostBackend::new(1))
+        })
+    }
+
+    pub fn spawn_v4_with_backend<B: Backend + 'static>(
+        path: std::path::PathBuf,
+        adapters: Vec<(String, std::path::PathBuf)>,
+        prefix_cache_mb: usize,
+        devices: Vec<usize>,
+        split: Option<Vec<usize>>,
+        fmt: LinearFormat,
+        mut make_backend: impl FnMut() -> Result<B, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        enum V4Runner<B: Backend> {
+            Single(DeepSeekV4BackendRunner<B>),
+            Pipe(DeepSeekV4PipeRunner<B>),
+        }
         let (rtx, rrx) = channel();
         let (jtx, jrx) = channel::<DsQuantReq>();
-        std::thread::spawn(move || {
-            let loaded = if path.is_dir() {
-                DeepSeekV4BackendRunner::load_hf_dir(HostBackend::new(1), &path, LinearFormat::F32)
+        let worker = std::thread::spawn(move || {
+            let loaded: Result<V4Runner<B>, String> = if devices.len() > 1 {
+                let mut bes = Vec::with_capacity(devices.len());
+                for _ in 0..devices.len() {
+                    match make_backend() {
+                        Ok(b) => bes.push(b),
+                        Err(e) => {
+                            let _ = rtx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                if path.is_dir() {
+                    DeepSeekV4PipeRunner::from_hf_dir_sharded_with_devices(&path, fmt, bes, &devices, split.as_deref(), 0, 0.0, 42)
+                        .map(V4Runner::Pipe)
+                } else {
+                    DeepSeekV4PipeRunner::from_hsfq_sharded_with_devices(&path, bes, &devices, split.as_deref(), 0, 0.0, 42)
+                        .map(V4Runner::Pipe)
+                }
             } else {
-                DeepSeekV4BackendRunner::load_hsfq(HostBackend::new(1), &path)
+                let be = match make_backend() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = rtx.send(Err(e));
+                        return;
+                    }
+                };
+                if path.is_dir() {
+                    DeepSeekV4BackendRunner::load_hf_dir(be, &path, fmt).map(V4Runner::Single)
+                } else {
+                    DeepSeekV4BackendRunner::load_hsfq(be, &path).map(V4Runner::Single)
+                }
             };
             let mut runner = match loaded {
                 Ok(mut r) => {
-                    r.set_prefix_cache_mb(prefix_cache_mb);
+                    match &mut r {
+                        V4Runner::Single(x) => x.set_prefix_cache_mb(prefix_cache_mb),
+                        V4Runner::Pipe(x) => x.set_prefix_cache_mb(prefix_cache_mb),
+                    }
                     for (name, apath) in &adapters {
-                        match r.register_lora_adapter(name, apath) {
+                        let reg = match &mut r {
+                            V4Runner::Single(x) => x.register_lora_adapter(name, apath),
+                            V4Runner::Pipe(x) => x.register_lora_adapter(name, apath),
+                        };
+                        match reg {
                             Ok(id) => {
                                 eprintln!(
                                     "[moe serve] registered DeepSeek-V4 LoRA adapter '{name}' (id={id}) from {}",
@@ -1537,18 +1616,25 @@ impl DsQuantHandle {
                         }
                     }
                     if !adapters.is_empty() {
-                        if let Err(e) = r.select_lora_adapter(None) {
+                        let sel = match &mut r {
+                            V4Runner::Single(x) => x.select_lora_adapter(None),
+                            V4Runner::Pipe(x) => x.select_lora_adapter(None),
+                        };
+                        if let Err(e) = sel {
                             let _ = rtx.send(Err(e));
                             return;
                         }
                     }
-                    let registered = r.registered_adapters();
+                    let (cfg, registered) = match &r {
+                        V4Runner::Single(x) => (&x.cfg, x.registered_adapters()),
+                        V4Runner::Pipe(x) => (&x.cfg, x.registered_adapters()),
+                    };
                     let _ = rtx.send(Ok((
-                        r.cfg.vocab_size,
-                        r.cfg.hidden_size,
-                        r.cfg.model_type.clone(),
-                        r.cfg.kv_compression_ratio(),
-                        r.cfg.max_position_embeddings,
+                        cfg.vocab_size,
+                        cfg.hidden_size,
+                        cfg.model_type.clone(),
+                        cfg.kv_compression_ratio(),
+                        cfg.max_position_embeddings,
                         registered,
                     )));
                     r
@@ -1559,8 +1645,16 @@ impl DsQuantHandle {
                 }
             };
             while let Ok(req) = jrx.recv() {
-                if !runner.registered_adapters().is_empty() || req.adapter.is_some() {
-                    if let Err(e) = runner.select_lora_adapter(req.adapter.as_deref()) {
+                let has_adapters = match &runner {
+                    V4Runner::Single(x) => !x.registered_adapters().is_empty(),
+                    V4Runner::Pipe(x) => !x.registered_adapters().is_empty(),
+                };
+                if has_adapters || req.adapter.is_some() {
+                    let sel = match &mut runner {
+                        V4Runner::Single(x) => x.select_lora_adapter(req.adapter.as_deref()),
+                        V4Runner::Pipe(x) => x.select_lora_adapter(req.adapter.as_deref()),
+                    };
+                    if let Err(e) = sel {
                         let _ = req.tx.send(Err(e));
                         continue;
                     }
@@ -1574,7 +1668,7 @@ impl DsQuantHandle {
                 };
                 let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
                 let mut done_delim = false;
-                let res = runner.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
+                let cb = |tok: u32| {
                     if done_delim {
                         return;
                     }
@@ -1587,16 +1681,33 @@ impl DsQuantHandle {
                         }
                     }
                     let _ = req.tx.send(Ok(Some(tok)));
-                });
+                };
+                let res = match &mut runner {
+                    V4Runner::Single(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                    V4Runner::Pipe(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                };
                 match res {
                     Ok(_) => { let _ = req.tx.send(Ok(None)); }
                     Err(e) => { let _ = req.tx.send(Err(e)); }
                 }
             }
         });
-        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) =
-            rrx.recv().map_err(|_| "deepseek-v4 worker exited")??;
-        Ok(Self { tx: Mutex::new(jtx), vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters })
+        let init = rrx.recv().map_err(|_| "deepseek-v4 worker exited".to_string());
+        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) = match init {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => { let _ = worker.join(); return Err(e); }
+            Err(e) => { let _ = worker.join(); return Err(e); }
+        };
+        Ok(Self {
+            tx: Mutex::new(Some(jtx)),
+            worker: Mutex::new(Some(worker)),
+            vocab_size,
+            hidden_size,
+            model_type,
+            kv_compression,
+            max_pos,
+            adapters,
+        })
     }
 
     pub fn registered_adapters(&self) -> Vec<String> {
@@ -1620,6 +1731,8 @@ impl DsQuantHandle {
         self.tx
             .lock()
             .map_err(|_| "deepseek worker lock poisoned")?
+            .as_ref()
+            .ok_or("deepseek worker stopped")?
             .send(DsQuantReq {
                 prompt: prompt.to_vec(),
                 max_new,

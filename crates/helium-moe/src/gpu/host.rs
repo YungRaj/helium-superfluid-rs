@@ -1404,6 +1404,61 @@ impl Backend for HostBackend {
         }
         Ok(())
     }
+
+    fn ds_swiglu_clamped_fwd(&self, g: DPtr, u: DPtr, out: DPtr, n: usize, limit: f32) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_swiglu_clamped_fwd(g, u, out, n, limit)));
+        }
+        let gv = self.rd::<f32>(g, n)?;
+        let uv = self.rd::<f32>(u, n)?;
+        let mut ov = vec![0.0f32; n];
+        for i in 0..n {
+            let (gx, ux) = if limit > 0.0 { (gv[i].min(limit), uv[i].clamp(-limit, limit)) } else { (gv[i], uv[i]) };
+            let s = 1.0 / (1.0 + (-gx).exp());
+            ov[i] = (gx * s) * ux;
+        }
+        self.wr(out, &ov)
+    }
+
+    fn ds_swiglu_clamped_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize, limit: f32) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_swiglu_clamped_bwd(dact, g, u, dg, du, n, limit)));
+        }
+        let da = self.rd::<f32>(dact, n)?;
+        let gv = self.rd::<f32>(g, n)?;
+        let uv = self.rd::<f32>(u, n)?;
+        let mut dgv = vec![0.0f32; n];
+        let mut duv = vec![0.0f32; n];
+        let has_lim = limit > 0.0;
+        for i in 0..n {
+            let g_ok = !has_lim || gv[i] <= limit;
+            let u_ok = !has_lim || (uv[i] >= -limit && uv[i] <= limit);
+            let gx = if has_lim { gv[i].min(limit) } else { gv[i] };
+            let ux = if has_lim { uv[i].clamp(-limit, limit) } else { uv[i] };
+            let s = 1.0 / (1.0 + (-gx).exp());
+            let si = gx * s;
+            let dsi = s * (1.0 + gx * (1.0 - s));
+            duv[i] = if u_ok { da[i] * si } else { 0.0 };
+            dgv[i] = if g_ok { da[i] * ux * dsi } else { 0.0 };
+        }
+        self.wr(dg, &dgv)?;
+        self.wr(du, &duv)
+    }
+
+    fn ds_axpy(&self, x: DPtr, y: DPtr, n: usize, alpha: f32) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_axpy(x, y, n, alpha)));
+        }
+        if n == 0 || alpha == 0.0 {
+            return Ok(());
+        }
+        let xv = self.rd::<f32>(x, n)?;
+        let mut yv = self.rd::<f32>(y, n)?;
+        for i in 0..n {
+            yv[i] += alpha * xv[i];
+        }
+        self.wr(y, &yv)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

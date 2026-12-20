@@ -251,6 +251,12 @@ pub trait Backend {
         dq_nope: DPtr, dq_rope: DPtr, dk_nope: DPtr, dk_pe: DPtr, dv: DPtr, n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize,
         n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, index_topk: usize, scale: f32,
     ) -> BResult;
+    /// Clamped SwiGLU forward (`silu(min(g, limit)) * clamp(u, -limit, limit)` when `limit > 0`). `out` may alias `g`.
+    fn ds_swiglu_clamped_fwd(&self, g: DPtr, u: DPtr, out: DPtr, n: usize, limit: f32) -> BResult;
+    /// Clamped SwiGLU backward matching [`Backend::ds_swiglu_clamped_fwd`].
+    fn ds_swiglu_clamped_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize, limit: f32) -> BResult;
+    /// In-place scaled add: `y[i] += alpha * x[i]`.
+    fn ds_axpy(&self, x: DPtr, y: DPtr, n: usize, alpha: f32) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

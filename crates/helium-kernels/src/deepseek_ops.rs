@@ -136,6 +136,10 @@ unsafe extern "C" {
         index_topk: i32,
         scale: f32,
     ) -> i32;
+
+    pub fn hsf_ds_swiglu_clamped_fwd(g: *const f32, u: *const f32, out: *mut f32, n: i64, limit: f32) -> i32;
+    pub fn hsf_ds_swiglu_clamped_bwd(dact: *const f32, g: *const f32, u: *const f32, dg: *mut f32, du: *mut f32, n: i64, limit: f32) -> i32;
+    pub fn hsf_ds_axpy(x: *const f32, y: *mut f32, n: i64, alpha: f32) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

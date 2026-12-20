@@ -76,6 +76,10 @@ unsafe extern "C" {
     pub fn hsf_mxfp4_dequantize(codes: *const u8, scales: *const u8, dst: *mut f32, rows: i32, cols: i32) -> i32;
     /// `Y[m, n] (+)= X[m, k] @ W_mxfp4[n, k]^T` (`k % 32 == 0`) on GPU.
     pub fn hsf_mxfp4_gemm_fwd(x: *const f32, codes: *const u8, scales: *const u8, y: *mut f32, m: i32, n: i32, k: i32, accumulate: i32) -> i32;
+    /// `dX[m, in_features] (+)= dY[m, out_features] @ W_mxfp4[out_features, in_features]` (`in_features % 32 == 0`) on GPU.
+    pub fn hsf_mxfp4_gemm_bwd(
+        dy: *const f32, codes: *const u8, scales: *const u8, dx: *mut f32, m: i32, in_features: i32, out_features: i32, accumulate: i32,
+    ) -> i32;
     /// GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference.
     pub fn hsf_mxfp4_selftest(seed: u64, errs_out: *mut f32) -> i32;
 }

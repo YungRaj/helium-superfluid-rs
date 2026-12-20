@@ -182,6 +182,32 @@ inline float dot_f32(const float* a, const float* b, int32_t n) {
     float sum = vaddvq_f32(acc0);
     for (; i < n; ++i) sum += a[i] * b[i];
     return sum;
+#elif defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 a0 = _mm256_loadu_ps(a + i);
+        __m256 b0 = _mm256_loadu_ps(b + i);
+        __m256 a1 = _mm256_loadu_ps(a + i + 8);
+        __m256 b1 = _mm256_loadu_ps(b + i + 8);
+#if defined(__FMA__)
+        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
+        acc1 = _mm256_fmadd_ps(a1, b1, acc1);
+#else
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(a0, b0));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(a1, b1));
+#endif
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float sum = _mm_cvtss_f32(s);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
 #else
     float sum = 0.0f;
     for (int32_t i = 0; i < n; ++i) sum += a[i] * b[i];
@@ -197,6 +223,19 @@ inline void axpy_f32(float alpha, const float* x, float* y, int32_t n) {
         float32x4_t vy = vld1q_f32(y + i);
         float32x4_t vx = vld1q_f32(x + i);
         vst1q_f32(y + i, vfmaq_f32(vy, va, vx));
+    }
+    for (; i < n; ++i) y[i] += alpha * x[i];
+#elif defined(__AVX2__)
+    __m256 va = _mm256_set1_ps(alpha);
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vy = _mm256_loadu_ps(y + i);
+        __m256 vx = _mm256_loadu_ps(x + i);
+#if defined(__FMA__)
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, vx, vy));
+#else
+        _mm256_storeu_ps(y + i, _mm256_add_ps(vy, _mm256_mul_ps(va, vx)));
+#endif
     }
     for (; i < n; ++i) y[i] += alpha * x[i];
 #else
@@ -221,6 +260,23 @@ void fallback_sgemm(
     int32_t ldc
 ) {
     if (M <= 0 || N <= 0) return;
+
+    // For skinny-M linear projections (`Y = X @ W^T`, e.g. decode M=1 or short prefill),
+    // shard across output columns N instead of M so all CPU cores are used and each B row is reused.
+    if (!trans_a && trans_b && M <= 32 && N >= 256 && K > 0 && alpha != 0.0f &&
+        static_cast<size_t>(M) < global_pool().size()) {
+        global_pool().parallel_for(N, [&](int32_t n_start, int32_t n_end) {
+            for (int32_t j = n_start; j < n_end; ++j) {
+                const float* b_row = B + static_cast<size_t>(j) * ldb;
+                for (int32_t i = 0; i < M; ++i) {
+                    float& dst = C[static_cast<size_t>(i) * ldc + j];
+                    float base = (beta == 0.0f) ? 0.0f : (beta == 1.0f ? dst : dst * beta);
+                    dst = base + alpha * dot_f32(A + static_cast<size_t>(i) * lda, b_row, K);
+                }
+            }
+        });
+        return;
+    }
 
     global_pool().parallel_for(M, [&](int32_t m_start, int32_t m_end) {
         for (int32_t i = m_start; i < m_end; ++i) {

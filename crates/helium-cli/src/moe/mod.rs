@@ -788,12 +788,15 @@ fn load_deepseek_bundle_with_options(
     } else {
         o.tokenizer.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| aux.clone())
     };
-    let tmpl = chat::ChatTemplate::from_dir(&tdir)
+    let mut tmpl = chat::ChatTemplate::from_dir(&tdir)
         .or_else(|_| chat::ChatTemplate::from_dir(&aux))
         .unwrap_or_default();
     let kind = detect_deepseek_kind(&o.model).ok_or_else(|| format!("{} is not a DeepSeek checkpoint", o.model.display()))?;
     let is_v4 = matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
-    let use_runner = !o.model.is_dir() || !adapters.is_empty();
+    if is_v4 && tmpl.source == "builtin qwen3" {
+        tmpl = chat::ChatTemplate::deepseek_v4();
+    }
+    let use_runner = !o.model.is_dir() || !adapters.is_empty() || o.backend == "cuda" || o.devices.len() > 1;
     let model = if !use_runner {
         if is_v4 {
             serve::DeepSeekServeModel::V4Fp32(helium_moe::deepseek_v4::DeepSeekV4Model::load_hf_dir(&o.model)?)
@@ -801,11 +804,22 @@ fn load_deepseek_bundle_with_options(
             serve::DeepSeekServeModel::V3Fp32(helium_moe::deepseek::DeepSeekV3Model::load_hf_dir(&o.model)?)
         }
     } else if is_v4 {
-        serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v4_with_options(
-            o.model.clone(),
-            adapters,
-            prefix_cache_mb,
-        )?)
+        let handle = match o.backend.as_str() {
+            "cuda" => spawn_v4_cuda(o, adapters, prefix_cache_mb)?,
+            _ => {
+                let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
+                serve::DsQuantHandle::spawn_v4_with_backend(
+                    o.model.clone(),
+                    adapters,
+                    prefix_cache_mb,
+                    o.devices.clone(),
+                    o.split.clone(),
+                    o.quant,
+                    move || Ok(HostBackend::new(nd)),
+                )?
+            }
+        };
+        serve::DeepSeekServeModel::Quant(handle)
     } else {
         serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v3_with_options(
             o.model.clone(),
@@ -1323,9 +1337,16 @@ fn load_deepseek_tok_tmpl_stops(
     } else {
         o.tokenizer.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| aux.clone())
     };
-    let tmpl = chat::ChatTemplate::from_dir(&tdir)
+    let mut tmpl = chat::ChatTemplate::from_dir(&tdir)
         .or_else(|_| chat::ChatTemplate::from_dir(&aux))
         .unwrap_or_default();
+    if tmpl.source == "builtin qwen3" {
+        if let Some(kind) = detect_deepseek_kind(&o.model) {
+            if matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41") {
+                tmpl = chat::ChatTemplate::deepseek_v4();
+            }
+        }
+    }
     let mut stops = chat::stop_ids(&tok, Some(&aux), &[]);
     for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
         if let Some(id) = tok.token_id(s) {
@@ -1475,6 +1496,32 @@ fn dispatch_deepseek_trainer<C: WithDeepSeekTrainer>(o: &ModelOpts, c: C) -> Res
         "cuda" => dispatch_deepseek_trainer_cuda(o, c),
         b => Err(format!("unknown --backend '{b}' (cpu | cuda)")),
     }
+}
+
+#[cfg(feature = "cuda")]
+fn spawn_v4_cuda(
+    o: &ModelOpts,
+    adapters: Vec<(String, PathBuf)>,
+    prefix_cache_mb: usize,
+) -> Result<serve::DsQuantHandle, String> {
+    serve::DsQuantHandle::spawn_v4_with_backend(
+        o.model.clone(),
+        adapters,
+        prefix_cache_mb,
+        o.devices.clone(),
+        o.split.clone(),
+        o.quant,
+        helium_moe::gpu::cuda::CudaBackend::new,
+    )
+}
+
+#[cfg(not(feature = "cuda"))]
+fn spawn_v4_cuda(
+    _: &ModelOpts,
+    _: Vec<(String, PathBuf)>,
+    _: usize,
+) -> Result<serve::DsQuantHandle, String> {
+    Err("this helium binary was built without CUDA; rebuild with `cargo build --release --features cuda` or use --backend cpu".into())
 }
 
 #[cfg(feature = "cuda")]

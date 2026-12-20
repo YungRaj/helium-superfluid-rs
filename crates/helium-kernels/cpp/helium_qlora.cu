@@ -400,6 +400,38 @@ int32_t hsf_mxfp4_gemm_fwd(const float* x, const uint8_t* codes, const uint8_t* 
     return ql_status();
 }
 
+int32_t hsf_mxfp4_gemm_bwd(const float* dy, const uint8_t* codes, const uint8_t* scales, float* dx,
+                           int32_t m, int32_t in_features, int32_t out_features, int32_t accumulate) {
+    if (!dy || !codes || !scales || !dx || m < 0 || in_features <= 0 || out_features <= 0 ||
+        (in_features % HSF_MXFP4_BLOCK_SIZE) != 0) return -1;
+    if (!fp4_supported()) return 0;
+    if (m == 0) return 1;
+    cublasHandle_t h = ql_blas();
+    if (!h) return 0;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -1;
+    static float* scratch[64];
+    static size_t scratch_cap[64];
+    const size_t need = static_cast<size_t>(out_features) * static_cast<size_t>(in_features);
+    if (need > scratch_cap[dev]) {
+        if (scratch[dev]) cudaFree(scratch[dev]);
+        scratch[dev] = nullptr;
+        scratch_cap[dev] = 0;
+        if (cudaMalloc(&scratch[dev], need * sizeof(float)) != cudaSuccess) return -1;
+        scratch_cap[dev] = need;
+    }
+    fp4_dequantize_launch(codes, scales, scratch[dev], out_features, in_features);
+    const float one = 1.0f;
+    const float beta = accumulate ? 1.0f : 0.0f;
+    // Row-major: dX[m, in] (+)= dY[m, out] @ W[out, in]
+    // Col-major: dX^T[in, m] (+)= W^T (stored col-major as [in, out]) @ dY^T[out, m]
+    if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, in_features, m, out_features,
+                    &one, scratch[dev], in_features, dy, out_features, &beta, dx, in_features) != CUBLAS_STATUS_SUCCESS) {
+        return -1;
+    }
+    return ql_status();
+}
+
 int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out) {
     if (!errs_out) return -1;
     if (!fp4_supported()) return 0;

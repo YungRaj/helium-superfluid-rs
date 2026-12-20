@@ -19,7 +19,10 @@ pub enum Dtype {
     F32,
     F16,
     BF16,
+    F8E4M3,
+    F8E8M0,
     U8,
+    I8,
     I32,
     I64,
 }
@@ -30,7 +33,10 @@ impl Dtype {
             "F32" => Dtype::F32,
             "F16" => Dtype::F16,
             "BF16" => Dtype::BF16,
+            "F8_E4M3" => Dtype::F8E4M3,
+            "F8_E8M0" => Dtype::F8E8M0,
             "U8" => Dtype::U8,
+            "I8" => Dtype::I8,
             "I32" => Dtype::I32,
             "I64" => Dtype::I64,
             o => return Err(format!("unsupported safetensors dtype '{o}'")),
@@ -41,7 +47,10 @@ impl Dtype {
             Dtype::F32 => "F32",
             Dtype::F16 => "F16",
             Dtype::BF16 => "BF16",
+            Dtype::F8E4M3 => "F8_E4M3",
+            Dtype::F8E8M0 => "F8_E8M0",
             Dtype::U8 => "U8",
+            Dtype::I8 => "I8",
             Dtype::I32 => "I32",
             Dtype::I64 => "I64",
         }
@@ -50,7 +59,7 @@ impl Dtype {
         match self {
             Dtype::F32 | Dtype::I32 => 4,
             Dtype::F16 | Dtype::BF16 => 2,
-            Dtype::U8 => 1,
+            Dtype::F8E4M3 | Dtype::F8E8M0 | Dtype::U8 | Dtype::I8 => 1,
             Dtype::I64 => 8,
         }
     }
@@ -273,12 +282,71 @@ pub fn f32_to_f16(x: f32) -> u16 {
     sign | r as u16
 }
 
+/// OCP FP8 E4M3FN bits → f32 (exact; bias 7, no inf, 0x7F/0xFF = NaN, max finite = ±448.0).
+#[inline]
+pub fn f8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = ((b >> 7) & 1) as u32;
+    let exp = ((b >> 3) & 0x0F) as u32;
+    let mant = (b & 0x07) as u32;
+    if exp == 15 && mant == 7 {
+        return f32::from_bits((sign << 31) | 0x7FC0_0000);
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        let v = (mant as f32) * (1.0 / 512.0);
+        return if sign == 1 { -v } else { v };
+    }
+    f32::from_bits((sign << 31) | ((exp + 120) << 23) | (mant << 20))
+}
+
+/// OCP FP8 E8M0 (unsigned biased exponent, bias 127) → f32.
+#[inline]
+pub fn f8_e8m0_to_f32(e: u8) -> f32 {
+    helium_kernels::e8m0_to_f32(e)
+}
+
+/// Dequantize a row-major `[rows, cols]` OCP FP8 E4M3FN weight tensor using per-`[block, block]` scales.
+pub fn dequant_fp8_e4m3_block(
+    raw: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    block: usize,
+) -> Result<Vec<f32>, String> {
+    if raw.len() != rows * cols {
+        return Err(format!("fp8 dequant: raw len {} != {rows}x{cols}", raw.len()));
+    }
+    let s_rows = rows.div_ceil(block);
+    let s_cols = cols.div_ceil(block);
+    if scales.len() != s_rows * s_cols {
+        return Err(format!(
+            "fp8 dequant: scale len {} != {s_rows}x{s_cols} (block={block})",
+            scales.len()
+        ));
+    }
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let sr = r / block;
+        let row_in = &raw[r * cols..(r + 1) * cols];
+        let row_out = &mut out[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            let sc = scales[sr * s_cols + c / block];
+            row_out[c] = f8_e4m3_to_f32(row_in[c]) * sc;
+        }
+    }
+    Ok(out)
+}
+
 /// Convert raw little-endian bytes of a float dtype to f32.
 pub fn bytes_to_f32(raw: &[u8], dtype: Dtype) -> Result<Vec<f32>, String> {
     Ok(match dtype {
         Dtype::F32 => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
         Dtype::BF16 => raw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
         Dtype::F16 => raw.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+        Dtype::F8E4M3 => raw.iter().map(|&b| f8_e4m3_to_f32(b)).collect(),
+        Dtype::F8E8M0 => raw.iter().map(|&b| f8_e8m0_to_f32(b)).collect(),
         d => return Err(format!("expected float dtype, got {d:?}")),
     })
 }
@@ -377,6 +445,83 @@ impl StCollection {
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.index.keys()
+    }
+
+    fn find_scale_name(&self, weight_name: &str) -> Option<String> {
+        let stem = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+        for cand in [format!("{stem}.scale"), format!("{stem}.weight_scale_inv")] {
+            if self.has(&cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// If `name` is stored as packed OCP MXFP4 (`I8`/`U8` `[rows, cols/2]`) with a sibling `F8_E8M0`/`U8`
+    /// scale tensor (`[rows, cols/32]`), return `Ok(Some((codes, scales)))` without dequantizing.
+    pub fn read_mxfp4_raw(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+        let ti = self.info(name)?.clone();
+        if !matches!(ti.dtype, Dtype::I8 | Dtype::U8) {
+            return Ok(None);
+        }
+        if cols % 32 != 0 || ti.shape != [rows, cols / 2] {
+            return Err(format!(
+                "tensor {name}: packed FP4 shape {:?} incompatible with [{rows}, {cols}]",
+                ti.shape
+            ));
+        }
+        let sname = self
+            .find_scale_name(name)
+            .ok_or_else(|| format!("tensor {name}: missing sibling .scale for packed FP4"))?;
+        let sti = self.info(&sname)?.clone();
+        if !matches!(sti.dtype, Dtype::F8E8M0 | Dtype::U8) || sti.shape != [rows, cols / 32] {
+            return Err(format!(
+                "tensor {sname}: expected F8_E8M0 [{rows}, {}], got {:?} {:?}",
+                cols / 32,
+                sti.dtype,
+                sti.shape
+            ));
+        }
+        let codes = self.file_of(name)?.read_bytes(name)?;
+        let scales = self.file_of(&sname)?.read_bytes(&sname)?;
+        Ok(Some((codes, scales)))
+    }
+
+    /// Read a 2D linear weight `[rows, cols]` as FP32, transparently dequantizing FP8 E4M3FN
+    /// (`[128, 128]` block-scaled with `F8_E8M0`/`F32` `.scale`) and packed MXFP4 (`I8`/`U8` + `F8_E8M0` `.scale`).
+    pub fn read_f32_linear(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+        let ti = self.info(name)?.clone();
+        match ti.dtype {
+            Dtype::F32 | Dtype::F16 | Dtype::BF16 => {
+                if ti.shape != [rows, cols] {
+                    return Err(format!("tensor {name}: expected [{rows}, {cols}], got {:?}", ti.shape));
+                }
+                self.file_of(name)?.read_f32(name)
+            }
+            Dtype::F8E4M3 => {
+                if ti.shape != [rows, cols] {
+                    return Err(format!("tensor {name}: expected [{rows}, {cols}], got {:?}", ti.shape));
+                }
+                let raw = self.file_of(name)?.read_bytes(name)?;
+                let sname = self
+                    .find_scale_name(name)
+                    .ok_or_else(|| format!("tensor {name}: missing sibling .scale for FP8"))?;
+                let scales = self.file_of(&sname)?.read_f32(&sname)?;
+                dequant_fp8_e4m3_block(&raw, &scales, rows, cols, 128)
+            }
+            Dtype::I8 | Dtype::U8 => {
+                let (codes, scales) = self
+                    .read_mxfp4_raw(name, rows, cols)?
+                    .ok_or_else(|| format!("tensor {name}: expected packed MXFP4"))?;
+                Ok(crate::mxfp4::MxFp4Tensor { out_dim: rows, in_dim: cols, codes, scales }.dequantize())
+            }
+            d => Err(format!("tensor {name}: unsupported linear dtype {d:?}")),
+        }
     }
 }
 
@@ -596,5 +741,29 @@ mod tests {
         assert_eq!(f.read_f32("c").unwrap(), vec![2.0, -0.25]);
         assert_eq!(f.info("a").unwrap().offset % 64, 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fp8_e4m3_and_e8m0_conversions() {
+        assert_eq!(Dtype::parse("I8").unwrap(), Dtype::I8);
+        assert_eq!(Dtype::parse("F8_E4M3").unwrap(), Dtype::F8E4M3);
+        assert_eq!(Dtype::parse("F8_E8M0").unwrap(), Dtype::F8E8M0);
+        assert_eq!(f8_e4m3_to_f32(0x00), 0.0);
+        assert_eq!(f8_e4m3_to_f32(0x80).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f8_e4m3_to_f32(0x01), 1.0 / 512.0);
+        assert_eq!(f8_e4m3_to_f32(0x08), 1.0 / 64.0);
+        assert_eq!(f8_e4m3_to_f32(0x38), 1.0);
+        assert_eq!(f8_e4m3_to_f32(0xBC), -1.5);
+        assert_eq!(f8_e4m3_to_f32(0x7E), 448.0);
+        assert_eq!(f8_e4m3_to_f32(0xFE), -448.0);
+        assert!(f8_e4m3_to_f32(0x7F).is_nan());
+        assert!(f8_e4m3_to_f32(0xFF).is_nan());
+        assert_eq!(f8_e8m0_to_f32(127), 1.0);
+        assert_eq!(f8_e8m0_to_f32(128), 2.0);
+        assert_eq!(f8_e8m0_to_f32(126), 0.5);
+        assert!(f8_e8m0_to_f32(255).is_nan());
+        // Block-128 dequant on a small 2x2 matrix (1 scale)
+        let dq = dequant_fp8_e4m3_block(&[0x38, 0xBC, 0x40, 0x00], &[4.0], 2, 2, 128).unwrap();
+        assert_eq!(dq, vec![4.0, -6.0, 8.0, 0.0]);
     }
 }

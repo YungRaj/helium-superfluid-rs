@@ -144,7 +144,7 @@ impl MoeTokenizer {
             ),
         };
         let all_lt = specials.iter().all(|(s, _)| s.starts_with('<'));
-        let digits3 = specials.iter().any(|(s, _)| s == "<|begin_of_text|>");
+        let digits3 = specials.iter().any(|(s, _)| s == "<|begin_of_text|>" || s == "<｜begin▁of▁sentence｜>");
         Self { inner, specials, all_specials_start_with_lt: all_lt, byte_level_hf, digits3 }
     }
 
@@ -286,13 +286,15 @@ pub fn render_tools_system_block(tools_json: &[String]) -> String {
     out
 }
 
-/// Template family: Qwen ChatML or Llama-3 header/eot format.
+/// Template family: Qwen ChatML, Llama-3, or DeepSeek-V4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TemplateFamily {
     #[default]
     ChatMl,
     /// Llama-3 / 3.1 / 3.2 / 3.3 (`<|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>`).
     Llama3,
+    /// DeepSeek-V4 (`<｜begin▁of▁sentence｜>{sys}<｜User｜>{u}<｜Assistant｜><think>...</think>{a}<｜end▁of▁sentence｜>`).
+    DeepSeekV4,
 }
 
 /// Chat template (Qwen ChatML family or Llama-3).
@@ -314,6 +316,10 @@ impl Default for ChatTemplate {
 const LLAMA31_PREAMBLE: &str = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n";
 
 impl ChatTemplate {
+    /// Built-in DeepSeek-V4 template (hybrid thinking; matches `encoding/encoding_dsv4.py`).
+    pub fn deepseek_v4() -> Self {
+        Self { mode: ThinkMode::Hybrid, source: "builtin deepseek-v4".into(), family: TemplateFamily::DeepSeekV4 }
+    }
     /// Detect from a `chat_template` Jinja string (as found in `tokenizer_config.json` or `chat_template.jinja`).
     pub fn from_jinja(t: &str, source: &str) -> Result<Self, String> {
         if t.contains("<|start_header_id|>") && t.contains("<|eot_id|>") {
@@ -361,6 +367,9 @@ impl ChatTemplate {
                 _ => {}
             }
         }
+        if dir.join("encoding").join("encoding_dsv4.py").is_file() {
+            return Ok(Self::deepseek_v4());
+        }
         Ok(Self::default())
     }
 
@@ -373,6 +382,9 @@ impl ChatTemplate {
     pub fn render(&self, msgs: &[Msg], add_generation_prompt: bool, enable_thinking: bool, train_all_assistant: bool) -> Vec<(String, bool)> {
         if self.family == TemplateFamily::Llama3 {
             return self.render_llama3(msgs, add_generation_prompt, train_all_assistant);
+        }
+        if self.family == TemplateFamily::DeepSeekV4 {
+            return self.render_deepseek_v4(msgs, add_generation_prompt, enable_thinking, train_all_assistant);
         }
         let mut seg: Vec<(String, bool)> = Vec::new();
         let mut push = |s: String, t: bool| {
@@ -496,10 +508,105 @@ impl ChatTemplate {
         seg
     }
 
+    /// DeepSeek-V4 rendering (matches `encoding/encoding_dsv4.py` with `drop_thinking=True`):
+    /// `<｜begin▁of▁sentence｜>{system}<｜User｜>{u}<｜Assistant｜><think>...</think>{a}<｜end▁of▁sentence｜>`.
+    /// Earlier assistant turns drop reasoning and emit `</think>` right after `<｜Assistant｜>`.
+    fn render_deepseek_v4(
+        &self,
+        msgs: &[Msg],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+        train_all_assistant: bool,
+    ) -> Vec<(String, bool)> {
+        const BOS: &str = "<｜begin▁of▁sentence｜>";
+        const EOS: &str = "<｜end▁of▁sentence｜>";
+        const USER: &str = "<｜User｜>";
+        const ASST: &str = "<｜Assistant｜>";
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        // Merge consecutive `tool` / `user` messages into user blocks per `merge_tool_messages`.
+        let mut merged: Vec<(&str, String, Option<String>)> = Vec::new();
+        for m in msgs {
+            match m.role.as_str() {
+                "tool" => {
+                    let blk = format!("<tool_result>{}</tool_result>", m.content);
+                    if let Some((r, c, _)) = merged.last_mut().filter(|(r, _, _)| *r == "user_merged") {
+                        c.push_str("\n\n");
+                        c.push_str(&blk);
+                        let _ = r;
+                    } else {
+                        merged.push(("user_merged", blk, None));
+                    }
+                }
+                "user" => {
+                    if let Some((_, c, _)) = merged.last_mut().filter(|(r, _, _)| *r == "user_merged") {
+                        c.push_str("\n\n");
+                        c.push_str(&m.content);
+                    } else {
+                        merged.push(("user", m.content.clone(), None));
+                    }
+                }
+                role => merged.push((role, m.content.clone(), m.reasoning.clone())),
+            }
+        }
+        let last_user_idx = merged
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (r, _, _))| matches!(*r, "user" | "user_merged" | "developer"))
+            .map(|(i, _)| i);
+
+        push(BOS.into(), false);
+        let n = merged.len();
+        for (i, (role, content, reasoning)) in merged.iter().enumerate() {
+            match *role {
+                "system" => push(content.clone(), false),
+                "user" | "user_merged" | "developer" => {
+                    push(format!("{USER}{content}"), false);
+                    let next_is_asst = i + 1 < n && merged[i + 1].0 == "assistant";
+                    let is_last = i + 1 == n;
+                    if next_is_asst || (is_last && add_generation_prompt) {
+                        let open_think = enable_thinking && last_user_idx.is_none_or(|lu| i >= lu);
+                        push(format!("{ASST}{}", if open_think { "<think>" } else { "</think>" }), false);
+                    }
+                }
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    let (mut r_opt, mut body) = (reasoning.clone(), content.clone());
+                    if r_opt.is_none() {
+                        let (r, c) = split_think(content);
+                        if r.is_some() {
+                            r_opt = r;
+                            body = c;
+                        }
+                    }
+                    let keep_think = enable_thinking && last_user_idx.is_none_or(|lu| i > lu);
+                    if keep_think {
+                        let r = r_opt.unwrap_or_default();
+                        push(format!("{r}</think>{body}{EOS}"), trainable);
+                    } else {
+                        push(format!("{body}{EOS}"), trainable);
+                    }
+                }
+                _ => push(content.clone(), false),
+            }
+        }
+        seg
+    }
+
     /// Whether generated text for this prompt starts inside a think block (reasoning first).
     pub fn starts_in_think(&self) -> bool {
-        // hybrid templates: the model itself opens `<think>` (or the prompt already closed an empty block)
-        self.mode == ThinkMode::Always
+        // DeepSeek-V4 prompts emit `<think>` directly when thinking is enabled (`</think>` when disabled);
+        // `ThinkSplitter::new` gates `in_think` on `starts_in_think && enabled`.
+        self.mode == ThinkMode::Always || self.family == TemplateFamily::DeepSeekV4
     }
 }
 
@@ -899,5 +1006,36 @@ mod tests {
     fn split_think_rules() {
         assert_eq!(split_think("<think>\nab\n</think>\n\nC"), (Some("ab".into()), "C".into()));
         assert_eq!(split_think("C"), (None, "C".into()));
+    }
+
+    #[test]
+    fn deepseek_v4_template_matches_golden_fixture() {
+        let tmpl = ChatTemplate::deepseek_v4();
+        let msgs = vec![
+            Msg::new("system", "You are a helpful assistant."),
+            Msg::new("user", "Hello"),
+            Msg {
+                role: "assistant".into(),
+                content: "Hi there! How can I help you?".into(),
+                reasoning: Some("The user said hello, I should greet back.".into()),
+            },
+            Msg::new("user", "What is the capital of France?"),
+            Msg {
+                role: "assistant".into(),
+                content: "The capital of France is Paris.".into(),
+                reasoning: Some("The user asks about the capital of France. It is Paris.".into()),
+            },
+        ];
+        let rendered: String = tmpl.render(&msgs, false, true, false).into_iter().map(|(s, _)| s).collect();
+        assert_eq!(
+            rendered,
+            "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜><think>The user asks about the capital of France. It is Paris.</think>The capital of France is Paris.<｜end▁of▁sentence｜>"
+        );
+        // Generation prompt (no-think)
+        let prompt = tmpl.prompt(&msgs[..2], false);
+        assert_eq!(prompt, "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>");
+        // Generation prompt (think)
+        let prompt_t = tmpl.prompt(&msgs[..2], true);
+        assert_eq!(prompt_t, "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜><think>");
     }
 }

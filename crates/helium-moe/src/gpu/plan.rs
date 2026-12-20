@@ -505,21 +505,31 @@ pub fn deepseek_v4_preset_config(name: &str) -> Option<DeepSeekV4Config> {
 pub fn deepseek_v4_layer_weight_bytes(cfg: &DeepSeekV4Config, li: usize, quant: WeightQuantFormat) -> usize {
     let h = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
-    let qk_d = cfg.qk_head_dim();
+    let hd = cfg.head_dim;
     let hpg = nh / cfg.o_groups;
+    let o_in = cfg.o_inner_dim();
     let qb = |o: usize, i: usize| {
         let (c, s) = quant_bytes(o, i, quant);
         c + s
     };
-    // 2x mHC blocks (base, fn, scale) + 2x RMSNorm (f32)
+    // 2x mHC blocks (base, fn [pdim, m*h], scale) + 2x RMSNorm (f32)
     let pdim = HyperConnection::param_dim(cfg.hc_mult);
-    let mut b = 2 * (pdim + pdim * h + 3) * 4 + 2 * h * 4;
-    // CSA + Lightning Indexer
-    b += qb(cfg.q_lora_rank, h) + cfg.q_lora_rank * 4 + qb(nh * qk_d, cfg.q_lora_rank);
-    b += qb(cfg.head_dim + cfg.qk_rope_head_dim, h) + cfg.head_dim * 4;
-    b += qb(cfg.o_lora_rank, hpg * cfg.head_dim) + qb(h, cfg.o_lora_rank);
-    b += qb(cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank);
-    b += qb(cfg.index_head_dim, h) + qb(cfg.index_n_heads, h);
+    let mut b = 2 * (pdim + pdim * cfg.hc_mult * h + 3) * 4 + 2 * h * 4;
+    // CSA + optional Compressor + optional Lightning Indexer
+    b += nh * 4; // attn_sink
+    b += qb(cfg.q_lora_rank, h) + cfg.q_lora_rank * 4 + qb(nh * hd, cfg.q_lora_rank);
+    b += qb(hd, h) + hd * 4;
+    b += qb(o_in, hpg * hd) + qb(h, o_in);
+    let cr = cfg.compress_ratio(li);
+    if cr > 0 {
+        let cd = if cr == 4 { 2 * hd } else { hd };
+        b += (cr * cd + hd) * 4 + 2 * cd * h * 2;
+    }
+    if cr == 4 {
+        let cd = 2 * cfg.index_head_dim;
+        b += qb(cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank);
+        b += cfg.index_n_heads * h * 2 + (cr * cd + cfg.index_head_dim) * 4 + 2 * cd * h * 2;
+    }
     // MoE: router gate (bf16) + bias (f32) + optional tid2eid (i64) + routed & shared experts
     let (e, im) = (cfg.n_routed_experts, cfg.moe_intermediate_size);
     b += e * h * 2 + e * 4;

@@ -20,7 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_cuda_trainer.cuh").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_cuda_dense_infer.cuh").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_attn_mma.cuh").display());
-    for f in ["helium_qlora.cu", "helium_qlora.cuh", "helium_qlora_api.h", "helium_qlora_ref.h"] {
+    for f in ["helium_qlora.cu", "helium_qlora.cuh", "helium_qlora_api.h", "helium_qlora_ref.h", "helium_fp4.cuh", "helium_stream.h"] {
         println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
     }
     // Qwen3-MoE GPU training runtime (helium_moe_ops.*).

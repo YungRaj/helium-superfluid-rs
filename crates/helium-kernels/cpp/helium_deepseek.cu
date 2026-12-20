@@ -167,6 +167,21 @@ int32_t hsf_ds_csa_attn_bwd(
     return 0;
 }
 
+int32_t hsf_ds_swiglu_clamped_fwd(const float* g, const float* u, float* out, int64_t n, float limit) {
+    (void)g; (void)u; (void)out; (void)n; (void)limit;
+    return 0;
+}
+
+int32_t hsf_ds_swiglu_clamped_bwd(const float* dact, const float* g, const float* u, float* dg, float* du, int64_t n, float limit) {
+    (void)dact; (void)g; (void)u; (void)dg; (void)du; (void)n; (void)limit;
+    return 0;
+}
+
+int32_t hsf_ds_axpy(const float* x, float* y, int64_t n, float alpha) {
+    (void)x; (void)y; (void)n; (void)alpha;
+    return 0;
+}
+
 }  // extern "C"
 
 #else
@@ -185,6 +200,46 @@ int32_t ds_status() {
 }
 cudaStream_t ds_stream() {
     return static_cast<cudaStream_t>(hsf_get_stream());
+}
+
+__global__ void ds_swiglu_clamped_fwd_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                             float* __restrict__ out, int64_t n, float limit) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = g[i];
+    float uv = u[i];
+    if (limit > 0.0f) {
+        gv = fminf(gv, limit);
+        uv = fminf(fmaxf(uv, -limit), limit);
+    }
+    const float s = 1.0f / (1.0f + expf(-gv));
+    out[i] = (gv * s) * uv;
+}
+
+__global__ void ds_swiglu_clamped_bwd_kernel(const float* __restrict__ dact, const float* __restrict__ g,
+                                             const float* __restrict__ u, float* __restrict__ dg,
+                                             float* __restrict__ du, int64_t n, float limit) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g0 = g[i];
+    const float u0 = u[i];
+    const bool has_lim = limit > 0.0f;
+    const bool g_ok = !has_lim || g0 <= limit;
+    const bool u_ok = !has_lim || (u0 >= -limit && u0 <= limit);
+    const float gv = has_lim ? fminf(g0, limit) : g0;
+    const float uv = has_lim ? fminf(fmaxf(u0, -limit), limit) : u0;
+    const float s = 1.0f / (1.0f + expf(-gv));
+    const float si = gv * s;
+    const float dsi = s * (1.0f + gv * (1.0f - s));
+    const float da = dact[i];
+    du[i] = u_ok ? (da * si) : 0.0f;
+    dg[i] = g_ok ? (da * uv * dsi) : 0.0f;
+}
+
+__global__ void ds_axpy_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float alpha) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] += alpha * x[i];
 }
 }  // namespace
 
@@ -400,6 +455,33 @@ int32_t hsf_ds_csa_attn_bwd(
         q_nope, q_rope, k_nope, k_pe, v, out, lse, dout, sparse_idx, sparse_len,
         dq_nope, dq_rope, dk_nope, dk_pe, dv,
         n_q, total_kv, start_pos, n_heads, n_kv_heads, nope_dim, rope_dim, v_dim, index_topk, scale);
+    return ds_status();
+}
+
+int32_t hsf_ds_swiglu_clamped_fwd(const float* g, const float* u, float* out, int64_t n, float limit) {
+    if (!g || !u || !out || n < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n == 0) return 1;
+    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    ds_swiglu_clamped_fwd_kernel<<<blocks, 256, 0, ds_stream()>>>(g, u, out, n, limit);
+    return ds_status();
+}
+
+int32_t hsf_ds_swiglu_clamped_bwd(const float* dact, const float* g, const float* u, float* dg, float* du, int64_t n, float limit) {
+    if (!dact || !g || !u || !dg || !du || n < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n == 0) return 1;
+    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    ds_swiglu_clamped_bwd_kernel<<<blocks, 256, 0, ds_stream()>>>(dact, g, u, dg, du, n, limit);
+    return ds_status();
+}
+
+int32_t hsf_ds_axpy(const float* x, float* y, int64_t n, float alpha) {
+    if (!x || !y || n < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n == 0 || alpha == 0.0f) return 1;
+    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    ds_axpy_kernel<<<blocks, 256, 0, ds_stream()>>>(x, y, n, alpha);
     return ds_status();
 }
 

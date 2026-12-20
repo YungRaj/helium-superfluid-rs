@@ -13,7 +13,7 @@ use crate::deepseek::{
 };
 use crate::deepseek_v4::{
     fake_quant_fp4_e2m1_ue8m0, fake_quant_fp8_e4m3_ue8m0, hadamard_transform,
-    rope_apply_interleaved, rope_apply_interleaved_bwd, rope_cs, rope_inv_freq_yarn, sigmoid, silu,
+    rope_apply_interleaved, rope_apply_interleaved_bwd, rope_cs, sigmoid, silu,
     sqrtsoftplus, sqrtsoftplus_grad, v4_apply_attn_sink_fwd, v4_build_window_indices, v4_pick_name,
     v4_rope_inv_freq_layer, v4_select_indexer_topk, CsaKvCache, CsaLoraLayer, DeepSeekV4Config,
     DeepSeekV4Lora, DeepSeekV4Model, HcHead, HcHeadSaved, HcSaved, HyperConnection, V4Compressor,
@@ -21,7 +21,7 @@ use crate::deepseek_v4::{
 };
 use crate::gpu::backend::{download, upload, Backend, BResult, DPtr, Pod};
 use crate::lora::LoraAdapter;
-use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd};
+use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd};
 use crate::mxfp4::{MxFp4Tensor, MXFP4_BLOCK};
 use crate::nf4::{Nf4Tensor, NF4_BLOCK};
 use crate::st::{bytes_to_bf16, bytes_to_f32, f32_to_bf16, Dtype, StCollection, StFile, StWriter};
@@ -2643,14 +2643,19 @@ fn v3_mla_forward_infer<B: Backend>(
     let mut q_rope = vec![0.0f32; n_tok * nh * rd];
     let mut cos = vec![0.0f32; rd / 2];
     let mut sin = vec![0.0f32; rd / 2];
+    let cs_scale = cfg.rope_cos_sin_scale();
     for t in 0..n_tok {
         rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
+        if cs_scale != 1.0 {
+            for v in &mut cos { *v *= cs_scale; }
+            for v in &mut sin { *v *= cs_scale; }
+        }
         for head in 0..nh {
             let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
             q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
             let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
             qr.copy_from_slice(&src[nope..]);
-            rope_apply(qr, &cos, &sin);
+            rope_apply_interleaved(qr, &cos, &sin);
         }
     }
 
@@ -2661,10 +2666,14 @@ fn v3_mla_forward_infer<B: Backend>(
     let mut k_pe_new = vec![0.0f32; n_tok * rd];
     for t in 0..n_tok {
         rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
+        if cs_scale != 1.0 {
+            for v in &mut cos { *v *= cs_scale; }
+            for v in &mut sin { *v *= cs_scale; }
+        }
         c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
         let kp = &mut k_pe_new[t * rd..(t + 1) * rd];
         kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
-        rope_apply(kp, &cos, &sin);
+        rope_apply_interleaved(kp, &cos, &sin);
     }
     let mut c_kv_new = vec![0.0f32; n_tok * kvr];
     let mut inv = vec![0.0f32; n_tok];
@@ -2694,7 +2703,7 @@ fn v3_mla_forward_infer<B: Backend>(
     let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
     let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv_all, total_kv, kvb_ad, lscale)?;
     let kv_b_stride = nope + vd;
-    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let attn_scale = cfg.attn_scale();
 
     let mut k_nope = vec![0.0f32; total_kv * nh * nope];
     let mut v_all = vec![0.0f32; total_kv * nh * vd];
@@ -2706,13 +2715,12 @@ fn v3_mla_forward_infer<B: Backend>(
         }
     }
     let ctx = {
-        let mut arena = DevArena::new(be);
-        let d_qn = arena.upload_slice(&q_nope)?;
-        let d_qr = if rd > 0 { arena.upload_slice(&q_rope)? } else { 0 };
-        let d_kn = arena.upload_slice(&k_nope)?;
-        let d_kp = if rd > 0 { arena.upload_slice(&k_pe_all)? } else { 0 };
-        let d_v = arena.upload_slice(&v_all)?;
-        let d_out = arena.alloc_typed::<f32>(n_tok * nh * vd)?;
+        let d_qn = scratch.upload_slot(be, 0, &q_nope)?;
+        let d_qr = if rd > 0 { scratch.upload_slot(be, 1, &q_rope)? } else { 0 };
+        let d_kn = scratch.upload_slot(be, 2, &k_nope)?;
+        let d_kp = if rd > 0 { scratch.upload_slot(be, 3, &k_pe_all)? } else { 0 };
+        let d_v = scratch.upload_slot(be, 4, &v_all)?;
+        let d_out = scratch.slot(be, 5, n_tok * nh * vd * 4)?;
         be.ds_csa_attn_fwd(
             d_qn,
             d_qr,
@@ -2866,14 +2874,19 @@ fn v3_layer_forward_train<B: Backend>(
 
     let mut q_nope = vec![0.0f32; n_tok * nh * nope];
     let mut q_rope = vec![0.0f32; n_tok * nh * rd];
+    let cs_scale = cfg.rope_cos_sin_scale();
     for t in 0..n_tok {
         rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        if cs_scale != 1.0 {
+            for v in &mut cos { *v *= cs_scale; }
+            for v in &mut sin { *v *= cs_scale; }
+        }
         for head in 0..nh {
             let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
             q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
             let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
             qr.copy_from_slice(&src[nope..]);
-            rope_apply(qr, &cos, &sin);
+            rope_apply_interleaved(qr, &cos, &sin);
         }
     }
 
@@ -2884,10 +2897,14 @@ fn v3_layer_forward_train<B: Backend>(
     let mut k_pe = vec![0.0f32; n_tok * rd];
     for t in 0..n_tok {
         rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        if cs_scale != 1.0 {
+            for v in &mut cos { *v *= cs_scale; }
+            for v in &mut sin { *v *= cs_scale; }
+        }
         c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
         let kp = &mut k_pe[t * rd..(t + 1) * rd];
         kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
-        rope_apply(kp, &cos, &sin);
+        rope_apply_interleaved(kp, &cos, &sin);
     }
     let mut c_kv = vec![0.0f32; n_tok * kvr];
     let mut c_kv_inv = vec![0.0f32; n_tok];
@@ -2905,7 +2922,7 @@ fn v3_layer_forward_train<B: Backend>(
             v_all[(s * nh + head) * vd..(s * nh + head + 1) * vd].copy_from_slice(&src[nope..]);
         }
     }
-    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let attn_scale = cfg.attn_scale();
     let (ctx, lse) = {
         let mut arena = DevArena::new(be);
         let d_qn = arena.upload_slice(&q_nope)?;
@@ -2963,7 +2980,7 @@ fn v3_layer_backward_train<B: Backend>(
     let vd = cfg.v_head_dim;
     let qk_d = nope + rd;
     let kvr = cfg.kv_lora_rank;
-    let attn_scale = 1.0 / (qk_d as f32).sqrt();
+    let attn_scale = cfg.attn_scale();
     let kv_b_stride = nope + vd;
     let mut cos = vec![0.0f32; rd / 2];
     let mut sin = vec![0.0f32; rd / 2];
@@ -3106,11 +3123,16 @@ fn v3_layer_backward_train<B: Backend>(
     rmsnorm_rows_bwd(&s.c_kv_raw, &layer.kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, kvr, &mut dc_kv_raw);
     let kv_out = kvr + rd;
     let mut dkv_a = vec![0.0f32; n_tok * kv_out];
+    let cs_scale = cfg.rope_cos_sin_scale();
     for t in 0..n_tok {
         rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        if cs_scale != 1.0 {
+            for v in &mut cos { *v *= cs_scale; }
+            for v in &mut sin { *v *= cs_scale; }
+        }
         dkv_a[t * kv_out..t * kv_out + kvr].copy_from_slice(&dc_kv_raw[t * kvr..(t + 1) * kvr]);
         let dkp = &mut dk_pe[t * rd..(t + 1) * rd];
-        rope_apply_bwd(dkp, &cos, &sin);
+        rope_apply_interleaved_bwd(dkp, &cos, &sin);
         dkv_a[t * kv_out + kvr..(t + 1) * kv_out].copy_from_slice(dkp);
     }
     let mut dx_norm1 = vec![0.0f32; n_tok * h];
@@ -3129,9 +3151,13 @@ fn v3_layer_backward_train<B: Backend>(
     let mut dq_full = vec![0.0f32; n_tok * nh * qk_d];
     for t in 0..n_tok {
         rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
+        if cs_scale != 1.0 {
+            for v in &mut cos { *v *= cs_scale; }
+            for v in &mut sin { *v *= cs_scale; }
+        }
         for head in 0..nh {
             let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            rope_apply_bwd(dqr, &cos, &sin);
+            rope_apply_interleaved_bwd(dqr, &cos, &sin);
             let dst = &mut dq_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
             dst[..nope].copy_from_slice(&dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope]);
             dst[nope..].copy_from_slice(dqr);
@@ -3237,7 +3263,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             layers.push(load_v3_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
         }
 
-        let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
+        let rope_inv_freq = cfg.rope_inv_freq();
         Ok(Self {
             be,
             cfg,
@@ -3267,7 +3293,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         for layer in &model.layers {
             layers.push(load_v3_layer_model(&be, &cfg, layer, fmt, &mut allocs)?);
         }
-        let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
+        let rope_inv_freq = cfg.rope_inv_freq();
         Ok(Self {
             be,
             cfg,
@@ -4056,7 +4082,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             });
         }
 
-        let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
+        let rope_inv_freq = cfg.rope_inv_freq();
         let mut runner = Self {
             cfg,
             linear_format,
@@ -4132,7 +4158,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             });
         }
 
-        let rope_inv_freq = rope_inv_freq_yarn(cfg.qk_rope_head_dim, cfg.rope_theta, 1.0, cfg.max_position_embeddings);
+        let rope_inv_freq = cfg.rope_inv_freq();
         let mut runner = Self {
             cfg,
             linear_format: fmt,
@@ -8015,6 +8041,12 @@ mod tests {
             norm_topk_prob: true,
             rms_norm_eps: 1e-6,
             rope_theta: 10000.0,
+            rope_yarn_factor: 1.0,
+            rope_orig_max_pos: 0,
+            rope_beta_fast: 32.0,
+            rope_beta_slow: 1.0,
+            rope_mscale: 1.0,
+            rope_mscale_all_dim: 0.0,
             max_position_embeddings: 512,
             tie_word_embeddings: false,
         }

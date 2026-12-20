@@ -295,6 +295,8 @@ pub enum TemplateFamily {
     Llama3,
     /// DeepSeek-V4 (`<｜begin▁of▁sentence｜>{sys}<｜User｜>{u}<｜Assistant｜><think>...</think>{a}<｜end▁of▁sentence｜>`).
     DeepSeekV4,
+    /// DeepSeek-V2-Lite-Chat (`<｜begin▁of▁sentence｜>{sys}\n\nUser: {u}\n\nAssistant: {a}<｜end▁of▁sentence｜>`).
+    DeepSeekV2,
 }
 
 /// Chat template (Qwen ChatML family or Llama-3).
@@ -324,6 +326,9 @@ impl ChatTemplate {
     pub fn from_jinja(t: &str, source: &str) -> Result<Self, String> {
         if t.contains("<|start_header_id|>") && t.contains("<|eot_id|>") {
             return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::Llama3 });
+        }
+        if t.contains("'User: '") && t.contains("'Assistant:'") {
+            return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::DeepSeekV2 });
         }
         if !t.contains("<|im_start|>") || !t.contains("<|im_end|>") {
             return Err(format!("{source}: chat_template is neither ChatML (<|im_start|>/<|im_end|>) nor Llama-3 (<|start_header_id|>/<|eot_id|>)"));
@@ -385,6 +390,9 @@ impl ChatTemplate {
         }
         if self.family == TemplateFamily::DeepSeekV4 {
             return self.render_deepseek_v4(msgs, add_generation_prompt, enable_thinking, train_all_assistant);
+        }
+        if self.family == TemplateFamily::DeepSeekV2 {
+            return self.render_deepseek_v2(msgs, add_generation_prompt, train_all_assistant);
         }
         let mut seg: Vec<(String, bool)> = Vec::new();
         let mut push = |s: String, t: bool| {
@@ -598,6 +606,33 @@ impl ChatTemplate {
                 }
                 _ => push(content.clone(), false),
             }
+        }
+        seg
+    }
+
+    fn render_deepseek_v2(&self, msgs: &[Msg], add_generation_prompt: bool, train_all_assistant: bool) -> Vec<(String, bool)> {
+        const BOS: &str = "<｜begin▁of▁sentence｜>";
+        const EOS: &str = "<｜end▁of▁sentence｜>";
+        let mut seg = Vec::new();
+        seg.push((BOS.into(), false));
+        let n = msgs.len();
+        for (i, m) in msgs.iter().enumerate() {
+            match m.role.as_str() {
+                "system" => {
+                    if !m.content.is_empty() {
+                        seg.push((format!("{}\n\n", m.content), false));
+                    }
+                }
+                "user" | "developer" => seg.push((format!("User: {}\n\n", m.content), false)),
+                "assistant" => {
+                    seg.push(("Assistant: ".into(), false));
+                    seg.push((format!("{}{EOS}", m.content), train_all_assistant || i + 1 == n));
+                }
+                _ => seg.push((format!("{}\n\n", m.content), false)),
+            }
+        }
+        if add_generation_prompt {
+            seg.push(("Assistant:".into(), false));
         }
         seg
     }

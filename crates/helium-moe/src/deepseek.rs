@@ -5,8 +5,9 @@
 //!
 //! Pure Rust, zero external crates.
 
+use crate::deepseek_v4::{rope_apply_interleaved, rope_apply_interleaved_bwd, rope_inv_freq_yarn_ex};
 use crate::lora::LoraAdapter;
-use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd, rope_apply, rope_apply_bwd};
+use crate::model::{cross_entropy, rmsnorm_rows, rmsnorm_rows_bwd};
 use crate::st::{f32_to_bf16, f32_to_f16, json_str, Dtype, StCollection, StWriter};
 use helium_core::json::{parse_json, JsonValue};
 use helium_core::Rng;
@@ -79,6 +80,12 @@ pub struct DeepSeekV3Config {
     pub norm_topk_prob: bool,
     pub rms_norm_eps: f32,
     pub rope_theta: f64,
+    pub rope_yarn_factor: f64,
+    pub rope_orig_max_pos: usize,
+    pub rope_beta_fast: f64,
+    pub rope_beta_slow: f64,
+    pub rope_mscale: f64,
+    pub rope_mscale_all_dim: f64,
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
 }
@@ -183,6 +190,27 @@ impl DeepSeekV3Config {
         let max_position_embeddings = get_opt(&v, "max_position_embeddings")
             .and_then(|x| x.as_usize())
             .unwrap_or(163840);
+        let rs = v.get("rope_scaling");
+        let is_yarn = rs
+            .and_then(|o| o.get("type").or_else(|| o.get("rope_type")))
+            .and_then(|x| x.as_str())
+            == Some("yarn");
+        let rope_yarn_factor = if is_yarn {
+            rs.and_then(|o| o.get("factor")).and_then(|x| x.as_f64()).unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let rope_orig_max_pos = if is_yarn {
+            rs.and_then(|o| o.get("original_max_position_embeddings"))
+                .and_then(|x| x.as_usize())
+                .unwrap_or(max_position_embeddings)
+        } else {
+            0
+        };
+        let rope_beta_fast = rs.and_then(|o| o.get("beta_fast")).and_then(|x| x.as_f64()).unwrap_or(32.0);
+        let rope_beta_slow = rs.and_then(|o| o.get("beta_slow")).and_then(|x| x.as_f64()).unwrap_or(1.0);
+        let rope_mscale = rs.and_then(|o| o.get("mscale")).and_then(|x| x.as_f64()).unwrap_or(1.0);
+        let rope_mscale_all_dim = rs.and_then(|o| o.get("mscale_all_dim")).and_then(|x| x.as_f64()).unwrap_or(0.0);
         let tie_word_embeddings = get_opt(&v, "tie_word_embeddings")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
@@ -214,6 +242,12 @@ impl DeepSeekV3Config {
             norm_topk_prob,
             rms_norm_eps,
             rope_theta,
+            rope_yarn_factor,
+            rope_orig_max_pos,
+            rope_beta_fast,
+            rope_beta_slow,
+            rope_mscale,
+            rope_mscale_all_dim,
             max_position_embeddings,
             tie_word_embeddings,
         };
@@ -269,6 +303,48 @@ impl DeepSeekV3Config {
     /// Total query/key head dimension (`qk_nope_head_dim + qk_rope_head_dim`).
     pub fn qk_head_dim(&self) -> usize {
         self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+
+    /// DeepSeek-V2/V3 YaRN attention-temperature multiplier (`yarn_get_mscale`).
+    pub fn yarn_mscale(scale: f64, mscale: f64) -> f64 {
+        if scale <= 1.0 {
+            1.0
+        } else {
+            0.1 * mscale * scale.ln() + 1.0
+        }
+    }
+
+    /// Softmax attention scale (`1 / sqrt(qk_head_dim)` times `yarn_mscale(factor, mscale_all_dim)^2` when YaRN is active).
+    pub fn attn_scale(&self) -> f32 {
+        let mut s = (self.qk_head_dim() as f64).powf(-0.5);
+        if self.rope_yarn_factor > 1.0 && self.rope_mscale_all_dim != 0.0 {
+            let m = Self::yarn_mscale(self.rope_yarn_factor, self.rope_mscale_all_dim);
+            s *= m * m;
+        }
+        s as f32
+    }
+
+    /// YaRN inverse frequencies matching `DeepseekV2YarnRotaryEmbedding`.
+    pub fn rope_inv_freq(&self) -> Vec<f32> {
+        let orig = if self.rope_orig_max_pos > 0 { self.rope_orig_max_pos } else { self.max_position_embeddings };
+        rope_inv_freq_yarn_ex(
+            self.qk_rope_head_dim,
+            self.rope_theta,
+            self.rope_yarn_factor,
+            self.rope_beta_fast,
+            self.rope_beta_slow,
+            orig,
+        )
+    }
+
+    /// Extra cos/sin magnitude factor when `rope_mscale != rope_mscale_all_dim`.
+    pub fn rope_cos_sin_scale(&self) -> f32 {
+        if self.rope_yarn_factor > 1.0 {
+            (Self::yarn_mscale(self.rope_yarn_factor, self.rope_mscale)
+                / Self::yarn_mscale(self.rope_yarn_factor, self.rope_mscale_all_dim.max(0.0))) as f32
+        } else {
+            1.0
+        }
     }
 
     /// Whether layer `li` uses the MoE block (rather than the dense SwiGLU MLP).
@@ -412,6 +488,15 @@ impl DeepSeekV3Config {
             Some(r) if r > 0 => r.to_string(),
             _ => "null".to_string(),
         };
+        let rope_scaling_line = if self.rope_yarn_factor > 1.0 {
+            let orig = if self.rope_orig_max_pos > 0 { self.rope_orig_max_pos } else { self.max_position_embeddings };
+            format!(
+                ",\n  \"rope_scaling\": {{\"type\": \"yarn\", \"factor\": {}, \"original_max_position_embeddings\": {}, \"beta_fast\": {}, \"beta_slow\": {}, \"mscale\": {}, \"mscale_all_dim\": {}}}",
+                self.rope_yarn_factor, orig, self.rope_beta_fast, self.rope_beta_slow, self.rope_mscale, self.rope_mscale_all_dim
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"{{
   "architectures": ["{arch}"],
@@ -440,7 +525,7 @@ impl DeepSeekV3Config {
   "rms_norm_eps": {:e},
   "rope_theta": {},
   "max_position_embeddings": {},
-  "tie_word_embeddings": {}
+  "tie_word_embeddings": {}{rope_scaling_line}
 }}
 "#,
             json_str(&self.model_type),
@@ -488,6 +573,7 @@ fn rand_weight(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
     (0..n).map(|_| (rng.next_f32() * 2.0 - 1.0) * scale).collect()
 }
 
+#[allow(dead_code)]
 fn rope_inv_freq(rope_dim: usize, rope_theta: f64) -> Vec<f32> {
     let base = rope_theta as f32;
     (0..rope_dim / 2).map(|i| 1.0 / base.powf((2 * i) as f32 / rope_dim as f32)).collect()
@@ -724,6 +810,8 @@ pub struct MlaLayer {
     pub qk_rope_head_dim: usize,
     pub v_head_dim: usize,
     pub rms_norm_eps: f32,
+    pub attn_scale: f32,
+    pub rope_cs_scale: f32,
     pub rope_inv_freq: Vec<f32>,
     pub q_path: MlaQProj,
     /// `[kv_lora_rank + qk_rope_head_dim, hidden_size]`
@@ -782,7 +870,9 @@ impl MlaLayer {
             qk_rope_head_dim: cfg.qk_rope_head_dim,
             v_head_dim: cfg.v_head_dim,
             rms_norm_eps: cfg.rms_norm_eps,
-            rope_inv_freq: rope_inv_freq(cfg.qk_rope_head_dim, cfg.rope_theta),
+            attn_scale: cfg.attn_scale(),
+            rope_cs_scale: cfg.rope_cos_sin_scale(),
+            rope_inv_freq: cfg.rope_inv_freq(),
             q_path,
             kv_a_proj_with_mqa: rand_weight(rng, kv_a_out * h, scale),
             kv_a_layernorm: vec![1.0; cfg.kv_lora_rank],
@@ -858,14 +948,19 @@ impl MlaLayer {
         let mut q_rope = vec![0.0f32; n_tok * nh * d_rope];
         let mut cos = vec![0.0f32; d_rope / 2];
         let mut sin = vec![0.0f32; d_rope / 2];
+        let cs_scale = self.rope_cs_scale;
         for t in 0..n_tok {
             rope_cs(&self.rope_inv_freq, pos_offset + t, &mut cos, &mut sin);
+            if cs_scale != 1.0 {
+                for v in &mut cos { *v *= cs_scale; }
+                for v in &mut sin { *v *= cs_scale; }
+            }
             for head in 0..nh {
                 let src = &q_full[(t * nh + head) * d_qk..(t * nh + head + 1) * d_qk];
                 q_nope[(t * nh + head) * d_nope..(t * nh + head + 1) * d_nope].copy_from_slice(&src[..d_nope]);
                 let qr = &mut q_rope[(t * nh + head) * d_rope..(t * nh + head + 1) * d_rope];
                 qr.copy_from_slice(&src[d_nope..]);
-                rope_apply(qr, &cos, &sin);
+                rope_apply_interleaved(qr, &cos, &sin);
             }
         }
 
@@ -888,7 +983,11 @@ impl MlaLayer {
             let kp = &mut k_pe_new[t * d_rope..(t + 1) * d_rope];
             kp.copy_from_slice(&row[r_kv..]);
             rope_cs(&self.rope_inv_freq, pos_offset + t, &mut cos, &mut sin);
-            rope_apply(kp, &cos, &sin);
+            if cs_scale != 1.0 {
+                for v in &mut cos { *v *= cs_scale; }
+                for v in &mut sin { *v *= cs_scale; }
+            }
+            rope_apply_interleaved(kp, &cos, &sin);
         }
         let mut c_kv_new = vec![0.0f32; n_tok * r_kv];
         let mut c_kv_inv = vec![0.0f32; n_tok];
@@ -937,7 +1036,7 @@ impl MlaLayer {
         }
 
         // 5. Scaled dot-product causal attention: scale = 1 / sqrt(d_nope + d_rope).
-        let scale = 1.0 / (d_qk as f32).sqrt();
+        let scale = self.attn_scale;
         let mut ctx = vec![0.0f32; n_tok * nh * d_v];
         let mut attn_probs = if save { vec![0.0f32; nh * n_tok * total_seq] } else { Vec::new() };
         let mut scores = vec![0.0f32; total_seq];
@@ -1039,7 +1138,8 @@ impl MlaLayer {
         let d_qk = d_nope + d_rope;
         let d_v = self.v_head_dim;
         let r_kv = self.kv_lora_rank;
-        let scale = 1.0 / (d_qk as f32).sqrt();
+        let scale = self.attn_scale;
+        let cs_scale = self.rope_cs_scale;
 
         // 6. o_proj backward
         let mut dctx = vec![0.0f32; n_tok * nh * d_v];
@@ -1136,7 +1236,11 @@ impl MlaLayer {
         let mut dkv_a = vec![0.0f32; n_tok * kv_a_dim];
         for t in 0..n_tok {
             rope_cs(&self.rope_inv_freq, t, &mut cos, &mut sin);
-            rope_apply_bwd(&mut dk_pe[t * d_rope..(t + 1) * d_rope], &cos, &sin);
+            if cs_scale != 1.0 {
+                for v in &mut cos { *v *= cs_scale; }
+                for v in &mut sin { *v *= cs_scale; }
+            }
+            rope_apply_interleaved_bwd(&mut dk_pe[t * d_rope..(t + 1) * d_rope], &cos, &sin);
             dkv_a[t * kv_a_dim..t * kv_a_dim + r_kv].copy_from_slice(&dc_kv_raw[t * r_kv..(t + 1) * r_kv]);
             dkv_a[t * kv_a_dim + r_kv..(t + 1) * kv_a_dim].copy_from_slice(&dk_pe[t * d_rope..(t + 1) * d_rope]);
         }
@@ -1157,9 +1261,13 @@ impl MlaLayer {
         let mut dq_full = vec![0.0f32; n_tok * nh * d_qk];
         for t in 0..n_tok {
             rope_cs(&self.rope_inv_freq, t, &mut cos, &mut sin);
+            if cs_scale != 1.0 {
+                for v in &mut cos { *v *= cs_scale; }
+                for v in &mut sin { *v *= cs_scale; }
+            }
             for head in 0..nh {
                 let dqr = &mut dq_rope[(t * nh + head) * d_rope..(t * nh + head + 1) * d_rope];
-                rope_apply_bwd(dqr, &cos, &sin);
+                rope_apply_interleaved_bwd(dqr, &cos, &sin);
                 let dst = &mut dq_full[(t * nh + head) * d_qk..(t * nh + head + 1) * d_qk];
                 dst[..d_nope].copy_from_slice(&dq_nope[(t * nh + head) * d_nope..(t * nh + head + 1) * d_nope]);
                 dst[d_nope..].copy_from_slice(dqr);
@@ -1703,7 +1811,7 @@ impl DeepSeekV3Model {
             embed_tokens.clone()
         };
 
-        let inv_freq = rope_inv_freq(cfg.qk_rope_head_dim, cfg.rope_theta);
+        let inv_freq = cfg.rope_inv_freq();
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
 
         for l in 0..cfg.num_hidden_layers {
@@ -1740,6 +1848,8 @@ impl DeepSeekV3Model {
                 qk_rope_head_dim: cfg.qk_rope_head_dim,
                 v_head_dim: cfg.v_head_dim,
                 rms_norm_eps: cfg.rms_norm_eps,
+                attn_scale: cfg.attn_scale(),
+                rope_cs_scale: cfg.rope_cos_sin_scale(),
                 rope_inv_freq: inv_freq.clone(),
                 q_path,
                 kv_a_proj_with_mqa,
@@ -2264,6 +2374,12 @@ mod tests {
             norm_topk_prob: true,
             rms_norm_eps: 1e-6,
             rope_theta: 10000.0,
+            rope_yarn_factor: 1.0,
+            rope_orig_max_pos: 0,
+            rope_beta_fast: 32.0,
+            rope_beta_slow: 1.0,
+            rope_mscale: 1.0,
+            rope_mscale_all_dim: 0.0,
             max_position_embeddings: 1024,
             tie_word_embeddings: false,
         }

@@ -13,7 +13,7 @@ use helium_core::json::{parse_json, JsonValue};
 use helium_core::vision::{decode_base64, RgbImage, VisionConfig, VisionEncoder};
 use helium_core::{RagIndex, Rng, SamplerConfig};
 use helium_moe::deepseek::DeepSeekV3Model;
-use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner};
+use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner};
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gpu::{Backend, HostBackend, Input};
 use helium_moe::{LinearFormat, LoraSet};
@@ -1427,19 +1427,72 @@ impl DsQuantHandle {
         adapters: Vec<(String, std::path::PathBuf)>,
         prefix_cache_mb: usize,
     ) -> Result<Self, String> {
+        Self::spawn_v3_with_backend(path, adapters, prefix_cache_mb, vec![0], None, LinearFormat::F32, || {
+            Ok(HostBackend::new(1))
+        })
+    }
+
+    /// Spawn a DeepSeek-V2/V3 worker on any `Backend` (single-device or multi-GPU GPipe when `devices.len() > 1`).
+    pub fn spawn_v3_with_backend<B: helium_moe::gpu::Backend + 'static>(
+        path: std::path::PathBuf,
+        adapters: Vec<(String, std::path::PathBuf)>,
+        prefix_cache_mb: usize,
+        devices: Vec<usize>,
+        split: Option<Vec<usize>>,
+        fmt: LinearFormat,
+        mut make_backend: impl FnMut() -> Result<B, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        enum V3Runner<B: helium_moe::gpu::Backend> {
+            Single(DeepSeekV3BackendRunner<B>),
+            Pipe(DeepSeekV3PipeRunner<B>),
+        }
         let (rtx, rrx) = channel();
         let (jtx, jrx) = channel::<DsQuantReq>();
         let worker = std::thread::spawn(move || {
-            let loaded = if path.is_dir() {
-                DeepSeekV3BackendRunner::load_hf_dir(HostBackend::new(1), &path, LinearFormat::F32)
+            let loaded: Result<V3Runner<B>, String> = if devices.len() > 1 {
+                let mut bes = Vec::with_capacity(devices.len());
+                for _ in 0..devices.len() {
+                    match make_backend() {
+                        Ok(b) => bes.push(b),
+                        Err(e) => {
+                            let _ = rtx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                if path.is_dir() {
+                    DeepSeekV3PipeRunner::from_hf_dir_sharded_with_devices(&path, fmt, bes, &devices, split.as_deref(), 0, 0.0, 42)
+                        .map(V3Runner::Pipe)
+                } else {
+                    DeepSeekV3PipeRunner::from_hsfq_sharded_with_devices(&path, bes, &devices, split.as_deref(), 0, 0.0, 42)
+                        .map(V3Runner::Pipe)
+                }
             } else {
-                DeepSeekV3BackendRunner::load_hsfq(HostBackend::new(1), &path)
+                let be = match make_backend() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = rtx.send(Err(e));
+                        return;
+                    }
+                };
+                if path.is_dir() {
+                    DeepSeekV3BackendRunner::load_hf_dir(be, &path, fmt).map(V3Runner::Single)
+                } else {
+                    DeepSeekV3BackendRunner::load_hsfq(be, &path).map(V3Runner::Single)
+                }
             };
             let mut runner = match loaded {
                 Ok(mut r) => {
-                    r.set_prefix_cache_mb(prefix_cache_mb);
+                    match &mut r {
+                        V3Runner::Single(x) => x.set_prefix_cache_mb(prefix_cache_mb),
+                        V3Runner::Pipe(x) => x.set_prefix_cache_mb(prefix_cache_mb),
+                    }
                     for (name, apath) in &adapters {
-                        match r.register_lora_adapter(name, apath) {
+                        let reg = match &mut r {
+                            V3Runner::Single(x) => x.register_lora_adapter(name, apath),
+                            V3Runner::Pipe(x) => x.register_lora_adapter(name, apath),
+                        };
+                        match reg {
                             Ok(id) => {
                                 eprintln!(
                                     "[moe serve] registered DeepSeek-V3 LoRA adapter '{name}' (id={id}) from {}",
@@ -1453,20 +1506,34 @@ impl DsQuantHandle {
                         }
                     }
                     if !adapters.is_empty() {
-                        if let Err(e) = r.select_lora_adapter(None) {
+                        let sel = match &mut r {
+                            V3Runner::Single(x) => x.select_lora_adapter(None),
+                            V3Runner::Pipe(x) => x.select_lora_adapter(None),
+                        };
+                        if let Err(e) = sel {
                             let _ = rtx.send(Err(e));
                             return;
                         }
                     }
-                    let registered = r.registered_adapters();
-                    let _ = rtx.send(Ok((
-                        r.cfg.vocab_size,
-                        r.cfg.hidden_size,
-                        r.cfg.model_type.clone(),
-                        r.cfg.kv_compression_ratio(),
-                        r.cfg.max_position_embeddings,
-                        registered,
-                    )));
+                    let info = match &r {
+                        V3Runner::Single(x) => (
+                            x.cfg.vocab_size,
+                            x.cfg.hidden_size,
+                            x.cfg.model_type.clone(),
+                            x.cfg.kv_compression_ratio(),
+                            x.cfg.max_position_embeddings,
+                            x.registered_adapters(),
+                        ),
+                        V3Runner::Pipe(x) => (
+                            x.cfg.vocab_size,
+                            x.cfg.hidden_size,
+                            x.cfg.model_type.clone(),
+                            x.cfg.kv_compression_ratio(),
+                            x.cfg.max_position_embeddings,
+                            x.registered_adapters(),
+                        ),
+                    };
+                    let _ = rtx.send(Ok(info));
                     r
                 }
                 Err(e) => {
@@ -1475,8 +1542,16 @@ impl DsQuantHandle {
                 }
             };
             while let Ok(req) = jrx.recv() {
-                if !runner.registered_adapters().is_empty() || req.adapter.is_some() {
-                    if let Err(e) = runner.select_lora_adapter(req.adapter.as_deref()) {
+                let has_adapters = match &runner {
+                    V3Runner::Single(x) => !x.registered_adapters().is_empty(),
+                    V3Runner::Pipe(x) => !x.registered_adapters().is_empty(),
+                };
+                if has_adapters || req.adapter.is_some() {
+                    let sel = match &mut runner {
+                        V3Runner::Single(x) => x.select_lora_adapter(req.adapter.as_deref()),
+                        V3Runner::Pipe(x) => x.select_lora_adapter(req.adapter.as_deref()),
+                    };
+                    if let Err(e) = sel {
                         let _ = req.tx.send(Err(e));
                         continue;
                     }
@@ -1490,7 +1565,7 @@ impl DsQuantHandle {
                 };
                 let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
                 let mut done_delim = false;
-                let res = runner.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, |tok| {
+                let cb = |tok: u32| {
                     if done_delim {
                         return;
                     }
@@ -1503,7 +1578,11 @@ impl DsQuantHandle {
                         }
                     }
                     let _ = req.tx.send(Ok(Some(tok)));
-                });
+                };
+                let res = match &mut runner {
+                    V3Runner::Single(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                    V3Runner::Pipe(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                };
                 match res {
                     Ok(_) => { let _ = req.tx.send(Ok(None)); }
                     Err(e) => { let _ = req.tx.send(Err(e)); }

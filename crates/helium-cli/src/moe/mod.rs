@@ -288,6 +288,12 @@ pub fn write_deepseek_fixture(dir: &Path, v2_lite: bool, seed: u64) -> Result<()
         norm_topk_prob: true,
         rms_norm_eps: 1e-6,
         rope_theta: 10000.0,
+        rope_yarn_factor: 1.0,
+        rope_orig_max_pos: 0,
+        rope_beta_fast: 32.0,
+        rope_beta_slow: 1.0,
+        rope_mscale: 1.0,
+        rope_mscale_all_dim: 0.0,
         max_position_embeddings: 1024,
         tie_word_embeddings: false,
     };
@@ -821,11 +827,22 @@ fn load_deepseek_bundle_with_options(
         };
         serve::DeepSeekServeModel::Quant(handle)
     } else {
-        serve::DeepSeekServeModel::Quant(serve::DsQuantHandle::spawn_v3_with_options(
-            o.model.clone(),
-            adapters,
-            prefix_cache_mb,
-        )?)
+        let handle = match o.backend.as_str() {
+            "cuda" => spawn_v3_cuda(o, adapters, prefix_cache_mb)?,
+            _ => {
+                let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
+                serve::DsQuantHandle::spawn_v3_with_backend(
+                    o.model.clone(),
+                    adapters,
+                    prefix_cache_mb,
+                    o.devices.clone(),
+                    o.split.clone(),
+                    o.quant,
+                    move || Ok(HostBackend::new(nd)),
+                )?
+            }
+        };
+        serve::DeepSeekServeModel::Quant(handle)
     };
 
     if tok.vocab_size() > model.vocab_size() {
@@ -1496,6 +1513,32 @@ fn dispatch_deepseek_trainer<C: WithDeepSeekTrainer>(o: &ModelOpts, c: C) -> Res
         "cuda" => dispatch_deepseek_trainer_cuda(o, c),
         b => Err(format!("unknown --backend '{b}' (cpu | cuda)")),
     }
+}
+
+#[cfg(feature = "cuda")]
+fn spawn_v3_cuda(
+    o: &ModelOpts,
+    adapters: Vec<(String, PathBuf)>,
+    prefix_cache_mb: usize,
+) -> Result<serve::DsQuantHandle, String> {
+    serve::DsQuantHandle::spawn_v3_with_backend(
+        o.model.clone(),
+        adapters,
+        prefix_cache_mb,
+        o.devices.clone(),
+        o.split.clone(),
+        o.quant,
+        helium_moe::gpu::cuda::CudaBackend::new,
+    )
+}
+
+#[cfg(not(feature = "cuda"))]
+fn spawn_v3_cuda(
+    _: &ModelOpts,
+    _: Vec<(String, PathBuf)>,
+    _: usize,
+) -> Result<serve::DsQuantHandle, String> {
+    Err("this helium binary was built without CUDA; rebuild with `cargo build --release --features cuda` or use --backend cpu".into())
 }
 
 #[cfg(feature = "cuda")]

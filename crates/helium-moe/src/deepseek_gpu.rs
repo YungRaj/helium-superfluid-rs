@@ -15,7 +15,7 @@ use crate::deepseek_v4::{
     fake_quant_fp4_e2m1_ue8m0, fake_quant_fp8_e4m3_ue8m0, hadamard_transform,
     rope_apply_interleaved, rope_apply_interleaved_bwd, rope_cs, sigmoid, silu,
     sqrtsoftplus, sqrtsoftplus_grad, v4_apply_attn_sink_fwd, v4_build_window_indices, v4_pick_name,
-    v4_rope_inv_freq_layer, v4_select_indexer_topk, CsaKvCache, CsaLoraLayer, DeepSeekV4Config,
+    v4_rope_inv_freq_layer, v4_select_indexer_topk, v4_select_indexer_topk_prefill, CsaKvCache, CsaLoraLayer, DeepSeekV4Config,
     DeepSeekV4Lora, DeepSeekV4Model, HcHead, HcHeadSaved, HcSaved, HyperConnection, V4Compressor,
     V4CompressorSaved, V4ScoringFunc,
 };
@@ -5458,24 +5458,18 @@ fn v4_csa_forward_infer<B: Backend>(
         for t in 0..n_tok {
             let mut sel = Vec::new();
             v4_build_window_indices(win, t, false, &mut sel);
-            if cr > 0 {
+            if cr > 0 && (q_idx.is_none() || w_idx.is_none()) {
                 let avail = (t + 1) / cr;
-                if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
-                    let ih = cfg.index_n_heads;
-                    let id = cfg.index_head_dim;
-                    v4_select_indexer_topk(
-                        &qi[t * ih * id..(t + 1) * ih * id],
-                        &wi[t * ih..(t + 1) * ih],
-                        &k_idx_all,
-                        avail, ih, id, cfg.index_topk, off, &mut sel,
-                    );
-                } else {
-                    for c_i in 0..avail {
-                        sel.push(off + c_i);
-                    }
-                }
+                sel.extend(off..off + avail);
             }
             sels.push(sel);
+        }
+        if cr > 0 {
+            if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
+                v4_select_indexer_topk_prefill(
+                    qi, wi, &k_idx_all, cr, cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk, off, &mut sels,
+                );
+            }
         }
         (kv_cat, sels)
     } else {
@@ -5917,24 +5911,18 @@ fn v4_layer_forward_train<B: Backend>(
     for t in 0..n_tok {
         let mut sel = Vec::new();
         v4_build_window_indices(win, t, false, &mut sel);
-        if cr > 0 {
+        if cr > 0 && (q_idx.is_none() || w_idx.is_none()) {
             let avail = (t + 1) / cr;
-            if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
-                let ih = cfg.index_n_heads;
-                let id = cfg.index_head_dim;
-                v4_select_indexer_topk(
-                    &qi[t * ih * id..(t + 1) * ih * id],
-                    &wi[t * ih..(t + 1) * ih],
-                    &k_idx_all,
-                    avail, ih, id, cfg.index_topk, off, &mut sel,
-                );
-            } else {
-                for c_i in 0..avail {
-                    sel.push(off + c_i);
-                }
-            }
+            sel.extend(off..off + avail);
         }
         sels.push(sel);
+    }
+    if cr > 0 {
+        if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
+            v4_select_indexer_topk_prefill(
+                qi, wi, &k_idx_all, cr, cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk, off, &mut sels,
+            );
+        }
     }
     let (sparse_idx, sparse_len, max_k) = pack_v4_sparse_indices(&sels);
     let total_kv = n_tok + n_comp;

@@ -2036,7 +2036,47 @@ pub(crate) fn v4_build_window_indices(win: usize, pos_q: usize, is_decode: bool,
     }
 }
 
-/// Select top-`index_topk` compressed KV indices in `0..n_comp` using the Lightning Indexer
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn v4_indexer_select_from_dots(
+    dots_t: &[f32],
+    w_idx_row: &[f32],
+    stride: usize,
+    n_comp: usize,
+    ih: usize,
+    index_topk: usize,
+    offset: usize,
+    scores: &mut Vec<f32>,
+    ranked: &mut Vec<(usize, f32)>,
+    out: &mut Vec<usize>,
+) {
+    scores.clear();
+    scores.resize(n_comp, 0.0);
+    for h in 0..ih {
+        let wh = w_idx_row[h];
+        let row = &dots_t[h * stride..h * stride + n_comp];
+        for c in 0..n_comp {
+            let d = row[c];
+            if d > 0.0 {
+                scores[c] += wh * d;
+            }
+        }
+    }
+    ranked.clear();
+    ranked.extend(scores.iter().copied().enumerate());
+    let cmp = |a: &(usize, f32), b: &(usize, f32)| {
+        b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0))
+    };
+    ranked.select_nth_unstable_by(index_topk, cmp);
+    ranked.truncate(index_topk);
+    ranked.sort_by(cmp);
+    out.reserve(index_topk);
+    for &(c, _) in ranked.iter() {
+        out.push(offset + c);
+    }
+}
+
+/// Select the top-`index_topk` compressed blocks for a single query token via the Lightning Indexer
 /// (`sum_h relu(q_idx[h] . k_idx[c]) * w_idx[h]`), appending `c + offset` to `out`.
 pub(crate) fn v4_select_indexer_topk(
     q_idx_row: &[f32],
@@ -2053,31 +2093,119 @@ pub(crate) fn v4_select_indexer_topk(
         return;
     }
     if index_topk == 0 || n_comp <= index_topk {
-        for c in 0..n_comp {
-            out.push(offset + c);
-        }
+        out.extend(offset..offset + n_comp);
         return;
     }
-    let mut scores: Vec<(usize, f32)> = Vec::with_capacity(n_comp);
-    for c in 0..n_comp {
-        let kc = &k_idx_all[c * id..(c + 1) * id];
-        let mut total = 0.0f32;
-        for h in 0..ih {
-            let qh = &q_idx_row[h * id..(h + 1) * id];
-            let mut dot = 0.0f32;
-            for d in 0..id {
-                dot += qh[d] * kc[d];
-            }
-            if dot > 0.0 {
-                total += w_idx_row[h] * dot;
-            }
-        }
-        scores.push((c, total));
+    let mut dots = vec![0.0f32; ih * n_comp];
+    sgemm(false, true, ih, n_comp, id, 1.0, q_idx_row, &k_idx_all[..n_comp * id], 0.0, &mut dots);
+    let mut scores = Vec::with_capacity(n_comp);
+    let mut ranked = Vec::with_capacity(n_comp);
+    v4_indexer_select_from_dots(&dots, w_idx_row, n_comp, n_comp, ih, index_topk, offset, &mut scores, &mut ranked, out);
+}
+
+/// Batched Lightning Indexer top-k selection for prefill: appends compressed block indices
+/// (`c + offset`) into `sels[t]` for each `t in 0..sels.len()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v4_select_indexer_topk_prefill(
+    q_idx: &[f32],
+    w_idx: &[f32],
+    k_idx_all: &[f32],
+    cr: usize,
+    ih: usize,
+    id: usize,
+    index_topk: usize,
+    offset: usize,
+    sels: &mut [Vec<usize>],
+) {
+    let n_tok = sels.len();
+    if cr == 0 || n_tok == 0 {
+        return;
     }
-    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
-    scores.truncate(index_topk);
-    for (c, _) in scores {
-        out.push(offset + c);
+    let t_start = if index_topk == 0 {
+        n_tok
+    } else {
+        (index_topk + 1).saturating_mul(cr).saturating_sub(1).min(n_tok)
+    };
+    for (t, sel) in sels[..t_start].iter_mut().enumerate() {
+        let avail = (t + 1) / cr;
+        sel.extend(offset..offset + avail);
+    }
+    if t_start >= n_tok {
+        return;
+    }
+    const CHUNK_T: usize = 64;
+    let mut dots = Vec::new();
+    let max_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut ts = t_start;
+    while ts < n_tok {
+        let te = (ts + CHUNK_T).min(n_tok);
+        let ct = te - ts;
+        let max_avail = te / cr;
+        let rows = ct * ih;
+        dots.resize(rows * max_avail, 0.0);
+        sgemm(
+            false,
+            true,
+            rows,
+            max_avail,
+            id,
+            1.0,
+            &q_idx[ts * ih * id..te * ih * id],
+            &k_idx_all[..max_avail * id],
+            0.0,
+            &mut dots,
+        );
+        let n_threads = max_threads.min(ct);
+        if n_threads <= 1 || ct < 4 {
+            let mut scores = Vec::with_capacity(max_avail);
+            let mut ranked = Vec::with_capacity(max_avail);
+            for (lt, sel) in sels[ts..te].iter_mut().enumerate() {
+                let t = ts + lt;
+                let avail = (t + 1) / cr;
+                v4_indexer_select_from_dots(
+                    &dots[lt * ih * max_avail..(lt + 1) * ih * max_avail],
+                    &w_idx[t * ih..(t + 1) * ih],
+                    max_avail,
+                    avail,
+                    ih,
+                    index_topk,
+                    offset,
+                    &mut scores,
+                    &mut ranked,
+                    sel,
+                );
+            }
+        } else {
+            let per = (ct + n_threads - 1) / n_threads;
+            let dots_ref = dots.as_slice();
+            std::thread::scope(|scope| {
+                for (bi, slice) in sels[ts..te].chunks_mut(per).enumerate() {
+                    let base_lt = bi * per;
+                    scope.spawn(move || {
+                        let mut scores = Vec::with_capacity(max_avail);
+                        let mut ranked = Vec::with_capacity(max_avail);
+                        for (k, sel) in slice.iter_mut().enumerate() {
+                            let lt = base_lt + k;
+                            let t = ts + lt;
+                            let avail = (t + 1) / cr;
+                            v4_indexer_select_from_dots(
+                                &dots_ref[lt * ih * max_avail..(lt + 1) * ih * max_avail],
+                                &w_idx[t * ih..(t + 1) * ih],
+                                max_avail,
+                                avail,
+                                ih,
+                                index_topk,
+                                offset,
+                                &mut scores,
+                                &mut ranked,
+                                sel,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        ts = te;
     }
 }
 
@@ -2429,29 +2557,26 @@ impl CsaLayer {
             for t in 0..n_tok {
                 let mut sel = Vec::new();
                 v4_build_window_indices(win, t, false, &mut sel);
-                if self.compress_ratio > 0 {
+                if self.compress_ratio > 0 && (q_idx.is_none() || w_idx.is_none()) {
                     let avail = (t + 1) / self.compress_ratio;
-                    if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
-                        let ih = self.index_n_heads;
-                        let id = self.index_head_dim;
-                        v4_select_indexer_topk(
-                            &qi[t * ih * id..(t + 1) * ih * id],
-                            &wi[t * ih..(t + 1) * ih],
-                            &k_idx_all,
-                            avail,
-                            ih,
-                            id,
-                            self.index_topk,
-                            off,
-                            &mut sel,
-                        );
-                    } else {
-                        for c in 0..avail {
-                            sel.push(off + c);
-                        }
-                    }
+                    sel.extend(off..off + avail);
                 }
                 sels.push(sel);
+            }
+            if self.compress_ratio > 0 {
+                if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
+                    v4_select_indexer_topk_prefill(
+                        qi,
+                        wi,
+                        &k_idx_all,
+                        self.compress_ratio,
+                        self.index_n_heads,
+                        self.index_head_dim,
+                        self.index_topk,
+                        off,
+                        &mut sels,
+                    );
+                }
             }
             (kv_cat, nc, off, sels)
         } else {

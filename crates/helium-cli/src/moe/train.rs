@@ -408,23 +408,31 @@ pub fn dpo<B: Backend>(eng: &mut Engine<B>, c: &DpoCfg, pairs: &[DpoPair]) -> Re
     if pairs.is_empty() {
         return Err("no DPO pairs".into());
     }
-    // reference sequence log-probs, computed once
+    // Shuffle pair order before precomputing reference log-probs so we only
+    // score pairs that the scheduled steps will actually visit.
+    let total_pairs_usize = c.pairs.max(1).saturating_mul(c.grad_accum.max(1));
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    let mut rng = SplitMix(c.opt.seed ^ 0xD90);
+    rng.shuffle(&mut order);
+    let needed = c.opt.steps.saturating_mul(total_pairs_usize).min(pairs.len());
+    // reference sequence log-probs, computed once for scheduled pairs
     let t0 = Instant::now();
     if c.ref_base {
         eng.model.set_lora_enabled(false);
     }
-    let mut ref_lp: Vec<(f64, f64)> = Vec::with_capacity(pairs.len());
-    let refs: Vec<&DpoPair> = pairs.iter().collect();
-    for chunk in refs.chunks(c.pairs.max(1)) {
-        let b = pad_rows(&pair_rows(chunk, c.seq), eng.pad_id, None);
+    let mut ref_lp: Vec<Option<(f64, f64)>> = vec![None; pairs.len()];
+    for idx_chunk in order[..needed].chunks(c.pairs.max(1)) {
+        let chunk: Vec<&DpoPair> = idx_chunk.iter().map(|&i| &pairs[i]).collect();
+        let b = pad_rows(&pair_rows(&chunk, c.seq), eng.pad_id, None);
         let s = seq_logps(eng, &b)?;
-        for k in 0..chunk.len() {
-            ref_lp.push((s[2 * k], s[2 * k + 1]));
+        for (k, &i) in idx_chunk.iter().enumerate() {
+            ref_lp[i] = Some((s[2 * k], s[2 * k + 1]));
         }
     }
     eng.model.set_lora_enabled(true);
     println!(
-        "[dpo] {} pairs | reference = {} ({:.1}s) | beta {} | {} pairs x accum {} | steps {}",
+        "[dpo] {}/{} pairs | reference = {} ({:.1}s) | beta {} | {} pairs x accum {} | steps {}",
+        needed,
         pairs.len(),
         if c.ref_base { "LoRA disabled" } else { "initial policy" },
         t0.elapsed().as_secs_f64(),
@@ -433,9 +441,6 @@ pub fn dpo<B: Backend>(eng: &mut Engine<B>, c: &DpoCfg, pairs: &[DpoPair]) -> Re
         c.grad_accum,
         c.opt.steps
     );
-    let mut order: Vec<usize> = (0..pairs.len()).collect();
-    let mut rng = SplitMix(c.opt.seed ^ 0xD90);
-    rng.shuffle(&mut order);
     let mut cursor = 0;
     let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "dpo")?;
     let mut rep = DpoReport::default();
@@ -456,7 +461,8 @@ pub fn dpo<B: Backend>(eng: &mut Engine<B>, c: &DpoCfg, pairs: &[DpoPair]) -> Re
             let ps: Vec<&DpoPair> = idx.iter().map(|&i| &pairs[i]).collect();
             let b = pad_rows(&pair_rows(&ps, c.seq), eng.pad_id, None);
             let (rows, seq) = (b.rows, b.seq);
-            let refs: Vec<(f64, f64)> = idx.iter().map(|&i| ref_lp[i]).collect();
+            let refs: Vec<(f64, f64)> =
+                idx.iter().map(|&i| ref_lp[i].expect("reference logprob precomputed")).collect();
             let (beta, ls) = (c.beta, c.label_smoothing);
             let mut stats = (0.0, 0.0, 0.0, 0.0, 0.0);
             let mut hook = |lp: &[f32]| -> (f32, Vec<f32>) {
@@ -1222,25 +1228,33 @@ pub fn dpo_deepseek<B: Backend>(
     if pairs.is_empty() {
         return Err("no DPO pairs".into());
     }
+    let total_pairs = c.pairs.max(1).saturating_mul(c.grad_accum.max(1));
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    let mut rng = SplitMix(c.opt.seed ^ 0xD90);
+    rng.shuffle(&mut order);
+    let needed = c.opt.steps.saturating_mul(total_pairs).min(pairs.len());
     let t0 = Instant::now();
     if c.ref_base {
         trainer.set_lora_enabled(false);
     }
-    let mut encoded: Vec<(Vec<u32>, Vec<i32>, Vec<u32>, Vec<i32>, f64, f64)> = Vec::with_capacity(pairs.len());
-    for p in pairs {
+    let mut encoded: Vec<Option<(Vec<u32>, Vec<i32>, Vec<u32>, Vec<i32>, f64, f64)>> =
+        vec![None; pairs.len()];
+    for &i in &order[..needed] {
+        let p = &pairs[i];
         let (ct, cg) = example_row(&p.chosen, c.seq);
         let (rt, rg) = example_row(&p.rejected, c.seq);
         let (_, lpc) = trainer.forward_logits_and_logprobs(&ct, &cg)?;
         let (_, lpr) = trainer.forward_logits_and_logprobs(&rt, &rg)?;
         let ref_c: f64 = lpc.iter().map(|&x| x as f64).sum();
         let ref_r: f64 = lpr.iter().map(|&x| x as f64).sum();
-        encoded.push((ct, cg, rt, rg, ref_c, ref_r));
+        encoded[i] = Some((ct, cg, rt, rg, ref_c, ref_r));
     }
     trainer.set_lora_enabled(true);
     println!(
-        "[dpo deepseek] model={} stages={} | {} pairs | ref={} ({:.1}s) | beta {} | {} pairs x accum {} | steps {}",
+        "[dpo deepseek] model={} stages={} | {}/{} pairs | ref={} ({:.1}s) | beta {} | {} pairs x accum {} | steps {}",
         trainer.model_type(),
         trainer.stage_count(),
+        needed,
         pairs.len(),
         if c.ref_base { "LoRA disabled" } else { "initial policy" },
         t0.elapsed().as_secs_f64(),
@@ -1250,13 +1264,9 @@ pub fn dpo_deepseek<B: Backend>(
         c.opt.steps
     );
 
-    let mut order: Vec<usize> = (0..encoded.len()).collect();
-    let mut rng = SplitMix(c.opt.seed ^ 0xD90);
-    rng.shuffle(&mut order);
     let mut cursor = 0usize;
     let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "dpo")?;
     let mut rep = DpoReport::default();
-    let total_pairs = (c.pairs.max(1) * c.grad_accum.max(1)).max(1);
 
     for step in 0..c.opt.steps {
         let mut idx = Vec::with_capacity(total_pairs);
@@ -1271,7 +1281,7 @@ pub fn dpo_deepseek<B: Backend>(
         let batch_refs: Vec<(&[u32], &[i32], &[u32], &[i32], f64, f64)> = idx
             .iter()
             .map(|&i| {
-                let e = &encoded[i];
+                let e = encoded[i].as_ref().expect("reference logprob precomputed");
                 (e.0.as_slice(), e.1.as_slice(), e.2.as_slice(), e.3.as_slice(), e.4, e.5)
             })
             .collect();

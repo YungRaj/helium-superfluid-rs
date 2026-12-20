@@ -391,11 +391,49 @@ int32_t hsf_mxfp4_dequantize(const uint8_t* codes, const uint8_t* scales, float*
     return ql_status();
 }
 
+static uint16_t* fp4_bf16_scratch(size_t need_elems) {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+    static uint16_t* buf[64];
+    static size_t cap[64];
+    if (need_elems > cap[dev]) {
+        if (buf[dev]) cudaFree(buf[dev]);
+        buf[dev] = nullptr;
+        cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], need_elems * sizeof(uint16_t)) != cudaSuccess) return nullptr;
+        cap[dev] = need_elems;
+    }
+    return buf[dev];
+}
+
 int32_t hsf_mxfp4_gemm_fwd(const float* x, const uint8_t* codes, const uint8_t* scales, float* y,
                            int32_t m, int32_t n, int32_t k, int32_t accumulate) {
     if (!x || !codes || !scales || !y || m < 0 || n <= 0 || k <= 0 || (k % HSF_MXFP4_BLOCK_SIZE) != 0) return -1;
     if (!fp4_supported()) return 0;
     if (m == 0) return 1;
+    if (m > 8) {
+        cublasHandle_t h = ql_blas();
+        if (h) {
+            const size_t w_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
+            const size_t x_elems = static_cast<size_t>(m) * static_cast<size_t>(k);
+            uint16_t* sc = fp4_bf16_scratch(w_elems + x_elems);
+            if (sc) {
+                uint16_t* w_bf16 = sc;
+                uint16_t* x_bf16 = sc + w_elems;
+                fp4_dequantize_bf16_launch(codes, scales, w_bf16, n, k);
+                fp4_f32_to_bf16_launch(x, x_bf16, x_elems);
+                const float one = 1.0f;
+                const float beta = accumulate ? 1.0f : 0.0f;
+                // Row-major: Y[m, n] (+)= X[m, k] @ W[n, k]^T
+                // Col-major: Y^T[n, m] (+)= W^T (op T of col-major [k, n]) @ X^T[k, m]
+                if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
+                                 &one, w_bf16, CUDA_R_16BF, k, x_bf16, CUDA_R_16BF, k,
+                                 &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
+                    return ql_status();
+                }
+            }
+        }
+    }
     fp4_gemm_fwd_launch(x, codes, scales, y, m, n, k, accumulate);
     return ql_status();
 }
@@ -408,25 +446,21 @@ int32_t hsf_mxfp4_gemm_bwd(const float* dy, const uint8_t* codes, const uint8_t*
     if (m == 0) return 1;
     cublasHandle_t h = ql_blas();
     if (!h) return 0;
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -1;
-    static float* scratch[64];
-    static size_t scratch_cap[64];
-    const size_t need = static_cast<size_t>(out_features) * static_cast<size_t>(in_features);
-    if (need > scratch_cap[dev]) {
-        if (scratch[dev]) cudaFree(scratch[dev]);
-        scratch[dev] = nullptr;
-        scratch_cap[dev] = 0;
-        if (cudaMalloc(&scratch[dev], need * sizeof(float)) != cudaSuccess) return -1;
-        scratch_cap[dev] = need;
-    }
-    fp4_dequantize_launch(codes, scales, scratch[dev], out_features, in_features);
+    const size_t w_elems = static_cast<size_t>(out_features) * static_cast<size_t>(in_features);
+    const size_t dy_elems = static_cast<size_t>(m) * static_cast<size_t>(out_features);
+    uint16_t* sc = fp4_bf16_scratch(w_elems + dy_elems);
+    if (!sc) return -1;
+    uint16_t* w_bf16 = sc;
+    uint16_t* dy_bf16 = sc + w_elems;
+    fp4_dequantize_bf16_launch(codes, scales, w_bf16, out_features, in_features);
+    fp4_f32_to_bf16_launch(dy, dy_bf16, dy_elems);
     const float one = 1.0f;
     const float beta = accumulate ? 1.0f : 0.0f;
     // Row-major: dX[m, in] (+)= dY[m, out] @ W[out, in]
-    // Col-major: dX^T[in, m] (+)= W^T (stored col-major as [in, out]) @ dY^T[out, m]
-    if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, in_features, m, out_features,
-                    &one, scratch[dev], in_features, dy, out_features, &beta, dx, in_features) != CUBLAS_STATUS_SUCCESS) {
+    // Col-major: dX^T[in, m] (+)= W (col-major [in, out]) @ dY^T[out, m]
+    if (cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, in_features, m, out_features,
+                     &one, w_bf16, CUDA_R_16BF, in_features, dy_bf16, CUDA_R_16BF, out_features,
+                     &beta, dx, CUDA_R_32F, in_features, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         return -1;
     }
     return ql_status();

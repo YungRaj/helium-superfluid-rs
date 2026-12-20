@@ -158,9 +158,16 @@ __global__ void fp4_quantize_kernel(
     }
 }
 
+// Branchless E2M1 nibble [0..15] -> float32 (zero shared memory / warp shuffles / bank conflicts).
+__device__ __forceinline__ float fp4_nib_to_f32_fast(uint32_t nib) {
+    const uint32_t mag = nib & 7u;
+    const uint32_t bits = (mag <= 1u) ? (mag ? 0x3f000000u : 0u) : ((mag + 252u) << 22);
+    return __uint_as_float(bits | ((nib & 8u) << 28));
+}
+
 // Dequantize MXFP4 codes [rows * cols / 2] + E8M0 scales [rows * cols / 32] -> FP32 [rows, cols].
-// Uses warp-shuffle register E2M1 LUT (`__shfl_sync`) with zero shared memory.
-__global__ void fp4_dequantize_kernel(
+// 1 thread per block-32: coalesced uint4 loads (512 B/warp) and float4 stores, branchless E2M1 decode.
+__global__ void __launch_bounds__(256) fp4_dequantize_kernel(
     const uint8_t* __restrict__ codes,
     const uint8_t* __restrict__ scales,
     float* __restrict__ dst,
@@ -168,26 +175,68 @@ __global__ void fp4_dequantize_kernel(
     int cols
 ) {
     const int total_blocks = rows * (cols >> 5);
-    const int warp_global = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-    const int warp_stride = static_cast<int>((gridDim.x * blockDim.x) >> 5);
-    const int lane = static_cast<int>(threadIdx.x & 31);
-    const float lut_val = fp4_e2m1_to_f32(static_cast<uint8_t>(lane & 15));
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    const uint4* c4 = reinterpret_cast<const uint4*>(codes);
+    float4* d4 = reinterpret_cast<float4*>(dst);
 
-    for (int blk = warp_global; blk < total_blocks; blk += warp_stride) {
-        const float scale = e8m0_to_f32(scales[blk]);
-        const uint8_t packed = codes[static_cast<size_t>(blk) * 16 + (lane >> 1)];
-        const int nib = (lane & 1) ? static_cast<int>(packed >> 4) : static_cast<int>(packed & 0xFu);
-        const float w = __shfl_sync(0xffffffffu, lut_val, nib) * scale;
-        dst[static_cast<size_t>(blk) * 32 + lane] = w;
+    for (int blk = tid; blk < total_blocks; blk += stride) {
+        const uint4 pack = __ldg(&c4[blk]);
+        const float scale = e8m0_to_f32(__ldg(&scales[blk]));
+        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+        float4* out = d4 + static_cast<size_t>(blk) * 8;
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            const uint32_t wd = words[wi];
+            out[wi * 2 + 0] = make_float4(
+                fp4_nib_to_f32_fast((wd >>  0) & 0xFu) * scale,
+                fp4_nib_to_f32_fast((wd >>  4) & 0xFu) * scale,
+                fp4_nib_to_f32_fast((wd >>  8) & 0xFu) * scale,
+                fp4_nib_to_f32_fast((wd >> 12) & 0xFu) * scale);
+            out[wi * 2 + 1] = make_float4(
+                fp4_nib_to_f32_fast((wd >> 16) & 0xFu) * scale,
+                fp4_nib_to_f32_fast((wd >> 20) & 0xFu) * scale,
+                fp4_nib_to_f32_fast((wd >> 24) & 0xFu) * scale,
+                fp4_nib_to_f32_fast((wd >> 28) & 0xFu) * scale);
+        }
     }
 }
 
-// Branchless E2M1 nibble [0..15] -> float32 (zero shared memory / warp shuffles / bank conflicts).
-__device__ __forceinline__ float fp4_nib_to_f32_fast(uint32_t nib) {
-    const uint32_t mag = nib & 7u;
-    const uint32_t bits = (mag <= 1u) ? (mag << 29 | mag << 28 | mag << 27 | mag << 26 | mag << 25 | mag << 24)
-                                      : ((mag + 252u) << 22);
-    return __uint_as_float(bits | ((nib & 8u) << 28));
+// Lossless MXFP4 -> BF16 dequantize (E2M1 x E8M0 is exactly representable in BF16).
+// 1 thread per block-32: coalesced uint4 loads (512 B/warp) and uint4 BF16 stores (64 B/thread).
+__global__ void __launch_bounds__(256) fp4_dequantize_bf16_kernel(
+    const uint8_t* __restrict__ codes,
+    const uint8_t* __restrict__ scales,
+    uint16_t* __restrict__ dst,
+    int rows,
+    int cols
+) {
+    const int total_blocks = rows * (cols >> 5);
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    const uint4* c4 = reinterpret_cast<const uint4*>(codes);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+
+    for (int blk = tid; blk < total_blocks; blk += stride) {
+        const uint4 pack = __ldg(&c4[blk]);
+        const float scale = e8m0_to_f32(__ldg(&scales[blk]));
+        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+        uint4* out = d4 + static_cast<size_t>(blk) * 4;
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            const uint32_t wd = words[wi];
+            out[wi] = make_uint4(
+                mma_pack(fp4_nib_to_f32_fast((wd >>  0) & 0xFu) * scale, fp4_nib_to_f32_fast((wd >>  4) & 0xFu) * scale),
+                mma_pack(fp4_nib_to_f32_fast((wd >>  8) & 0xFu) * scale, fp4_nib_to_f32_fast((wd >> 12) & 0xFu) * scale),
+                mma_pack(fp4_nib_to_f32_fast((wd >> 16) & 0xFu) * scale, fp4_nib_to_f32_fast((wd >> 20) & 0xFu) * scale),
+                mma_pack(fp4_nib_to_f32_fast((wd >> 24) & 0xFu) * scale, fp4_nib_to_f32_fast((wd >> 28) & 0xFu) * scale));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) fp4_f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = static_cast<uint16_t>(mma_f2bf(__ldg(&src[i])));
 }
 
 // Fast small-M GEMV/thin-GEMM path (1 <= M <= 8): Y[M, N] (+)= X[M, K] @ W_mxfp4[N, K]^T.
@@ -535,8 +584,21 @@ inline void fp4_quantize_launch(const float* src, uint8_t* codes, uint8_t* scale
 inline void fp4_dequantize_launch(const uint8_t* codes, const uint8_t* scales, float* dst, int rows, int cols) {
     const int total_blocks = rows * (cols >> 5);
     if (total_blocks <= 0) return;
-    const int grid = std::min((total_blocks + 3) / 4, 65535);
-    QL_LAUNCH(fp4_dequantize_kernel, dim3(grid), 128, 0, codes, scales, dst, rows, cols);
+    const int grid = std::min((total_blocks + 255) / 256, 65535);
+    QL_LAUNCH(fp4_dequantize_kernel, dim3(grid), 256, 0, codes, scales, dst, rows, cols);
+}
+
+inline void fp4_dequantize_bf16_launch(const uint8_t* codes, const uint8_t* scales, uint16_t* dst, int rows, int cols) {
+    const int total_blocks = rows * (cols >> 5);
+    if (total_blocks <= 0) return;
+    const int grid = std::min((total_blocks + 255) / 256, 65535);
+    QL_LAUNCH(fp4_dequantize_bf16_kernel, dim3(grid), 256, 0, codes, scales, dst, rows, cols);
+}
+
+inline void fp4_f32_to_bf16_launch(const float* src, uint16_t* dst, size_t n) {
+    if (n == 0) return;
+    const unsigned grid = static_cast<unsigned>((n + 255) / 256);
+    QL_LAUNCH(fp4_f32_to_bf16_kernel, dim3(grid), 256, 0, src, dst, n);
 }
 
 inline void fp4_gemm_fwd_launch(

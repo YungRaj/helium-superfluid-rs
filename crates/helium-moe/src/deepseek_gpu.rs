@@ -1705,6 +1705,46 @@ impl DevMlp {
         self.up_proj.backward_dx_dev(be, bf16_sc, d_du, d_dx, n_tok, true)
     }
 
+    /// Combined forward + backward reusing `d_g` and `d_u` (avoids recomputing gate/up and re-uploading `x`).
+    /// Returns `(y, dx)`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_and_backward_clamped<B: Backend>(
+        &self, be: &B, sc: &mut DevScratch, x: &[f32], dout: &[f32], n_tok: usize, lim: f32,
+    ) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let h = self.gate_proj.in_dim;
+        if n_tok == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if self.is_device() {
+            let im = self.gate_proj.out_dim;
+            let d_x = sc.upload_slot(be, 20, &x[..n_tok * h])?;
+            let d_dout = sc.upload_slot(be, 21, &dout[..n_tok * h])?;
+            let d_g = sc.slot(be, 22, n_tok * im * 4)?;
+            let d_u = sc.slot(be, 23, n_tok * im * 4)?;
+            let d_act = sc.slot(be, 24, n_tok * im * 4)?;
+            let d_y = sc.slot(be, 25, n_tok * h * 4)?;
+            let d_dg = sc.slot(be, 26, n_tok * im * 4)?;
+            let d_du = sc.slot(be, 27, n_tok * im * 4)?;
+            let d_dx = sc.slot(be, 28, n_tok * h * 4)?;
+            let bf16_sc = sc.ensure_bf16(be, n_tok * h.max(im) * 2)?;
+            self.gate_proj.forward_dev(be, bf16_sc, d_x, d_g, n_tok)?;
+            self.up_proj.forward_dev(be, bf16_sc, d_x, d_u, n_tok)?;
+            be.ds_swiglu_clamped_fwd(d_g, d_u, d_act, n_tok * im, lim)?;
+            self.down_proj.forward_dev(be, bf16_sc, d_act, d_y, n_tok)?;
+            self.down_proj.backward_dx_dev(be, bf16_sc, d_dout, d_act, n_tok, false)?;
+            be.ds_swiglu_clamped_bwd(d_act, d_g, d_u, d_dg, d_du, n_tok * im, lim)?;
+            self.gate_proj.backward_dx_dev(be, bf16_sc, d_dg, d_dx, n_tok, false)?;
+            self.up_proj.backward_dx_dev(be, bf16_sc, d_du, d_dx, n_tok, true)?;
+            let y: Vec<f32> = download(be, d_y, n_tok * h)?;
+            let dx: Vec<f32> = download(be, d_dx, n_tok * h)?;
+            return Ok((y, dx));
+        }
+        let y = self.forward_clamped(be, sc, x, n_tok, lim)?;
+        let mut dx = vec![0.0f32; n_tok * h];
+        self.backward_clamped(be, sc, x, dout, n_tok, lim, &mut dx)?;
+        Ok((y, dx))
+    }
+
     fn forward<B: Backend>(&self, be: &B, sc: &mut DevScratch, x: &[f32], n_tok: usize) -> BResult<Vec<f32>> {
         self.forward_clamped(be, sc, x, n_tok, 0.0)
     }
@@ -5991,7 +6031,6 @@ fn v4_layer_backward_train<B: Backend>(
     }
     let mut x_pack = Vec::new();
     let mut sd_pack = Vec::new();
-    let mut dx_pack = Vec::new();
     for (eid, items) in buckets.iter().enumerate() {
         if items.is_empty() {
             continue;
@@ -6008,10 +6047,7 @@ fn v4_layer_backward_train<B: Backend>(
                 sd_pack.push(dt[i] * w);
             }
         }
-        let y_pack = layer.experts[eid].forward_clamped(be, scratch, &x_pack, m_b, cfg.swiglu_limit)?;
-        dx_pack.clear();
-        dx_pack.resize(m_b * h, 0.0);
-        layer.experts[eid].backward_clamped(be, scratch, &x_pack, &sd_pack, m_b, cfg.swiglu_limit, &mut dx_pack)?;
+        let (y_pack, dx_pack) = layer.experts[eid].forward_and_backward_clamped(be, scratch, &x_pack, &sd_pack, m_b, cfg.swiglu_limit)?;
         for (bi, &(t, j, _)) in items.iter().enumerate() {
             let dt = &dffn_out[t * h..(t + 1) * h];
             let yr = &y_pack[bi * h..(bi + 1) * h];

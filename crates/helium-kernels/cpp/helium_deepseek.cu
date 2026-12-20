@@ -182,6 +182,54 @@ int32_t hsf_ds_axpy(const float* x, float* y, int64_t n, float alpha) {
     return 0;
 }
 
+int32_t hsf_ds_rope_interleaved_split(
+    const float* src, const float* inv_freq, float* nope_out, float* rope_out,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos) {
+    (void)src; (void)inv_freq; (void)nope_out; (void)rope_out;
+    (void)n_tok; (void)n_heads; (void)nope_dim; (void)rope_dim; (void)start_pos;
+    return 0;
+}
+
+int32_t hsf_ds_attn_sink_rope_bwd(
+    float* ctx, const float* lse, const float* attn_sink, const float* inv_freq,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos) {
+    (void)ctx; (void)lse; (void)attn_sink; (void)inv_freq;
+    (void)n_tok; (void)n_heads; (void)nope_dim; (void)rope_dim; (void)start_pos;
+    return 0;
+}
+
+int32_t hsf_ds_copy_2d(
+    const float* src, float* dst, int32_t rows, int32_t cols, int32_t src_stride, int32_t dst_stride) {
+    (void)src; (void)dst; (void)rows; (void)cols; (void)src_stride; (void)dst_stride;
+    return 0;
+}
+
+int32_t hsf_ds_gather_rows(
+    const float* src, const int32_t* indices, const float* weights, float* dst, int32_t n_out, int32_t dim) {
+    (void)src; (void)indices; (void)weights; (void)dst; (void)n_out; (void)dim;
+    return 0;
+}
+
+int32_t hsf_ds_scatter_add_rows(
+    const float* src, const int32_t* indices, const float* weights, float* dst, int32_t n_in, int32_t dim) {
+    (void)src; (void)indices; (void)weights; (void)dst; (void)n_in; (void)dim;
+    return 0;
+}
+
+int32_t hsf_ds_row_dot_gather(
+    const float* a, const int32_t* indices, const float* b, float* out, int32_t n_in, int32_t dim) {
+    (void)a; (void)indices; (void)b; (void)out; (void)n_in; (void)dim;
+    return 0;
+}
+
+int32_t hsf_ds_mhc_mix(
+    const float* streams, const float* h_pre, const float* h_post, const float* h_res,
+    const float* y, float* sub_in, float* streams_out, int32_t n_tok, int32_t m, int32_t hidden) {
+    (void)streams; (void)h_pre; (void)h_post; (void)h_res;
+    (void)y; (void)sub_in; (void)streams_out; (void)n_tok; (void)m; (void)hidden;
+    return 0;
+}
+
 }  // extern "C"
 
 #else
@@ -240,6 +288,184 @@ __global__ void ds_axpy_kernel(const float* __restrict__ x, float* __restrict__ 
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     y[i] += alpha * x[i];
+}
+
+__global__ void ds_rope_interleaved_split_kernel(
+    const float* __restrict__ src, const float* __restrict__ inv_freq,
+    float* __restrict__ nope_out, float* __restrict__ rope_out,
+    int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int32_t hd = nope_dim + rope_dim;
+    const float* s = src + row * hd;
+    float* no = nope_out + row * nope_dim;
+    for (int32_t d = threadIdx.x; d < nope_dim; d += blockDim.x) {
+        no[d] = s[d];
+    }
+    if (rope_dim > 0) {
+        const float* sr = s + nope_dim;
+        float* ro = rope_out + row * rope_dim;
+        const int32_t half = rope_dim >> 1;
+        if (inv_freq != nullptr) {
+            const double pos = static_cast<double>(start_pos + static_cast<int32_t>(row / n_heads));
+            for (int32_t i = threadIdx.x; i < half; i += blockDim.x) {
+                const double a = pos * static_cast<double>(inv_freq[i]);
+                const float c = static_cast<float>(cos(a));
+                const float sn = static_cast<float>(sin(a));
+                const float re = sr[2 * i];
+                const float im = sr[2 * i + 1];
+                ro[2 * i] = re * c - im * sn;
+                ro[2 * i + 1] = re * sn + im * c;
+            }
+        } else {
+            for (int32_t d = threadIdx.x; d < rope_dim; d += blockDim.x) {
+                ro[d] = sr[d];
+            }
+        }
+    }
+}
+
+__global__ void ds_attn_sink_rope_bwd_kernel(
+    float* __restrict__ ctx, const float* __restrict__ lse,
+    const float* __restrict__ attn_sink, const float* __restrict__ inv_freq,
+    int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int32_t t = static_cast<int32_t>(row / n_heads);
+    const int32_t h = static_cast<int32_t>(row % n_heads);
+    const float lv = lse[row];
+    const float sv = attn_sink[h];
+    float alpha = 0.0f;
+    if (isfinite(lv)) {
+        const float d = lv - sv;
+        if (d >= 0.0f) {
+            alpha = 1.0f / (1.0f + expf(-d));
+        } else {
+            const float e = expf(d);
+            alpha = e / (1.0f + e);
+        }
+    }
+    const int32_t hd = nope_dim + rope_dim;
+    float* r = ctx + row * hd;
+    for (int32_t d = threadIdx.x; d < nope_dim; d += blockDim.x) {
+        r[d] *= alpha;
+    }
+    if (rope_dim > 0) {
+        float* rr = r + nope_dim;
+        const int32_t half = rope_dim >> 1;
+        if (inv_freq != nullptr) {
+            const double pos = static_cast<double>(start_pos + t);
+            for (int32_t i = threadIdx.x; i < half; i += blockDim.x) {
+                const double a = pos * static_cast<double>(inv_freq[i]);
+                const float c = static_cast<float>(cos(a));
+                const float sn = static_cast<float>(sin(a));
+                const float re = rr[2 * i] * alpha;
+                const float im = rr[2 * i + 1] * alpha;
+                rr[2 * i] = re * c + im * sn;
+                rr[2 * i + 1] = -re * sn + im * c;
+            }
+        } else {
+            for (int32_t d = threadIdx.x; d < rope_dim; d += blockDim.x) {
+                rr[d] *= alpha;
+            }
+        }
+    }
+}
+
+__global__ void ds_copy_2d_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int32_t cols, int32_t src_stride, int32_t dst_stride) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    const float* s = src + r * src_stride;
+    float* d = dst + r * dst_stride;
+    for (int32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        d[c] = s[c];
+    }
+}
+
+__global__ void ds_gather_rows_kernel(
+    const float* __restrict__ src, const int32_t* __restrict__ indices,
+    const float* __restrict__ weights, float* __restrict__ dst, int32_t dim) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x);
+    const int64_t si = static_cast<int64_t>(indices[i]);
+    const float w = (weights != nullptr) ? weights[i] : 1.0f;
+    const float* s = src + si * dim;
+    float* o = dst + i * dim;
+    for (int32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        o[d] = w * s[d];
+    }
+}
+
+__global__ void ds_scatter_add_rows_kernel(
+    const float* __restrict__ src, const int32_t* __restrict__ indices,
+    const float* __restrict__ weights, float* __restrict__ dst, int32_t dim) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x);
+    const int64_t di = static_cast<int64_t>(indices[i]);
+    const float w = (weights != nullptr) ? weights[i] : 1.0f;
+    const float* s = src + i * dim;
+    float* o = dst + di * dim;
+    for (int32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        atomicAdd(&o[d], w * s[d]);
+    }
+}
+
+__global__ void ds_row_dot_gather_kernel(
+    const float* __restrict__ a, const int32_t* __restrict__ indices,
+    const float* __restrict__ b, float* __restrict__ out, int32_t dim) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x);
+    const int64_t ai = static_cast<int64_t>(indices[i]);
+    const float* ar = a + ai * dim;
+    const float* br = b + i * dim;
+    float acc = 0.0f;
+    for (int32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        acc += ar[d] * br[d];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    __shared__ float s_warp[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) s_warp[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_warp[w];
+        out[i] = tot;
+    }
+}
+__global__ void ds_mhc_mix_kernel(
+    const float* __restrict__ streams, const float* __restrict__ h_pre,
+    const float* __restrict__ h_post, const float* __restrict__ h_res,
+    const float* __restrict__ y, float* __restrict__ sub_in,
+    float* __restrict__ streams_out, int32_t m, int32_t hidden) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    const float* st = streams + t * m * hidden;
+    if (sub_in != nullptr) {
+        const float* hp = h_pre + t * m;
+        float* dst = sub_in + t * hidden;
+        for (int32_t d = threadIdx.x; d < hidden; d += blockDim.x) {
+            float acc = 0.0f;
+            for (int32_t s = 0; s < m; ++s) {
+                acc += hp[s] * st[static_cast<int64_t>(s) * hidden + d];
+            }
+            dst[d] = acc;
+        }
+    }
+    if (streams_out != nullptr) {
+        const float* hpo = h_post + t * m;
+        const float* hr = h_res + t * m * m;
+        const float* yt = y + t * hidden;
+        float* so = streams_out + t * m * hidden;
+        for (int32_t d = threadIdx.x; d < hidden; d += blockDim.x) {
+            const float yv = yt[d];
+            for (int32_t i = 0; i < m; ++i) {
+                float acc = hpo[i] * yv;
+                for (int32_t j = 0; j < m; ++j) {
+                    acc += hr[j * m + i] * st[static_cast<int64_t>(j) * hidden + d];
+                }
+                so[static_cast<int64_t>(i) * hidden + d] = acc;
+            }
+        }
+    }
 }
 }  // namespace
 
@@ -482,6 +708,84 @@ int32_t hsf_ds_axpy(const float* x, float* y, int64_t n, float alpha) {
     if (n == 0 || alpha == 0.0f) return 1;
     const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
     ds_axpy_kernel<<<blocks, 256, 0, ds_stream()>>>(x, y, n, alpha);
+    return ds_status();
+}
+
+int32_t hsf_ds_rope_interleaved_split(
+    const float* src, const float* inv_freq, float* nope_out, float* rope_out,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos) {
+    if (!src || !nope_out || n_tok < 0 || n_heads <= 0 || nope_dim < 0 || rope_dim < 0 || (rope_dim & 1)) return -1;
+    if (rope_dim > 0 && !rope_out) return -1;
+    if (!ds_has_device()) return 0;
+    const int64_t rows = static_cast<int64_t>(n_tok) * n_heads;
+    if (rows == 0) return 1;
+    ds_rope_interleaved_split_kernel<<<static_cast<unsigned>(rows), 256, 0, ds_stream()>>>(
+        src, inv_freq, nope_out, rope_out, n_heads, nope_dim, rope_dim, start_pos);
+    return ds_status();
+}
+
+int32_t hsf_ds_attn_sink_rope_bwd(
+    float* ctx, const float* lse, const float* attn_sink, const float* inv_freq,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos) {
+    if (!ctx || !lse || !attn_sink || n_tok < 0 || n_heads <= 0 || nope_dim < 0 || rope_dim < 0 || (rope_dim & 1)) return -1;
+    if (!ds_has_device()) return 0;
+    const int64_t rows = static_cast<int64_t>(n_tok) * n_heads;
+    if (rows == 0) return 1;
+    ds_attn_sink_rope_bwd_kernel<<<static_cast<unsigned>(rows), 256, 0, ds_stream()>>>(
+        ctx, lse, attn_sink, inv_freq, n_heads, nope_dim, rope_dim, start_pos);
+    return ds_status();
+}
+
+int32_t hsf_ds_copy_2d(
+    const float* src, float* dst, int32_t rows, int32_t cols, int32_t src_stride, int32_t dst_stride) {
+    if (!src || !dst || rows < 0 || cols < 0 || src_stride < cols || dst_stride < cols) return -1;
+    if (!ds_has_device()) return 0;
+    if (rows == 0 || cols == 0) return 1;
+    ds_copy_2d_kernel<<<static_cast<unsigned>(rows), 256, 0, ds_stream()>>>(
+        src, dst, cols, src_stride, dst_stride);
+    return ds_status();
+}
+
+int32_t hsf_ds_gather_rows(
+    const float* src, const int32_t* indices, const float* weights, float* dst, int32_t n_out, int32_t dim) {
+    if (!src || !indices || !dst || n_out < 0 || dim < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n_out == 0 || dim == 0) return 1;
+    ds_gather_rows_kernel<<<static_cast<unsigned>(n_out), 256, 0, ds_stream()>>>(
+        src, indices, weights, dst, dim);
+    return ds_status();
+}
+
+int32_t hsf_ds_scatter_add_rows(
+    const float* src, const int32_t* indices, const float* weights, float* dst, int32_t n_in, int32_t dim) {
+    if (!src || !indices || !dst || n_in < 0 || dim < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n_in == 0 || dim == 0) return 1;
+    ds_scatter_add_rows_kernel<<<static_cast<unsigned>(n_in), 256, 0, ds_stream()>>>(
+        src, indices, weights, dst, dim);
+    return ds_status();
+}
+
+int32_t hsf_ds_row_dot_gather(
+    const float* a, const int32_t* indices, const float* b, float* out, int32_t n_in, int32_t dim) {
+    if (!a || !indices || !b || !out || n_in < 0 || dim < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n_in == 0) return 1;
+    ds_row_dot_gather_kernel<<<static_cast<unsigned>(n_in), 256, 0, ds_stream()>>>(
+        a, indices, b, out, dim);
+    return ds_status();
+}
+
+int32_t hsf_ds_mhc_mix(
+    const float* streams, const float* h_pre, const float* h_post, const float* h_res,
+    const float* y, float* sub_in, float* streams_out, int32_t n_tok, int32_t m, int32_t hidden) {
+    if (!streams || n_tok < 0 || m <= 0 || hidden < 0) return -1;
+    if (sub_in != nullptr && !h_pre) return -1;
+    if (streams_out != nullptr && (!h_post || !h_res || !y)) return -1;
+    if (!ds_has_device()) return 0;
+    if (n_tok == 0 || hidden == 0) return 1;
+    ds_mhc_mix_kernel<<<static_cast<unsigned>(n_tok), 256, 0, ds_stream()>>>(
+        streams, h_pre, h_post, h_res, y, sub_in, streams_out, m, hidden);
     return ds_status();
 }
 

@@ -618,6 +618,97 @@ impl Backend for CudaBackend {
             "hsf_ds_axpy",
         ))
     }
+    fn ds_rope_interleaved_split(
+        &self, src: DPtr, inv_freq: DPtr, nope_out: DPtr, rope_out: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize,
+    ) -> BResult {
+        if n_tok == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_rope_interleaved_split", || rc(
+            unsafe {
+                hk::hsf_ds_rope_interleaved_split(
+                    p(src), p(inv_freq), p(nope_out), p(rope_out),
+                    i(n_tok, "n_tok")?, i(n_heads, "n_heads")?, i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?, i(start_pos, "start_pos")?,
+                )
+            },
+            "hsf_ds_rope_interleaved_split",
+        ))
+    }
+    fn ds_attn_sink_rope_bwd(
+        &self, ctx: DPtr, lse: DPtr, attn_sink: DPtr, inv_freq: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize,
+    ) -> BResult {
+        if n_tok == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_attn_sink_rope_bwd", || rc(
+            unsafe {
+                hk::hsf_ds_attn_sink_rope_bwd(
+                    p(ctx), p(lse), p(attn_sink), p(inv_freq),
+                    i(n_tok, "n_tok")?, i(n_heads, "n_heads")?, i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?, i(start_pos, "start_pos")?,
+                )
+            },
+            "hsf_ds_attn_sink_rope_bwd",
+        ))
+    }
+    fn ds_copy_2d(&self, src: DPtr, dst: DPtr, rows: usize, cols: usize, src_stride: usize, dst_stride: usize) -> BResult {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_copy_2d", || rc(
+            unsafe {
+                hk::hsf_ds_copy_2d(
+                    p(src), p(dst), i(rows, "rows")?, i(cols, "cols")?, i(src_stride, "src_stride")?, i(dst_stride, "dst_stride")?,
+                )
+            },
+            "hsf_ds_copy_2d",
+        ))
+    }
+    fn ds_gather_rows(&self, src: DPtr, indices: DPtr, weights: DPtr, dst: DPtr, n_out: usize, dim: usize) -> BResult {
+        if n_out == 0 || dim == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_gather_rows", || rc(
+            unsafe { hk::hsf_ds_gather_rows(p(src), p(indices), p(weights), p(dst), i(n_out, "n_out")?, i(dim, "dim")?) },
+            "hsf_ds_gather_rows",
+        ))
+    }
+    fn ds_scatter_add_rows(&self, src: DPtr, indices: DPtr, weights: DPtr, dst: DPtr, n_in: usize, dim: usize) -> BResult {
+        if n_in == 0 || dim == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_scatter_add_rows", || rc(
+            unsafe { hk::hsf_ds_scatter_add_rows(p(src), p(indices), p(weights), p(dst), i(n_in, "n_in")?, i(dim, "dim")?) },
+            "hsf_ds_scatter_add_rows",
+        ))
+    }
+    fn ds_row_dot_gather(&self, a: DPtr, indices: DPtr, b: DPtr, out: DPtr, n_in: usize, dim: usize) -> BResult {
+        if n_in == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_row_dot_gather", || rc(
+            unsafe { hk::hsf_ds_row_dot_gather(p(a), p(indices), p(b), p(out), i(n_in, "n_in")?, i(dim, "dim")?) },
+            "hsf_ds_row_dot_gather",
+        ))
+    }
+    fn ds_mhc_mix(
+        &self, streams: DPtr, h_pre: DPtr, h_post: DPtr, h_res: DPtr, y: DPtr,
+        sub_in: DPtr, streams_out: DPtr, n_tok: usize, m: usize, hidden: usize,
+    ) -> BResult {
+        if n_tok == 0 || hidden == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_mhc_mix", || rc(
+            unsafe {
+                hk::hsf_ds_mhc_mix(
+                    p(streams), p(h_pre), p(h_post), p(h_res), p(y), p(sub_in), p(streams_out),
+                    i(n_tok, "n_tok")?, i(m, "m")?, i(hidden, "hidden")?,
+                )
+            },
+            "hsf_ds_mhc_mix",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

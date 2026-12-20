@@ -257,6 +257,34 @@ pub trait Backend {
     fn ds_swiglu_clamped_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize, limit: f32) -> BResult;
     /// In-place scaled add: `y[i] += alpha * x[i]`.
     fn ds_axpy(&self, x: DPtr, y: DPtr, n: usize, alpha: f32) -> BResult;
+    /// Split `[n_tok, n_heads, nope_dim + rope_dim]` into contiguous `nope_out` and `rope_out`,
+    /// applying interleaved complex-pair RoPE to `rope_out` when `inv_freq != 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_rope_interleaved_split(
+        &self, src: DPtr, inv_freq: DPtr, nope_out: DPtr, rope_out: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize,
+    ) -> BResult;
+    /// In-place attention sink scaling (`sigmoid(lse - attn_sink)`) + inverse interleaved RoPE
+    /// on the last `rope_dim` elements of `ctx[n_tok, n_heads, nope_dim + rope_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_attn_sink_rope_bwd(
+        &self, ctx: DPtr, lse: DPtr, attn_sink: DPtr, inv_freq: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize,
+    ) -> BResult;
+    /// Strided 2D copy: `dst[r * dst_stride + c] = src[r * src_stride + c]`.
+    fn ds_copy_2d(&self, src: DPtr, dst: DPtr, rows: usize, cols: usize, src_stride: usize, dst_stride: usize) -> BResult;
+    /// Gather rows with optional per-row weight (`weights == 0` -> 1.0): `dst[i, d] = w * src[indices[i], d]`.
+    fn ds_gather_rows(&self, src: DPtr, indices: DPtr, weights: DPtr, dst: DPtr, n_out: usize, dim: usize) -> BResult;
+    /// Scatter-add rows with optional per-row weight (`weights == 0` -> 1.0): `dst[indices[i], d] += w * src[i, d]`.
+    fn ds_scatter_add_rows(&self, src: DPtr, indices: DPtr, weights: DPtr, dst: DPtr, n_in: usize, dim: usize) -> BResult;
+    /// Row dot product with gathered LHS: `out[i] = sum_d a[indices[i], d] * b[i, d]`.
+    fn ds_row_dot_gather(&self, a: DPtr, indices: DPtr, b: DPtr, out: DPtr, n_in: usize, dim: usize) -> BResult;
+    /// mHC stream collapse (`sub_in != 0`) and/or scatter (`streams_out != 0`) matching `HyperConnection`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_mhc_mix(
+        &self, streams: DPtr, h_pre: DPtr, h_post: DPtr, h_res: DPtr, y: DPtr,
+        sub_in: DPtr, streams_out: DPtr, n_tok: usize, m: usize, hidden: usize,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

@@ -140,6 +140,30 @@ unsafe extern "C" {
     pub fn hsf_ds_swiglu_clamped_fwd(g: *const f32, u: *const f32, out: *mut f32, n: i64, limit: f32) -> i32;
     pub fn hsf_ds_swiglu_clamped_bwd(dact: *const f32, g: *const f32, u: *const f32, dg: *mut f32, du: *mut f32, n: i64, limit: f32) -> i32;
     pub fn hsf_ds_axpy(x: *const f32, y: *mut f32, n: i64, alpha: f32) -> i32;
+    pub fn hsf_ds_rope_interleaved_split(
+        src: *const f32, inv_freq: *const f32, nope_out: *mut f32, rope_out: *mut f32,
+        n_tok: i32, n_heads: i32, nope_dim: i32, rope_dim: i32, start_pos: i32,
+    ) -> i32;
+    pub fn hsf_ds_attn_sink_rope_bwd(
+        ctx: *mut f32, lse: *const f32, attn_sink: *const f32, inv_freq: *const f32,
+        n_tok: i32, n_heads: i32, nope_dim: i32, rope_dim: i32, start_pos: i32,
+    ) -> i32;
+    pub fn hsf_ds_copy_2d(
+        src: *const f32, dst: *mut f32, rows: i32, cols: i32, src_stride: i32, dst_stride: i32,
+    ) -> i32;
+    pub fn hsf_ds_gather_rows(
+        src: *const f32, indices: *const i32, weights: *const f32, dst: *mut f32, n_out: i32, dim: i32,
+    ) -> i32;
+    pub fn hsf_ds_scatter_add_rows(
+        src: *const f32, indices: *const i32, weights: *const f32, dst: *mut f32, n_in: i32, dim: i32,
+    ) -> i32;
+    pub fn hsf_ds_row_dot_gather(
+        a: *const f32, indices: *const i32, b: *const f32, out: *mut f32, n_in: i32, dim: i32,
+    ) -> i32;
+    pub fn hsf_ds_mhc_mix(
+        streams: *const f32, h_pre: *const f32, h_post: *const f32, h_res: *const f32,
+        y: *const f32, sub_in: *mut f32, streams_out: *mut f32, n_tok: i32, m: i32, hidden: i32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

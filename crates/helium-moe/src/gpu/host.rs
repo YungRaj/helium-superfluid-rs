@@ -1459,6 +1459,256 @@ impl Backend for HostBackend {
         }
         self.wr(y, &yv)
     }
+
+    fn ds_rope_interleaved_split(
+        &self, src: DPtr, inv_freq: DPtr, nope_out: DPtr, rope_out: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_rope_interleaved_split(src, inv_freq, nope_out, rope_out, n_tok, n_heads, nope_dim, rope_dim, start_pos)
+            }));
+        }
+        let rows = n_tok * n_heads;
+        if rows == 0 {
+            return Ok(());
+        }
+        let hd = nope_dim + rope_dim;
+        let sv = self.rd::<f32>(src, rows * hd)?;
+        let inv = if inv_freq != 0 && rope_dim > 0 {
+            Some(self.rd::<f32>(inv_freq, rope_dim / 2)?)
+        } else {
+            None
+        };
+        let mut no = vec![0.0f32; rows * nope_dim];
+        let mut ro = vec![0.0f32; rows * rope_dim];
+        for r in 0..rows {
+            let sr = &sv[r * hd..(r + 1) * hd];
+            if nope_dim > 0 {
+                no[r * nope_dim..(r + 1) * nope_dim].copy_from_slice(&sr[..nope_dim]);
+            }
+            if rope_dim > 0 {
+                let dst = &mut ro[r * rope_dim..(r + 1) * rope_dim];
+                if let Some(ref iv) = inv {
+                    let pos = (start_pos + r / n_heads) as f64;
+                    for k in 0..rope_dim / 2 {
+                        let a = pos * (iv[k] as f64);
+                        let (c, s) = (a.cos() as f32, a.sin() as f32);
+                        let (re, im) = (sr[nope_dim + 2 * k], sr[nope_dim + 2 * k + 1]);
+                        dst[2 * k] = re * c - im * s;
+                        dst[2 * k + 1] = re * s + im * c;
+                    }
+                } else {
+                    dst.copy_from_slice(&sr[nope_dim..hd]);
+                }
+            }
+        }
+        if nope_dim > 0 {
+            self.wr(nope_out, &no)?;
+        }
+        if rope_dim > 0 {
+            self.wr(rope_out, &ro)?;
+        }
+        Ok(())
+    }
+
+    fn ds_attn_sink_rope_bwd(
+        &self, ctx: DPtr, lse: DPtr, attn_sink: DPtr, inv_freq: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_attn_sink_rope_bwd(ctx, lse, attn_sink, inv_freq, n_tok, n_heads, nope_dim, rope_dim, start_pos)
+            }));
+        }
+        let rows = n_tok * n_heads;
+        if rows == 0 {
+            return Ok(());
+        }
+        let hd = nope_dim + rope_dim;
+        let mut cv = self.rd::<f32>(ctx, rows * hd)?;
+        let lv = self.rd::<f32>(lse, rows)?;
+        let sv = self.rd::<f32>(attn_sink, n_heads)?;
+        let inv = if inv_freq != 0 && rope_dim > 0 {
+            Some(self.rd::<f32>(inv_freq, rope_dim / 2)?)
+        } else {
+            None
+        };
+        for r in 0..rows {
+            let l = lv[r];
+            let s = sv[r % n_heads];
+            let alpha = if l.is_finite() {
+                let d = l - s;
+                if d >= 0.0 { 1.0 / (1.0 + (-d).exp()) } else { let e = d.exp(); e / (1.0 + e) }
+            } else {
+                0.0
+            };
+            let row = &mut cv[r * hd..(r + 1) * hd];
+            for v in &mut row[..nope_dim] {
+                *v *= alpha;
+            }
+            if rope_dim > 0 {
+                if let Some(ref iv) = inv {
+                    let pos = (start_pos + r / n_heads) as f64;
+                    for k in 0..rope_dim / 2 {
+                        let a = pos * (iv[k] as f64);
+                        let (c, sn) = (a.cos() as f32, a.sin() as f32);
+                        let (re, im) = (row[nope_dim + 2 * k] * alpha, row[nope_dim + 2 * k + 1] * alpha);
+                        row[nope_dim + 2 * k] = re * c + im * sn;
+                        row[nope_dim + 2 * k + 1] = -re * sn + im * c;
+                    }
+                } else {
+                    for v in &mut row[nope_dim..hd] {
+                        *v *= alpha;
+                    }
+                }
+            }
+        }
+        self.wr(ctx, &cv)
+    }
+
+    fn ds_copy_2d(&self, src: DPtr, dst: DPtr, rows: usize, cols: usize, src_stride: usize, dst_stride: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_copy_2d(src, dst, rows, cols, src_stride, dst_stride)));
+        }
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let s_need = (rows - 1) * src_stride + cols;
+        let d_need = (rows - 1) * dst_stride + cols;
+        let sv = self.rd::<f32>(src, s_need)?;
+        let mut dv = self.rd::<f32>(dst, d_need)?;
+        for r in 0..rows {
+            dv[r * dst_stride..r * dst_stride + cols].copy_from_slice(&sv[r * src_stride..r * src_stride + cols]);
+        }
+        self.wr(dst, &dv)
+    }
+
+    fn ds_gather_rows(&self, src: DPtr, indices: DPtr, weights: DPtr, dst: DPtr, n_out: usize, dim: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_gather_rows(src, indices, weights, dst, n_out, dim)));
+        }
+        if n_out == 0 || dim == 0 {
+            return Ok(());
+        }
+        let idx = self.rd::<i32>(indices, n_out)?;
+        let max_i = idx.iter().copied().max().unwrap_or(0) as usize;
+        let sv = self.rd::<f32>(src, (max_i + 1) * dim)?;
+        let wv = if weights != 0 { Some(self.rd::<f32>(weights, n_out)?) } else { None };
+        let mut dv = vec![0.0f32; n_out * dim];
+        for i in 0..n_out {
+            let si = idx[i] as usize;
+            let w = wv.as_ref().map_or(1.0, |v| v[i]);
+            let sr = &sv[si * dim..(si + 1) * dim];
+            let dr = &mut dv[i * dim..(i + 1) * dim];
+            for d in 0..dim {
+                dr[d] = w * sr[d];
+            }
+        }
+        self.wr(dst, &dv)
+    }
+
+    fn ds_scatter_add_rows(&self, src: DPtr, indices: DPtr, weights: DPtr, dst: DPtr, n_in: usize, dim: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_scatter_add_rows(src, indices, weights, dst, n_in, dim)));
+        }
+        if n_in == 0 || dim == 0 {
+            return Ok(());
+        }
+        let idx = self.rd::<i32>(indices, n_in)?;
+        let max_i = idx.iter().copied().max().unwrap_or(0) as usize;
+        let sv = self.rd::<f32>(src, n_in * dim)?;
+        let wv = if weights != 0 { Some(self.rd::<f32>(weights, n_in)?) } else { None };
+        let mut dv = self.rd::<f32>(dst, (max_i + 1) * dim)?;
+        for i in 0..n_in {
+            let di = idx[i] as usize;
+            let w = wv.as_ref().map_or(1.0, |v| v[i]);
+            let sr = &sv[i * dim..(i + 1) * dim];
+            let dr = &mut dv[di * dim..(di + 1) * dim];
+            for d in 0..dim {
+                dr[d] += w * sr[d];
+            }
+        }
+        self.wr(dst, &dv)
+    }
+
+    fn ds_row_dot_gather(&self, a: DPtr, indices: DPtr, b: DPtr, out: DPtr, n_in: usize, dim: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_row_dot_gather(a, indices, b, out, n_in, dim)));
+        }
+        if n_in == 0 {
+            return Ok(());
+        }
+        let idx = self.rd::<i32>(indices, n_in)?;
+        let max_i = idx.iter().copied().max().unwrap_or(0) as usize;
+        let av = if dim > 0 { self.rd::<f32>(a, (max_i + 1) * dim)? } else { Vec::new() };
+        let bv = if dim > 0 { self.rd::<f32>(b, n_in * dim)? } else { Vec::new() };
+        let mut ov = vec![0.0f32; n_in];
+        for i in 0..n_in {
+            let ai = idx[i] as usize;
+            let mut acc = 0.0f32;
+            for d in 0..dim {
+                acc += av[ai * dim + d] * bv[i * dim + d];
+            }
+            ov[i] = acc;
+        }
+        self.wr(out, &ov)
+    }
+
+    fn ds_mhc_mix(
+        &self, streams: DPtr, h_pre: DPtr, h_post: DPtr, h_res: DPtr, y: DPtr,
+        sub_in: DPtr, streams_out: DPtr, n_tok: usize, m: usize, hidden: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_mhc_mix(streams, h_pre, h_post, h_res, y, sub_in, streams_out, n_tok, m, hidden)
+            }));
+        }
+        if n_tok == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let st = self.rd::<f32>(streams, n_tok * m * hidden)?;
+        if sub_in != 0 {
+            let hp = self.rd::<f32>(h_pre, n_tok * m)?;
+            let mut si = vec![0.0f32; n_tok * hidden];
+            for t in 0..n_tok {
+                for s in 0..m {
+                    let w = hp[t * m + s];
+                    let sr = &st[(t * m + s) * hidden..(t * m + s + 1) * hidden];
+                    let dr = &mut si[t * hidden..(t + 1) * hidden];
+                    for d in 0..hidden {
+                        dr[d] += w * sr[d];
+                    }
+                }
+            }
+            self.wr(sub_in, &si)?;
+        }
+        if streams_out != 0 {
+            let hpo = self.rd::<f32>(h_post, n_tok * m)?;
+            let hr = self.rd::<f32>(h_res, n_tok * m * m)?;
+            let yv = self.rd::<f32>(y, n_tok * hidden)?;
+            let mut so = vec![0.0f32; n_tok * m * hidden];
+            for t in 0..n_tok {
+                let yt = &yv[t * hidden..(t + 1) * hidden];
+                for i in 0..m {
+                    let dr = &mut so[(t * m + i) * hidden..(t * m + i + 1) * hidden];
+                    let wp = hpo[t * m + i];
+                    for d in 0..hidden {
+                        dr[d] = wp * yt[d];
+                    }
+                    for j in 0..m {
+                        let wr = hr[t * m * m + j * m + i];
+                        let sr = &st[(t * m + j) * hidden..(t * m + j + 1) * hidden];
+                        for d in 0..hidden {
+                            dr[d] += wr * sr[d];
+                        }
+                    }
+                }
+            }
+            self.wr(streams_out, &so)?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

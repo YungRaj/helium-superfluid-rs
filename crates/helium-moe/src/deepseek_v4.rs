@@ -1248,6 +1248,28 @@ impl HyperConnection {
     }
 
     /// Compute `(sub_in [T, H], h_pre [T, M], h_post [T, M], h_res [T, M, M])`.
+    pub(crate) fn compute_gates(&self, proj: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let m = self.hc_mult;
+        let pdim = Self::param_dim(m);
+        let mut h_pre = vec![0.0f32; n_tok * m];
+        let mut h_post = vec![0.0f32; n_tok * m];
+        let mut h_res = vec![0.0f32; n_tok * m * m];
+        let mut raw_res = vec![0.0f32; m * m];
+        for t in 0..n_tok {
+            let pr = &proj[t * pdim..(t + 1) * pdim];
+            for i in 0..m {
+                h_pre[t * m + i] = sigmoid(self.base[i] + self.scale[0] * pr[i]) + self.hc_eps;
+                h_post[t * m + i] = 2.0 * sigmoid(self.base[m + i] + self.scale[1] * pr[m + i]);
+            }
+            for k in 0..m * m {
+                raw_res[k] = self.base[2 * m + k] + self.scale[2] * pr[2 * m + k];
+            }
+            let mat = sinkhorn_knopp(&raw_res, m, self.hc_sinkhorn_iters, self.hc_eps);
+            h_res[t * m * m..(t + 1) * m * m].copy_from_slice(&mat);
+        }
+        (h_pre, h_post, h_res)
+    }
+
     pub fn pre_forward(&self, streams: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         let (sub_in, h_pre, h_post, h_res, _) = self.pre_forward_inner(streams, n_tok, false);
         (sub_in, h_pre, h_post, h_res)

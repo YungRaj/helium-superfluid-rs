@@ -204,6 +204,34 @@ int32_t hsf_ds_swiglu_clamped_fwd(const float* g, const float* u, float* out, in
 int32_t hsf_ds_swiglu_clamped_bwd(const float* dact, const float* g, const float* u, float* dg, float* du, int64_t n, float limit);
 /* Scaled in-place add: y[i] += alpha * x[i]. */
 int32_t hsf_ds_axpy(const float* x, float* y, int64_t n, float alpha);
+/* Split [n_tok, n_heads, nope_dim + rope_dim] into contiguous nope_out and rope_out,
+ * applying interleaved complex-pair RoPE to rope_out when inv_freq != NULL. */
+int32_t hsf_ds_rope_interleaved_split(
+    const float* src, const float* inv_freq, float* nope_out, float* rope_out,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos);
+/* In-place attention sink scaling (sigmoid(lse - attn_sink)) + inverse interleaved RoPE
+ * on the last rope_dim elements of ctx[n_tok, n_heads, nope_dim + rope_dim]. */
+int32_t hsf_ds_attn_sink_rope_bwd(
+    float* ctx, const float* lse, const float* attn_sink, const float* inv_freq,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos);
+/* Strided 2D copy: dst[r * dst_stride + c] = src[r * src_stride + c]. */
+int32_t hsf_ds_copy_2d(
+    const float* src, float* dst, int32_t rows, int32_t cols, int32_t src_stride, int32_t dst_stride);
+/* Gather rows with optional per-row weight: dst[i, d] = (weights ? weights[i] : 1) * src[indices[i], d]. */
+int32_t hsf_ds_gather_rows(
+    const float* src, const int32_t* indices, const float* weights, float* dst, int32_t n_out, int32_t dim);
+/* Scatter-add rows with optional per-row weight: dst[indices[i], d] += (weights ? weights[i] : 1) * src[i, d]. */
+int32_t hsf_ds_scatter_add_rows(
+    const float* src, const int32_t* indices, const float* weights, float* dst, int32_t n_in, int32_t dim);
+/* Row dot product with gathered LHS: out[i] = sum_d a[indices[i], d] * b[i, d]. */
+int32_t hsf_ds_row_dot_gather(
+    const float* a, const int32_t* indices, const float* b, float* out, int32_t n_in, int32_t dim);
+/* mHC stream collapse/scatter matching HyperConnection:
+ * if sub_in != NULL: sub_in[t, d] = sum_s h_pre[t, s] * streams[t, s, d].
+ * if streams_out != NULL: streams_out[t, i, d] = h_post[t, i] * y[t, d] + sum_j h_res[t, j*m + i] * streams[t, j, d]. */
+int32_t hsf_ds_mhc_mix(
+    const float* streams, const float* h_pre, const float* h_post, const float* h_res,
+    const float* y, float* sub_in, float* streams_out, int32_t n_tok, int32_t m, int32_t hidden);
 
 #ifdef __cplusplus
 }

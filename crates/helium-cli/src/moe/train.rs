@@ -1369,6 +1369,7 @@ pub fn grpo_deepseek<B: Backend>(
     let mut cursor = 0usize;
     let mut metrics = Metrics::new(c.opt.out_dir.as_deref(), "grpo")?;
     let mut rep = GrpoReport::default();
+    let mut policy_matches_ref = !c.ref_base && c.algo.beta != 0.0;
 
     for step in 0..c.opt.steps {
         let t0 = Instant::now();
@@ -1485,7 +1486,7 @@ pub fn grpo_deepseek<B: Backend>(
             if s.traj.n_targets(max_seq) == 0 {
                 continue;
             }
-            if c.algo.beta == 0.0 && adv[i] == 0.0 {
+            if adv[i] == 0.0 && (c.algo.beta == 0.0 || policy_matches_ref) {
                 continue;
             }
             let (inp, tg) = s.traj.to_row(max_seq);
@@ -1493,9 +1494,17 @@ pub fn grpo_deepseek<B: Backend>(
         }
 
         let mut old_lps: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
-        if c.ppo_epochs > 1 {
+        if c.ppo_epochs > 1 && !rows.is_empty() {
+            let mut cache: std::collections::HashMap<(&[u32], &[i32]), Vec<f32>> = std::collections::HashMap::new();
             for (k, (inp, tg, _)) in rows.iter().enumerate() {
-                old_lps[k] = Some(trainer.forward_logits_and_logprobs(inp, tg)?.1);
+                let key = (inp.as_slice(), tg.as_slice());
+                if let Some(cached) = cache.get(&key) {
+                    old_lps[k] = Some(cached.clone());
+                } else {
+                    let lp = trainer.forward_logits_and_logprobs(inp, tg)?.1;
+                    cache.insert(key, lp.clone());
+                    old_lps[k] = Some(lp);
+                }
             }
         }
         let mut ref_lps: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
@@ -1505,8 +1514,16 @@ pub fn grpo_deepseek<B: Backend>(
                 Some(init) => trainer.restore_lora(init)?,
                 None => trainer.set_lora_enabled(false),
             }
+            let mut cache: std::collections::HashMap<(&[u32], &[i32]), Vec<f32>> = std::collections::HashMap::new();
             for (k, (inp, tg, _)) in rows.iter().enumerate() {
-                ref_lps[k] = Some(trainer.forward_logits_and_logprobs(inp, tg)?.1);
+                let key = (inp.as_slice(), tg.as_slice());
+                if let Some(cached) = cache.get(&key) {
+                    ref_lps[k] = Some(cached.clone());
+                } else {
+                    let lp = trainer.forward_logits_and_logprobs(inp, tg)?.1;
+                    cache.insert(key, lp.clone());
+                    ref_lps[k] = Some(lp);
+                }
             }
             match cur {
                 Some(snap) => trainer.restore_lora(&snap)?,
@@ -1538,6 +1555,9 @@ pub fn grpo_deepseek<B: Backend>(
                     a.lr,
                     a.weight_decay,
                 )?;
+            }
+            if last_st.tokens > 0 {
+                policy_matches_ref = false;
             }
         }
 

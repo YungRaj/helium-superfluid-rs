@@ -2029,6 +2029,31 @@ fn logprobs_from_logits(logits: &[f32], targets: &[i32], vocab: usize) -> Vec<f3
 
 /// Backpropagate per-token `dloss/dlogp` to `dloss/dlogits` (`[n_tok, vocab]`).
 /// Ignored targets (`-100`) or zero `dlogp` produce zero rows.
+/// Group active GRPO sample indices that share identical `(tokens, targets)` so each unique
+/// rollout sequence runs only one forward and backward pass (since `dlogits_from_dlogp` and
+/// backward are linear in `dlogp`).
+fn group_grpo_sample_indices(samples: &[DeepSeekGrpoSample<'_>], beta: f64) -> Vec<Vec<usize>> {
+    let mut by_key: std::collections::HashMap<(&[u32], &[i32]), usize> = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, s) in samples.iter().enumerate() {
+        if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
+            continue;
+        }
+        if beta == 0.0 && s.advantage == 0.0 {
+            continue;
+        }
+        let key = (s.tokens, s.targets);
+        if let Some(&gi) = by_key.get(&key) {
+            groups[gi].push(idx);
+        } else {
+            let gi = groups.len();
+            by_key.insert(key, gi);
+            groups.push(vec![idx]);
+        }
+    }
+    groups
+}
+
 fn dlogits_from_dlogp(logits: &[f32], targets: &[i32], dlogp: &[f32], vocab: usize) -> Vec<f32> {
     let n = targets.len();
     let mut dlogits = vec![0.0f32; n * vocab];
@@ -4023,36 +4048,44 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let mut clipped = 0usize;
         let mut total_tokens = 0usize;
 
-        for s in samples {
-            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
-                continue;
+        for idxs in group_grpo_sample_indices(samples, beta) {
+            let s0 = &samples[idxs[0]];
+            let (logits, hidden, inv_final, saved) = self.forward_train(s0.tokens)?;
+            let lp = logprobs_from_logits(&logits, s0.targets, v);
+            let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
+            let mut grp_tokens = 0usize;
+            for idx in idxs {
+                let s = &samples[idx];
+                let old_lp = s.old_logprobs.unwrap_or(&lp);
+                let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+                let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                    s.targets,
+                    s.advantage,
+                    &lp,
+                    old_lp,
+                    ref_lp,
+                    eps_lo,
+                    eps_hi,
+                    beta,
+                    token_norm,
+                    denom,
+                );
+                if st > 0 {
+                    for (dst, &src) in dlogp_sum.iter_mut().zip(&dlogp) {
+                        *dst += src;
+                    }
+                    loss_sum += sl;
+                    kl_sum += sk;
+                    clipped += sc;
+                    grp_tokens += st;
+                }
             }
-            if beta == 0.0 && s.advantage == 0.0 {
-                continue;
-            }
-            let (logits, hidden, inv_final, saved) = self.forward_train(s.tokens)?;
-            let lp = logprobs_from_logits(&logits, s.targets, v);
-            let old_lp = s.old_logprobs.unwrap_or(&lp);
-            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
-            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
-                s.targets,
-                s.advantage,
-                &lp,
-                old_lp,
-                ref_lp,
-                eps_lo,
-                eps_hi,
-                beta,
-                token_norm,
-                denom,
-            );
-            if st > 0 {
-                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
-                self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut grads)?;
-                loss_sum += sl;
-                kl_sum += sk;
-                clipped += sc;
-                total_tokens += st;
+            if grp_tokens > 0 {
+                if dlogp_sum.iter().any(|&g| g != 0.0) {
+                    let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
+                    self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut grads)?;
+                }
+                total_tokens += grp_tokens;
             }
         }
         if total_tokens > 0 {
@@ -4906,36 +4939,44 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         let mut clipped = 0usize;
         let mut total_tokens = 0usize;
 
-        for s in samples {
-            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
-                continue;
+        for idxs in group_grpo_sample_indices(samples, beta) {
+            let s0 = &samples[idxs[0]];
+            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s0.tokens)?;
+            let lp = logprobs_from_logits(&logits, s0.targets, v);
+            let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
+            let mut grp_tokens = 0usize;
+            for idx in idxs {
+                let s = &samples[idx];
+                let old_lp = s.old_logprobs.unwrap_or(&lp);
+                let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+                let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                    s.targets,
+                    s.advantage,
+                    &lp,
+                    old_lp,
+                    ref_lp,
+                    eps_lo,
+                    eps_hi,
+                    beta,
+                    token_norm,
+                    denom,
+                );
+                if st > 0 {
+                    for (dst, &src) in dlogp_sum.iter_mut().zip(&dlogp) {
+                        *dst += src;
+                    }
+                    loss_sum += sl;
+                    kl_sum += sk;
+                    clipped += sc;
+                    grp_tokens += st;
+                }
             }
-            if beta == 0.0 && s.advantage == 0.0 {
-                continue;
-            }
-            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s.tokens)?;
-            let lp = logprobs_from_logits(&logits, s.targets, v);
-            let old_lp = s.old_logprobs.unwrap_or(&lp);
-            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
-            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
-                s.targets,
-                s.advantage,
-                &lp,
-                old_lp,
-                ref_lp,
-                eps_lo,
-                eps_hi,
-                beta,
-                token_norm,
-                denom,
-            );
-            if st > 0 {
-                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
-                self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut stage_grads)?;
-                loss_sum += sl;
-                kl_sum += sk;
-                clipped += sc;
-                total_tokens += st;
+            if grp_tokens > 0 {
+                if dlogp_sum.iter().any(|&g| g != 0.0) {
+                    let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
+                    self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut stage_grads)?;
+                }
+                total_tokens += grp_tokens;
             }
         }
         if total_tokens > 0 {
@@ -7525,36 +7566,44 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut clipped = 0usize;
         let mut total_tokens = 0usize;
 
-        for s in samples {
-            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
-                continue;
+        for idxs in group_grpo_sample_indices(samples, beta) {
+            let s0 = &samples[idxs[0]];
+            let (logits, hidden, inv_final, saved) = self.forward_train(s0.tokens)?;
+            let lp = logprobs_from_logits(&logits, s0.targets, v);
+            let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
+            let mut grp_tokens = 0usize;
+            for idx in idxs {
+                let s = &samples[idx];
+                let old_lp = s.old_logprobs.unwrap_or(&lp);
+                let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+                let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                    s.targets,
+                    s.advantage,
+                    &lp,
+                    old_lp,
+                    ref_lp,
+                    eps_lo,
+                    eps_hi,
+                    beta,
+                    token_norm,
+                    denom,
+                );
+                if st > 0 {
+                    for (dst, &src) in dlogp_sum.iter_mut().zip(&dlogp) {
+                        *dst += src;
+                    }
+                    loss_sum += sl;
+                    kl_sum += sk;
+                    clipped += sc;
+                    grp_tokens += st;
+                }
             }
-            if beta == 0.0 && s.advantage == 0.0 {
-                continue;
-            }
-            let (logits, hidden, inv_final, saved) = self.forward_train(s.tokens)?;
-            let lp = logprobs_from_logits(&logits, s.targets, v);
-            let old_lp = s.old_logprobs.unwrap_or(&lp);
-            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
-            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
-                s.targets,
-                s.advantage,
-                &lp,
-                old_lp,
-                ref_lp,
-                eps_lo,
-                eps_hi,
-                beta,
-                token_norm,
-                denom,
-            );
-            if st > 0 {
-                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
-                self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut grads)?;
-                loss_sum += sl;
-                kl_sum += sk;
-                clipped += sc;
-                total_tokens += st;
+            if grp_tokens > 0 {
+                if dlogp_sum.iter().any(|&g| g != 0.0) {
+                    let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
+                    self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut grads)?;
+                }
+                total_tokens += grp_tokens;
             }
         }
         if total_tokens > 0 {
@@ -8471,36 +8520,44 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         let mut clipped = 0usize;
         let mut total_tokens = 0usize;
 
-        for s in samples {
-            if !s.targets.iter().any(|&t| t != -100 && t >= 0) {
-                continue;
+        for idxs in group_grpo_sample_indices(samples, beta) {
+            let s0 = &samples[idxs[0]];
+            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s0.tokens)?;
+            let lp = logprobs_from_logits(&logits, s0.targets, v);
+            let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
+            let mut grp_tokens = 0usize;
+            for idx in idxs {
+                let s = &samples[idx];
+                let old_lp = s.old_logprobs.unwrap_or(&lp);
+                let ref_lp = s.ref_logprobs.unwrap_or(&[]);
+                let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
+                    s.targets,
+                    s.advantage,
+                    &lp,
+                    old_lp,
+                    ref_lp,
+                    eps_lo,
+                    eps_hi,
+                    beta,
+                    token_norm,
+                    denom,
+                );
+                if st > 0 {
+                    for (dst, &src) in dlogp_sum.iter_mut().zip(&dlogp) {
+                        *dst += src;
+                    }
+                    loss_sum += sl;
+                    kl_sum += sk;
+                    clipped += sc;
+                    grp_tokens += st;
+                }
             }
-            if beta == 0.0 && s.advantage == 0.0 {
-                continue;
-            }
-            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s.tokens)?;
-            let lp = logprobs_from_logits(&logits, s.targets, v);
-            let old_lp = s.old_logprobs.unwrap_or(&lp);
-            let ref_lp = s.ref_logprobs.unwrap_or(&[]);
-            let (sl, sk, sc, st, dlogp) = grpo_sample_loss(
-                s.targets,
-                s.advantage,
-                &lp,
-                old_lp,
-                ref_lp,
-                eps_lo,
-                eps_hi,
-                beta,
-                token_norm,
-                denom,
-            );
-            if st > 0 {
-                let dlogits = dlogits_from_dlogp(&logits, s.targets, &dlogp, v);
-                self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s.tokens.len(), &mut stage_grads)?;
-                loss_sum += sl;
-                kl_sum += sk;
-                clipped += sc;
-                total_tokens += st;
+            if grp_tokens > 0 {
+                if dlogp_sum.iter().any(|&g| g != 0.0) {
+                    let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
+                    self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut stage_grads)?;
+                }
+                total_tokens += grp_tokens;
             }
         }
         if total_tokens > 0 {

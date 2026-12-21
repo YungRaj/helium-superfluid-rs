@@ -741,6 +741,42 @@ impl Backend for CudaBackend {
             "hsf_ds_indexer_scores",
         ))
     }
+    fn ds_mhc_bwd_mix(
+        &self, streams: DPtr, y: DPtr, dstreams_out: DPtr, dsub_in: DPtr,
+        h_pre: DPtr, h_res: DPtr, dstreams_in: DPtr,
+        dh_pre: DPtr, dh_post: DPtr, dh_res: DPtr, n_tok: usize, m: usize, hidden: usize,
+    ) -> BResult {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_mhc_bwd_mix", || rc(
+            unsafe {
+                hk::hsf_ds_mhc_bwd_mix(
+                    p(streams), p(y), p(dstreams_out), p(dsub_in), p(h_pre), p(h_res), p(dstreams_in),
+                    p(dh_pre), p(dh_post), p(dh_res), i(n_tok, "n_tok")?, i(m, "m")?, i(hidden, "hidden")?,
+                )
+            },
+            "hsf_ds_mhc_bwd_mix",
+        ))
+    }
+    fn ds_rope_interleaved_merge(
+        &self, nope: DPtr, rope: DPtr, inv_freq: DPtr, dst: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize, inverse: bool, acc: bool,
+    ) -> BResult {
+        if n_tok == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_rope_interleaved_merge", || rc(
+            unsafe {
+                hk::hsf_ds_rope_interleaved_merge(
+                    p(nope), p(rope), p(inv_freq), p(dst),
+                    i(n_tok, "n_tok")?, i(n_heads, "n_heads")?, i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?,
+                    i(start_pos, "start_pos")?, i32::from(inverse), i32::from(acc),
+                )
+            },
+            "hsf_ds_rope_interleaved_merge",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

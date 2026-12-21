@@ -171,6 +171,15 @@ unsafe extern "C" {
         qi: *const f32, wi: *const f32, k_idx: *const f32, scores_out: *mut f32,
         t_start: i32, n_tok: i32, cr: i32, ih: i32, id: i32, max_comp: i32, wscale: f32,
     ) -> i32;
+    pub fn hsf_ds_mhc_bwd_mix(
+        streams: *const f32, y: *const f32, dstreams_out: *const f32, dsub_in: *const f32,
+        h_pre: *const f32, h_res: *const f32, dstreams_in: *mut f32,
+        dh_pre: *mut f32, dh_post: *mut f32, dh_res: *mut f32, n_tok: i32, m: i32, hidden: i32,
+    ) -> i32;
+    pub fn hsf_ds_rope_interleaved_merge(
+        nope: *const f32, rope: *const f32, inv_freq: *const f32, dst: *mut f32,
+        n_tok: i32, n_heads: i32, nope_dim: i32, rope_dim: i32, start_pos: i32, inverse: i32, acc: i32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

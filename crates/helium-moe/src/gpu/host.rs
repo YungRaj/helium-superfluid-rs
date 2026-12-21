@@ -1805,6 +1805,117 @@ impl Backend for HostBackend {
         }
         self.wr(scores_out, &out)
     }
+    fn ds_mhc_bwd_mix(
+        &self, streams: DPtr, y: DPtr, dstreams_out: DPtr, dsub_in: DPtr,
+        h_pre: DPtr, h_res: DPtr, dstreams_in: DPtr,
+        dh_pre: DPtr, dh_post: DPtr, dh_res: DPtr, n_tok: usize, m: usize, hidden: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_mhc_bwd_mix(streams, y, dstreams_out, dsub_in, h_pre, h_res, dstreams_in, dh_pre, dh_post, dh_res, n_tok, m, hidden)
+            }));
+        }
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let st = self.rd::<f32>(streams, n_tok * m * hidden)?;
+        let yv = self.rd::<f32>(y, n_tok * hidden)?;
+        let dso = self.rd::<f32>(dstreams_out, n_tok * m * hidden)?;
+        let dsub = self.rd::<f32>(dsub_in, n_tok * hidden)?;
+        let hp = self.rd::<f32>(h_pre, n_tok * m)?;
+        let hr = self.rd::<f32>(h_res, n_tok * m * m)?;
+        let mut dsi = vec![0.0f32; n_tok * m * hidden];
+        let mut dhp = vec![0.0f32; n_tok * m];
+        let mut dhpo = vec![0.0f32; n_tok * m];
+        let mut dhr = vec![0.0f32; n_tok * m * m];
+        for t in 0..n_tok {
+            let dsub_t = &dsub[t * hidden..(t + 1) * hidden];
+            let yt = &yv[t * hidden..(t + 1) * hidden];
+            for j in 0..m {
+                let wp = hp[t * m + j];
+                let dst = &mut dsi[(t * m + j) * hidden..(t * m + j + 1) * hidden];
+                for d in 0..hidden {
+                    let mut v = wp * dsub_t[d];
+                    for i in 0..m {
+                        v += hr[t * m * m + j * m + i] * dso[(t * m + i) * hidden + d];
+                    }
+                    dst[d] = v;
+                }
+                let src = &st[(t * m + j) * hidden..(t * m + j + 1) * hidden];
+                dhp[t * m + j] = (0..hidden).map(|d| dsub_t[d] * src[d]).sum();
+            }
+            for i in 0..m {
+                let dsoi = &dso[(t * m + i) * hidden..(t * m + i + 1) * hidden];
+                dhpo[t * m + i] = (0..hidden).map(|d| dsoi[d] * yt[d]).sum();
+                for j in 0..m {
+                    let srcj = &st[(t * m + j) * hidden..(t * m + j + 1) * hidden];
+                    dhr[t * m * m + j * m + i] = (0..hidden).map(|d| dsoi[d] * srcj[d]).sum();
+                }
+            }
+        }
+        self.wr(dstreams_in, &dsi)?;
+        self.wr(dh_pre, &dhp)?;
+        self.wr(dh_post, &dhpo)?;
+        self.wr(dh_res, &dhr)
+    }
+    fn ds_rope_interleaved_merge(
+        &self, nope: DPtr, rope: DPtr, inv_freq: DPtr, dst: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize, inverse: bool, acc: bool,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_rope_interleaved_merge(nope, rope, inv_freq, dst, n_tok, n_heads, nope_dim, rope_dim, start_pos, inverse, acc)
+            }));
+        }
+        let rows = n_tok * n_heads;
+        if rows == 0 {
+            return Ok(());
+        }
+        let hd = nope_dim + rope_dim;
+        let mut out = if acc || nope == 0 || (rope_dim > 0 && rope == 0) {
+            self.rd::<f32>(dst, rows * hd)?
+        } else {
+            vec![0.0f32; rows * hd]
+        };
+        let np = if nope != 0 { Some(self.rd::<f32>(nope, rows * nope_dim)?) } else { None };
+        let rp = if rope_dim > 0 && rope != 0 { Some(self.rd::<f32>(rope, rows * rope_dim)?) } else { None };
+        let ifr = if rope_dim > 0 && inv_freq != 0 { Some(self.rd::<f32>(inv_freq, rope_dim / 2)?) } else { None };
+        for row in 0..rows {
+            if let Some(ref npv) = np {
+                for d in 0..nope_dim {
+                    if acc { out[row * hd + d] += npv[row * nope_dim + d]; } else { out[row * hd + d] = npv[row * nope_dim + d]; }
+                }
+            }
+            if rope_dim > 0 {
+                let half = rope_dim / 2;
+                let pos = (start_pos + row / n_heads) as f64;
+                if let Some(ref ifv) = ifr {
+                    for i in 0..half {
+                        let a = pos * ifv[i] as f64;
+                        let (c, sn) = (a.cos() as f32, a.sin() as f32);
+                        let (re, im) = if let Some(ref rpv) = rp {
+                            (rpv[row * rope_dim + 2 * i], rpv[row * rope_dim + 2 * i + 1])
+                        } else {
+                            (out[row * hd + nope_dim + 2 * i], out[row * hd + nope_dim + 2 * i + 1])
+                        };
+                        let (ore, oim) = if inverse { (re * c + im * sn, -re * sn + im * c) } else { (re * c - im * sn, re * sn + im * c) };
+                        if acc {
+                            out[row * hd + nope_dim + 2 * i] += ore;
+                            out[row * hd + nope_dim + 2 * i + 1] += oim;
+                        } else {
+                            out[row * hd + nope_dim + 2 * i] = ore;
+                            out[row * hd + nope_dim + 2 * i + 1] = oim;
+                        }
+                    }
+                } else if let Some(ref rpv) = rp {
+                    for d in 0..rope_dim {
+                        if acc { out[row * hd + nope_dim + d] += rpv[row * rope_dim + d]; } else { out[row * hd + nope_dim + d] = rpv[row * rope_dim + d]; }
+                    }
+                }
+            }
+        }
+        self.wr(dst, &out)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

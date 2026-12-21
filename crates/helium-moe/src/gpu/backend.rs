@@ -296,6 +296,19 @@ pub trait Backend {
         &self, qi: DPtr, wi: DPtr, k_idx: DPtr, scores_out: DPtr,
         t_start: usize, n_tok: usize, cr: usize, ih: usize, id: usize, max_comp: usize, wscale: f32,
     ) -> BResult;
+    /// mHC backward stream mix + gate dot-product reductions (`dh_pre`, `dh_post`, `dh_res`).
+    #[allow(clippy::too_many_arguments)]
+    fn ds_mhc_bwd_mix(
+        &self, streams: DPtr, y: DPtr, dstreams_out: DPtr, dsub_in: DPtr,
+        h_pre: DPtr, h_res: DPtr, dstreams_in: DPtr,
+        dh_pre: DPtr, dh_post: DPtr, dh_res: DPtr, n_tok: usize, m: usize, hidden: usize,
+    ) -> BResult;
+    /// Merge optional `nope`/`rope` slices (with optional fwd/inv interleaved RoPE) into `dst` (overwrite or accumulate).
+    #[allow(clippy::too_many_arguments)]
+    fn ds_rope_interleaved_merge(
+        &self, nope: DPtr, rope: DPtr, inv_freq: DPtr, dst: DPtr,
+        n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize, inverse: bool, acc: bool,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

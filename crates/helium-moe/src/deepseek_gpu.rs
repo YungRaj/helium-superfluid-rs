@@ -1256,6 +1256,66 @@ impl DevLinear {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn forward_lora_dev_tmp<B: Backend>(
+        &self,
+        be: &B,
+        scratch: &mut DevScratch,
+        dx: DPtr,
+        dy: DPtr,
+        m: usize,
+        adapter: Option<&LoraAdapter>,
+        scale: f32,
+    ) -> BResult<Vec<f32>> {
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let bf16_sc = scratch.ensure_bf16(be, m * self.in_dim.max(self.out_dim) * 2)?;
+        self.forward_dev(be, bf16_sc, dx, dy, m)?;
+        if let Some(ad) = adapter {
+            let d_a = scratch.upload_slot(be, 60, &ad.a)?;
+            let d_b = scratch.upload_slot(be, 61, &ad.b)?;
+            let d_tmp = scratch.slot(be, 62, m * ad.r * 4)?;
+            be.lora_fwd(dx, d_a, d_b, d_tmp, dy, m, ad.in_dim, ad.out_dim, ad.r, scale)?;
+            return download(be, d_tmp, m * ad.r);
+        }
+        Ok(Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backward_lora_dev<B: Backend>(
+        &self,
+        be: &B,
+        scratch: &mut DevScratch,
+        d_x: DPtr,
+        d_dy: DPtr,
+        d_dx: DPtr,
+        m: usize,
+        tmp_host: &[f32],
+        adapter: Option<&LoraAdapter>,
+        grad: Option<&mut LoraAdapter>,
+        scale: f32,
+        acc: bool,
+    ) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        let bf16_sc = scratch.ensure_bf16(be, m * self.in_dim.max(self.out_dim) * 2)?;
+        self.backward_dx_dev(be, bf16_sc, d_dy, d_dx, m, acc)?;
+        if let (Some(ad), Some(g)) = (adapter, grad) {
+            let d_a = scratch.upload_slot(be, 60, &ad.a)?;
+            let d_b = scratch.upload_slot(be, 61, &ad.b)?;
+            let d_tmp = scratch.upload_slot(be, 62, &tmp_host[..m * ad.r])?;
+            let d_dtmp = scratch.slot(be, 64, m * ad.r * 4)?;
+            let d_da = scratch.upload_slot(be, 65, &g.a)?;
+            let d_db = scratch.upload_slot(be, 66, &g.b)?;
+            be.lora_bwd(d_x, d_a, d_b, d_tmp, d_dy, d_dtmp, d_dx, d_da, d_db, m, ad.in_dim, ad.out_dim, ad.r, scale)?;
+            g.a = download(be, d_da, g.a.len())?;
+            g.b = download(be, d_db, g.b.len())?;
+        }
+        Ok(())
+    }
+
     fn forward_lora<B: Backend>(
         &self,
         be: &B,
@@ -5135,6 +5195,40 @@ impl DevV4Compressor {
         }
         Ok(())
     }
+
+    fn backward_dev<B: Backend>(
+        &self,
+        be: &B,
+        scratch: &mut DevScratch,
+        saved: &V4CompressorSaved,
+        dout: &[f32],
+        rope_inv: &[f32],
+        d_dx: DPtr,
+        acc: bool,
+    ) -> BResult {
+        let n_tok = saved.n_tok;
+        if let Some((dkv_raw, dscore_raw)) = self.comp.backward_to_proj(saved, dout, rope_inv) {
+            if self.wkv.is_device() && self.wgate.is_device() {
+                let out_d = self.wkv.out_dim;
+                let d_dkv = scratch.upload_slot(be, 40, &dkv_raw)?;
+                let d_dsc = scratch.upload_slot(be, 41, &dscore_raw)?;
+                let bf16_sc = scratch.ensure_bf16(be, n_tok * self.comp.dim.max(out_d) * 2)?;
+                self.wkv.backward_dx_dev(be, bf16_sc, d_dkv, d_dx, n_tok, acc)?;
+                self.wgate.backward_dx_dev(be, bf16_sc, d_dsc, d_dx, n_tok, true)?;
+                return Ok(());
+            }
+            let mut dx = if acc { download(be, d_dx, n_tok * self.comp.dim)? } else { vec![0.0f32; n_tok * self.comp.dim] };
+            let out_d = self.wkv.out_dim;
+            sgemm(false, false, n_tok, self.comp.dim, out_d, 1.0, &dkv_raw, &self.comp.wkv, 1.0, &mut dx);
+            sgemm(false, false, n_tok, self.comp.dim, out_d, 1.0, &dscore_raw, &self.comp.wgate, 1.0, &mut dx);
+            upload(be, d_dx, &dx)?;
+            return Ok(());
+        }
+        if !acc {
+            be.memset0(d_dx, n_tok * self.comp.dim * 4)?;
+        }
+        Ok(())
+    }
 }
 
 struct DevV4Layer {
@@ -6083,7 +6177,7 @@ fn v4_moe_forward_inner<B: Backend>(
             be.ds_axpy(d_y, d_out, h, w)?;
         }
         if d_out_dst != 0 {
-            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), indices, weights, raw_logits, scores));
         }
         let out = download(be, d_out, h)?;
         return Ok((out, indices, weights, raw_logits, scores));
@@ -6143,7 +6237,7 @@ fn v4_moe_forward_inner<B: Backend>(
             be.ds_scatter_add_rows(d_y_pack, d_tok_idx, d_tok_w, d_out, total_routed, h)?;
         }
         if d_out_dst != 0 {
-            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), indices, weights, raw_logits, scores));
         }
         let out = download(be, d_out, n_tok * h)?;
         return Ok((out, indices, weights, raw_logits, scores));
@@ -6335,6 +6429,10 @@ struct V4Saved {
     weights: Vec<f32>,
     raw_logits: Vec<f32>,
     scores: Vec<f32>,
+    lora_tmp_qa: Vec<f32>,
+    lora_tmp_qb: Vec<f32>,
+    lora_tmp_kva: Vec<f32>,
+    lora_tmp_ob: Vec<f32>,
 }
 
 struct V4TrainSaved {
@@ -6345,6 +6443,687 @@ struct V4TrainSaved {
 struct V4PipeSaved {
     hc_head: HcHeadSaved,
     stages: Vec<Vec<V4Saved>>,
+}
+
+#[inline]
+fn v4_logaddexp_f32(a: f32, b: f32) -> f32 {
+    if a == f32::NEG_INFINITY {
+        return b;
+    }
+    if b == f32::NEG_INFINITY {
+        return a;
+    }
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_hc_backward_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    hc: &HyperConnection,
+    fn_dev: &DevLinear,
+    saved: &HcSaved,
+    d_streams_in: DPtr,
+    d_y: DPtr,
+    d_dstreams_out: DPtr,
+    d_dsub_in: DPtr,
+    d_dstreams_in: DPtr,
+    n_tok: usize,
+) -> BResult {
+    let m = hc.hc_mult;
+    let h = hc.hidden_size;
+    let hc_dim = m * h;
+    let pdim = HyperConnection::param_dim(m);
+    let d_h_pre = scratch.upload_slot(be, 74, &saved.h_pre)?;
+    let d_h_res = scratch.upload_slot(be, 76, &saved.h_res)?;
+    let d_dh_pre = scratch.slot(be, 77, n_tok * m * 4)?;
+    let d_dh_post = scratch.slot(be, 78, n_tok * m * 4)?;
+    let d_dh_res = scratch.slot(be, 79, n_tok * m * m * 4)?;
+    be.ds_mhc_bwd_mix(
+        d_streams_in, d_y, d_dstreams_out, d_dsub_in, d_h_pre, d_h_res, d_dstreams_in,
+        d_dh_pre, d_dh_post, d_dh_res, n_tok, m, h,
+    )?;
+    let dh_pre: Vec<f32> = download(be, d_dh_pre, n_tok * m)?;
+    let dh_post: Vec<f32> = download(be, d_dh_post, n_tok * m)?;
+    let dh_res: Vec<f32> = download(be, d_dh_res, n_tok * m * m)?;
+    let dproj = hc.compute_dproj(saved, &dh_pre, &dh_post, &dh_res, n_tok);
+    let d_dproj = scratch.upload_slot(be, 73, &dproj)?;
+    let d_dnorm_x = scratch.slot(be, 95, n_tok * hc_dim * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, n_tok * hc_dim.max(pdim) * 2)?;
+    fn_dev.backward_dx_dev(be, bf16_sc, d_dproj, d_dnorm_x, n_tok, false)?;
+    let d_ones_hc = scratch.ones(be, hc_dim)?;
+    be.rmsnorm_bwd(d_streams_in, d_ones_hc, d_dnorm_x, d_dstreams_in, n_tok, hc_dim, hc.norm_eps, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_layer_forward_train_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV4Layer,
+    d_cur: DPtr,
+    d_nxt: DPtr,
+    streams_in_host: Vec<f32>,
+    tokens: &[u32],
+    n_tok: usize,
+    lora: Option<&CsaLoraLayer>,
+    lscale: f32,
+) -> BResult<V4Saved> {
+    let h = cfg.hidden_size;
+    let m = cfg.hc_mult;
+    let hc_dim = m * h;
+    let pdim = HyperConnection::param_dim(m);
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let nope = hd - rd;
+    let qr = cfg.q_lora_rank;
+    let win = cfg.sliding_window;
+    let cr = layer.compress_ratio;
+    let attn_scale = 1.0 / (hd as f32).sqrt();
+    let g = cfg.o_groups;
+    let hpg = nh / g;
+    let g_in = hpg * hd;
+    let g_rank = cfg.o_lora_rank;
+    let o_in = g * g_rank;
+
+    let d_mid = scratch.slot(be, 96, n_tok * hc_dim * 4)?;
+    let d_sub_in = scratch.slot(be, 72, n_tok * h * 4)?;
+    let d_x_norm = scratch.slot(be, 52, n_tok * h * 4)?;
+    let d_sub_out = scratch.slot(be, 58, n_tok * h * 4)?;
+    let d_proj = scratch.slot(be, 73, n_tok * pdim * 4)?;
+    let d_inv_freq = if rd > 0 { scratch.upload_slot(be, 59, &rope_inv_freq[..rd / 2])? } else { 0 };
+
+    // 1. Attention mHC pre + RMSNorm
+    let d_ones_hc = scratch.ones(be, hc_dim)?;
+    be.rmsnorm_fwd(d_cur, d_ones_hc, d_nxt, n_tok, hc_dim, layer.attn_hc.norm_eps)?;
+    let bf16_sc = scratch.ensure_bf16(be, n_tok * hc_dim.max(pdim) * 2)?;
+    layer.attn_hc_fn.forward_dev(be, bf16_sc, d_nxt, d_proj, n_tok)?;
+    let proj1: Vec<f32> = download(be, d_proj, n_tok * pdim)?;
+    let (h_pre1, h_post1, h_res1, tr1) = layer.attn_hc.compute_gates_with_trace(&proj1, n_tok);
+    let d_h_pre1 = scratch.upload_slot(be, 74, &h_pre1)?;
+    let d_h_post1 = scratch.upload_slot(be, 75, &h_post1)?;
+    let d_h_res1 = scratch.upload_slot(be, 76, &h_res1)?;
+    be.ds_mhc_mix(d_cur, d_h_pre1, 0, 0, 0, d_sub_in, 0, n_tok, m, h)?;
+    be.rmsnorm_fwd(d_sub_in, layer.d_input_ln, d_x_norm, n_tok, h, cfg.rms_norm_eps)?;
+
+    // 2. Q / KV projections + RMSNorm + RoPE on GPU
+    let d_q_lat = scratch.slot(be, 53, n_tok * qr * 4)?;
+    let d_q_lat_norm = scratch.slot(be, 54, n_tok * qr * 4)?;
+    let lora_tmp_qa = layer.q_a_proj.forward_lora_dev_tmp(be, scratch, d_x_norm, d_q_lat, n_tok, lora.and_then(|l| l.q_a.as_ref()), lscale)?;
+    let q_lat: Vec<f32> = download(be, d_q_lat, n_tok * qr)?;
+    be.rmsnorm_fwd(d_q_lat, layer.d_q_a_norm, d_q_lat_norm, n_tok, qr, cfg.rms_norm_eps)?;
+
+    let d_q_raw = scratch.slot(be, 50, n_tok * nh * hd * 4)?;
+    let d_q_norm = scratch.slot(be, 51, n_tok * nh * hd * 4)?;
+    let lora_tmp_qb = layer.q_b_proj.forward_lora_dev_tmp(be, scratch, d_q_lat_norm, d_q_raw, n_tok, lora.and_then(|l| l.q_b.as_ref()), lscale)?;
+    let d_ones_hd = scratch.ones(be, hd)?;
+    be.rmsnorm_fwd(d_q_raw, d_ones_hd, d_q_norm, n_tok * nh, hd, cfg.rms_norm_eps)?;
+    let d_qn = scratch.slot(be, 0, n_tok * nh * nope * 4)?;
+    let d_qr = if rd > 0 { scratch.slot(be, 1, n_tok * nh * rd * 4)? } else { 0 };
+    be.ds_rope_interleaved_split(d_q_norm, d_inv_freq, d_qn, d_qr, n_tok, nh, nope, rd, 0)?;
+
+    let d_kv_raw = scratch.slot(be, 55, n_tok * hd * 4)?;
+    let d_kv_norm = scratch.slot(be, 57, n_tok * hd * 4)?;
+    let lora_tmp_kva = layer.kv_a_proj.forward_lora_dev_tmp(be, scratch, d_x_norm, d_kv_raw, n_tok, lora.and_then(|l| l.kv_a.as_ref()), lscale)?;
+    let kv_raw: Vec<f32> = download(be, d_kv_raw, n_tok * hd)?;
+    be.rmsnorm_fwd(d_kv_raw, layer.d_kv_a_norm, d_kv_norm, n_tok, hd, cfg.rms_norm_eps)?;
+    be.ds_rope_interleaved_merge(0, 0, d_inv_freq, d_kv_norm, n_tok, 1, nope, rd, 0, false, false)?;
+    let kv_new: Vec<f32> = download(be, d_kv_norm, n_tok * hd)?;
+
+    // 3. Compressor + Lightning Indexer
+    let (kv_comp, n_comp, comp_saved) = if let Some(ref comp) = layer.compressor {
+        let xh = if comp.wkv.is_device() && comp.wgate.is_device() { Vec::new() } else { download(be, d_x_norm, n_tok * h)? };
+        comp.forward_prefill_dev(be, scratch, d_x_norm, &xh, n_tok, rope_inv_freq, false, None, true)?
+    } else {
+        (Vec::new(), 0, None)
+    };
+    let (q_idx, w_idx, gpu_scores, k_idx_all) = if let (Some(wq), Some(wp), Some(icomp)) =
+        (&layer.idx_wq, &layer.idx_weights, &layer.idx_compressor)
+    {
+        let ih = cfg.index_n_heads;
+        let id = cfg.index_head_dim;
+        if cfg.index_topk > 0 && n_comp > cfg.index_topk {
+            let xh = if icomp.wkv.is_device() && icomp.wgate.is_device() { Vec::new() } else { download(be, d_x_norm, n_tok * h)? };
+            let (ki, n_ic, _) = icomp.forward_prefill_dev(be, scratch, d_x_norm, &xh, n_tok, rope_inv_freq, false, None, false)?;
+            let wscale = (id as f32).sqrt().recip() * (ih as f32).sqrt().recip();
+            let t_start = (cfg.index_topk + 1).saturating_mul(cr).saturating_sub(1).min(n_tok);
+            let n_active = n_tok - t_start;
+            if wq.is_device() && wp.is_device() && id.is_power_of_two() && id <= 1024 && n_active > 0 {
+                let d_qi = scratch.slot(be, 51, n_active * ih * id * 4)?;
+                let bf16_i = scratch.ensure_bf16(be, n_active * qr.max(ih * id).max(h) * 2)?;
+                wq.forward_dev(be, bf16_i, d_q_lat_norm + (t_start * qr * 4) as u64, d_qi, n_active)?;
+                be.ds_indexer_q_prep(d_qi, d_inv_freq, n_active, ih, id, rd, t_start, false)?;
+                let d_wi = scratch.slot(be, 57, n_active * ih * 4)?;
+                wp.forward_dev(be, bf16_i, d_x_norm + (t_start * h * 4) as u64, d_wi, n_active)?;
+                let d_ki = scratch.upload_slot(be, 43, &ki[..n_ic * id])?;
+                let d_sc = scratch.slot(be, 44, n_active * n_ic * 4)?;
+                be.ds_indexer_scores(d_qi, d_wi, d_ki, d_sc, t_start, n_tok, cr, ih, id, n_ic, wscale)?;
+                let sc: Vec<f32> = download(be, d_sc, n_active * n_ic)?;
+                (None, None, Some((sc, t_start, n_ic)), ki)
+            } else {
+                let qln: Vec<f32> = download(be, d_q_lat_norm, n_tok * qr)?;
+                let mut qi = wq.forward(be, scratch, &qln, n_tok)?;
+                let (mut cos, mut sin) = (vec![0.0f32; rd / 2], vec![0.0f32; rd / 2]);
+                for t in 0..n_tok {
+                    rope_cs(rope_inv_freq, t, &mut cos, &mut sin);
+                    for head in 0..ih {
+                        let row = &mut qi[(t * ih + head) * id..(t * ih + head + 1) * id];
+                        rope_apply_interleaved(&mut row[id - rd..], &cos, &sin);
+                        hadamard_transform(row);
+                    }
+                }
+                let xh = if xh.is_empty() { download(be, d_x_norm, n_tok * h)? } else { xh };
+                let mut wi = wp.forward(be, scratch, &xh, n_tok)?;
+                for v in &mut wi {
+                    *v *= wscale;
+                }
+                (Some(qi), Some(wi), None, ki)
+            }
+        } else {
+            (None, None, None, Vec::new())
+        }
+    } else {
+        (None, None, None, Vec::new())
+    };
+    let off = n_tok;
+    let mut kv_all = kv_new;
+    kv_all.extend_from_slice(&kv_comp);
+    let has_idx = gpu_scores.is_some() || (q_idx.is_some() && w_idx.is_some());
+    let mut sels = Vec::with_capacity(n_tok);
+    for t in 0..n_tok {
+        let mut sel = Vec::new();
+        v4_build_window_indices(win, t, false, &mut sel);
+        if cr > 0 && !has_idx {
+            let avail = (t + 1) / cr;
+            sel.extend(off..off + avail);
+        }
+        sels.push(sel);
+    }
+    if cr > 0 {
+        if let Some((ref sc, t_start, max_comp)) = gpu_scores {
+            v4_select_indexer_topk_from_scores(sc, t_start, cr, max_comp, cfg.index_topk, off, &mut sels);
+        } else if let (Some(qi), Some(wi)) = (&q_idx, &w_idx) {
+            v4_select_indexer_topk_prefill(qi, wi, &k_idx_all, cr, cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk, off, &mut sels);
+        }
+    }
+    let (sparse_idx, sparse_len, max_k) = pack_v4_sparse_indices(&sels);
+    let total_kv = n_tok + n_comp;
+
+    // 4. CSA attention + sink + inv RoPE + O proj on GPU
+    let d_kv_all = scratch.upload_slot(be, 4, &kv_all)?;
+    let d_kn = scratch.slot(be, 2, total_kv * nope * 4)?;
+    let d_kp = if rd > 0 { scratch.slot(be, 3, total_kv * rd * 4)? } else { 0 };
+    be.ds_rope_interleaved_split(d_kv_all, 0, d_kn, d_kp, total_kv, 1, nope, rd, 0)?;
+    let d_si = scratch.upload_slot(be, 5, &sparse_idx)?;
+    let d_sl = scratch.upload_slot(be, 6, &sparse_len)?;
+    let d_ctx = scratch.slot(be, 50, n_tok * nh * hd * 4)?;
+    let d_lse = scratch.slot(be, 8, n_tok * nh * 4)?;
+    be.ds_csa_attn_fwd(
+        d_qn, d_qr, d_kn, d_kp, d_kv_all, d_si, d_sl, d_ctx, d_lse,
+        n_tok, total_kv, 0, nh, 1, nope, rd, hd, max_k, attn_scale,
+    )?;
+    be.ds_attn_sink_rope_bwd(d_ctx, d_lse, layer.d_attn_sink, d_inv_freq, n_tok, nh, nope, rd, 0)?;
+    let mut lse_sink: Vec<f32> = download(be, d_lse, n_tok * nh)?;
+    for t in 0..n_tok {
+        for head in 0..nh {
+            lse_sink[t * nh + head] = v4_logaddexp_f32(lse_sink[t * nh + head], layer.attn_sink[head]);
+        }
+    }
+    let d_o_lat = scratch.slot(be, 56, n_tok * o_in * 4)?;
+    let bf16_o = scratch.ensure_bf16(be, n_tok * g_in.max(g_rank) * 2)?;
+    if n_tok == 1 || g == 1 {
+        for grp in 0..g {
+            layer.o_a_proj[grp].forward_dev(be, bf16_o, d_ctx + (grp * g_in * 4) as u64, d_o_lat + (grp * g_rank * 4) as u64, n_tok)?;
+        }
+    } else {
+        let d_x_grp = scratch.slot(be, 51, n_tok * g_in * 4)?;
+        let d_y_grp = scratch.slot(be, 57, n_tok * g_rank * 4)?;
+        for grp in 0..g {
+            be.ds_copy_2d(d_ctx + (grp * g_in * 4) as u64, d_x_grp, n_tok, g_in, nh * hd, g_in)?;
+            layer.o_a_proj[grp].forward_dev(be, bf16_o, d_x_grp, d_y_grp, n_tok)?;
+            be.ds_copy_2d(d_y_grp, d_o_lat + (grp * g_rank * 4) as u64, n_tok, g_rank, g_rank, o_in)?;
+        }
+    }
+    let lora_tmp_ob = layer.o_b_proj.forward_lora_dev_tmp(be, scratch, d_o_lat, d_sub_out, n_tok, lora.and_then(|l| l.o_b.as_ref()), lscale)?;
+    let attn_out_host: Vec<f32> = download(be, d_sub_out, n_tok * h)?;
+    be.ds_mhc_mix(d_cur, 0, d_h_post1, d_h_res1, d_sub_out, 0, d_mid, n_tok, m, h)?;
+    let attn_hc_saved = HcSaved::from_gpu(streams_in_host, h_pre1, h_post1, h_res1, tr1, attn_out_host);
+
+    // 5. FFN mHC pre + RMSNorm + MoE + post on GPU
+    let d_ones_hc = scratch.ones(be, hc_dim)?;
+    be.rmsnorm_fwd(d_mid, d_ones_hc, d_nxt, n_tok, hc_dim, layer.ffn_hc.norm_eps)?;
+    let bf16_sc = scratch.ensure_bf16(be, n_tok * hc_dim.max(pdim) * 2)?;
+    layer.ffn_hc_fn.forward_dev(be, bf16_sc, d_nxt, d_proj, n_tok)?;
+    let proj2: Vec<f32> = download(be, d_proj, n_tok * pdim)?;
+    let (h_pre2, h_post2, h_res2, tr2) = layer.ffn_hc.compute_gates_with_trace(&proj2, n_tok);
+    let d_h_pre2 = scratch.upload_slot(be, 74, &h_pre2)?;
+    let d_h_post2 = scratch.upload_slot(be, 75, &h_post2)?;
+    let d_h_res2 = scratch.upload_slot(be, 76, &h_res2)?;
+    be.ds_mhc_mix(d_mid, d_h_pre2, 0, 0, 0, d_sub_in, 0, n_tok, m, h)?;
+    be.rmsnorm_fwd(d_sub_in, layer.d_post_ln, d_x_norm, n_tok, h, cfg.rms_norm_eps)?;
+    let (_, indices, weights, raw_logits, scores) = v4_moe_forward_inner(be, scratch, cfg, layer, &[], d_x_norm, d_sub_out, tokens, n_tok)?;
+    let ffn_out_host: Vec<f32> = download(be, d_sub_out, n_tok * h)?;
+    be.ds_mhc_mix(d_mid, 0, d_h_post2, d_h_res2, d_sub_out, 0, d_nxt, n_tok, m, h)?;
+    // Leave large/cheap-to-recompute tensors empty; backward recomputes them on GPU.
+    let ffn_hc_saved = HcSaved::from_gpu(Vec::new(), h_pre2, h_post2, h_res2, tr2, ffn_out_host);
+
+    Ok(V4Saved {
+        attn_hc: attn_hc_saved,
+        attn_in: Vec::new(), inv1: Vec::new(), x_norm1: Vec::new(),
+        q_lat, q_lat_inv: Vec::new(), q_lat_norm: Vec::new(),
+        q_raw: Vec::new(), q_head_inv: Vec::new(), q_rot: Vec::new(),
+        kv_raw, kv_inv: Vec::new(), kv_all, n_comp, comp_saved,
+        sparse_idx, sparse_len, max_k, ctx_sink: Vec::new(), lse_sink, o_lat: Vec::new(),
+        ffn_hc: ffn_hc_saved,
+        ffn_in: Vec::new(), inv2: Vec::new(), x_norm2: Vec::new(),
+        indices, weights, raw_logits, scores,
+        lora_tmp_qa, lora_tmp_qb, lora_tmp_kva, lora_tmp_ob,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_layer_backward_train_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freq: &[f32],
+    layer: &DevV4Layer,
+    s: &V4Saved,
+    d_dstreams_out: DPtr,
+    d_dstreams_in: DPtr,
+    n_tok: usize,
+    lora: Option<&CsaLoraLayer>,
+    mut grad: Option<&mut CsaLoraLayer>,
+    lscale: f32,
+) -> BResult {
+    let h = cfg.hidden_size;
+    let m = cfg.hc_mult;
+    let hc_dim = m * h;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let nope = hd - rd;
+    let qr = cfg.q_lora_rank;
+    let e = cfg.n_routed_experts;
+    let k = cfg.num_experts_per_tok;
+    let attn_scale = 1.0 / (hd as f32).sqrt();
+    let g = cfg.o_groups;
+    let hpg = nh / g;
+    let g_in = hpg * hd;
+    let g_rank = cfg.o_lora_rank;
+    let o_in = g * g_rank;
+    let total_kv = n_tok + s.n_comp;
+
+    let d_inv_freq = if rd > 0 { scratch.upload_slot(be, 59, &rope_inv_freq[..rd / 2])? } else { 0 };
+    let d_st1 = scratch.upload_slot(be, 80, &s.attn_hc.streams_in)?;
+    let d_attn_out = scratch.upload_slot(be, 83, &s.attn_hc.sublayer_out)?;
+    let d_h_post1 = scratch.upload_slot(be, 75, &s.attn_hc.h_post)?;
+    let d_h_res1 = scratch.upload_slot(be, 76, &s.attn_hc.h_res)?;
+    let d_st2 = scratch.slot(be, 70, n_tok * hc_dim * 4)?;
+    be.ds_mhc_mix(d_st1, 0, d_h_post1, d_h_res1, d_attn_out, 0, d_st2, n_tok, m, h)?;
+
+    // 1. FFN / MoE backward on GPU
+    let d_h_pre2 = scratch.upload_slot(be, 74, &s.ffn_hc.h_pre)?;
+    let d_h_post2 = scratch.upload_slot(be, 75, &s.ffn_hc.h_post)?;
+    let d_ffn_out = scratch.upload_slot(be, 71, &s.ffn_hc.sublayer_out)?;
+    let d_dsub_out = scratch.slot(be, 85, n_tok * h * 4)?;
+    let d_sub_in = scratch.slot(be, 72, n_tok * h * 4)?;
+    let d_x_norm2 = scratch.slot(be, 52, n_tok * h * 4)?;
+    be.ds_mhc_mix(d_dstreams_out, d_h_post2, 0, 0, 0, d_dsub_out, 0, n_tok, m, h)?;
+    be.ds_mhc_mix(d_st2, d_h_pre2, 0, 0, 0, d_sub_in, 0, n_tok, m, h)?;
+    be.rmsnorm_fwd(d_sub_in, layer.d_post_ln, d_x_norm2, n_tok, h, cfg.rms_norm_eps)?;
+
+    let mut buckets: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); e];
+    for t in 0..n_tok {
+        for j in 0..k {
+            buckets[s.indices[t * k + j]].push((t, j, s.weights[t * k + j]));
+        }
+    }
+    let mut flat_tok: Vec<i32> = Vec::with_capacity(n_tok * k);
+    let mut flat_w: Vec<f32> = Vec::with_capacity(n_tok * k);
+    let mut flat_slot: Vec<usize> = Vec::with_capacity(n_tok * k);
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut max_m_b = 0usize;
+    for (eid, items) in buckets.iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let start = flat_tok.len();
+        max_m_b = max_m_b.max(items.len());
+        for &(t, j, w) in items {
+            flat_tok.push(t as i32);
+            flat_w.push(w);
+            flat_slot.push(t * k + j);
+        }
+        spans.push((eid, start, items.len()));
+    }
+    let total_routed = flat_tok.len();
+    let max_im = layer.shared_experts.as_ref().map_or(0, |sh| sh.gate_proj.out_dim).max(layer.experts[0].gate_proj.out_dim);
+    let d_dx_norm2 = scratch.slot(be, 34, n_tok * h * 4)?;
+    let work_m = n_tok.max(max_m_b);
+    let d_g = scratch.slot(be, 22, work_m * max_im * 4)?;
+    let d_u = scratch.slot(be, 23, work_m * max_im * 4)?;
+    let d_act = scratch.slot(be, 24, work_m * max_im * 4)?;
+    let d_dg = scratch.slot(be, 25, work_m * max_im * 4)?;
+    let d_du = scratch.slot(be, 26, work_m * max_im * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, work_m * h.max(max_im) * 2)?;
+    if let Some(ref sh) = layer.shared_experts {
+        sh.backward_clamped_dev(be, bf16_sc, d_x_norm2, d_dsub_out, d_g, d_u, d_act, d_dg, d_du, d_dx_norm2, n_tok, cfg.swiglu_limit, false)?;
+    } else {
+        be.memset0(d_dx_norm2, n_tok * h * 4)?;
+    }
+    let mut dw_all = vec![0.0f32; n_tok * k];
+    if total_routed > 0 {
+        let d_tok_idx = scratch.upload_slot(be, 37, &flat_tok)?;
+        let d_tok_w = scratch.upload_slot(be, 38, &flat_w)?;
+        let d_dw = scratch.slot(be, 39, total_routed * 4)?;
+        let d_x_pack = scratch.slot(be, 50, total_routed * h * 4)?;
+        let d_sd_pack = scratch.slot(be, 51, total_routed * h * 4)?;
+        let d_y_tmp = scratch.slot(be, 27, max_m_b * h * 4)?;
+        let d_dx_tmp = scratch.slot(be, 28, max_m_b * h * 4)?;
+        be.ds_gather_rows(d_x_norm2, d_tok_idx, 0, d_x_pack, total_routed, h)?;
+        be.ds_gather_rows(d_dsub_out, d_tok_idx, d_tok_w, d_sd_pack, total_routed, h)?;
+        for (eid, start, m_b) in spans {
+            let row_off = (start * h * 4) as u64;
+            let idx_off = (start * 4) as u64;
+            layer.experts[eid].forward_and_backward_clamped_dev(
+                be, bf16_sc, d_x_pack + row_off, d_sd_pack + row_off,
+                d_g, d_u, d_act, d_y_tmp, d_dg, d_du, d_dx_tmp, m_b, cfg.swiglu_limit,
+            )?;
+            be.ds_row_dot_gather(d_dsub_out, d_tok_idx + idx_off, d_y_tmp, d_dw + idx_off, m_b, h)?;
+            be.ds_scatter_add_rows(d_dx_tmp, d_tok_idx + idx_off, 0, d_dx_norm2, m_b, h)?;
+        }
+        let dw_flat: Vec<f32> = download(be, d_dw, total_routed)?;
+        for (i, &slot) in flat_slot.iter().enumerate() {
+            dw_all[slot] = dw_flat[i];
+        }
+    }
+    let mut dgate_l = vec![0.0f32; n_tok * e];
+    let mut dsc = vec![0.0f32; k];
+    for t in 0..n_tok {
+        let dw = &dw_all[t * k..(t + 1) * k];
+        let sc_row = &s.scores[t * e..(t + 1) * e];
+        let lr_row = &s.raw_logits[t * e..(t + 1) * e];
+        if cfg.norm_topk_prob && k > 1 {
+            let sum_s: f32 = (0..k).map(|j| sc_row[s.indices[t * k + j]]).sum();
+            let denom = sum_s + 1e-20;
+            let dot_ws: f32 = (0..k).map(|j| dw[j] * cfg.routed_scaling_factor * (sc_row[s.indices[t * k + j]] / denom)).sum();
+            for j in 0..k {
+                dsc[j] = (dw[j] * cfg.routed_scaling_factor - dot_ws) / denom;
+            }
+        } else {
+            for j in 0..k {
+                dsc[j] = dw[j] * cfg.routed_scaling_factor;
+            }
+        }
+        let dl = &mut dgate_l[t * e..(t + 1) * e];
+        match cfg.scoring_func {
+            V4ScoringFunc::SqrtSoftplus => {
+                for j in 0..k {
+                    let eid = s.indices[t * k + j];
+                    dl[eid] += dsc[j] * sqrtsoftplus_grad(lr_row[eid]);
+                }
+            }
+            V4ScoringFunc::Sigmoid => {
+                for j in 0..k {
+                    let eid = s.indices[t * k + j];
+                    let sv = sc_row[eid];
+                    dl[eid] += dsc[j] * sv * (1.0 - sv);
+                }
+            }
+            V4ScoringFunc::Softmax => {
+                let dot_p: f32 = (0..k).map(|j| sc_row[s.indices[t * k + j]] * dsc[j]).sum();
+                for j in 0..k {
+                    let eid = s.indices[t * k + j];
+                    dl[eid] += sc_row[eid] * dsc[j];
+                }
+                for eid in 0..e {
+                    dl[eid] -= sc_row[eid] * dot_p;
+                }
+            }
+        }
+    }
+    if layer.gate_weight.is_device() {
+        let d_dgate_l = scratch.upload_slot(be, 94, &dgate_l)?;
+        let bf16_g = scratch.ensure_bf16(be, n_tok * h.max(e) * 2)?;
+        layer.gate_weight.backward_dx_dev(be, bf16_g, d_dgate_l, d_dx_norm2, n_tok, true)?;
+    } else {
+        let mut dx2: Vec<f32> = download(be, d_dx_norm2, n_tok * h)?;
+        layer.gate_weight.backward_dx(be, scratch, &dgate_l, n_tok, &mut dx2)?;
+        upload(be, d_dx_norm2, &dx2)?;
+    }
+    let d_dsub_in = scratch.slot(be, 84, n_tok * h * 4)?;
+    be.rmsnorm_bwd(d_sub_in, layer.d_post_ln, d_dx_norm2, d_dsub_in, n_tok, h, cfg.rms_norm_eps, false)?;
+    let d_dstreams_mid = scratch.slot(be, 82, n_tok * hc_dim * 4)?;
+    v4_hc_backward_dev(be, scratch, &layer.ffn_hc, &layer.ffn_hc_fn, &s.ffn_hc, d_st2, d_ffn_out, d_dstreams_out, d_dsub_in, d_dstreams_mid, n_tok)?;
+
+    // 2. Recompute CSA activations on GPU (avoids saving/transferring multi-GB q_raw/q_rot/ctx_sink/o_lat)
+    let d_h_pre1 = scratch.upload_slot(be, 74, &s.attn_hc.h_pre)?;
+    let d_h_post1 = scratch.upload_slot(be, 75, &s.attn_hc.h_post)?;
+    be.ds_mhc_mix(d_dstreams_mid, d_h_post1, 0, 0, 0, d_dsub_out, 0, n_tok, m, h)?;
+    be.ds_mhc_mix(d_st1, d_h_pre1, 0, 0, 0, d_sub_in, 0, n_tok, m, h)?;
+    let d_x_norm1 = scratch.slot(be, 86, n_tok * h * 4)?;
+    be.rmsnorm_fwd(d_sub_in, layer.d_input_ln, d_x_norm1, n_tok, h, cfg.rms_norm_eps)?;
+    let d_q_lat = scratch.upload_slot(be, 87, &s.q_lat)?;
+    let d_q_lat_norm = scratch.slot(be, 88, n_tok * qr * 4)?;
+    be.rmsnorm_fwd(d_q_lat, layer.d_q_a_norm, d_q_lat_norm, n_tok, qr, cfg.rms_norm_eps)?;
+    let d_q_raw = scratch.slot(be, 89, n_tok * nh * hd * 4)?;
+    layer.q_b_proj.forward_lora_dev(be, scratch, d_q_lat_norm, d_q_raw, n_tok, lora.and_then(|l| l.q_b.as_ref()), lscale)?;
+    let d_q_norm = scratch.slot(be, 51, n_tok * nh * hd * 4)?;
+    let d_ones_hd = scratch.ones(be, hd)?;
+    be.rmsnorm_fwd(d_q_raw, d_ones_hd, d_q_norm, n_tok * nh, hd, cfg.rms_norm_eps)?;
+    let d_qn = scratch.slot(be, 0, n_tok * nh * nope * 4)?;
+    let d_qr = if rd > 0 { scratch.slot(be, 1, n_tok * nh * rd * 4)? } else { 0 };
+    be.ds_rope_interleaved_split(d_q_norm, d_inv_freq, d_qn, d_qr, n_tok, nh, nope, rd, 0)?;
+
+    let d_kv_all = scratch.upload_slot(be, 4, &s.kv_all)?;
+    let d_kn = scratch.slot(be, 2, total_kv * nope * 4)?;
+    let d_kp = if rd > 0 { scratch.slot(be, 3, total_kv * rd * 4)? } else { 0 };
+    be.ds_rope_interleaved_split(d_kv_all, 0, d_kn, d_kp, total_kv, 1, nope, rd, 0)?;
+    let d_si = scratch.upload_slot(be, 8, &s.sparse_idx)?;
+    let d_sl = scratch.upload_slot(be, 9, &s.sparse_len)?;
+    let d_ctx_sink = scratch.slot(be, 15, n_tok * nh * hd * 4)?;
+    let d_lse_raw = scratch.slot(be, 5, n_tok * nh * 4)?;
+    be.ds_csa_attn_fwd(
+        d_qn, d_qr, d_kn, d_kp, d_kv_all, d_si, d_sl, d_ctx_sink, d_lse_raw,
+        n_tok, total_kv, 0, nh, 1, nope, rd, hd, s.max_k, attn_scale,
+    )?;
+    be.ds_attn_sink_rope_bwd(d_ctx_sink, d_lse_raw, layer.d_attn_sink, 0, n_tok, nh, nope, rd, 0)?;
+    let d_ctx = scratch.slot(be, 50, n_tok * nh * hd * 4)?;
+    be.ds_copy_2d(d_ctx_sink, d_ctx, n_tok * nh, hd, hd, hd)?;
+    be.ds_rope_interleaved_merge(0, 0, d_inv_freq, d_ctx, n_tok, nh, nope, rd, 0, true, false)?;
+    let d_o_lat = scratch.slot(be, 93, n_tok * o_in * 4)?;
+    let bf16_o = scratch.ensure_bf16(be, n_tok * g_in.max(g_rank) * 2)?;
+    if n_tok == 1 || g == 1 {
+        for grp in 0..g {
+            layer.o_a_proj[grp].forward_dev(be, bf16_o, d_ctx + (grp * g_in * 4) as u64, d_o_lat + (grp * g_rank * 4) as u64, n_tok)?;
+        }
+    } else {
+        let d_x_grp = scratch.slot(be, 51, n_tok * g_in * 4)?;
+        let d_y_grp = scratch.slot(be, 57, n_tok * g_rank * 4)?;
+        for grp in 0..g {
+            be.ds_copy_2d(d_ctx + (grp * g_in * 4) as u64, d_x_grp, n_tok, g_in, nh * hd, g_in)?;
+            layer.o_a_proj[grp].forward_dev(be, bf16_o, d_x_grp, d_y_grp, n_tok)?;
+            be.ds_copy_2d(d_y_grp, d_o_lat + (grp * g_rank * 4) as u64, n_tok, g_rank, g_rank, o_in)?;
+        }
+    }
+
+    // 3. O proj + CSA attention + KV/Q proj backward on GPU
+    let d_do_lat = scratch.slot(be, 92, n_tok * o_in * 4)?;
+    layer.o_b_proj.backward_lora_dev(
+        be, scratch, d_o_lat, d_dsub_out, d_do_lat, n_tok, &s.lora_tmp_ob,
+        lora.and_then(|l| l.o_b.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.o_b.as_mut()),
+        lscale, false,
+    )?;
+    let d_dctx = scratch.slot(be, 91, n_tok * nh * hd * 4)?;
+    let bf16_o = scratch.ensure_bf16(be, n_tok * g_in.max(g_rank) * 2)?;
+    if n_tok == 1 || g == 1 {
+        for grp in 0..g {
+            layer.o_a_proj[grp].backward_dx_dev(be, bf16_o, d_do_lat + (grp * g_rank * 4) as u64, d_dctx + (grp * g_in * 4) as u64, n_tok, false)?;
+        }
+    } else {
+        let d_y_grp = scratch.slot(be, 57, n_tok * g_rank * 4)?;
+        let d_x_grp = scratch.slot(be, 51, n_tok * g_in * 4)?;
+        for grp in 0..g {
+            be.ds_copy_2d(d_do_lat + (grp * g_rank * 4) as u64, d_y_grp, n_tok, g_rank, o_in, g_rank)?;
+            layer.o_a_proj[grp].backward_dx_dev(be, bf16_o, d_y_grp, d_x_grp, n_tok, false)?;
+            be.ds_copy_2d(d_x_grp, d_dctx + (grp * g_in * 4) as u64, n_tok, g_in, g_in, nh * hd)?;
+        }
+    }
+    be.ds_rope_interleaved_merge(0, 0, d_inv_freq, d_dctx, n_tok, nh, nope, rd, 0, false, false)?;
+
+    let d_lse_sink = scratch.upload_slot(be, 6, &s.lse_sink)?;
+    let d_dqn = scratch.slot(be, 10, n_tok * nh * nope * 4)?;
+    let d_dqr = if rd > 0 { scratch.slot(be, 11, n_tok * nh * rd * 4)? } else { 0 };
+    let d_dkn = scratch.zero_slot(be, 12, total_kv * nope * 4)?;
+    let d_dkp = if rd > 0 { scratch.zero_slot(be, 13, total_kv * rd * 4)? } else { 0 };
+    let d_dv = scratch.zero_slot(be, 14, total_kv * hd * 4)?;
+    be.ds_csa_attn_bwd(
+        d_qn, d_qr, d_kn, d_kp, d_kv_all, d_ctx_sink, d_lse_sink, d_dctx, d_si, d_sl,
+        d_dqn, d_dqr, d_dkn, d_dkp, d_dv,
+        n_tok, total_kv, 0, nh, 1, nope, rd, hd, s.max_k, attn_scale,
+    )?;
+    be.ds_rope_interleaved_merge(d_dkn, d_dkp, 0, d_dv, total_kv, 1, nope, rd, 0, false, true)?;
+
+    let d_dx_norm1 = scratch.slot(be, 90, n_tok * h * 4)?;
+    if let (Some(comp), Some(cs)) = (&layer.compressor, &s.comp_saved) {
+        let dkv_comp: Vec<f32> = if s.n_comp > 0 {
+            download(be, d_dv + (n_tok * hd * 4) as u64, s.n_comp * hd)?
+        } else {
+            Vec::new()
+        };
+        comp.backward_dev(be, scratch, cs, &dkv_comp, rope_inv_freq, d_dx_norm1, false)?;
+    } else {
+        be.memset0(d_dx_norm1, n_tok * h * 4)?;
+    }
+    be.ds_rope_interleaved_merge(0, 0, d_inv_freq, d_dv, n_tok, 1, nope, rd, 0, true, false)?;
+    let d_kv_raw = scratch.upload_slot(be, 55, &s.kv_raw)?;
+    let d_dkv_raw = scratch.slot(be, 57, n_tok * hd * 4)?;
+    be.rmsnorm_bwd(d_kv_raw, layer.d_kv_a_norm, d_dv, d_dkv_raw, n_tok, hd, cfg.rms_norm_eps, false)?;
+    layer.kv_a_proj.backward_lora_dev(
+        be, scratch, d_x_norm1, d_dkv_raw, d_dx_norm1, n_tok, &s.lora_tmp_kva,
+        lora.and_then(|l| l.kv_a.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.kv_a.as_mut()),
+        lscale, true,
+    )?;
+
+    let d_dq_rot = scratch.slot(be, 50, n_tok * nh * hd * 4)?;
+    let d_dq_raw = scratch.slot(be, 51, n_tok * nh * hd * 4)?;
+    be.ds_rope_interleaved_merge(d_dqn, d_dqr, d_inv_freq, d_dq_rot, n_tok, nh, nope, rd, 0, true, false)?;
+    let d_ones_hd = scratch.ones(be, hd)?;
+    be.rmsnorm_bwd(d_q_raw, d_ones_hd, d_dq_rot, d_dq_raw, n_tok * nh, hd, cfg.rms_norm_eps, false)?;
+    let d_dq_lat_norm = scratch.slot(be, 54, n_tok * qr * 4)?;
+    layer.q_b_proj.backward_lora_dev(
+        be, scratch, d_q_lat_norm, d_dq_raw, d_dq_lat_norm, n_tok, &s.lora_tmp_qb,
+        lora.and_then(|l| l.q_b.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.q_b.as_mut()),
+        lscale, false,
+    )?;
+    let d_dq_lat = scratch.slot(be, 53, n_tok * qr * 4)?;
+    be.rmsnorm_bwd(d_q_lat, layer.d_q_a_norm, d_dq_lat_norm, d_dq_lat, n_tok, qr, cfg.rms_norm_eps, false)?;
+    layer.q_a_proj.backward_lora_dev(
+        be, scratch, d_x_norm1, d_dq_lat, d_dx_norm1, n_tok, &s.lora_tmp_qa,
+        lora.and_then(|l| l.q_a.as_ref()),
+        grad.as_deref_mut().and_then(|g| g.q_a.as_mut()),
+        lscale, true,
+    )?;
+
+    be.rmsnorm_bwd(d_sub_in, layer.d_input_ln, d_dx_norm1, d_dsub_in, n_tok, h, cfg.rms_norm_eps, false)?;
+    v4_hc_backward_dev(be, scratch, &layer.attn_hc, &layer.attn_hc_fn, &s.attn_hc, d_st1, d_attn_out, d_dstreams_mid, d_dsub_in, d_dstreams_in, n_tok)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_run_layers_train<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freqs: &[Vec<f32>],
+    layers: &[DevV4Layer],
+    range_start: usize,
+    mut streams: Vec<f32>,
+    tokens: &[u32],
+    n_tok: usize,
+    lora: Option<&[CsaLoraLayer]>,
+    lscale: f32,
+) -> BResult<(Vec<f32>, Vec<V4Saved>)> {
+    let mut saved = Vec::with_capacity(layers.len());
+    if n_tok == 0 || layers.is_empty() {
+        return Ok((streams, saved));
+    }
+    if layers.iter().all(|l| l.is_full_dev()) {
+        let hc_dim = cfg.hc_mult * cfg.hidden_size;
+        let mut d_cur = scratch.upload_slot(be, 70, &streams[..n_tok * hc_dim])?;
+        let mut d_nxt = scratch.slot(be, 71, n_tok * hc_dim * 4)?;
+        let mut cur_host = streams;
+        for (local_i, layer) in layers.iter().enumerate() {
+            let global_li = range_start + local_i;
+            let s = v4_layer_forward_train_dev(
+                be, scratch, cfg, &rope_inv_freqs[global_li], layer,
+                d_cur, d_nxt, cur_host, tokens, n_tok, lora.map(|v| &v[local_i]), lscale,
+            )?;
+            saved.push(s);
+            cur_host = download(be, d_nxt, n_tok * hc_dim)?;
+            std::mem::swap(&mut d_cur, &mut d_nxt);
+        }
+        return Ok((cur_host, saved));
+    }
+    for (local_i, layer) in layers.iter().enumerate() {
+        let global_li = range_start + local_i;
+        let (st_out, s) = v4_layer_forward_train(
+            be, scratch, cfg, &rope_inv_freqs[global_li], layer,
+            streams, tokens, n_tok, lora.map(|v| &v[local_i]), lscale,
+        )?;
+        streams = st_out;
+        saved.push(s);
+    }
+    Ok((streams, saved))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v4_run_layers_backward_train<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV4Config,
+    rope_inv_freqs: &[Vec<f32>],
+    layers: &[DevV4Layer],
+    range_start: usize,
+    saved: &[V4Saved],
+    mut dstreams: Vec<f32>,
+    n_tok: usize,
+    lora: Option<&[CsaLoraLayer]>,
+    grads: &mut [CsaLoraLayer],
+    lscale: f32,
+    need_out: bool,
+) -> BResult<Vec<f32>> {
+    if n_tok == 0 || layers.is_empty() {
+        return Ok(dstreams);
+    }
+    if layers.iter().all(|l| l.is_full_dev()) {
+        let hc_dim = cfg.hc_mult * cfg.hidden_size;
+        let d_ds = scratch.upload_slot(be, 81, &dstreams[..n_tok * hc_dim])?;
+        for local_i in (0..layers.len()).rev() {
+            let global_li = range_start + local_i;
+            v4_layer_backward_train_dev(
+                be, scratch, cfg, &rope_inv_freqs[global_li], &layers[local_i],
+                &saved[local_i], d_ds, d_ds, n_tok,
+                lora.map(|v| &v[local_i]), Some(&mut grads[local_i]), lscale,
+            )?;
+        }
+        return if need_out { download(be, d_ds, n_tok * hc_dim) } else { Ok(Vec::new()) };
+    }
+    for local_i in (0..layers.len()).rev() {
+        let global_li = range_start + local_i;
+        dstreams = v4_layer_backward_train(
+            be, scratch, cfg, &rope_inv_freqs[global_li], &layers[local_i],
+            &saved[local_i], &dstreams, n_tok,
+            lora.map(|v| &v[local_i]), Some(&mut grads[local_i]), lscale,
+        )?;
+    }
+    Ok(dstreams)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6506,6 +7285,7 @@ fn v4_layer_forward_train<B: Backend>(
         sparse_idx, sparse_len, max_k, ctx_sink, lse_sink, o_lat,
         ffn_hc: ffn_hc_saved, ffn_in, inv2, x_norm2,
         indices, weights, raw_logits, scores,
+        lora_tmp_qa: Vec::new(), lora_tmp_qb: Vec::new(), lora_tmp_kva: Vec::new(), lora_tmp_ob: Vec::new(),
     }))
 }
 
@@ -7336,25 +8116,20 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
         let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
-        let mut streams = self.embed_streams(tokens);
-        let mut saved = Vec::with_capacity(self.cfg.num_hidden_layers);
-        for li in 0..self.cfg.num_hidden_layers {
-            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
-            let (st_out, s) = v4_layer_forward_train(
-                &self.be,
-                &mut self.scratch,
-                &self.cfg,
-                &self.rope_inv_freqs[li],
-                &self.layers[li],
-                streams,
-                tokens,
-                n_tok,
-                lora_l,
-                lscale,
-            )?;
-            streams = st_out;
-            saved.push(s);
-        }
+        let streams = self.embed_streams(tokens);
+        let (streams, saved) = v4_run_layers_train(
+            &self.be,
+            &mut self.scratch,
+            &self.cfg,
+            &self.rope_inv_freqs,
+            &self.layers,
+            0,
+            streams,
+            tokens,
+            n_tok,
+            self.lora.as_ref().map(|l| l.layers.as_slice()),
+            lscale,
+        )?;
         let (hidden, hc_head_saved) = self.hc_head.forward_inner(&streams, n_tok, true);
         let mut h_final = vec![0.0f32; n_tok * h];
         let mut inv_final = vec![0.0f32; n_tok];
@@ -7382,24 +8157,22 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut dh = vec![0.0f32; n_tok * h];
         rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
 
-        let mut dstreams = self.hc_head.backward(&saved.hc_head, &dh, n_tok);
-
-        for li in (0..self.cfg.num_hidden_layers).rev() {
-            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
-            dstreams = v4_layer_backward_train(
-                &self.be,
-                &mut self.scratch,
-                &self.cfg,
-                &self.rope_inv_freqs[li],
-                &self.layers[li],
-                &saved.layers[li],
-                &dstreams,
-                n_tok,
-                lora_l,
-                Some(&mut grads[li]),
-                lscale,
-            )?;
-        }
+        let dstreams = self.hc_head.backward(&saved.hc_head, &dh, n_tok);
+        let _ = v4_run_layers_backward_train(
+            &self.be,
+            &mut self.scratch,
+            &self.cfg,
+            &self.rope_inv_freqs,
+            &self.layers,
+            0,
+            &saved.layers,
+            dstreams,
+            n_tok,
+            self.lora.as_ref().map(|l| l.layers.as_slice()),
+            grads,
+            lscale,
+            false,
+        )?;
         Ok(())
     }
 
@@ -8284,25 +9057,20 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         let mut stage_saved = Vec::with_capacity(self.stages.len());
         for st in &mut self.stages {
             st.be.set_device(st.device_id)?;
-            let mut saved = Vec::with_capacity(st.layers.len());
-            for (local_i, layer) in st.layers.iter().enumerate() {
-                let global_li = st.range.start + local_i;
-                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
-                let (st_out, s) = v4_layer_forward_train(
-                    &st.be,
-                    &mut st.scratch,
-                    &self.cfg,
-                    &self.rope_inv_freqs[global_li],
-                    layer,
-                    streams,
-                    tokens,
-                    n_tok,
-                    lora_l,
-                    lscale,
-                )?;
-                streams = st_out;
-                saved.push(s);
-            }
+            let (st_out, saved) = v4_run_layers_train(
+                &st.be,
+                &mut st.scratch,
+                &self.cfg,
+                &self.rope_inv_freqs,
+                &st.layers,
+                st.range.start,
+                streams,
+                tokens,
+                n_tok,
+                st.lora.as_deref(),
+                lscale,
+            )?;
+            streams = st_out;
             stage_saved.push(saved);
         }
         let (hidden, hc_head_saved) = self.hc_head.forward_inner(&streams, n_tok, true);
@@ -8336,23 +9104,21 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         for si in (0..self.stages.len()).rev() {
             let st = &mut self.stages[si];
             st.be.set_device(st.device_id)?;
-            for local_i in (0..st.layers.len()).rev() {
-                let global_li = st.range.start + local_i;
-                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
-                dstreams = v4_layer_backward_train(
-                    &st.be,
-                    &mut st.scratch,
-                    &self.cfg,
-                    &self.rope_inv_freqs[global_li],
-                    &st.layers[local_i],
-                    &stage_saved.stages[si][local_i],
-                    &dstreams,
-                    n_tok,
-                    lora_l,
-                    Some(&mut stage_grads[si][local_i]),
-                    lscale,
-                )?;
-            }
+            dstreams = v4_run_layers_backward_train(
+                &st.be,
+                &mut st.scratch,
+                &self.cfg,
+                &self.rope_inv_freqs,
+                &st.layers,
+                st.range.start,
+                &stage_saved.stages[si],
+                dstreams,
+                n_tok,
+                st.lora.as_deref(),
+                &mut stage_grads[si],
+                lscale,
+                si > 0,
+            )?;
         }
         Ok(())
     }
@@ -9588,6 +10354,94 @@ mod tests {
         let mut got_sels = vec![Vec::new(); it];
         v4_select_indexer_topk_from_scores(&got_isc, it_start, icr, imax_comp, itopk, ioff, &mut got_sels);
         assert_eq!(got_sels, ref_sels);
+
+        // 7. ds_mhc_bwd_mix + ds_rope_interleaved_merge (Pass 4C) vs CPU ref
+        let (mt, mm, mh) = (5usize, 4usize, 37usize);
+        let mst: Vec<f32> = (0..mt * mm * mh).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let my: Vec<f32> = (0..mt * mh).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let mdso: Vec<f32> = (0..mt * mm * mh).map(|i| ((i as f32) * 0.19).sin()).collect();
+        let mdsub: Vec<f32> = (0..mt * mh).map(|i| ((i as f32) * 0.23).cos()).collect();
+        let mhp: Vec<f32> = (0..mt * mm).map(|i| 0.2 + 0.1 * ((i as f32) * 0.31).sin()).collect();
+        let mhr: Vec<f32> = (0..mt * mm * mm).map(|i| 0.15 + 0.05 * ((i as f32) * 0.29).cos()).collect();
+        let mut ref_dsi = vec![0.0f32; mt * mm * mh];
+        let mut ref_dhp = vec![0.0f32; mt * mm];
+        let mut ref_dhpo = vec![0.0f32; mt * mm];
+        let mut ref_dhr = vec![0.0f32; mt * mm * mm];
+        for t in 0..mt {
+            for j in 0..mm {
+                for d in 0..mh {
+                    let mut v = mhp[t * mm + j] * mdsub[t * mh + d];
+                    for i in 0..mm {
+                        v += mhr[t * mm * mm + j * mm + i] * mdso[(t * mm + i) * mh + d];
+                    }
+                    ref_dsi[(t * mm + j) * mh + d] = v;
+                    ref_dhp[t * mm + j] += mdsub[t * mh + d] * mst[(t * mm + j) * mh + d];
+                }
+            }
+            for i in 0..mm {
+                for d in 0..mh {
+                    ref_dhpo[t * mm + i] += mdso[(t * mm + i) * mh + d] * my[t * mh + d];
+                }
+                for j in 0..mm {
+                    for d in 0..mh {
+                        ref_dhr[t * mm * mm + j * mm + i] += mdso[(t * mm + i) * mh + d] * mst[(t * mm + j) * mh + d];
+                    }
+                }
+            }
+        }
+        let d_mst = sc.upload_slot(be, 30, &mst).unwrap();
+        let d_my = sc.upload_slot(be, 31, &my).unwrap();
+        let d_mdso = sc.upload_slot(be, 32, &mdso).unwrap();
+        let d_mdsub = sc.upload_slot(be, 33, &mdsub).unwrap();
+        let d_mhp = sc.upload_slot(be, 34, &mhp).unwrap();
+        let d_mhr = sc.upload_slot(be, 35, &mhr).unwrap();
+        let d_mdsi = sc.slot(be, 36, ref_dsi.len() * 4).unwrap();
+        let d_mdhp = sc.slot(be, 37, ref_dhp.len() * 4).unwrap();
+        let d_mdhpo = sc.slot(be, 38, ref_dhpo.len() * 4).unwrap();
+        let d_mdhr = sc.slot(be, 39, ref_dhr.len() * 4).unwrap();
+        be.ds_mhc_bwd_mix(d_mst, d_my, d_mdso, d_mdsub, d_mhp, d_mhr, d_mdsi, d_mdhp, d_mdhpo, d_mdhr, mt, mm, mh).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_mdsi, ref_dsi.len()).unwrap(), &ref_dsi) < 1e-4);
+        assert!(max_diff(&download::<B, f32>(be, d_mdhp, ref_dhp.len()).unwrap(), &ref_dhp) < 1e-4);
+        assert!(max_diff(&download::<B, f32>(be, d_mdhpo, ref_dhpo.len()).unwrap(), &ref_dhpo) < 1e-4);
+        assert!(max_diff(&download::<B, f32>(be, d_mdhr, ref_dhr.len()).unwrap(), &ref_dhr) < 1e-4);
+
+        let (rt, rnh, rnope, rrd, rsp) = (4usize, 3usize, 12usize, 8usize, 7usize);
+        let rhd = rnope + rrd;
+        let rinv: Vec<f32> = (0..rrd / 2).map(|i| 10000.0f32.powf(-((2 * i) as f32) / rrd as f32)).collect();
+        let rnp: Vec<f32> = (0..rt * rnh * rnope).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let rrp: Vec<f32> = (0..rt * rnh * rrd).map(|i| ((i as f32) * 0.21).cos()).collect();
+        let rbase: Vec<f32> = (0..rt * rnh * rhd).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let mut ref_m = rbase.clone();
+        let (mut rcos, mut rsin) = (vec![0.0f32; rrd / 2], vec![0.0f32; rrd / 2]);
+        for t in 0..rt {
+            rope_cs(&rinv, rsp + t, &mut rcos, &mut rsin);
+            for head in 0..rnh {
+                let row = t * rnh + head;
+                for d in 0..rnope { ref_m[row * rhd + d] += rnp[row * rnope + d]; }
+                let mut tmp = rrp[row * rrd..(row + 1) * rrd].to_vec();
+                rope_apply_interleaved_bwd(&mut tmp, &rcos, &rsin);
+                for d in 0..rrd { ref_m[row * rhd + rnope + d] += tmp[d]; }
+            }
+        }
+        let d_rinv = sc.upload_slot(be, 40, &rinv).unwrap();
+        let d_rnp = sc.upload_slot(be, 41, &rnp).unwrap();
+        let d_rrp = sc.upload_slot(be, 42, &rrp).unwrap();
+        let d_rdst = sc.upload_slot(be, 43, &rbase).unwrap();
+        be.ds_rope_interleaved_merge(d_rnp, d_rrp, d_rinv, d_rdst, rt, rnh, rnope, rrd, rsp, true, true).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_rdst, ref_m.len()).unwrap(), &ref_m) < 1e-4);
+
+        // In-place forward RoPE
+        let mut ref_ip = rbase.clone();
+        for t in 0..rt {
+            rope_cs(&rinv, rsp + t, &mut rcos, &mut rsin);
+            for head in 0..rnh {
+                let row = t * rnh + head;
+                rope_apply_interleaved(&mut ref_ip[row * rhd + rnope..(row + 1) * rhd], &rcos, &rsin);
+            }
+        }
+        let d_rip = sc.upload_slot(be, 44, &rbase).unwrap();
+        be.ds_rope_interleaved_merge(0, 0, d_rinv, d_rip, rt, rnh, rnope, rrd, rsp, false, false).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_rip, ref_ip.len()).unwrap(), &ref_ip) < 1e-4);
 
         sc.free_all(be);
     }

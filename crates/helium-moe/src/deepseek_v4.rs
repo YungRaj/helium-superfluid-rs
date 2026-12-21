@@ -1037,7 +1037,7 @@ pub fn sinkhorn_knopp(logits: &[f32], n: usize, iters: usize, eps: f32) -> Vec<f
     p
 }
 
-struct SinkhornTrace {
+pub(crate) struct SinkhornTrace {
     /// Pure row-softmax output (without `+ eps`).
     sm0: Vec<f32>,
     /// Row-norm denominators for iterations `1..iters` (empty for iter 0 which is softmax).
@@ -1217,6 +1217,19 @@ pub(crate) struct HcSaved {
     pub(crate) sublayer_out: Vec<f32>,
 }
 
+impl HcSaved {
+    pub(crate) fn from_gpu(
+        streams_in: Vec<f32>,
+        h_pre: Vec<f32>,
+        h_post: Vec<f32>,
+        h_res: Vec<f32>,
+        traces: Vec<SinkhornTrace>,
+        sublayer_out: Vec<f32>,
+    ) -> Self {
+        Self { streams_in, flat_inv: Vec::new(), h_pre, h_post, h_res, traces, sublayer_out }
+    }
+}
+
 impl HyperConnection {
     pub fn param_dim(hc_mult: usize) -> usize {
         2 * hc_mult + hc_mult * hc_mult
@@ -1249,11 +1262,30 @@ impl HyperConnection {
 
     /// Compute `(sub_in [T, H], h_pre [T, M], h_post [T, M], h_res [T, M, M])`.
     pub(crate) fn compute_gates(&self, proj: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let (hp, hpo, hr, _) = self.compute_gates_inner(proj, n_tok, false);
+        (hp, hpo, hr)
+    }
+
+    pub(crate) fn compute_gates_with_trace(
+        &self,
+        proj: &[f32],
+        n_tok: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<SinkhornTrace>) {
+        self.compute_gates_inner(proj, n_tok, true)
+    }
+
+    fn compute_gates_inner(
+        &self,
+        proj: &[f32],
+        n_tok: usize,
+        save_trace: bool,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<SinkhornTrace>) {
         let m = self.hc_mult;
         let pdim = Self::param_dim(m);
         let mut h_pre = vec![0.0f32; n_tok * m];
         let mut h_post = vec![0.0f32; n_tok * m];
         let mut h_res = vec![0.0f32; n_tok * m * m];
+        let mut traces = if save_trace { Vec::with_capacity(n_tok) } else { Vec::new() };
         let mut raw_res = vec![0.0f32; m * m];
         for t in 0..n_tok {
             let pr = &proj[t * pdim..(t + 1) * pdim];
@@ -1264,10 +1296,46 @@ impl HyperConnection {
             for k in 0..m * m {
                 raw_res[k] = self.base[2 * m + k] + self.scale[2] * pr[2 * m + k];
             }
-            let mat = sinkhorn_knopp(&raw_res, m, self.hc_sinkhorn_iters, self.hc_eps);
-            h_res[t * m * m..(t + 1) * m * m].copy_from_slice(&mat);
+            if save_trace {
+                let (mat, tr) = sinkhorn_knopp_trace(&raw_res, m, self.hc_sinkhorn_iters, self.hc_eps);
+                h_res[t * m * m..(t + 1) * m * m].copy_from_slice(&mat);
+                traces.push(tr);
+            } else {
+                let mat = sinkhorn_knopp(&raw_res, m, self.hc_sinkhorn_iters, self.hc_eps);
+                h_res[t * m * m..(t + 1) * m * m].copy_from_slice(&mat);
+            }
         }
-        (h_pre, h_post, h_res)
+        (h_pre, h_post, h_res, traces)
+    }
+
+    /// Map gate dot-product gradients `(dh_pre, dh_post, dh_res)` to `dproj [n_tok, pdim]`.
+    pub(crate) fn compute_dproj(
+        &self,
+        saved: &HcSaved,
+        dh_pre: &[f32],
+        dh_post: &[f32],
+        dh_res: &[f32],
+        n_tok: usize,
+    ) -> Vec<f32> {
+        let m = self.hc_mult;
+        let pdim = Self::param_dim(m);
+        let mut dproj = vec![0.0f32; n_tok * pdim];
+        for t in 0..n_tok {
+            let dpr = &mut dproj[t * pdim..(t + 1) * pdim];
+            for s in 0..m {
+                let sig_pre = (saved.h_pre[t * m + s] - self.hc_eps).clamp(0.0, 1.0);
+                dpr[s] = dh_pre[t * m + s] * sig_pre * (1.0 - sig_pre) * self.scale[0];
+            }
+            for i in 0..m {
+                let sig_post = saved.h_post[t * m + i] * 0.5;
+                dpr[m + i] = dh_post[t * m + i] * 2.0 * sig_post * (1.0 - sig_post) * self.scale[1];
+            }
+            let draw_res = sinkhorn_knopp_bwd(&saved.traces[t], &dh_res[t * m * m..(t + 1) * m * m], m);
+            for k in 0..m * m {
+                dpr[2 * m + k] = draw_res[k] * self.scale[2];
+            }
+        }
+        dproj
     }
 
     pub fn pre_forward(&self, streams: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {

@@ -244,6 +244,24 @@ int32_t hsf_ds_indexer_scores(
     return 0;
 }
 
+int32_t hsf_ds_mhc_bwd_mix(
+    const float* streams, const float* y, const float* dstreams_out, const float* dsub_in,
+    const float* h_pre, const float* h_res, float* dstreams_in,
+    float* dh_pre, float* dh_post, float* dh_res, int32_t n_tok, int32_t m, int32_t hidden) {
+    (void)streams; (void)y; (void)dstreams_out; (void)dsub_in;
+    (void)h_pre; (void)h_res; (void)dstreams_in;
+    (void)dh_pre; (void)dh_post; (void)dh_res; (void)n_tok; (void)m; (void)hidden;
+    return 0;
+}
+
+int32_t hsf_ds_rope_interleaved_merge(
+    const float* nope, const float* rope, const float* inv_freq, float* dst,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos, int32_t inverse, int32_t acc) {
+    (void)nope; (void)rope; (void)inv_freq; (void)dst;
+    (void)n_tok; (void)n_heads; (void)nope_dim; (void)rope_dim; (void)start_pos; (void)inverse; (void)acc;
+    return 0;
+}
+
 }  // extern "C"
 
 #else
@@ -481,6 +499,122 @@ __global__ void ds_mhc_mix_kernel(
         }
     }
 }
+__device__ __forceinline__ float ds_block_sum_256(float v, float* sm) {
+    const unsigned mask = 0xffffffffu;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) sm[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < 8) ? sm[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) w += __shfl_down_sync(mask, w, off);
+        if (lane == 0) sm[0] = w;
+    }
+    __syncthreads();
+    return sm[0];
+}
+
+__global__ void ds_mhc_bwd_mix_kernel(
+    const float* __restrict__ streams, const float* __restrict__ y,
+    const float* __restrict__ dstreams_out, const float* __restrict__ dsub_in,
+    const float* __restrict__ h_pre, const float* __restrict__ h_res,
+    float* __restrict__ dstreams_in,
+    float* __restrict__ dh_pre, float* __restrict__ dh_post, float* __restrict__ dh_res,
+    int32_t m, int32_t hidden) {
+    __shared__ float sm[32];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    const float* st = streams + t * m * hidden;
+    const float* yt = y + t * hidden;
+    const float* dso = dstreams_out + t * m * hidden;
+    const float* dsub = dsub_in + t * hidden;
+    const float* hp = h_pre + t * m;
+    const float* hr = h_res + t * m * m;
+    float* dsi = dstreams_in + t * m * hidden;
+
+    for (int32_t d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float ds = dsub[d];
+        for (int32_t j = 0; j < m; ++j) {
+            float acc = hp[j] * ds;
+            for (int32_t i = 0; i < m; ++i) {
+                acc += hr[j * m + i] * dso[static_cast<int64_t>(i) * hidden + d];
+            }
+            dsi[static_cast<int64_t>(j) * hidden + d] = acc;
+        }
+    }
+    for (int32_t s = 0; s < m; ++s) {
+        const float* src = st + static_cast<int64_t>(s) * hidden;
+        float sum = 0.0f;
+        for (int32_t d = threadIdx.x; d < hidden; d += blockDim.x) sum += dsub[d] * src[d];
+        float tot = ds_block_sum_256(sum, sm);
+        if (threadIdx.x == 0) dh_pre[t * m + s] = tot;
+    }
+    for (int32_t i = 0; i < m; ++i) {
+        const float* dsoi = dso + static_cast<int64_t>(i) * hidden;
+        float sum = 0.0f;
+        for (int32_t d = threadIdx.x; d < hidden; d += blockDim.x) sum += dsoi[d] * yt[d];
+        float tot = ds_block_sum_256(sum, sm);
+        if (threadIdx.x == 0) dh_post[t * m + i] = tot;
+    }
+    for (int32_t j = 0; j < m; ++j) {
+        const float* srcj = st + static_cast<int64_t>(j) * hidden;
+        for (int32_t i = 0; i < m; ++i) {
+            const float* dsoi = dso + static_cast<int64_t>(i) * hidden;
+            float sum = 0.0f;
+            for (int32_t d = threadIdx.x; d < hidden; d += blockDim.x) sum += dsoi[d] * srcj[d];
+            float tot = ds_block_sum_256(sum, sm);
+            if (threadIdx.x == 0) dh_res[t * m * m + j * m + i] = tot;
+        }
+    }
+}
+
+__global__ void ds_rope_interleaved_merge_kernel(
+    const float* __restrict__ nope, const float* __restrict__ rope,
+    const float* __restrict__ inv_freq, float* __restrict__ dst,
+    int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos, int32_t inverse, int32_t acc) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int32_t hd = nope_dim + rope_dim;
+    float* out = dst + row * hd;
+    if (nope != nullptr) {
+        const float* np = nope + row * nope_dim;
+        if (acc) {
+            for (int32_t d = threadIdx.x; d < nope_dim; d += blockDim.x) out[d] += np[d];
+        } else {
+            for (int32_t d = threadIdx.x; d < nope_dim; d += blockDim.x) out[d] = np[d];
+        }
+    }
+    if (rope_dim > 0) {
+        float* orp = out + nope_dim;
+        const float* rp = (rope != nullptr) ? (rope + row * rope_dim) : orp;
+        const int32_t half = rope_dim >> 1;
+        if (inv_freq != nullptr) {
+            const double pos = static_cast<double>(start_pos + static_cast<int32_t>(row / n_heads));
+            for (int32_t i = threadIdx.x; i < half; i += blockDim.x) {
+                const double a = pos * static_cast<double>(inv_freq[i]);
+                const float c = static_cast<float>(cos(a));
+                const float sn = static_cast<float>(sin(a));
+                const float re = rp[2 * i];
+                const float im = rp[2 * i + 1];
+                const float o_re = inverse ? (re * c + im * sn) : (re * c - im * sn);
+                const float o_im = inverse ? (-re * sn + im * c) : (re * sn + im * c);
+                if (acc) {
+                    orp[2 * i] += o_re;
+                    orp[2 * i + 1] += o_im;
+                } else {
+                    orp[2 * i] = o_re;
+                    orp[2 * i + 1] = o_im;
+                }
+            }
+        } else if (rope != nullptr) {
+            if (acc) {
+                for (int32_t d = threadIdx.x; d < rope_dim; d += blockDim.x) orp[d] += rp[d];
+            } else {
+                for (int32_t d = threadIdx.x; d < rope_dim; d += blockDim.x) orp[d] = rp[d];
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ float ds_fq_e2m1(float x) {
     const float ax = fabsf(x);
     float mag;
@@ -963,6 +1097,31 @@ int32_t hsf_ds_indexer_scores(
     const dim3 grid(static_cast<unsigned>((max_comp + 7) / 8), static_cast<unsigned>(n_active));
     ds_indexer_scores_kernel<<<grid, 256, 0, ds_stream()>>>(
         qi, wi, k_idx, scores_out, t_start, cr, ih, id, max_comp, wscale);
+    return ds_status();
+}
+
+int32_t hsf_ds_mhc_bwd_mix(
+    const float* streams, const float* y, const float* dstreams_out, const float* dsub_in,
+    const float* h_pre, const float* h_res, float* dstreams_in,
+    float* dh_pre, float* dh_post, float* dh_res, int32_t n_tok, int32_t m, int32_t hidden) {
+    if (!streams || !y || !dstreams_out || !dsub_in || !h_pre || !h_res || !dstreams_in || !dh_pre || !dh_post || !dh_res
+        || n_tok < 0 || m <= 0 || hidden < 0) return -1;
+    if (!ds_has_device()) return 0;
+    if (n_tok == 0) return 1;
+    ds_mhc_bwd_mix_kernel<<<static_cast<unsigned>(n_tok), 256, 0, ds_stream()>>>(
+        streams, y, dstreams_out, dsub_in, h_pre, h_res, dstreams_in, dh_pre, dh_post, dh_res, m, hidden);
+    return ds_status();
+}
+
+int32_t hsf_ds_rope_interleaved_merge(
+    const float* nope, const float* rope, const float* inv_freq, float* dst,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos, int32_t inverse, int32_t acc) {
+    if (!dst || n_tok < 0 || n_heads <= 0 || nope_dim < 0 || rope_dim < 0 || (rope_dim & 1)) return -1;
+    if (!ds_has_device()) return 0;
+    const int64_t rows = static_cast<int64_t>(n_tok) * n_heads;
+    if (rows == 0) return 1;
+    ds_rope_interleaved_merge_kernel<<<static_cast<unsigned>(rows), 256, 0, ds_stream()>>>(
+        nope, rope, inv_freq, dst, n_heads, nope_dim, rope_dim, start_pos, inverse, acc);
     return ds_status();
 }
 

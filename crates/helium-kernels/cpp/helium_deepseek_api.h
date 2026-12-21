@@ -242,6 +242,17 @@ int32_t hsf_ds_indexer_q_prep(
 int32_t hsf_ds_indexer_scores(
     const float* qi, const float* wi, const float* k_idx, float* scores_out,
     int32_t t_start, int32_t n_tok, int32_t cr, int32_t ih, int32_t id, int32_t max_comp, float wscale);
+/* mHC backward stream mix + gate dot-product reductions matching HyperConnection::backward. */
+int32_t hsf_ds_mhc_bwd_mix(
+    const float* streams, const float* y, const float* dstreams_out, const float* dsub_in,
+    const float* h_pre, const float* h_res, float* dstreams_in,
+    float* dh_pre, float* dh_post, float* dh_res, int32_t n_tok, int32_t m, int32_t hidden);
+/* Merge optional nope [rows, nope_dim] and rope [rows, rope_dim] (with optional fwd/inv interleaved RoPE)
+ * into dst [rows, nope_dim + rope_dim], overwriting (acc == 0) or accumulating (acc != 0).
+ * When nope == NULL, dst[..nope_dim] is untouched; when rope == NULL, reads dst[nope_dim..] in-place. */
+int32_t hsf_ds_rope_interleaved_merge(
+    const float* nope, const float* rope, const float* inv_freq, float* dst,
+    int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos, int32_t inverse, int32_t acc);
 
 #ifdef __cplusplus
 }

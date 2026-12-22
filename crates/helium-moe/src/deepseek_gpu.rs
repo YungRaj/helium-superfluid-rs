@@ -3212,6 +3212,98 @@ fn v3_head_forward_dev<B: Backend>(
     }
 }
 
+/// Chunked GPU-resident `lm_head` + `ce_rows` returning only per-token target log-probabilities
+/// (`[targets.len()]`, `4 B/tok`) without downloading `[n_tok, vocab]` logits to CPU.
+#[allow(clippy::too_many_arguments)]
+fn head_logprobs_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_x_norm: DPtr,
+    d_lm_head: &DevLinear,
+    targets: &[i32],
+    n_tok: usize,
+    h: usize,
+    vocab: usize,
+) -> BResult<Vec<f32>> {
+    let m_tg = targets.len().min(n_tok);
+    if m_tg == 0 {
+        return Ok(vec![0.0f32; targets.len()]);
+    }
+    let chunk_rows = (64 * 1024 * 1024 / vocab.max(1)).clamp(1, m_tg);
+    let d_logits = scratch.slot(be, 55, chunk_rows * vocab * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, chunk_rows * h.max(vocab) * 2)?;
+    let d_targets = scratch.upload_slot(be, 95, &targets[..m_tg])?;
+    let d_logp = scratch.slot(be, 97, m_tg * 4)?;
+    for c0 in (0..m_tg).step_by(chunk_rows) {
+        let m = (m_tg - c0).min(chunk_rows);
+        d_lm_head.forward_dev(be, bf16_sc, d_x_norm + (c0 * h * 4) as u64, d_logits, m)?;
+        be.ce_rows(
+            d_logits,
+            d_targets + (c0 * 4) as u64,
+            0,
+            0,
+            d_logp + (c0 * 4) as u64,
+            m,
+            vocab,
+            false,
+        )?;
+    }
+    let mut lp: Vec<f32> = download(be, d_logp, m_tg)?;
+    lp.resize(targets.len(), 0.0);
+    Ok(lp)
+}
+
+/// Chunked GPU-resident `lm_head` forward + in-place `ce_rows` gradient + `lm_head` backward.
+/// Computes `d_dh_final = dlogits @ W_lm_head` directly on GPU (bounded to <= 256 MiB logits scratch)
+/// and returns per-token target `logp` (`[n_tok]`).
+/// Sign convention matches `be.ce_rows`: `dlogits[r, j] = weights[r] * (1_{j==t} - softmax(logits)[r, j])`.
+#[allow(clippy::too_many_arguments)]
+fn head_weighted_ce_bwd_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_x_norm: DPtr,
+    d_lm_head: &DevLinear,
+    targets: &[i32],
+    weights: &[f32],
+    n_tok: usize,
+    h: usize,
+    vocab: usize,
+    d_dh_final: DPtr,
+) -> BResult<Vec<f32>> {
+    if n_tok == 0 {
+        return Ok(Vec::new());
+    }
+    let chunk_rows = (64 * 1024 * 1024 / vocab.max(1)).clamp(1, n_tok);
+    let d_logits = scratch.slot(be, 55, chunk_rows * vocab * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, chunk_rows * h.max(vocab) * 2)?;
+    let d_targets = scratch.upload_slot(be, 95, &targets[..n_tok])?;
+    let d_weights = scratch.upload_slot(be, 96, &weights[..n_tok])?;
+    let d_logp = scratch.slot(be, 97, n_tok * 4)?;
+    for c0 in (0..n_tok).step_by(chunk_rows) {
+        let m = (n_tok - c0).min(chunk_rows);
+        d_lm_head.forward_dev(be, bf16_sc, d_x_norm + (c0 * h * 4) as u64, d_logits, m)?;
+        be.ce_rows(
+            d_logits,
+            d_targets + (c0 * 4) as u64,
+            d_weights + (c0 * 4) as u64,
+            0,
+            d_logp + (c0 * 4) as u64,
+            m,
+            vocab,
+            true,
+        )?;
+        d_lm_head.backward_dx_dev(
+            be,
+            bf16_sc,
+            d_logits,
+            d_dh_final + (c0 * h * 4) as u64,
+            m,
+            false,
+        )?;
+    }
+    download(be, d_logp, n_tok)
+}
+
 /// GPU-resident V3 training forward pass across a contiguous slice of layers.
 /// Saves only compact `V3Saved` (`h_in`, `h_mid`, `lse`, `ctx`, `route`, tiny `[n_tok, r]` LoRA intermediates)
 /// and recomputes Q/K/V/norm intermediates on GPU during backward to slash PCIe traffic.
@@ -3930,6 +4022,30 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         Ok((logits, lp))
     }
 
+    /// Forward pass returning only per-token target log-probabilities (on-GPU `ce_rows`, zero logits D2H).
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<Vec<f32>> {
+        if !self.d_lm_head.is_device() {
+            return Ok(self.forward_logits_and_logprobs(tokens, targets)?.1);
+        }
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let hidden = self.embed(tokens);
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let d_hidden = v3_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers, 0,
+            &hidden, n_tok, 0, lora_sl, lscale, None, None, false,
+        )?;
+        let d_x_norm = self.scratch.slot(&self.be, 71, n_tok * h * 4)?;
+        self.be.rmsnorm_fwd(d_hidden, self.d_norm, d_x_norm, n_tok, h, self.cfg.rms_norm_eps)?;
+        head_logprobs_dev(&self.be, &mut self.scratch, d_x_norm, &self.d_lm_head, targets, n_tok, h, self.cfg.vocab_size)
+    }
+
     /// Incremental quantized forward pass with compressed `MlaKvCache` + O(1) GPU KV cache.
     pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut MlaKvCache) -> BResult<Vec<f32>> {
         self.forward_with_cache_inner(tokens, Some(cache), 0, false)
@@ -4176,20 +4292,57 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         if batch.is_empty() {
             return Err("sft_step_batch: empty batch".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().unwrap().scale();
         let mut grads = v3_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
+        let gpu_ce = self.d_lm_head.is_device();
         for &(tokens, targets) in batch {
-            let (logits, hidden, saved) = self.forward_train(tokens)?;
-            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
-            if batch.len() > 1 {
-                for g in &mut dlogits {
-                    *g *= scale;
+            if gpu_ce && targets.len() == tokens.len() {
+                self.be.set_device(0)?;
+                let n_tok = tokens.len();
+                let n_valid = targets.iter().filter(|&&t| t != -100 && t >= 0 && (t as usize) < v).count();
+                if n_valid == 0 {
+                    continue;
                 }
+                let hidden = self.embed(tokens);
+                let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+                let (d_hidden, saved) = v3_run_layers_train_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &hidden, n_tok, lora_sl, lscale,
+                )?;
+                let d_hidden_copy = self.scratch.slot(&self.be, 73, n_tok * h * 4)?;
+                self.be.copy_d2d(d_hidden_copy, d_hidden, n_tok * h * 4)?;
+                let d_x_norm = self.scratch.slot(&self.be, 71, n_tok * h * 4)?;
+                self.be.rmsnorm_fwd(d_hidden, self.d_norm, d_x_norm, n_tok, h, self.cfg.rms_norm_eps)?;
+                let d_dh_final = self.scratch.slot(&self.be, 72, n_tok * h * 4)?;
+                let w = -scale / (n_valid as f32);
+                let weights = vec![w; n_tok];
+                let logp = head_weighted_ce_bwd_dev(
+                    &self.be, &mut self.scratch, d_x_norm, &self.d_lm_head,
+                    targets, &weights, n_tok, h, v, d_dh_final,
+                )?;
+                let loss = -logp.iter().map(|&x| x as f64).sum::<f64>() as f32 / (n_valid as f32);
+                loss_sum += loss * scale;
+                let d_dh = self.scratch.slot(&self.be, 70, n_tok * h * 4)?;
+                self.be.rmsnorm_bwd(d_hidden_copy, self.d_norm, d_dh_final, d_dh, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                v3_run_layers_backward_train_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &saved, d_dh, n_tok, lora_sl, Some(&mut grads), lscale,
+                )?;
+            } else {
+                let (logits, hidden, saved) = self.forward_train(tokens)?;
+                let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+                if batch.len() > 1 {
+                    for g in &mut dlogits {
+                        *g *= scale;
+                    }
+                }
+                loss_sum += loss * scale;
+                self.backward_from_dlogits(&hidden, &saved, &dlogits, tokens.len(), &mut grads)?;
             }
-            loss_sum += loss * scale;
-            self.backward_from_dlogits(&hidden, &saved, &dlogits, tokens.len(), &mut grads)?;
         }
         v3_adam_update_layers(
             &mut self.lora.as_mut().unwrap().layers,
@@ -4249,38 +4402,110 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         if pairs.is_empty() {
             return Err("dpo_step_batch: empty pairs".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().unwrap().scale();
         let mut grads = v3_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
+        let gpu_ce = self.d_lm_head.is_device();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, saved_c) = self.forward_train(c_toks)?;
-            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
-            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+            if gpu_ce && c_tgs.len() == c_toks.len() && r_tgs.len() == r_toks.len() {
+                self.be.set_device(0)?;
+                let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
 
-            let (logits_r, hidden_r, saved_r) = self.forward_train(r_toks)?;
-            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
-            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+                let nc = c_toks.len();
+                let emb_c = self.embed(c_toks);
+                let (d_hc, saved_c) = v3_run_layers_train_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &emb_c, nc, lora_sl, lscale,
+                )?;
+                let hidden_c: Vec<f32> = download(&self.be, d_hc, nc * h)?;
+                let d_xnc = self.scratch.slot(&self.be, 71, nc * h * 4)?;
+                self.be.rmsnorm_fwd(d_hc, self.d_norm, d_xnc, nc, h, self.cfg.rms_norm_eps)?;
+                let lp_c = head_logprobs_dev(&self.be, &mut self.scratch, d_xnc, &self.d_lm_head, c_tgs, nc, h, v)?;
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
-            let gc_s = (gc / n_pairs) as f32;
-            let gr_s = (gr / n_pairs) as f32;
-            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
-            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+                let nr = r_toks.len();
+                let emb_r = self.embed(r_toks);
+                let (d_hr, saved_r) = v3_run_layers_train_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &emb_r, nr, lora_sl, lscale,
+                )?;
+                let hidden_r: Vec<f32> = download(&self.be, d_hr, nr * h)?;
+                let d_xnr = self.scratch.slot(&self.be, 71, nr * h * 4)?;
+                self.be.rmsnorm_fwd(d_hr, self.d_norm, d_xnr, nr, h, self.cfg.rms_norm_eps)?;
+                let lp_r = head_logprobs_dev(&self.be, &mut self.scratch, d_xnr, &self.d_lm_head, r_tgs, nr, h, v)?;
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
-            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_from_dlogits(&hidden_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let w_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let w_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
-            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_from_dlogits(&hidden_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+                // Backward chosen
+                let d_hc_b = self.scratch.upload_slot(&self.be, 73, &hidden_c)?;
+                let d_xnc_b = self.scratch.slot(&self.be, 71, nc * h * 4)?;
+                self.be.rmsnorm_fwd(d_hc_b, self.d_norm, d_xnc_b, nc, h, self.cfg.rms_norm_eps)?;
+                let d_dhfc = self.scratch.slot(&self.be, 72, nc * h * 4)?;
+                head_weighted_ce_bwd_dev(&self.be, &mut self.scratch, d_xnc_b, &self.d_lm_head, c_tgs, &w_c, nc, h, v, d_dhfc)?;
+                let d_dhc = self.scratch.slot(&self.be, 70, nc * h * 4)?;
+                self.be.rmsnorm_bwd(d_hc_b, self.d_norm, d_dhfc, d_dhc, nc, h, self.cfg.rms_norm_eps, false)?;
+                v3_run_layers_backward_train_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &saved_c, d_dhc, nc, lora_sl, Some(&mut grads), lscale,
+                )?;
 
-            let cr = beta * (pi_c - ref_c);
-            let rjr = beta * (pi_r - ref_r);
-            st.loss += loss / n_pairs;
-            st.margin += (cr - rjr) / n_pairs;
-            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
-            st.chosen_reward += cr / n_pairs;
-            st.rejected_reward += rjr / n_pairs;
+                // Backward rejected
+                let d_hr_b = self.scratch.upload_slot(&self.be, 73, &hidden_r)?;
+                let d_xnr_b = self.scratch.slot(&self.be, 71, nr * h * 4)?;
+                self.be.rmsnorm_fwd(d_hr_b, self.d_norm, d_xnr_b, nr, h, self.cfg.rms_norm_eps)?;
+                let d_dhfr = self.scratch.slot(&self.be, 72, nr * h * 4)?;
+                head_weighted_ce_bwd_dev(&self.be, &mut self.scratch, d_xnr_b, &self.d_lm_head, r_tgs, &w_r, nr, h, v, d_dhfr)?;
+                let d_dhr = self.scratch.slot(&self.be, 70, nr * h * 4)?;
+                self.be.rmsnorm_bwd(d_hr_b, self.d_norm, d_dhfr, d_dhr, nr, h, self.cfg.rms_norm_eps, false)?;
+                v3_run_layers_backward_train_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &saved_r, d_dhr, nr, lora_sl, Some(&mut grads), lscale,
+                )?;
+
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            } else {
+                let (logits_c, hidden_c, saved_c) = self.forward_train(c_toks)?;
+                let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+                let (logits_r, hidden_r, saved_r) = self.forward_train(r_toks)?;
+                let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+                let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+                self.backward_from_dlogits(&hidden_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+
+                let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+                self.backward_from_dlogits(&hidden_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            }
         }
         v3_adam_update_layers(
             &mut self.lora.as_mut().unwrap().layers,
@@ -4840,6 +5065,37 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         Ok((logits, lp))
     }
 
+    /// Sharded forward pass returning only per-token target log-probabilities (on-GPU `ce_rows`, zero logits D2H).
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<Vec<f32>> {
+        let gpu_head = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+        if !gpu_head {
+            return Ok(self.forward_logits_and_logprobs(tokens, targets)?.1);
+        }
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut hidden = self.embed(tokens);
+        let lscale = self.lora_scale();
+        let n_stages = self.stages.len();
+        for (si, st) in self.stages.iter_mut().enumerate() {
+            st.be.set_device(st.device_id)?;
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let d_h = v3_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers, st.range.start,
+                &hidden, n_tok, 0, lora_sl, lscale, None, None, false,
+            )?;
+            if si + 1 == n_stages {
+                let d_x_norm = st.scratch.slot(&st.be, 71, n_tok * h * 4)?;
+                st.be.rmsnorm_fwd(d_h, st.d_norm.unwrap(), d_x_norm, n_tok, h, self.cfg.rms_norm_eps)?;
+                return head_logprobs_dev(
+                    &st.be, &mut st.scratch, d_x_norm, st.d_lm_head.as_ref().unwrap(),
+                    targets, n_tok, h, self.cfg.vocab_size,
+                );
+            }
+            hidden = download(&st.be, d_h, n_tok * h)?;
+        }
+        Err("gpipe v3: no stages".into())
+    }
+
     /// Incremental sharded forward pass with compressed `MlaKvCache` + per-stage O(1) GPU KV cache.
     pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut MlaKvCache) -> BResult<Vec<f32>> {
         self.forward_with_cache_inner(tokens, Some(cache), 0, false)
@@ -5133,20 +5389,83 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         if batch.is_empty() {
             return Err("gpipe v3 sft_step_batch: empty batch".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
         let mut stage_grads = self.zero_stage_grads()?;
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
+        let n_stages = self.stages.len();
+        let gpu_ce = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
         for &(tokens, targets) in batch {
-            let (logits, hidden, stage_saved) = self.forward_train_stages(tokens)?;
-            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
-            if batch.len() > 1 {
-                for g in &mut dlogits {
-                    *g *= scale;
+            if gpu_ce && targets.len() == tokens.len() {
+                let n_tok = tokens.len();
+                let n_valid = targets.iter().filter(|&&t| t != -100 && t >= 0 && (t as usize) < v).count();
+                if n_valid == 0 {
+                    continue;
                 }
+                let mut hidden = self.embed(tokens);
+                let mut stage_saved = Vec::with_capacity(n_stages);
+                let mut dh_host: Vec<f32> = Vec::new();
+                for (si, st) in self.stages.iter_mut().enumerate() {
+                    st.be.set_device(st.device_id)?;
+                    let lora_sl = st.lora.as_deref();
+                    let (d_h, saved) = v3_run_layers_train_dev(
+                        &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers,
+                        &hidden, n_tok, lora_sl, lscale,
+                    )?;
+                    if si + 1 == n_stages {
+                        let d_h_copy = st.scratch.slot(&st.be, 73, n_tok * h * 4)?;
+                        st.be.copy_d2d(d_h_copy, d_h, n_tok * h * 4)?;
+                        let d_x_norm = st.scratch.slot(&st.be, 71, n_tok * h * 4)?;
+                        st.be.rmsnorm_fwd(d_h, st.d_norm.unwrap(), d_x_norm, n_tok, h, self.cfg.rms_norm_eps)?;
+                        let d_dh_final = st.scratch.slot(&st.be, 72, n_tok * h * 4)?;
+                        let w = -scale / (n_valid as f32);
+                        let weights = vec![w; n_tok];
+                        let logp = head_weighted_ce_bwd_dev(
+                            &st.be, &mut st.scratch, d_x_norm, st.d_lm_head.as_ref().unwrap(),
+                            targets, &weights, n_tok, h, v, d_dh_final,
+                        )?;
+                        let loss = -logp.iter().map(|&x| x as f64).sum::<f64>() as f32 / (n_valid as f32);
+                        loss_sum += loss * scale;
+                        let d_dh = st.scratch.slot(&st.be, 70, n_tok * h * 4)?;
+                        st.be.rmsnorm_bwd(d_h_copy, st.d_norm.unwrap(), d_dh_final, d_dh, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                        let d_dh_out = v3_run_layers_backward_train_dev(
+                            &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers,
+                            &saved, d_dh, n_tok, lora_sl, Some(&mut stage_grads[si]), lscale,
+                        )?;
+                        if si > 0 {
+                            dh_host = download(&st.be, d_dh_out, n_tok * h)?;
+                        }
+                    } else {
+                        hidden = download(&st.be, d_h, n_tok * h)?;
+                        stage_saved.push(saved);
+                    }
+                }
+                for si in (0..n_stages.saturating_sub(1)).rev() {
+                    let st = &mut self.stages[si];
+                    st.be.set_device(st.device_id)?;
+                    let d_dh = st.scratch.upload_slot(&st.be, 70, &dh_host)?;
+                    let lora_sl = st.lora.as_deref();
+                    let d_dh_out = v3_run_layers_backward_train_dev(
+                        &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers,
+                        &stage_saved[si], d_dh, n_tok, lora_sl, Some(&mut stage_grads[si]), lscale,
+                    )?;
+                    if si > 0 {
+                        dh_host = download(&st.be, d_dh_out, n_tok * h)?;
+                    }
+                }
+            } else {
+                let (logits, hidden, stage_saved) = self.forward_train_stages(tokens)?;
+                let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+                if batch.len() > 1 {
+                    for g in &mut dlogits {
+                        *g *= scale;
+                    }
+                }
+                loss_sum += loss * scale;
+                self.backward_train_stages(&hidden, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
             }
-            loss_sum += loss * scale;
-            self.backward_train_stages(&hidden, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
         }
         self.apply_stage_adam(&stage_grads, lr, weight_decay);
         Ok(loss_sum)
@@ -5196,38 +5515,131 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         if pairs.is_empty() {
             return Err("gpipe v3 dpo_step_batch: empty pairs".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
         let mut stage_grads = self.zero_stage_grads()?;
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
+        let n_stages = self.stages.len();
+        let gpu_ce = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, saved_c) = self.forward_train_stages(c_toks)?;
-            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
-            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+            if gpu_ce && c_tgs.len() == c_toks.len() && r_tgs.len() == r_toks.len() {
+                // Forward chosen (logp only, no logits D2H)
+                let nc = c_toks.len();
+                let mut hidden_c = self.embed(c_toks);
+                let mut saved_c = Vec::with_capacity(n_stages);
+                let mut lp_c = Vec::new();
+                for (si, stg) in self.stages.iter_mut().enumerate() {
+                    stg.be.set_device(stg.device_id)?;
+                    let (d_h, sv) = v3_run_layers_train_dev(
+                        &stg.be, &mut stg.scratch, &self.cfg, stg.d_rope_inv_freq, &stg.layers,
+                        &hidden_c, nc, stg.lora.as_deref(), lscale,
+                    )?;
+                    hidden_c = download(&stg.be, d_h, nc * h)?;
+                    saved_c.push(sv);
+                    if si + 1 == n_stages {
+                        let d_xn = stg.scratch.slot(&stg.be, 71, nc * h * 4)?;
+                        stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nc, h, self.cfg.rms_norm_eps)?;
+                        lp_c = head_logprobs_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), c_tgs, nc, h, v)?;
+                    }
+                }
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (logits_r, hidden_r, saved_r) = self.forward_train_stages(r_toks)?;
-            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
-            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+                // Forward rejected (logp only, no logits D2H)
+                let nr = r_toks.len();
+                let mut hidden_r = self.embed(r_toks);
+                let mut saved_r = Vec::with_capacity(n_stages);
+                let mut lp_r = Vec::new();
+                for (si, stg) in self.stages.iter_mut().enumerate() {
+                    stg.be.set_device(stg.device_id)?;
+                    let (d_h, sv) = v3_run_layers_train_dev(
+                        &stg.be, &mut stg.scratch, &self.cfg, stg.d_rope_inv_freq, &stg.layers,
+                        &hidden_r, nr, stg.lora.as_deref(), lscale,
+                    )?;
+                    hidden_r = download(&stg.be, d_h, nr * h)?;
+                    saved_r.push(sv);
+                    if si + 1 == n_stages {
+                        let d_xn = stg.scratch.slot(&stg.be, 71, nr * h * 4)?;
+                        stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nr, h, self.cfg.rms_norm_eps)?;
+                        lp_r = head_logprobs_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), r_tgs, nr, h, v)?;
+                    }
+                }
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
-            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
-            let gc_s = (gc / n_pairs) as f32;
-            let gr_s = (gr / n_pairs) as f32;
-            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
-            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let w_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let w_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
-            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_train_stages(&hidden_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+                // Backward chosen & rejected using GPU head_weighted_ce_bwd_dev
+                for (hid, sv_all, tgs, wts, nt) in [
+                    (&hidden_c, &saved_c, c_tgs, &w_c, nc),
+                    (&hidden_r, &saved_r, r_tgs, &w_r, nr),
+                ] {
+                    let mut dh_host: Vec<f32> = Vec::new();
+                    for si in (0..n_stages).rev() {
+                        let stg = &mut self.stages[si];
+                        stg.be.set_device(stg.device_id)?;
+                        let d_dh = if si + 1 == n_stages {
+                            let d_h = stg.scratch.upload_slot(&stg.be, 73, &hid[..nt * h])?;
+                            let d_xn = stg.scratch.slot(&stg.be, 71, nt * h * 4)?;
+                            stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nt, h, self.cfg.rms_norm_eps)?;
+                            let d_dhf = stg.scratch.slot(&stg.be, 72, nt * h * 4)?;
+                            head_weighted_ce_bwd_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), tgs, wts, nt, h, v, d_dhf)?;
+                            let d_out = stg.scratch.slot(&stg.be, 70, nt * h * 4)?;
+                            stg.be.rmsnorm_bwd(d_h, stg.d_norm.unwrap(), d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                            d_out
+                        } else {
+                            stg.scratch.upload_slot(&stg.be, 70, &dh_host)?
+                        };
+                        let d_dh_out = v3_run_layers_backward_train_dev(
+                            &stg.be, &mut stg.scratch, &self.cfg, stg.d_rope_inv_freq, &stg.layers,
+                            &sv_all[si], d_dh, nt, stg.lora.as_deref(), Some(&mut stage_grads[si]), lscale,
+                        )?;
+                        if si > 0 {
+                            dh_host = download(&stg.be, d_dh_out, nt * h)?;
+                        }
+                    }
+                }
 
-            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_train_stages(&hidden_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            } else {
+                let (logits_c, hidden_c, saved_c) = self.forward_train_stages(c_toks)?;
+                let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let cr = beta * (pi_c - ref_c);
-            let rjr = beta * (pi_r - ref_r);
-            st.loss += loss / n_pairs;
-            st.margin += (cr - rjr) / n_pairs;
-            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
-            st.chosen_reward += cr / n_pairs;
-            st.rejected_reward += rjr / n_pairs;
+                let (logits_r, hidden_r, saved_r) = self.forward_train_stages(r_toks)?;
+                let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+                let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+                self.backward_train_stages(&hidden_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+
+                let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+                self.backward_train_stages(&hidden_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            }
         }
         self.apply_stage_adam(&stage_grads, lr, weight_decay);
         Ok(st)
@@ -7907,6 +8319,7 @@ pub struct DeepSeekV4BackendRunner<B: Backend> {
     norm: Vec<f32>,
     hc_head: HcHead,
     lm_head: Vec<f32>,
+    lm_head_dev: Option<DevLinear>,
     rope_inv_freqs: Vec<Vec<f32>>,
     allocs: Vec<DPtr>,
     scratch: DevScratch,
@@ -7940,17 +8353,30 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let embed_tokens = f.read_f32("model.embed_tokens.weight")?;
         let norm = f.read_f32("model.norm.weight")?;
         let hc_head = read_hsfq_hc_head(&f, &cfg)?;
-        let lm_head = if f.info("lm_head.weight").is_some() {
-            f.read_f32("lm_head.weight")?
-        } else {
-            embed_tokens.clone()
-        };
 
         let mut allocs = Vec::new();
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for li in 0..cfg.num_hidden_layers {
             layers.push(load_v4_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
         }
+        let (lm_head, lm_head_dev) = if f.info("lm_head.weight").is_some() {
+            if !be.is_exact() && linear_format != LinearFormat::F32 {
+                let lin = read_hsfq_linear(&f, "lm_head.weight", cfg.vocab_size, cfg.hidden_size)?;
+                let dev = DevLinear::upload(&be, &lin, &mut allocs)?;
+                if dev.is_device() {
+                    (Vec::new(), Some(dev))
+                } else {
+                    (lin.to_f32(), None)
+                }
+            } else {
+                (f.read_f32("lm_head.weight")?, None)
+            }
+        } else if !be.is_exact() && linear_format != LinearFormat::F32 {
+            let dev = DevLinear::from_f32_dense(&be, &embed_tokens, cfg.vocab_size, cfg.hidden_size, true, &mut allocs)?;
+            (Vec::new(), Some(dev))
+        } else {
+            (embed_tokens.clone(), None)
+        };
 
         let rope_inv_freqs: Vec<Vec<f32>> = (0..cfg.num_hidden_layers).map(|li| v4_rope_inv_freq_layer(&cfg, li)).collect();
         Ok(Self {
@@ -7962,6 +8388,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             norm,
             hc_head,
             lm_head,
+            lm_head_dev,
             rope_inv_freqs,
             allocs,
             scratch: DevScratch::new(),
@@ -7983,6 +8410,12 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         for layer in &model.layers {
             layers.push(load_v4_layer_model(&be, &cfg, layer, fmt, &mut allocs)?);
         }
+        let (lm_head, lm_head_dev) = if !be.is_exact() && fmt != LinearFormat::F32 {
+            let dev = DevLinear::from_f32_dense(&be, &model.lm_head, cfg.vocab_size, cfg.hidden_size, true, &mut allocs)?;
+            (Vec::new(), Some(dev))
+        } else {
+            (model.lm_head, None)
+        };
         let rope_inv_freqs: Vec<Vec<f32>> = (0..cfg.num_hidden_layers).map(|li| v4_rope_inv_freq_layer(&cfg, li)).collect();
         Ok(Self {
             be,
@@ -7992,7 +8425,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             layers,
             norm: model.norm,
             hc_head: model.hc_head,
-            lm_head: model.lm_head,
+            lm_head,
+            lm_head_dev,
             rope_inv_freqs,
             allocs,
             scratch: DevScratch::new(),
@@ -8133,6 +8567,28 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         self.hc_head.forward(streams, n_tok)
     }
 
+    fn lm_head_fwd(&mut self, x_norm: &[f32], m: usize) -> BResult<Vec<f32>> {
+        if let Some(ref dev) = self.lm_head_dev {
+            self.be.set_device(0)?;
+            return dev.forward(&self.be, &mut self.scratch, x_norm, m);
+        }
+        let mut logits = vec![0.0f32; m * self.cfg.vocab_size];
+        sgemm(false, true, m, self.cfg.vocab_size, self.cfg.hidden_size, 1.0, x_norm, &self.lm_head, 0.0, &mut logits);
+        Ok(logits)
+    }
+
+    fn lm_head_bwd(&mut self, dlogits: &[f32], m: usize) -> BResult<Vec<f32>> {
+        let h = self.cfg.hidden_size;
+        let mut dh = vec![0.0f32; m * h];
+        if let Some(ref dev) = self.lm_head_dev {
+            self.be.set_device(0)?;
+            dev.backward_dx(&self.be, &mut self.scratch, dlogits, m, &mut dh)?;
+            return Ok(dh);
+        }
+        sgemm(false, false, m, h, self.cfg.vocab_size, 1.0, dlogits, &self.lm_head, 0.0, &mut dh);
+        Ok(dh)
+    }
+
     /// Full-sequence quantized forward pass returning logits `[tokens.len(), vocab_size]`.
     pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
         self.be.set_device(0)?;
@@ -8153,9 +8609,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut x_norm = vec![0.0f32; n_tok * h];
         let mut inv = vec![0.0f32; n_tok];
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
-        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
-        Ok(logits)
+        self.lm_head_fwd(&x_norm, n_tok)
     }
 
     /// Mean-pooled, L2-normalized final hidden states before `lm_head` (`[hidden_size]`).
@@ -8192,6 +8646,34 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let logits = self.forward(tokens)?;
         let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
         Ok((logits, lp))
+    }
+
+    /// Forward pass returning only per-token target log-probabilities (on-GPU `ce_rows`, zero logits D2H).
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<Vec<f32>> {
+        if self.lm_head_dev.is_none() {
+            return Ok(self.forward_logits_and_logprobs(tokens, targets)?.1);
+        }
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let streams = self.embed_streams(tokens);
+        let lscale = if self.lora_enabled {
+            self.lora.as_ref().map_or(0.0, |l| l.scale())
+        } else {
+            0.0
+        };
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let streams = v4_run_layers_infer(
+            &self.be, &mut self.scratch, &self.cfg, &self.rope_inv_freqs, &self.layers, 0,
+            streams, tokens, n_tok, lora_sl, lscale, None,
+        )?;
+        let hidden = self.collapse_streams(&streams, n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let d_x_norm = self.scratch.upload_slot(&self.be, 71, &x_norm)?;
+        let dev = self.lm_head_dev.as_ref().unwrap();
+        head_logprobs_dev(&self.be, &mut self.scratch, d_x_norm, dev, targets, n_tok, h, self.cfg.vocab_size)
     }
 
     /// Incremental quantized forward pass using compressed `CsaKvCache`.
@@ -8242,9 +8724,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut x_norm = vec![0.0f32; m_out * h];
         let mut inv = vec![0.0f32; m_out];
         rmsnorm_rows(rows_h, &self.norm, m_out, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-        let mut logits = vec![0.0f32; m_out * self.cfg.vocab_size];
-        sgemm(false, true, m_out, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
-        Ok(logits)
+        self.lm_head_fwd(&x_norm, m_out)
     }
 
     /// Autoregressive quantized generation with optional logits processor (e.g. JSON schema constraint).
@@ -8400,8 +8880,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let mut h_final = vec![0.0f32; n_tok * h];
         let mut inv_final = vec![0.0f32; n_tok];
         rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
-        let mut logits = vec![0.0f32; n_tok * v];
-        sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
+        let logits = self.lm_head_fwd(&h_final, n_tok)?;
+        let _ = v;
         Ok((logits, hidden, inv_final, V4TrainSaved { hc_head: hc_head_saved.unwrap(), layers: saved }))
     }
 
@@ -8416,10 +8896,8 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
     ) -> BResult {
         self.be.set_device(0)?;
         let h = self.cfg.hidden_size;
-        let v = self.cfg.vocab_size;
         let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
-        let mut dh_final = vec![0.0f32; n_tok * h];
-        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
+        let dh_final = self.lm_head_bwd(dlogits, n_tok)?;
         let mut dh = vec![0.0f32; n_tok * h];
         rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
 
@@ -8455,20 +8933,60 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         if batch.is_empty() {
             return Err("sft_step_batch: empty batch".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().unwrap().scale();
         let mut grads = v4_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
+        let gpu_ce = self.lm_head_dev.is_some();
         for &(tokens, targets) in batch {
-            let (logits, hidden, h_norm, saved) = self.forward_train(tokens)?;
-            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
-            if batch.len() > 1 {
-                for g in &mut dlogits {
-                    *g *= scale;
+            if gpu_ce && targets.len() == tokens.len() {
+                self.be.set_device(0)?;
+                let n_tok = tokens.len();
+                let n_valid = targets.iter().filter(|&&t| t != -100 && t >= 0 && (t as usize) < v).count();
+                if n_valid == 0 {
+                    continue;
                 }
+                let streams = self.embed_streams(tokens);
+                let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+                let (streams, saved) = v4_run_layers_train(
+                    &self.be, &mut self.scratch, &self.cfg, &self.rope_inv_freqs, &self.layers, 0,
+                    streams, tokens, n_tok, lora_sl, lscale,
+                )?;
+                let (hidden, hc_head_saved) = self.hc_head.forward_inner(&streams, n_tok, true);
+                let mut h_final = vec![0.0f32; n_tok * h];
+                let mut inv_final = vec![0.0f32; n_tok];
+                rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
+                let d_x_norm = self.scratch.upload_slot(&self.be, 71, &h_final)?;
+                let d_dh_final = self.scratch.slot(&self.be, 72, n_tok * h * 4)?;
+                let w = -scale / (n_valid as f32);
+                let weights = vec![w; n_tok];
+                let logp = head_weighted_ce_bwd_dev(
+                    &self.be, &mut self.scratch, d_x_norm, self.lm_head_dev.as_ref().unwrap(),
+                    targets, &weights, n_tok, h, v, d_dh_final,
+                )?;
+                let loss = -logp.iter().map(|&x| x as f64).sum::<f64>() as f32 / (n_valid as f32);
+                loss_sum += loss * scale;
+                let dh_final: Vec<f32> = download(&self.be, d_dh_final, n_tok * h)?;
+                let mut dh = vec![0.0f32; n_tok * h];
+                rmsnorm_rows_bwd(&hidden, &self.norm, &inv_final, &dh_final, n_tok, h, &mut dh);
+                let dstreams = self.hc_head.backward(hc_head_saved.as_ref().unwrap(), &dh, n_tok);
+                let _ = v4_run_layers_backward_train(
+                    &self.be, &mut self.scratch, &self.cfg, &self.rope_inv_freqs, &self.layers, 0,
+                    &saved, dstreams, n_tok, lora_sl, &mut grads, lscale, false,
+                )?;
+            } else {
+                let (logits, hidden, h_norm, saved) = self.forward_train(tokens)?;
+                let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+                if batch.len() > 1 {
+                    for g in &mut dlogits {
+                        *g *= scale;
+                    }
+                }
+                loss_sum += loss * scale;
+                self.backward_from_dlogits(&hidden, &h_norm, &saved, &dlogits, tokens.len(), &mut grads)?;
             }
-            loss_sum += loss * scale;
-            self.backward_from_dlogits(&hidden, &h_norm, &saved, &dlogits, tokens.len(), &mut grads)?;
         }
         v4_adam_update_layers(
             &mut self.lora.as_mut().unwrap().layers,
@@ -8527,38 +9045,107 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         if pairs.is_empty() {
             return Err("dpo_step_batch: empty pairs".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().unwrap().scale();
         let mut grads = v4_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
+        let gpu_ce = self.lm_head_dev.is_some();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, h_norm_c, saved_c) = self.forward_train(c_toks)?;
-            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
-            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+            if gpu_ce && c_tgs.len() == c_toks.len() && r_tgs.len() == r_toks.len() {
+                self.be.set_device(0)?;
+                let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
 
-            let (logits_r, hidden_r, h_norm_r, saved_r) = self.forward_train(r_toks)?;
-            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
-            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+                // Forward chosen
+                let nc = c_toks.len();
+                let st_c = self.embed_streams(c_toks);
+                let (st_c, sv_c) = v4_run_layers_train(
+                    &self.be, &mut self.scratch, &self.cfg, &self.rope_inv_freqs, &self.layers, 0,
+                    st_c, c_toks, nc, lora_sl, lscale,
+                )?;
+                let (hidden_c, hc_c) = self.hc_head.forward_inner(&st_c, nc, true);
+                let mut hf_c = vec![0.0f32; nc * h];
+                let mut inv_c = vec![0.0f32; nc];
+                rmsnorm_rows(&hidden_c, &self.norm, nc, h, self.cfg.rms_norm_eps, &mut hf_c, &mut inv_c);
+                let d_xnc = self.scratch.upload_slot(&self.be, 71, &hf_c)?;
+                let lp_c = head_logprobs_dev(&self.be, &mut self.scratch, d_xnc, self.lm_head_dev.as_ref().unwrap(), c_tgs, nc, h, v)?;
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
-            let gc_s = (gc / n_pairs) as f32;
-            let gr_s = (gr / n_pairs) as f32;
-            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
-            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+                // Forward rejected
+                let nr = r_toks.len();
+                let st_r = self.embed_streams(r_toks);
+                let (st_r, sv_r) = v4_run_layers_train(
+                    &self.be, &mut self.scratch, &self.cfg, &self.rope_inv_freqs, &self.layers, 0,
+                    st_r, r_toks, nr, lora_sl, lscale,
+                )?;
+                let (hidden_r, hc_r) = self.hc_head.forward_inner(&st_r, nr, true);
+                let mut hf_r = vec![0.0f32; nr * h];
+                let mut inv_r = vec![0.0f32; nr];
+                rmsnorm_rows(&hidden_r, &self.norm, nr, h, self.cfg.rms_norm_eps, &mut hf_r, &mut inv_r);
+                let d_xnr = self.scratch.upload_slot(&self.be, 71, &hf_r)?;
+                let lp_r = head_logprobs_dev(&self.be, &mut self.scratch, d_xnr, self.lm_head_dev.as_ref().unwrap(), r_tgs, nr, h, v)?;
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
-            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_from_dlogits(&hidden_c, &h_norm_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let w_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let w_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
-            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_from_dlogits(&hidden_r, &h_norm_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+                for (hf, hid, inv, hc_sv, sv, tgs, wts, nt) in [
+                    (&hf_c, &hidden_c, &inv_c, hc_c.as_ref().unwrap(), &sv_c, c_tgs, &w_c, nc),
+                    (&hf_r, &hidden_r, &inv_r, hc_r.as_ref().unwrap(), &sv_r, r_tgs, &w_r, nr),
+                ] {
+                    let d_xn = self.scratch.upload_slot(&self.be, 71, hf)?;
+                    let d_dhf = self.scratch.slot(&self.be, 72, nt * h * 4)?;
+                    head_weighted_ce_bwd_dev(&self.be, &mut self.scratch, d_xn, self.lm_head_dev.as_ref().unwrap(), tgs, wts, nt, h, v, d_dhf)?;
+                    let dh_final: Vec<f32> = download(&self.be, d_dhf, nt * h)?;
+                    let mut dh = vec![0.0f32; nt * h];
+                    rmsnorm_rows_bwd(hid, &self.norm, inv, &dh_final, nt, h, &mut dh);
+                    let dstreams = self.hc_head.backward(hc_sv, &dh, nt);
+                    let _ = v4_run_layers_backward_train(
+                        &self.be, &mut self.scratch, &self.cfg, &self.rope_inv_freqs, &self.layers, 0,
+                        sv, dstreams, nt, lora_sl, &mut grads, lscale, false,
+                    )?;
+                }
 
-            let cr = beta * (pi_c - ref_c);
-            let rjr = beta * (pi_r - ref_r);
-            st.loss += loss / n_pairs;
-            st.margin += (cr - rjr) / n_pairs;
-            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
-            st.chosen_reward += cr / n_pairs;
-            st.rejected_reward += rjr / n_pairs;
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            } else {
+                let (logits_c, hidden_c, h_norm_c, saved_c) = self.forward_train(c_toks)?;
+                let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+                let (logits_r, hidden_r, h_norm_r, saved_r) = self.forward_train(r_toks)?;
+                let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+                let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+                self.backward_from_dlogits(&hidden_c, &h_norm_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+
+                let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+                self.backward_from_dlogits(&hidden_r, &h_norm_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            }
         }
         v4_adam_update_layers(
             &mut self.lora.as_mut().unwrap().layers,
@@ -9134,6 +9721,34 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         Ok((logits, lp))
     }
 
+    /// Sharded forward pass returning only per-token target log-probabilities (on-GPU `ce_rows`, zero logits D2H).
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<Vec<f32>> {
+        if self.lm_head_dev.is_none() {
+            return Ok(self.forward_logits_and_logprobs(tokens, targets)?.1);
+        }
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut streams = self.embed_streams(tokens);
+        let lscale = self.lora_scale();
+        for st in &mut self.stages {
+            st.be.set_device(st.device_id)?;
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            streams = v4_run_layers_infer(
+                &st.be, &mut st.scratch, &self.cfg, &self.rope_inv_freqs, &st.layers, st.range.start,
+                streams, tokens, n_tok, lora_sl, lscale, None,
+            )?;
+        }
+        let hidden = self.collapse_streams(&streams, n_tok);
+        let mut x_norm = vec![0.0f32; n_tok * h];
+        let mut inv = vec![0.0f32; n_tok];
+        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let last = self.stages.last_mut().ok_or("gpipe v4: no stages")?;
+        last.be.set_device(last.device_id)?;
+        let d_x_norm = last.scratch.upload_slot(&last.be, 71, &x_norm)?;
+        let dev = self.lm_head_dev.as_ref().unwrap();
+        head_logprobs_dev(&last.be, &mut last.scratch, d_x_norm, dev, targets, n_tok, h, self.cfg.vocab_size)
+    }
+
     /// Incremental sharded forward pass using compressed `CsaKvCache`.
     pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut CsaKvCache) -> BResult<Vec<f32>> {
         self.forward_with_cache_inner(tokens, cache, false)
@@ -9420,20 +10035,71 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         if batch.is_empty() {
             return Err("gpipe v4 sft_step_batch: empty batch".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
         let mut stage_grads = self.zero_stage_grads()?;
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
+        let gpu_ce = self.lm_head_dev.is_some();
         for &(tokens, targets) in batch {
-            let (logits, hidden, h_norm, stage_saved) = self.forward_train_stages(tokens)?;
-            let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
-            if batch.len() > 1 {
-                for g in &mut dlogits {
-                    *g *= scale;
+            if gpu_ce && targets.len() == tokens.len() {
+                let n_tok = tokens.len();
+                let n_valid = targets.iter().filter(|&&t| t != -100 && t >= 0 && (t as usize) < v).count();
+                if n_valid == 0 {
+                    continue;
                 }
+                let mut streams = self.embed_streams(tokens);
+                let mut stage_saved = Vec::with_capacity(self.stages.len());
+                for st in &mut self.stages {
+                    st.be.set_device(st.device_id)?;
+                    let (st_out, saved) = v4_run_layers_train(
+                        &st.be, &mut st.scratch, &self.cfg, &self.rope_inv_freqs, &st.layers,
+                        st.range.start, streams, tokens, n_tok, st.lora.as_deref(), lscale,
+                    )?;
+                    streams = st_out;
+                    stage_saved.push(saved);
+                }
+                let (hidden, hc_head_saved) = self.hc_head.forward_inner(&streams, n_tok, true);
+                let mut h_final = vec![0.0f32; n_tok * h];
+                let mut inv_final = vec![0.0f32; n_tok];
+                rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
+                let last = self.stages.last_mut().ok_or("gpipe v4: no stages")?;
+                last.be.set_device(last.device_id)?;
+                let d_x_norm = last.scratch.upload_slot(&last.be, 71, &h_final)?;
+                let d_dh_final = last.scratch.slot(&last.be, 72, n_tok * h * 4)?;
+                let w = -scale / (n_valid as f32);
+                let weights = vec![w; n_tok];
+                let logp = head_weighted_ce_bwd_dev(
+                    &last.be, &mut last.scratch, d_x_norm, self.lm_head_dev.as_ref().unwrap(),
+                    targets, &weights, n_tok, h, v, d_dh_final,
+                )?;
+                let loss = -logp.iter().map(|&x| x as f64).sum::<f64>() as f32 / (n_valid as f32);
+                loss_sum += loss * scale;
+                let dh_final: Vec<f32> = download(&last.be, d_dh_final, n_tok * h)?;
+                let mut dh = vec![0.0f32; n_tok * h];
+                rmsnorm_rows_bwd(&hidden, &self.norm, &inv_final, &dh_final, n_tok, h, &mut dh);
+                let mut dstreams = self.hc_head.backward(hc_head_saved.as_ref().unwrap(), &dh, n_tok);
+                for si in (0..self.stages.len()).rev() {
+                    let st = &mut self.stages[si];
+                    st.be.set_device(st.device_id)?;
+                    dstreams = v4_run_layers_backward_train(
+                        &st.be, &mut st.scratch, &self.cfg, &self.rope_inv_freqs, &st.layers,
+                        st.range.start, &stage_saved[si], dstreams, n_tok, st.lora.as_deref(),
+                        &mut stage_grads[si], lscale, si > 0,
+                    )?;
+                }
+            } else {
+                let (logits, hidden, h_norm, stage_saved) = self.forward_train_stages(tokens)?;
+                let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+                if batch.len() > 1 {
+                    for g in &mut dlogits {
+                        *g *= scale;
+                    }
+                }
+                loss_sum += loss * scale;
+                self.backward_train_stages(&hidden, &h_norm, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
             }
-            loss_sum += loss * scale;
-            self.backward_train_stages(&hidden, &h_norm, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
         }
         self.apply_stage_adam(&stage_grads, lr, weight_decay);
         Ok(loss_sum)
@@ -9483,38 +10149,133 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         if pairs.is_empty() {
             return Err("gpipe v4 dpo_step_batch: empty pairs".into());
         }
+        let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
         let mut stage_grads = self.zero_stage_grads()?;
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
+        let gpu_ce = self.lm_head_dev.is_some();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, h_norm_c, saved_c) = self.forward_train_stages(c_toks)?;
-            let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
-            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+            if gpu_ce && c_tgs.len() == c_toks.len() && r_tgs.len() == r_toks.len() {
+                // Forward chosen (logp only, no logits D2H)
+                let nc = c_toks.len();
+                let mut st_c = self.embed_streams(c_toks);
+                let mut sv_c = Vec::with_capacity(self.stages.len());
+                for stg in &mut self.stages {
+                    stg.be.set_device(stg.device_id)?;
+                    let (out, sv) = v4_run_layers_train(
+                        &stg.be, &mut stg.scratch, &self.cfg, &self.rope_inv_freqs, &stg.layers,
+                        stg.range.start, st_c, c_toks, nc, stg.lora.as_deref(), lscale,
+                    )?;
+                    st_c = out;
+                    sv_c.push(sv);
+                }
+                let (hidden_c, hc_c) = self.hc_head.forward_inner(&st_c, nc, true);
+                let mut hf_c = vec![0.0f32; nc * h];
+                let mut inv_c = vec![0.0f32; nc];
+                rmsnorm_rows(&hidden_c, &self.norm, nc, h, self.cfg.rms_norm_eps, &mut hf_c, &mut inv_c);
+                let lp_c = {
+                    let last = self.stages.last_mut().ok_or("gpipe v4: no stages")?;
+                    last.be.set_device(last.device_id)?;
+                    let d_xn = last.scratch.upload_slot(&last.be, 71, &hf_c)?;
+                    head_logprobs_dev(&last.be, &mut last.scratch, d_xn, self.lm_head_dev.as_ref().unwrap(), c_tgs, nc, h, v)?
+                };
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (logits_r, hidden_r, h_norm_r, saved_r) = self.forward_train_stages(r_toks)?;
-            let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
-            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+                // Forward rejected (logp only, no logits D2H)
+                let nr = r_toks.len();
+                let mut st_r = self.embed_streams(r_toks);
+                let mut sv_r = Vec::with_capacity(self.stages.len());
+                for stg in &mut self.stages {
+                    stg.be.set_device(stg.device_id)?;
+                    let (out, sv) = v4_run_layers_train(
+                        &stg.be, &mut stg.scratch, &self.cfg, &self.rope_inv_freqs, &stg.layers,
+                        stg.range.start, st_r, r_toks, nr, stg.lora.as_deref(), lscale,
+                    )?;
+                    st_r = out;
+                    sv_r.push(sv);
+                }
+                let (hidden_r, hc_r) = self.hc_head.forward_inner(&st_r, nr, true);
+                let mut hf_r = vec![0.0f32; nr * h];
+                let mut inv_r = vec![0.0f32; nr];
+                rmsnorm_rows(&hidden_r, &self.norm, nr, h, self.cfg.rms_norm_eps, &mut hf_r, &mut inv_r);
+                let lp_r = {
+                    let last = self.stages.last_mut().ok_or("gpipe v4: no stages")?;
+                    last.be.set_device(last.device_id)?;
+                    let d_xn = last.scratch.upload_slot(&last.be, 71, &hf_r)?;
+                    head_logprobs_dev(&last.be, &mut last.scratch, d_xn, self.lm_head_dev.as_ref().unwrap(), r_tgs, nr, h, v)?
+                };
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
-            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
-            let gc_s = (gc / n_pairs) as f32;
-            let gr_s = (gr / n_pairs) as f32;
-            let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
-            let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let w_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let w_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
-            let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_train_stages(&hidden_c, &h_norm_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+                for (hf, hid, inv, hc_sv, sv_all, tgs, wts, nt) in [
+                    (&hf_c, &hidden_c, &inv_c, hc_c.as_ref().unwrap(), &sv_c, c_tgs, &w_c, nc),
+                    (&hf_r, &hidden_r, &inv_r, hc_r.as_ref().unwrap(), &sv_r, r_tgs, &w_r, nr),
+                ] {
+                    let dh_final: Vec<f32> = {
+                        let last = self.stages.last_mut().ok_or("gpipe v4: no stages")?;
+                        last.be.set_device(last.device_id)?;
+                        let d_xn = last.scratch.upload_slot(&last.be, 71, hf)?;
+                        let d_dhf = last.scratch.slot(&last.be, 72, nt * h * 4)?;
+                        head_weighted_ce_bwd_dev(&last.be, &mut last.scratch, d_xn, self.lm_head_dev.as_ref().unwrap(), tgs, wts, nt, h, v, d_dhf)?;
+                        download(&last.be, d_dhf, nt * h)?
+                    };
+                    let mut dh = vec![0.0f32; nt * h];
+                    rmsnorm_rows_bwd(hid, &self.norm, inv, &dh_final, nt, h, &mut dh);
+                    let mut dstreams = self.hc_head.backward(hc_sv, &dh, nt);
+                    for si in (0..self.stages.len()).rev() {
+                        let stg = &mut self.stages[si];
+                        stg.be.set_device(stg.device_id)?;
+                        dstreams = v4_run_layers_backward_train(
+                            &stg.be, &mut stg.scratch, &self.cfg, &self.rope_inv_freqs, &stg.layers,
+                            stg.range.start, &sv_all[si], dstreams, nt, stg.lora.as_deref(),
+                            &mut stage_grads[si], lscale, si > 0,
+                        )?;
+                    }
+                }
 
-            let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_train_stages(&hidden_r, &h_norm_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            } else {
+                let (logits_c, hidden_c, h_norm_c, saved_c) = self.forward_train_stages(c_toks)?;
+                let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
+                let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let cr = beta * (pi_c - ref_c);
-            let rjr = beta * (pi_r - ref_r);
-            st.loss += loss / n_pairs;
-            st.margin += (cr - rjr) / n_pairs;
-            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
-            st.chosen_reward += cr / n_pairs;
-            st.rejected_reward += rjr / n_pairs;
+                let (logits_r, hidden_r, h_norm_r, saved_r) = self.forward_train_stages(r_toks)?;
+                let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
+                let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+                let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+                let gc_s = (gc / n_pairs) as f32;
+                let gr_s = (gr / n_pairs) as f32;
+                let dlogp_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+                let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+                let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
+                self.backward_train_stages(&hidden_c, &h_norm_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+
+                let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
+                self.backward_train_stages(&hidden_r, &h_norm_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+
+                let cr = beta * (pi_c - ref_c);
+                let rjr = beta * (pi_r - ref_r);
+                st.loss += loss / n_pairs;
+                st.margin += (cr - rjr) / n_pairs;
+                st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+                st.chosen_reward += cr / n_pairs;
+                st.rejected_reward += rjr / n_pairs;
+            }
         }
         self.apply_stage_adam(&stage_grads, lr, weight_decay);
         Ok(st)
@@ -10721,6 +11482,69 @@ mod tests {
         #[cfg(feature = "cuda")]
         if let Ok(be) = crate::gpu::cuda::CudaBackend::new() {
             verify_pass4a_ops(&be);
+        }
+    }
+
+    fn verify_head_ce_helpers<B: Backend>(be: &B, tol: f32) {
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        be.set_device(0).unwrap();
+        let (n_tok, h, vocab) = (6usize, 64usize, 128usize);
+        let x: Vec<f32> = (0..n_tok * h).map(|i| ((i as f32) * 0.13).sin() * 0.5).collect();
+        let w: Vec<f32> = (0..vocab * h).map(|i| ((i as f32) * 0.07).cos() * 0.3).collect();
+        let targets: Vec<i32> = vec![-100, 3, 17, -100, 127, 0];
+
+        // CPU FP32 reference
+        let mut logits_ref = vec![0.0f32; n_tok * vocab];
+        sgemm(false, true, n_tok, vocab, h, 1.0, &x, &w, 0.0, &mut logits_ref);
+        let lp_ref = logprobs_from_logits(&logits_ref, &targets, vocab);
+        let (loss_ref, dlogits_sft) = cross_entropy(&logits_ref, &targets, vocab, -100);
+        let mut dh_sft_ref = vec![0.0f32; n_tok * h];
+        sgemm(false, false, n_tok, h, vocab, 1.0, &dlogits_sft, &w, 0.0, &mut dh_sft_ref);
+
+        let dpo_w: Vec<f32> = vec![0.0, -0.05, 0.08, 0.0, -0.05, 0.02];
+        let dlogits_dpo = dlogits_from_dlogp(&logits_ref, &targets, &dpo_w, vocab);
+        let mut dh_dpo_ref = vec![0.0f32; n_tok * h];
+        sgemm(false, false, n_tok, h, vocab, 1.0, &dlogits_dpo, &w, 0.0, &mut dh_dpo_ref);
+
+        let mut allocs = Vec::new();
+        let mut sc = DevScratch::new();
+        let dev_lm = DevLinear::from_f32_dense(be, &w, vocab, h, true, &mut allocs).unwrap();
+        let d_x = sc.upload_slot(be, 71, &x).unwrap();
+        let d_dh = sc.slot(be, 72, n_tok * h * 4).unwrap();
+
+        // 1. head_logprobs_dev parity
+        let lp_dev = head_logprobs_dev(be, &mut sc, d_x, &dev_lm, &targets, n_tok, h, vocab).unwrap();
+        assert!(max_diff(&lp_dev, &lp_ref) < tol, "logprobs diff={}", max_diff(&lp_dev, &lp_ref));
+
+        // 2. SFT head_weighted_ce_bwd_dev parity (scale=1.0 -> weights = -1/n_valid)
+        let n_valid = targets.iter().filter(|&&t| t >= 0 && (t as usize) < vocab).count();
+        let sft_w = vec![-1.0 / (n_valid as f32); n_tok];
+        let lp_sft = head_weighted_ce_bwd_dev(be, &mut sc, d_x, &dev_lm, &targets, &sft_w, n_tok, h, vocab, d_dh).unwrap();
+        let loss_dev = -lp_sft.iter().map(|&v| v as f64).sum::<f64>() as f32 / (n_valid as f32);
+        let dh_sft_dev: Vec<f32> = download(be, d_dh, n_tok * h).unwrap();
+        assert!((loss_dev - loss_ref).abs() < tol, "sft loss diff={}", (loss_dev - loss_ref).abs());
+        assert!(max_diff(&dh_sft_dev, &dh_sft_ref) < tol, "sft dh diff={}", max_diff(&dh_sft_dev, &dh_sft_ref));
+
+        // 3. DPO weighted head_weighted_ce_bwd_dev parity (arbitrary signed per-row weights)
+        let _ = head_weighted_ce_bwd_dev(be, &mut sc, d_x, &dev_lm, &targets, &dpo_w, n_tok, h, vocab, d_dh).unwrap();
+        let dh_dpo_dev: Vec<f32> = download(be, d_dh, n_tok * h).unwrap();
+        assert!(max_diff(&dh_dpo_dev, &dh_dpo_ref) < tol, "dpo dh diff={}", max_diff(&dh_dpo_dev, &dh_dpo_ref));
+
+        sc.free_all(be);
+        for p in allocs {
+            be.free(p);
+        }
+    }
+
+    #[test]
+    fn head_chunked_ce_and_logprobs_match_cpu_ref() {
+        // BF16 weights on HostBackend & CudaBackend have ~1e-2 max elementwise rounding vs FP32.
+        verify_head_ce_helpers(&HostBackend::new(1), 2e-2);
+        #[cfg(feature = "cuda")]
+        if let Ok(be) = crate::gpu::cuda::CudaBackend::new() {
+            verify_head_ce_helpers(&be, 2e-2);
         }
     }
 }

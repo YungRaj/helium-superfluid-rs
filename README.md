@@ -4,7 +4,7 @@
 
 Train foundational models from scratch, specialize open-weight dense and MoE models (**7B–235B+**) into domain experts with continual pretraining (CPT), QLoRA SFT, preference alignment (DPO), multi-turn verifiable RL (GRPO), and hybrid RAG, quantize and run **GGUF / NF4 / MXFP4 / FP8** models on NVIDIA GPUs or Apple Silicon, and serve OpenAI-compatible APIs or autonomous coding agents — built entirely on `std`, C++20, CUDA/cuBLAS/cuBLASLt, Apple Metal/Accelerate, and Google TPU PJRT.
 
-> **313/313 tests passing** · **0 warnings** (macOS & Linux CUDA 12.8) · **0 Python files** · **0 third-party Rust crates**
+> **329/329 tests passing** · **0 warnings** (macOS & Linux CUDA 12.8) · **0 Python files** · **0 third-party Rust crates**
 
 ---
 
@@ -25,12 +25,24 @@ Helium is designed to take general-purpose open-weight foundational models and s
 | Area | What Helium Can Do | Proven Capabilities & Scope |
 | :--- | :--- | :--- |
 | **Pretraining from Scratch** | Train dense decoder-only LLMs (`5M` → `1B+` or custom architectures) with BF16/FP8 Tensor Cores, FlashAttention MMA, fused RMSNorm/RoPE/Residual, chunked cross-entropy, GPU gradient checkpointing, **Multi-GPU DDP**, and **WSD** schedules. | Scales across single and multi-GPU NVIDIA rigs with decontaminated pure-Rust Parquet streaming and built-in zero-shot evaluation. |
-| **Domain Specialization & QLoRA (7B–235B+ / V4)** | Stream Hugging Face safetensors directly into single-file **NF4 / Blackwell MXFP4 `.hsfq`** (deleting raw shards as they convert) and run cross-document-masked **CPT**, **length-grouped RAFT-SFT** (`--rag`, `--rag-min-score`, `--rag-prob`, `--rslora`, `--group-by-length`), **DPO**, and **GRPO** with best-eval checkpointing (`best_peft/`) and multi-GPU **GPipe** layer sharding. | Supports **Qwen3-MoE**, **Dense** (`Qwen3`, `Qwen2.5`, `Llama-3/3.1`, `Mistral` with `llama3`/`linear`/`yarn` scaled RoPE), **DeepSeek-V3/R1/V2-Lite** (MLA + Shared Experts), and **DeepSeek-V4** (mHC, CSA + Lightning Indexer, Hash-Routing, `mmap` **Engram**). Delivers compounding domain gains that beat RAG-only baselines. |
+| **Domain Specialization & QLoRA (7B–284B+ / V4)** | Stream Hugging Face safetensors (incl. compressed-tensors INT4/MXFP4 & FP8) directly into single-file **NF4 / Blackwell MXFP4 `.hsfq`** (deleting raw shards as they convert) and run cross-document-masked **CPT**, **length-grouped RAFT-SFT** (`--rag`, `--rag-min-score`, `--rag-prob`, `--rslora`, `--group-by-length`), **DPO**, and **GRPO** with GPU-resident fused MLA/MXFP4 kernels, chunked GPU `ce_rows`, best-eval checkpointing (`best_peft/`), and multi-GPU **GPipe** layer sharding. | Supports **Qwen3-MoE**, **Dense** (`Qwen3`, `Qwen2.5`, `Llama-3/3.1`, `Mistral` with `llama3`/`linear`/`yarn` scaled RoPE), **DeepSeek-V3 / R1 / V2-Lite**, **Kimi (`Moonlight-16B-A3B` / `Kimi-K2`, pure-Rust TikToken)**, **GLM-4 MoE (`GLM-4.7-Flash`)**, and **DeepSeek-V4** (mHC, CSA + Lightning Indexer, Hash-Routing, `mmap` **Engram**). Delivers compounding domain gains that beat RAG-only baselines. |
 | **Multi-Turn Tool-Use RL (GRPO)** | Plug any external compiler, sanitizer (`cc -fsanitize=address,undefined`), test runner, or custom verifier into `--tool-cmd` and `--reward-cmd` for batched multi-turn rollouts with strict `-100` prompt/tool loss masking. | Enables iterative multi-turn reasoning and self-repair on execution-verified coding and bug-reproduction tasks, substantially outperforming single-turn base models. |
 | **Quantization, Merging & Interop** | **NF4** & **Blackwell MXFP4** (`--quant mxfp4`) `.hsfq`, **FP8** (`E4M3` GEMMs + `E4M3FN` KV cache), **GGUF v2/v3 export & zero-expansion reader** (`Q4_K_M`, `Q6_K`, `Q5_K`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`, full `llama3`/`linear`/`yarn` RoPE scaling + `rope_freqs.weight`), **NF4-parity LoRA/PEFT-to-GGUF merging** (`--nf4-base --peft-adapter`), **HF `safetensors` & PEFT**, and native **CUDA / Apple Metal / NEON / AVX2** quantized kernels. | Seamless round-trip between HuggingFace, Helium QLoRA/PEFT adapters, and compact GGUF artifacts with near-identical serving parity on both data-center GPUs and local Apple Silicon laptops (`helium pull <hf-repo> --auto`). |
 | **High-Throughput Agentic Serving** | OpenAI-compatible HTTP/1.1 API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, SSE streaming, `tools`/`tool_calls`, **`response_format` JSON Schema** constrained decoding, `enable_thinking` toggle, opt-in generation-only `--repetition-penalty`) with **CUDA Graphs**, **Dynamic Request Batching**, **Prefix KV-Cache Reuse**, **FP8 Paged KV Cache**, and **Lossless Speculative Decoding**. | Drop-in compatible with IDE agents (Roo Code, Cline, Continue, OpenCode) with native RAG injection, relevance score gating (`--rag-min-score`), prompt-parity debugging (`HSF_DUMP_REQUESTS`), and lossless prefix-cache / speculative-decode parity. |
 | **Autonomous Agent & Hybrid RAG** | ReAct coding agent (`helium agent`) running either **locally** (`--gguf` / `--ckpt`) or **remotely** (`--server <url>` via OpenAI `tool_calls`), with `<|thought|>`, `SKILL.md` loading, KV compaction, hybrid **BM25 + dense RAG** (`.hsfrag`), and workspace-jailed tools. | Runs offline on Apple Silicon laptops or drives multi-GPU dense/MoE servers over HTTP with grounded retrieval. |
 | **Zero-Python Data & Cloud Ops** | Pure-Rust Parquet streamer (`prep_corpus.rs`) with deduplication & 13-gram benchmark decontamination; 7-task zero-shot eval (`eval-base`); RunPod orchestrators with hard budget/time caps & verified auto-termination. | End-to-end corpus preparation, decontamination, evaluation, and cloud lifecycle management with zero Python dependencies. |
+
+### Verified Blackwell Workstation Benchmarks (`RTX PRO 6000 Blackwell Max-Q`)
+
+- **GPU-Resident MLA + MXFP4 MoE Engine (single GPU):**
+  - `Moonlight-16B-A3B` (16B / 3B active, MXFP4 `9.5 GiB`): **`161.0 tok/s`** decode (`8.3×` speedup), **`1,831.3 tok/s`** packed QLoRA SFT (`--pack --seq 1024`, `100%` GPU util).
+  - `GLM-4.7-Flash` (30B / 3B active, MXFP4 `17.2 GiB`): **`99.2 tok/s`** decode (`6.9×` speedup), **`777.9 tok/s`** packed QLoRA SFT (`--pack --seq 1024`, `100%` GPU util).
+  - `DeepSeek-V4-Flash` (284B / 13B active, 2× GPU GPipe MXFP4): **`~460 tok/s`** CSA + Lightning Indexer prefill (`4.4 min` full 197-item eval), **`88–100 tok/s`** QLoRA CPT/RAFT-SFT (`53.8 min` full CPT + SFT + DPO + GRPO pipeline).
+- **Locked H2-2026 Security Specialization Benchmark (`197` items, `0` parse fails):**
+  - `DeepSeek-V4-Flash` (284B, 2× GPU): `base 73.10%` (`base+RAG 72.08%`) → **`77.66%` ungated / `78.68%` gated** (`+5.58 pts`, `p = 0.027`).
+  - `GLM-4.7-Flash` (30B-A3B, 1× GPU, ~9 min QLoRA): `base 71.07%` (`base+RAG 60.41%`) → `dpo+RAG 71.07%` (`+10.66 pts` vs `base+RAG`, `N1 63.7%`) / **`72.59%` gated**.
+  - `Moonlight-16B-A3B` (16B-A3B, 1× GPU, ~5.5 min QLoRA): `base 67.01%` (`base+RAG 65.48%`) → **`dpo+RAG 71.07%`** (`+4.06 pts` vs `base`, `+5.59 pts` vs `base+RAG`) / **`72.08%` gated**.
+- **From-Scratch Pretraining (`helium_304m_1b`):** `304.1M` params trained from scratch on `1.00B` code + domain tokens (2× GPU DDP + ZeRO-1 + BF16 MMA FlashAttention + Muon + WSD, `89.8k tok/s`, `3 hr 10 min`) — val perplexity `2.56`, BPB `1.3528 → 0.5878` (`2.30×` lower), exported cleanly to HF BF16 and GGUF `Q8_0`.
 
 ---
 
@@ -107,7 +119,7 @@ head -c 4000000 /workspace/corpus/fineweb_edu/* > /tmp/val.txt
 
 ### 2. Specialize Open-Weight Models: CPT → SFT → Agent/RAG Merge (`helium moe`)
 
-Supports **Qwen3-MoE** (`30B-A3B`, `235B-A22B`), **Dense 7B–72B** (`qwen3`, `llama`, `qwen2`, `mistral`), **DeepSeek-V3 / R1 / V2-Lite** (MLA + Shared Experts), and **DeepSeek-V4** (`DeepseekV4ForCausalLM`: mHC Sinkhorn–Knopp hyper-connections, Compressed Sparse Attention + Lightning Indexer, Hash-Routing early MoE + `sqrtsoftplus`, and zero-VRAM `mmap` **Engram** conditional memory).
+Supports **Qwen3-MoE** (`30B-A3B`, `235B-A22B`), **Dense 7B–72B** (`qwen3`, `llama`, `qwen2`, `mistral`), **DeepSeek-V3 / R1 / V2-Lite** (MLA + Shared Experts), **Kimi (`Moonlight-16B-A3B`, `Kimi-K2`)**, **GLM-4 MoE (`GLM-4.7-Flash`)**, and **DeepSeek-V4** (`DeepseekV4ForCausalLM`: mHC Sinkhorn–Knopp hyper-connections, Compressed Sparse Attention + Lightning Indexer, Hash-Routing early MoE + `sqrtsoftplus`, and zero-VRAM `mmap` **Engram** conditional memory).
 
 ```bash
 # Plan VRAM & layer split on any GPU geometry (NF4 or Blackwell MXFP4, no GPU required)
@@ -227,7 +239,7 @@ flowchart LR
 | **`crates/helium-core`** | `src/{model,config,quantized,gguf,lora,adamw,rag,sampler,checkpoint}.rs` | Dense Transformer, native quantized inference, pure-Rust GGUF v2/v3 export & zero-expansion reader, HF safetensors I/O, sampler, hybrid BM25 + dense RAG |
 | **`crates/helium-moe`** | `src/{config,weights,mxfp4,convert,model,deepseek,deepseek_v4,deepseek_gpu,engram}.rs`, `src/gpu/*` | Streaming NF4 & MXFP4 `.hsfq`, Qwen3-MoE + Dense 7B–72B + DeepSeek-V3/R1 MLA + DeepSeek-V4 (mHC, CSA, Hash-Routing, `mmap` Engram), GPipe, CUDA Graphs, Prefix KV-Cache, FP8 KV, Speculative Decoding |
 | **`crates/helium-train`** | `src/{lib,dataset,pretrain,sft,rl,cpt}.rs` | Sharded mmap datasets, single/multi-GPU DDP pretraining, WSD CPT, assistant-masked SFT, LoRA, DPO, GRPO |
-| **`crates/helium-tokenizer`** | `src/lib.rs` | Byte-Level BPE training, `.hsftok`, HF `tokenizer.json`, embedded GGUF BPE/SentencePiece loader |
+| **`crates/helium-tokenizer`** | `src/{lib,tiktoken}.rs` | Byte-Level BPE training, `.hsftok`, HF `tokenizer.json`, pure-Rust TikToken BPE (`tiktoken.model` for Kimi/Moonlight), embedded GGUF BPE/SentencePiece loader |
 | **`crates/helium-serve`** | `src/{lib,engine,schema,template}.rs` | OpenAI HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/responses`), dialect chat templates (`enable_thinking`), `tools`/`tool_calls`, `response_format` JSON-schema constrained decoding, RAG gating, dynamic batching |
 | **`crates/helium-agent`** | `src/{lib,client}.rs` | ReAct agent loop (local or `--server` OpenAI HTTP/1.1 client), `SKILL.md` skills, KV compaction, workspace-jailed tools |
 | **`crates/helium-cli`** | `src/{main,args,cmd_data,cmd_train,cmd_infer,bench}.rs`, `src/moe/*` | Unified `helium` CLI (`pull`, `train`, `moe`, `export-gguf --peft-adapter`, `serve`, `agent`), length-grouped SFT, multi-turn tool-use GRPO, prefix-cached MoE server |

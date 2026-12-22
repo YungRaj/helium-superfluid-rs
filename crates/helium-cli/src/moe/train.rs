@@ -1004,12 +1004,12 @@ impl<B: Backend> DeepSeekTrainer<B> {
         }
     }
 
-    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> Result<Vec<f32>, String> {
         match self {
-            Self::V3Single(r) => r.forward_logits_and_logprobs(tokens, targets),
-            Self::V3Pipe(r) => r.forward_logits_and_logprobs(tokens, targets),
-            Self::V4Single(r) => r.forward_logits_and_logprobs(tokens, targets),
-            Self::V4Pipe(r) => r.forward_logits_and_logprobs(tokens, targets),
+            Self::V3Single(r) => r.forward_logprobs(tokens, targets),
+            Self::V3Pipe(r) => r.forward_logprobs(tokens, targets),
+            Self::V4Single(r) => r.forward_logprobs(tokens, targets),
+            Self::V4Pipe(r) => r.forward_logprobs(tokens, targets),
         }
     }
 
@@ -1132,7 +1132,7 @@ fn eval_rows_deepseek<B: Backend>(
         if max_rows > 0 && i >= max_rows {
             break;
         }
-        let (_, lp) = trainer.forward_logits_and_logprobs(toks, tgs)?;
+        let lp = trainer.forward_logprobs(toks, tgs)?;
         for (&l, &t) in lp.iter().zip(tgs.iter()) {
             if t != -100 && t >= 0 {
                 nll -= l as f64;
@@ -1243,8 +1243,8 @@ pub fn dpo_deepseek<B: Backend>(
         let p = &pairs[i];
         let (ct, cg) = example_row(&p.chosen, c.seq);
         let (rt, rg) = example_row(&p.rejected, c.seq);
-        let (_, lpc) = trainer.forward_logits_and_logprobs(&ct, &cg)?;
-        let (_, lpr) = trainer.forward_logits_and_logprobs(&rt, &rg)?;
+        let lpc = trainer.forward_logprobs(&ct, &cg)?;
+        let lpr = trainer.forward_logprobs(&rt, &rg)?;
         let ref_c: f64 = lpc.iter().map(|&x| x as f64).sum();
         let ref_r: f64 = lpr.iter().map(|&x| x as f64).sum();
         encoded[i] = Some((ct, cg, rt, rg, ref_c, ref_r));
@@ -1501,7 +1501,7 @@ pub fn grpo_deepseek<B: Backend>(
                 if let Some(cached) = cache.get(&key) {
                     old_lps[k] = Some(cached.clone());
                 } else {
-                    let lp = trainer.forward_logits_and_logprobs(inp, tg)?.1;
+                    let lp = trainer.forward_logprobs(inp, tg)?;
                     cache.insert(key, lp.clone());
                     old_lps[k] = Some(lp);
                 }
@@ -1520,7 +1520,7 @@ pub fn grpo_deepseek<B: Backend>(
                 if let Some(cached) = cache.get(&key) {
                     ref_lps[k] = Some(cached.clone());
                 } else {
-                    let lp = trainer.forward_logits_and_logprobs(inp, tg)?.1;
+                    let lp = trainer.forward_logprobs(inp, tg)?;
                     cache.insert(key, lp.clone());
                     ref_lps[k] = Some(lp);
                 }

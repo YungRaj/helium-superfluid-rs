@@ -444,6 +444,10 @@ int32_t hsf_mxfp4_gemm_bwd(const float* dy, const uint8_t* codes, const uint8_t*
         (in_features % HSF_MXFP4_BLOCK_SIZE) != 0) return -1;
     if (!fp4_supported()) return 0;
     if (m == 0) return 1;
+    if (m <= 8) {
+        fp4_gemv_bwd_launch(dy, codes, scales, dx, m, in_features, out_features, accumulate);
+        return ql_status();
+    }
     cublasHandle_t h = ql_blas();
     if (!h) return 0;
     const size_t w_elems = static_cast<size_t>(out_features) * static_cast<size_t>(in_features);
@@ -463,6 +467,34 @@ int32_t hsf_mxfp4_gemm_bwd(const float* dy, const uint8_t* codes, const uint8_t*
                      &beta, dx, CUDA_R_32F, in_features, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         return -1;
     }
+    return ql_status();
+}
+
+int32_t hsf_mxfp4_moe_gate_up_swiglu_decode(
+    const float* x, const uint8_t* gate_codes, const uint8_t* gate_scales,
+    const uint8_t* up_codes, const uint8_t* up_scales, const int32_t* topk_idx,
+    float* act_out, int32_t hidden, int32_t inter, int32_t top_k, float limit) {
+    if (!x || !gate_codes || !gate_scales || !up_codes || !up_scales || !act_out
+        || hidden <= 0 || inter <= 0 || top_k <= 0 || (hidden % HSF_MXFP4_BLOCK_SIZE) != 0) {
+        return -1;
+    }
+    if (!fp4_supported()) return 0;
+    fp4_moe_gate_up_swiglu_decode_launch(
+        x, gate_codes, gate_scales, up_codes, up_scales, topk_idx, act_out, hidden, inter, top_k, limit);
+    return ql_status();
+}
+
+int32_t hsf_mxfp4_moe_down_reduce_decode(
+    const float* act, const uint8_t* down_codes, const uint8_t* down_scales,
+    const int32_t* topk_idx, const float* topk_w, float* y,
+    int32_t hidden, int32_t inter, int32_t top_k, int32_t accumulate) {
+    if (!act || !down_codes || !down_scales || !y
+        || hidden <= 0 || inter <= 0 || top_k <= 0 || (inter % HSF_MXFP4_BLOCK_SIZE) != 0) {
+        return -1;
+    }
+    if (!fp4_supported()) return 0;
+    fp4_moe_down_reduce_decode_launch(
+        act, down_codes, down_scales, topk_idx, topk_w, y, hidden, inter, top_k, accumulate);
     return ql_status();
 }
 

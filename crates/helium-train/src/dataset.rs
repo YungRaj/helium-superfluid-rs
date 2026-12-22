@@ -553,16 +553,16 @@ impl SftDataset {
     pub fn from_records_any(records: &[String], tok: &Tokenizer, max_seq_len: usize) -> Self {
         match tok {
             Tokenizer::Helium(bt) => Self::from_chatml_records(records, bt, max_seq_len),
-            Tokenizer::Hf(ht) => {
+            Tokenizer::Hf(_) | Tokenizer::TikToken(_) => {
                 let mut examples = Vec::new();
-                let chatml_asst = ht.encode("<|im_start|>assistant\n");
-                let gemma_asst = ht.encode("<start_of_turn>model\n");
-                let tr_start = ht.encode("<|tool_result|>");
-                let tr_end = ht.encode("<|/tool_result|>");
-                let im_end = ht.im_end_id.unwrap_or(ht.eos_id);
+                let chatml_asst = tok.encode("<|im_start|>assistant\n");
+                let gemma_asst = tok.encode("<start_of_turn>model\n");
+                let tr_start = tok.encode("<|tool_result|>");
+                let tr_end = tok.encode("<|/tool_result|>");
+                let im_end = tok.im_end_id();
 
                 for rec in records {
-                    let ids = ht.encode(rec);
+                    let ids = tok.encode(rec);
                     if ids.len() < 4 {
                         continue;
                     }
@@ -592,7 +592,7 @@ impl SftDataset {
                             i += gemma_asst.len();
                             continue;
                         }
-                        if Some(seq[i]) == ht.im_start_id {
+                        if Some(seq[i]) == tok.im_start_id() {
                             in_assistant = false;
                             in_tool_result = false;
                             i += 1;

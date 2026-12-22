@@ -138,13 +138,16 @@ impl MoeTokenizer {
     pub fn new(inner: Tokenizer) -> Self {
         let (specials, byte_level_hf) = match &inner {
             Tokenizer::Hf(h) => (h.added_tokens.clone(), !h.is_metaspace),
+            Tokenizer::TikToken(tt) => (tt.added_tokens.clone(), false),
             Tokenizer::Helium(_) => (
                 helium_tokenizer::SPECIAL_TOKENS.iter().enumerate().map(|(i, s)| (s.to_string(), i as i32)).collect(),
                 false,
             ),
         };
         let all_lt = specials.iter().all(|(s, _)| s.starts_with('<'));
-        let digits3 = specials.iter().any(|(s, _)| s == "<|begin_of_text|>" || s == "<｜begin▁of▁sentence｜>");
+        let digits3 = specials.iter().any(|(s, _)| {
+            s == "<|begin_of_text|>" || s == "<｜begin▁of▁sentence｜>" || s == "[gMASK]"
+        });
         Self { inner, specials, all_specials_start_with_lt: all_lt, byte_level_hf, digits3 }
     }
 
@@ -164,6 +167,7 @@ impl MoeTokenizer {
         }
         match &self.inner {
             Tokenizer::Hf(h) => h.token_to_id.get(s).copied(),
+            Tokenizer::TikToken(tt) => tt.token_id(s),
             Tokenizer::Helium(_) => None,
         }
     }
@@ -286,7 +290,7 @@ pub fn render_tools_system_block(tools_json: &[String]) -> String {
     out
 }
 
-/// Template family: Qwen ChatML, Llama-3, or DeepSeek-V4.
+/// Template family: Qwen ChatML, Llama-3, DeepSeek-V4/V2, GLM-4.7/5, or Kimi (Moonlight/K2/K2.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TemplateFamily {
     #[default]
@@ -297,6 +301,10 @@ pub enum TemplateFamily {
     DeepSeekV4,
     /// DeepSeek-V2-Lite-Chat (`<｜begin▁of▁sentence｜>{sys}\n\nUser: {u}\n\nAssistant: {a}<｜end▁of▁sentence｜>`).
     DeepSeekV2,
+    /// GLM-4.7-Flash / GLM-5 / GLM-5.3 (`[gMASK]<sop><|system|>...<|user|>...<|assistant|><think>...</think>...`).
+    Glm,
+    /// Kimi / Moonlight / Kimi-K2 / Kimi-K2.5 (`<|im_user|>user<|im_middle|>...<|im_end|>`).
+    Kimi,
 }
 
 /// Chat template (Qwen ChatML family or Llama-3).
@@ -322,8 +330,36 @@ impl ChatTemplate {
     pub fn deepseek_v4() -> Self {
         Self { mode: ThinkMode::Hybrid, source: "builtin deepseek-v4".into(), family: TemplateFamily::DeepSeekV4 }
     }
+    /// Built-in GLM-4.7 / GLM-5 template (hybrid thinking; `[gMASK]<sop><|user|>...<|assistant|><think>`).
+    pub fn glm() -> Self {
+        Self { mode: ThinkMode::Hybrid, source: "builtin glm".into(), family: TemplateFamily::Glm }
+    }
+    /// Built-in Kimi template (`<|im_user|>user<|im_middle|>...<|im_end|>`; `hybrid_think` for K2.5/K2-Thinking).
+    pub fn kimi(hybrid_think: bool) -> Self {
+        Self {
+            mode: if hybrid_think { ThinkMode::Hybrid } else { ThinkMode::Off },
+            source: "builtin kimi".into(),
+            family: TemplateFamily::Kimi,
+        }
+    }
     /// Detect from a `chat_template` Jinja string (as found in `tokenizer_config.json` or `chat_template.jinja`).
     pub fn from_jinja(t: &str, source: &str) -> Result<Self, String> {
+        if t.contains("[gMASK]<sop>") || (t.contains("<|user|>") && t.contains("<|assistant|>")) {
+            let mode = if t.contains("<think>") || t.contains("</think>") {
+                ThinkMode::Hybrid
+            } else {
+                ThinkMode::Off
+            };
+            return Ok(Self { mode, source: source.into(), family: TemplateFamily::Glm });
+        }
+        if t.contains("<|im_middle|>") && (t.contains("<|im_user|>") || t.contains("<|im_assistant|>")) {
+            let mode = if t.contains("<think>") || t.contains("thinking") {
+                ThinkMode::Hybrid
+            } else {
+                ThinkMode::Off
+            };
+            return Ok(Self { mode, source: source.into(), family: TemplateFamily::Kimi });
+        }
         if t.contains("<|start_header_id|>") && t.contains("<|eot_id|>") {
             return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::Llama3 });
         }
@@ -331,7 +367,7 @@ impl ChatTemplate {
             return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::DeepSeekV2 });
         }
         if !t.contains("<|im_start|>") || !t.contains("<|im_end|>") {
-            return Err(format!("{source}: chat_template is neither ChatML (<|im_start|>/<|im_end|>) nor Llama-3 (<|start_header_id|>/<|eot_id|>)"));
+            return Err(format!("{source}: chat_template is not a recognized family (ChatML, Llama-3, DeepSeek, GLM, or Kimi)"));
         }
         // the Jinja source contains the escape `\n` (backslash-n) inside string literals
         let opens_think = t.contains("assistant\\n<think>\\n'") || t.contains("assistant\n<think>\n'");
@@ -393,6 +429,12 @@ impl ChatTemplate {
         }
         if self.family == TemplateFamily::DeepSeekV2 {
             return self.render_deepseek_v2(msgs, add_generation_prompt, train_all_assistant);
+        }
+        if self.family == TemplateFamily::Glm {
+            return self.render_glm(msgs, add_generation_prompt, enable_thinking, train_all_assistant);
+        }
+        if self.family == TemplateFamily::Kimi {
+            return self.render_kimi(msgs, add_generation_prompt, enable_thinking, train_all_assistant);
         }
         let mut seg: Vec<(String, bool)> = Vec::new();
         let mut push = |s: String, t: bool| {
@@ -637,11 +679,167 @@ impl ChatTemplate {
         seg
     }
 
+    /// GLM-4.7-Flash / GLM-5 / GLM-5.3 rendering (`[gMASK]<sop><|system|>...<|user|>...<|assistant|><think>...</think>...`).
+    fn render_glm(
+        &self,
+        msgs: &[Msg],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+        train_all_assistant: bool,
+    ) -> Vec<(String, bool)> {
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        let last_user_idx = msgs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "user")
+            .map(|(i, _)| i);
+
+        push("[gMASK]<sop>".into(), false);
+        let n = msgs.len();
+        for (i, m) in msgs.iter().enumerate() {
+            match m.role.as_str() {
+                "system" => push(format!("<|system|>{}", m.content), false),
+                "user" | "developer" => push(format!("<|user|>{}", m.content), false),
+                "tool" => {
+                    let first = i == 0 || msgs[i - 1].role != "tool";
+                    if first {
+                        push("<|observation|>".into(), false);
+                    }
+                    push(format!("<tool_response>{}</tool_response>", m.content), false);
+                }
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    let (mut r_opt, mut body) = (m.reasoning.clone(), m.content.clone());
+                    if r_opt.is_none() && self.mode != ThinkMode::Off {
+                        let (r, c) = split_think(&m.content);
+                        if r.is_some() {
+                            r_opt = r;
+                            body = c;
+                        }
+                    }
+                    let after_last_user = last_user_idx.is_none_or(|lu| i > lu);
+                    let keep_think = self.mode != ThinkMode::Off
+                        && enable_thinking
+                        && after_last_user
+                        && r_opt.as_deref().is_some_and(|r| !r.trim().is_empty());
+                    if self.mode == ThinkMode::Off {
+                        push("<|assistant|>".into(), false);
+                        push(body.trim().to_string(), trainable);
+                    } else if keep_think {
+                        let r = r_opt.unwrap_or_default();
+                        push("<|assistant|><think>".into(), false);
+                        push(format!("{}</think>{}", r.trim(), body.trim()), trainable);
+                    } else {
+                        push("<|assistant|></think>".into(), false);
+                        push(body.trim().to_string(), trainable);
+                    }
+                    if i + 1 == n && !add_generation_prompt {
+                        push("<|endoftext|>".into(), trainable);
+                    }
+                }
+                _ => push(format!("<|user|>{}", m.content), false),
+            }
+        }
+        if add_generation_prompt {
+            if self.mode == ThinkMode::Off {
+                push("<|assistant|>".into(), false);
+            } else if enable_thinking {
+                push("<|assistant|><think>".into(), false);
+            } else {
+                push("<|assistant|></think>".into(), false);
+            }
+        }
+        seg
+    }
+
+    /// Kimi / Moonlight / Kimi-K2 / Kimi-K2.5 rendering:
+    /// `<|im_system|>system<|im_middle|>{sys}<|im_end|><|im_user|>user<|im_middle|>{u}<|im_end|><|im_assistant|>assistant<|im_middle|>[<think>...</think>]{a}<|im_end|>`.
+    fn render_kimi(
+        &self,
+        msgs: &[Msg],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+        train_all_assistant: bool,
+    ) -> Vec<(String, bool)> {
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        let last_user_idx = msgs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "user")
+            .map(|(i, _)| i);
+
+        let n = msgs.len();
+        for (i, m) in msgs.iter().enumerate() {
+            match m.role.as_str() {
+                "system" => push(format!("<|im_system|>system<|im_middle|>{}<|im_end|>", m.content), false),
+                "user" | "developer" => push(format!("<|im_user|>user<|im_middle|>{}<|im_end|>", m.content), false),
+                "tool" => push(format!("<|im_system|>tool<|im_middle|>{}<|im_end|>", m.content), false),
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    let (mut r_opt, mut body) = (m.reasoning.clone(), m.content.clone());
+                    if r_opt.is_none() && self.mode != ThinkMode::Off {
+                        let (r, c) = split_think(&m.content);
+                        if r.is_some() {
+                            r_opt = r;
+                            body = c;
+                        }
+                    }
+                    push("<|im_assistant|>assistant<|im_middle|>".into(), false);
+                    let after_last_user = last_user_idx.is_none_or(|lu| i > lu);
+                    if self.mode == ThinkMode::Off {
+                        push(format!("{body}<|im_end|>"), trainable);
+                    } else if enable_thinking && after_last_user && r_opt.as_deref().is_some_and(|r| !r.is_empty()) {
+                        let r = r_opt.unwrap_or_default();
+                        push("<think>".into(), false);
+                        push(format!("{r}</think>{body}<|im_end|>"), trainable);
+                    } else {
+                        push("<think></think>".into(), false);
+                        push(format!("{body}<|im_end|>"), trainable);
+                    }
+                }
+                role => push(format!("<|im_system|>{role}<|im_middle|>{}<|im_end|>", m.content), false),
+            }
+        }
+        if add_generation_prompt {
+            push("<|im_assistant|>assistant<|im_middle|>".into(), false);
+            if self.mode != ThinkMode::Off {
+                if enable_thinking {
+                    push("<think>".into(), false);
+                } else {
+                    push("<think></think>".into(), false);
+                }
+            }
+        }
+        seg
+    }
+
     /// Whether generated text for this prompt starts inside a think block (reasoning first).
     pub fn starts_in_think(&self) -> bool {
-        // DeepSeek-V4 prompts emit `<think>` directly when thinking is enabled (`</think>` when disabled);
+        // DeepSeek-V4, GLM, and hybrid Kimi prompts emit `<think>` directly when thinking is enabled;
         // `ThinkSplitter::new` gates `in_think` on `starts_in_think && enabled`.
-        self.mode == ThinkMode::Always || self.family == TemplateFamily::DeepSeekV4
+        self.mode == ThinkMode::Always
+            || self.family == TemplateFamily::DeepSeekV4
+            || (matches!(self.family, TemplateFamily::Glm | TemplateFamily::Kimi) && self.mode != ThinkMode::Off)
     }
 }
 
@@ -740,9 +938,16 @@ pub fn parse_messages(v: &JsonValue) -> Result<Vec<Msg>, String> {
 /// model config.
 pub fn stop_ids(tok: &MoeTokenizer, model_dir: Option<&Path>, cfg_eos: &[u32]) -> Vec<i32> {
     let mut v: Vec<i32> = Vec::new();
-    for s in ["<|im_end|>", "<|endoftext|>"] {
+    for s in ["<|im_end|>", "<|endoftext|>", "[EOS]", "<|end_of_msg|>"] {
         if let Some(id) = tok.token_id(s) {
             v.push(id);
+        }
+    }
+    if tok.token_id("[gMASK]").is_some() {
+        for s in ["<|user|>", "<|observation|>"] {
+            if let Some(id) = tok.token_id(s) {
+                v.push(id);
+            }
         }
     }
     if let Tokenizer::Helium(_) = tok.inner {
@@ -750,12 +955,17 @@ pub fn stop_ids(tok: &MoeTokenizer, model_dir: Option<&Path>, cfg_eos: &[u32]) -
         v.push(helium_tokenizer::IM_END_ID);
     }
     if let Some(d) = model_dir {
-        if let Ok(raw) = std::fs::read_to_string(d.join("generation_config.json")) {
-            if let Ok(j) = parse_json(&raw) {
-                match j.get("eos_token_id") {
-                    Some(JsonValue::Number(x)) => v.push(*x as i32),
-                    Some(JsonValue::Array(a)) => v.extend(a.iter().filter_map(|x| x.as_f64()).map(|x| x as i32)),
-                    _ => {}
+        for fname in ["generation_config.json", "config.json"] {
+            if let Ok(raw) = std::fs::read_to_string(d.join(fname)) {
+                if let Ok(j) = parse_json(&raw) {
+                    let eos_val = j
+                        .get("eos_token_id")
+                        .or_else(|| j.get("text_config").and_then(|tc| tc.get("eos_token_id")));
+                    match eos_val {
+                        Some(JsonValue::Number(x)) => v.push(*x as i32),
+                        Some(JsonValue::Array(a)) => v.extend(a.iter().filter_map(|x| x.as_f64()).map(|x| x as i32)),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1072,5 +1282,38 @@ mod tests {
         // Generation prompt (think)
         let prompt_t = tmpl.prompt(&msgs[..2], true);
         assert_eq!(prompt_t, "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜><think>");
+    }
+
+    #[test]
+    fn glm_and_kimi_chat_templates_detect_and_render() {
+        let glm = ChatTemplate::from_jinja("[gMASK]<sop>{% for m in messages %}<|user|><|assistant|><think>{% endfor %}", "glm").unwrap();
+        assert_eq!(glm.family, TemplateFamily::Glm);
+        assert_eq!(glm.mode, ThinkMode::Hybrid);
+        assert!(glm.starts_in_think());
+        let msgs = vec![Msg::new("system", "Be brief."), Msg::new("user", "2+2?")];
+        assert_eq!(glm.prompt(&msgs, true), "[gMASK]<sop><|system|>Be brief.<|user|>2+2?<|assistant|><think>");
+        assert_eq!(glm.prompt(&msgs, false), "[gMASK]<sop><|system|>Be brief.<|user|>2+2?<|assistant|></think>");
+
+        let kimi_off = ChatTemplate::from_jinja("<|im_user|>user<|im_middle|><|im_end|><|im_assistant|>assistant<|im_middle|>", "moonlight").unwrap();
+        assert_eq!(kimi_off.family, TemplateFamily::Kimi);
+        assert_eq!(kimi_off.mode, ThinkMode::Off);
+        assert!(!kimi_off.starts_in_think());
+        assert_eq!(
+            kimi_off.prompt(&msgs, true),
+            "<|im_system|>system<|im_middle|>Be brief.<|im_end|><|im_user|>user<|im_middle|>2+2?<|im_end|><|im_assistant|>assistant<|im_middle|>"
+        );
+
+        let kimi_think = ChatTemplate::from_jinja("<|im_user|>user<|im_middle|><|im_assistant|>assistant<|im_middle|><think>", "kimi25").unwrap();
+        assert_eq!(kimi_think.family, TemplateFamily::Kimi);
+        assert_eq!(kimi_think.mode, ThinkMode::Hybrid);
+        assert!(kimi_think.starts_in_think());
+        assert_eq!(
+            kimi_think.prompt(&msgs, true),
+            "<|im_system|>system<|im_middle|>Be brief.<|im_end|><|im_user|>user<|im_middle|>2+2?<|im_end|><|im_assistant|>assistant<|im_middle|><think>"
+        );
+        assert_eq!(
+            kimi_think.prompt(&msgs, false),
+            "<|im_system|>system<|im_middle|>Be brief.<|im_end|><|im_user|>user<|im_middle|>2+2?<|im_end|><|im_assistant|>assistant<|im_middle|><think></think>"
+        );
     }
 }

@@ -447,9 +447,42 @@ impl StCollection {
         self.index.keys()
     }
 
+    /// Resolve a linear weight tensor name, falling back to `<stem>.weight_packed` for
+    /// `compressed-tensors` packed INT4 / MXFP4 checkpoints (e.g. Kimi-K2.5 / Kimi-K3).
+    pub fn resolve_linear_name(&self, name: &str) -> Result<String, String> {
+        if self.has(name) {
+            return Ok(name.to_string());
+        }
+        if let Some(stem) = name.strip_suffix(".weight") {
+            let packed = format!("{stem}.weight_packed");
+            if self.has(&packed) {
+                return Ok(packed);
+            }
+        }
+        Err(format!("tensor '{name}' not found in {}", self.dir.display()))
+    }
+
+    /// Return `true` if `name` (or its `compressed-tensors` `<stem>.weight_packed` sibling) exists.
+    pub fn has_linear(&self, name: &str) -> bool {
+        if self.has(name) {
+            return true;
+        }
+        if let Some(stem) = name.strip_suffix(".weight") {
+            return self.has(&format!("{stem}.weight_packed"));
+        }
+        false
+    }
+
     fn find_scale_name(&self, weight_name: &str) -> Option<String> {
-        let stem = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
-        for cand in [format!("{stem}.scale"), format!("{stem}.weight_scale_inv")] {
+        let stem = weight_name
+            .strip_suffix(".weight_packed")
+            .or_else(|| weight_name.strip_suffix(".weight"))
+            .unwrap_or(weight_name);
+        for cand in [
+            format!("{stem}.scale"),
+            format!("{stem}.weight_scale_inv"),
+            format!("{stem}.weight_scale"),
+        ] {
             if self.has(&cand) {
                 return Some(cand);
             }
@@ -457,70 +490,152 @@ impl StCollection {
         None
     }
 
-    /// If `name` is stored as packed OCP MXFP4 (`I8`/`U8` `[rows, cols/2]`) with a sibling `F8_E8M0`/`U8`
-    /// scale tensor (`[rows, cols/32]`), return `Ok(Some((codes, scales)))` without dequantizing.
+    /// If `name` (or `<stem>.weight_packed`) is stored as packed OCP MXFP4 (`I8`/`U8` `[rows, cols/2]`)
+    /// with a sibling `F8_E8M0`/`U8` scale tensor (`[rows, cols/32]`), return `Ok(Some((codes, scales)))`
+    /// without dequantizing.
     pub fn read_mxfp4_raw(
         &self,
         name: &str,
         rows: usize,
         cols: usize,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
-        let ti = self.info(name)?.clone();
+        let actual = self.resolve_linear_name(name)?;
+        let ti = self.info(&actual)?.clone();
         if !matches!(ti.dtype, Dtype::I8 | Dtype::U8) {
             return Ok(None);
         }
         if cols % 32 != 0 || ti.shape != [rows, cols / 2] {
             return Err(format!(
-                "tensor {name}: packed FP4 shape {:?} incompatible with [{rows}, {cols}]",
+                "tensor {actual}: packed FP4 shape {:?} incompatible with [{rows}, {cols}]",
                 ti.shape
             ));
         }
         let sname = self
-            .find_scale_name(name)
-            .ok_or_else(|| format!("tensor {name}: missing sibling .scale for packed FP4"))?;
+            .find_scale_name(&actual)
+            .ok_or_else(|| format!("tensor {actual}: missing sibling .scale/.weight_scale for packed FP4"))?;
         let sti = self.info(&sname)?.clone();
         if !matches!(sti.dtype, Dtype::F8E8M0 | Dtype::U8) || sti.shape != [rows, cols / 32] {
             return Err(format!(
-                "tensor {sname}: expected F8_E8M0 [{rows}, {}], got {:?} {:?}",
+                "tensor {sname}: expected F8_E8M0/U8 [{rows}, {}], got {:?} {:?}",
                 cols / 32,
                 sti.dtype,
                 sti.shape
             ));
         }
-        let codes = self.file_of(name)?.read_bytes(name)?;
+        let codes = self.file_of(&actual)?.read_bytes(&actual)?;
         let scales = self.file_of(&sname)?.read_bytes(&sname)?;
         Ok(Some((codes, scales)))
     }
 
-    /// Read a 2D linear weight `[rows, cols]` as FP32, transparently dequantizing FP8 E4M3FN
-    /// (`[128, 128]` block-scaled with `F8_E8M0`/`F32` `.scale`) and packed MXFP4 (`I8`/`U8` + `F8_E8M0` `.scale`).
+    /// Read a 2D linear weight `[rows, cols]` as FP32, transparently dequantizing:
+    /// - FP8 E4M3FN (`[128, 128]` block-scaled with `.scale` or `.weight_scale_inv`),
+    /// - packed MXFP4 (`I8`/`U8` + `F8_E8M0`/`U8` `.scale`/`.weight_scale`),
+    /// - `compressed-tensors` `pack-quantized` INT4 (`I32` `.weight_packed` + `.weight_scale` + optional `.weight_zero_point`).
     pub fn read_f32_linear(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
-        let ti = self.info(name)?.clone();
+        let actual = self.resolve_linear_name(name)?;
+        let ti = self.info(&actual)?.clone();
         match ti.dtype {
             Dtype::F32 | Dtype::F16 | Dtype::BF16 => {
                 if ti.shape != [rows, cols] {
-                    return Err(format!("tensor {name}: expected [{rows}, {cols}], got {:?}", ti.shape));
+                    return Err(format!("tensor {actual}: expected [{rows}, {cols}], got {:?}", ti.shape));
                 }
-                self.file_of(name)?.read_f32(name)
+                self.file_of(&actual)?.read_f32(&actual)
             }
             Dtype::F8E4M3 => {
                 if ti.shape != [rows, cols] {
-                    return Err(format!("tensor {name}: expected [{rows}, {cols}], got {:?}", ti.shape));
+                    return Err(format!("tensor {actual}: expected [{rows}, {cols}], got {:?}", ti.shape));
                 }
-                let raw = self.file_of(name)?.read_bytes(name)?;
+                let raw = self.file_of(&actual)?.read_bytes(&actual)?;
                 let sname = self
-                    .find_scale_name(name)
-                    .ok_or_else(|| format!("tensor {name}: missing sibling .scale for FP8"))?;
+                    .find_scale_name(&actual)
+                    .ok_or_else(|| format!("tensor {actual}: missing sibling .scale/.weight_scale_inv for FP8"))?;
                 let scales = self.file_of(&sname)?.read_f32(&sname)?;
                 dequant_fp8_e4m3_block(&raw, &scales, rows, cols, 128)
             }
             Dtype::I8 | Dtype::U8 => {
                 let (codes, scales) = self
-                    .read_mxfp4_raw(name, rows, cols)?
-                    .ok_or_else(|| format!("tensor {name}: expected packed MXFP4"))?;
+                    .read_mxfp4_raw(&actual, rows, cols)?
+                    .ok_or_else(|| format!("tensor {actual}: expected packed MXFP4"))?;
                 Ok(crate::mxfp4::MxFp4Tensor { out_dim: rows, in_dim: cols, codes, scales }.dequantize())
             }
-            d => Err(format!("tensor {name}: unsupported linear dtype {d:?}")),
+            Dtype::I32 => {
+                // `compressed-tensors` `pack-quantized` INT4: 8x 4-bit offset-8 values per i32 along dim 1.
+                if cols % 8 != 0 || ti.shape != [rows, cols / 8] {
+                    return Err(format!(
+                        "tensor {actual}: packed INT4 shape {:?} incompatible with [{rows}, {cols}]",
+                        ti.shape
+                    ));
+                }
+                let sname = self
+                    .find_scale_name(&actual)
+                    .ok_or_else(|| format!("tensor {actual}: missing sibling .weight_scale for packed INT4"))?;
+                let sti = self.info(&sname)?.clone();
+                if sti.shape.len() != 2 || sti.shape[0] != rows || sti.shape[1] == 0 || cols % sti.shape[1] != 0 {
+                    return Err(format!(
+                        "tensor {sname}: incompatible INT4 scale shape {:?} for [{rows}, {cols}]",
+                        sti.shape
+                    ));
+                }
+                let n_groups = sti.shape[1];
+                let group_size = cols / n_groups;
+                let scales = self.file_of(&sname)?.read_f32(&sname)?;
+                let packed_bytes = self.file_of(&actual)?.read_bytes(&actual)?;
+                let stem = actual
+                    .strip_suffix(".weight_packed")
+                    .or_else(|| actual.strip_suffix(".weight"))
+                    .unwrap_or(&actual);
+                let zp_name = format!("{stem}.weight_zero_point");
+                let zp_opt: Option<Vec<i32>> = if self.has(&zp_name) {
+                    let zti = self.info(&zp_name)?.clone();
+                    if zti.dtype == Dtype::I32 && zti.shape == [rows, (n_groups + 7) / 8] {
+                        let zb = self.file_of(&zp_name)?.read_bytes(&zp_name)?;
+                        let mut zps = vec![8i32; rows * n_groups];
+                        let zwords = (n_groups + 7) / 8;
+                        for r in 0..rows {
+                            for w in 0..zwords {
+                                let off = (r * zwords + w) * 4;
+                                let word = u32::from_le_bytes([zb[off], zb[off + 1], zb[off + 2], zb[off + 3]]);
+                                for j in 0..8 {
+                                    let g = w * 8 + j;
+                                    if g < n_groups {
+                                        zps[r * n_groups + g] = ((word >> (4 * j)) & 0xF) as i32;
+                                    }
+                                }
+                            }
+                        }
+                        Some(zps)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let words_per_row = cols / 8;
+                let mut out = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    let row_out = &mut out[r * cols..(r + 1) * cols];
+                    let row_sc = &scales[r * n_groups..(r + 1) * n_groups];
+                    for w in 0..words_per_row {
+                        let off = (r * words_per_row + w) * 4;
+                        let word = u32::from_le_bytes([
+                            packed_bytes[off],
+                            packed_bytes[off + 1],
+                            packed_bytes[off + 2],
+                            packed_bytes[off + 3],
+                        ]);
+                        for j in 0..8 {
+                            let c = w * 8 + j;
+                            let g = c / group_size;
+                            let nib = ((word >> (4 * j)) & 0xF) as i32;
+                            let zp = zp_opt.as_ref().map(|z| z[r * n_groups + g]).unwrap_or(8);
+                            row_out[c] = (nib - zp) as f32 * row_sc[g];
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            d => Err(format!("tensor {actual}: unsupported linear dtype {d:?}")),
         }
     }
 }
@@ -765,5 +880,58 @@ mod tests {
         // Block-128 dequant on a small 2x2 matrix (1 scale)
         let dq = dequant_fp8_e4m3_block(&[0x38, 0xBC, 0x40, 0x00], &[4.0], 2, 2, 128).unwrap();
         assert_eq!(dq, vec![4.0, -6.0, 8.0, 0.0]);
+    }
+
+    #[test]
+    fn compressed_tensors_int4_and_mxfp4_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hmoe_ct_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("model.safetensors");
+        // 2x32 symmetric INT4 packed into [2, 4] I32 (group_size = 32 -> [2, 1] scales)
+        let mut packed_i32 = Vec::new();
+        let mut expected_int4 = Vec::new();
+        let scales_int4 = [0.25f32, 0.5f32];
+        for r in 0..2 {
+            for w_idx in 0..4 {
+                let mut word = 0u32;
+                for j in 0..8 {
+                    let q_signed = (((r * 3 + w_idx * 5 + j) % 15) as i32) - 7; // -7..=7
+                    let nib = (q_signed + 8) as u32;
+                    word |= (nib & 0xF) << (4 * j);
+                    expected_int4.push(q_signed as f32 * scales_int4[r]);
+                }
+                packed_i32.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        // 2x32 MXFP4 packed into [2, 16] U8 + [2, 1] U8 E8M0
+        let mx_codes = vec![0x22u8; 32]; // nibble 2 -> +1.0 in FP4 E2M1
+        let mx_scales = vec![127u8, 128u8]; // 1.0, 2.0
+
+        let plan = vec![
+            ("e0.weight_packed".into(), Dtype::I32, vec![2, 4]),
+            ("e0.weight_scale".into(), Dtype::F32, vec![2, 1]),
+            ("e1.weight_packed".into(), Dtype::U8, vec![2, 16]),
+            ("e1.weight_scale".into(), Dtype::U8, vec![2, 1]),
+        ];
+        let mut w = StWriter::create(&p, plan, &BTreeMap::new()).unwrap();
+        w.write("e0.weight_packed", &packed_i32).unwrap();
+        w.write_f32("e0.weight_scale", &scales_int4).unwrap();
+        w.write("e1.weight_packed", &mx_codes).unwrap();
+        w.write("e1.weight_scale", &mx_scales).unwrap();
+        w.finish().unwrap();
+
+        let st = StCollection::open_dir(&dir).unwrap();
+        assert!(st.has_linear("e0.weight"));
+        assert!(st.has_linear("e1.weight"));
+        let dq_i4 = st.read_f32_linear("e0.weight", 2, 32).unwrap();
+        assert_eq!(dq_i4, expected_int4);
+
+        let (raw_c, raw_s) = st.read_mxfp4_raw("e1.weight", 2, 32).unwrap().unwrap();
+        assert_eq!(raw_c, mx_codes);
+        assert_eq!(raw_s, mx_scales);
+        let dq_mx = st.read_f32_linear("e1.weight", 2, 32).unwrap();
+        assert_eq!(&dq_mx[..32], &vec![1.0f32; 32][..]);
+        assert_eq!(&dq_mx[32..], &vec![2.0f32; 32][..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

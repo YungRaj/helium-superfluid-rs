@@ -36,10 +36,20 @@ impl ScoringFunc {
     }
 }
 
-/// Architecture hyper-parameters of a DeepSeek-V2 / V3 / R1 causal LM.
+/// Returns `true` for HuggingFace `model_type` values backed by Helium's MLA + MoE (`DeepSeekV3`) engine:
+/// DeepSeek-V2/V3/R1, GLM-4.7-Flash (`glm4_moe_lite`), GLM-5/5.1/5.2/5.3 (`glm_moe_dsa`),
+/// Kimi-K2 (`kimi_k2`), and Kimi-K2.5/K2.7-Code (`kimi_k25`).
+pub fn is_mla_moe_model_type(mt: &str) -> bool {
+    matches!(
+        mt,
+        "deepseek_v3" | "deepseek_v2" | "glm4_moe_lite" | "glm_moe_dsa" | "kimi_k2" | "kimi_k25"
+    )
+}
+
+/// Architecture hyper-parameters of a DeepSeek-V2 / V3 / R1 / GLM-4.7-Flash / GLM-5 / Kimi-K2 / Kimi-K2.5 causal LM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeepSeekV3Config {
-    /// HuggingFace `model_type` (`"deepseek_v3"` or `"deepseek_v2"`).
+    /// HuggingFace `model_type` (`"deepseek_v3"`, `"deepseek_v2"`, `"glm4_moe_lite"`, `"glm_moe_dsa"`, `"kimi_k2"`, `"kimi_k25"`).
     pub model_type: String,
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -74,7 +84,7 @@ pub struct DeepSeekV3Config {
     pub n_group: usize,
     /// Number of top groups retained before selecting top-k experts.
     pub topk_group: usize,
-    /// Router scoring function (`Sigmoid` for V3/R1, `Softmax` for V2-Lite).
+    /// Router scoring function (`Sigmoid` for V3/R1/GLM/Kimi, `Softmax` for V2-Lite).
     pub scoring_func: ScoringFunc,
     /// Whether to normalize top-k routed weights to sum to 1 before multiplying by `routed_scaling_factor`.
     pub norm_topk_prob: bool,
@@ -88,6 +98,12 @@ pub struct DeepSeekV3Config {
     pub rope_mscale_all_dim: f64,
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
+    /// Optional DSA (DeepSeek Sparse Attention / GLM-5) Lightning Indexer head dim (`0` = disabled).
+    pub index_head_dim: usize,
+    /// Optional DSA Lightning Indexer head count (`0` = disabled).
+    pub index_n_heads: usize,
+    /// Optional DSA top-k causal positions selected when `seq > index_topk` (`0` = full causal MLA).
+    pub index_topk: usize,
 }
 
 fn get_usize(v: &JsonValue, key: &str) -> Result<usize, String> {
@@ -115,57 +131,71 @@ impl DeepSeekV3Config {
         Self::from_json(&text)
     }
 
-    /// Parse and validate a HuggingFace DeepSeek-V2 / V3 / R1 `config.json` string.
+    /// Parse and validate a HuggingFace DeepSeek-V2 / V3 / R1 / GLM-4.7-Flash / GLM-5 / Kimi-K2 / Kimi-K2.5 `config.json`.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let v = parse_json(text)?;
-        if v.as_obj().is_none() {
+        let root = parse_json(text)?;
+        if root.as_obj().is_none() {
             return Err("deepseek config.json: top level must be an object".into());
         }
-        let model_type = v.get("model_type").and_then(|x| x.as_str()).unwrap_or("");
-        if !matches!(model_type, "deepseek_v3" | "deepseek_v2") {
-            return Err(format!(
-                "deepseek config.json: model_type '{model_type}' is not supported (expected 'deepseek_v3' or 'deepseek_v2')"
-            ));
-        }
+        let outer_mt = root.get("model_type").and_then(|x| x.as_str()).unwrap_or("");
+        // Unwrap multimodal wrappers (e.g. `kimi_k25` -> `text_config` with `model_type: "kimi_k2"`).
+        let (v, model_type) = if let Some(tc) = root.get("text_config").filter(|x| x.as_obj().is_some()) {
+            let inner_mt = tc.get("model_type").and_then(|x| x.as_str()).unwrap_or(outer_mt);
+            if !is_mla_moe_model_type(inner_mt) && !is_mla_moe_model_type(outer_mt) {
+                return Err(format!(
+                    "deepseek config.json: model_type '{outer_mt}' (text_config '{inner_mt}') is not supported"
+                ));
+            }
+            let effective_mt = if is_mla_moe_model_type(outer_mt) { outer_mt } else { inner_mt };
+            (tc, effective_mt)
+        } else {
+            if !is_mla_moe_model_type(outer_mt) {
+                return Err(format!(
+                    "deepseek config.json: model_type '{outer_mt}' is not supported \
+                     (expected deepseek_v3, deepseek_v2, glm4_moe_lite, glm_moe_dsa, kimi_k2, or kimi_k25)"
+                ));
+            }
+            (&root, outer_mt)
+        };
 
-        let hidden_size = get_usize(&v, "hidden_size")?;
-        let num_attention_heads = get_usize(&v, "num_attention_heads")?;
-        let num_key_value_heads = match get_opt(&v, "num_key_value_heads") {
+        let hidden_size = get_usize(v, "hidden_size")?;
+        let num_attention_heads = get_usize(v, "num_attention_heads")?;
+        let num_key_value_heads = match get_opt(v, "num_key_value_heads") {
             Some(x) => x.as_usize().ok_or("deepseek config.json: bad num_key_value_heads")?,
             None => num_attention_heads,
         };
-        let q_lora_rank = match get_opt(&v, "q_lora_rank") {
+        let q_lora_rank = match get_opt(v, "q_lora_rank") {
             Some(x) => {
                 let r = x.as_usize().ok_or("deepseek config.json: bad q_lora_rank")?;
                 if r == 0 { None } else { Some(r) }
             }
             None => None,
         };
-        let kv_lora_rank = get_usize(&v, "kv_lora_rank")?;
-        let qk_nope_head_dim = get_usize(&v, "qk_nope_head_dim")?;
-        let qk_rope_head_dim = get_usize(&v, "qk_rope_head_dim")?;
-        let v_head_dim = get_usize(&v, "v_head_dim")?;
+        let kv_lora_rank = get_usize(v, "kv_lora_rank")?;
+        let qk_nope_head_dim = get_usize(v, "qk_nope_head_dim")?;
+        let qk_rope_head_dim = get_usize(v, "qk_rope_head_dim")?;
+        let v_head_dim = get_usize(v, "v_head_dim")?;
 
-        let n_routed_experts = get_opt(&v, "n_routed_experts")
+        let n_routed_experts = get_opt(v, "n_routed_experts")
             .and_then(|x| x.as_usize())
             .unwrap_or(0);
-        let n_shared_experts = get_opt(&v, "n_shared_experts")
+        let n_shared_experts = get_opt(v, "n_shared_experts")
             .and_then(|x| x.as_usize())
             .unwrap_or(0);
-        let num_experts_per_tok = get_opt(&v, "num_experts_per_tok")
+        let num_experts_per_tok = get_opt(v, "num_experts_per_tok")
             .and_then(|x| x.as_usize())
             .unwrap_or(0);
-        let first_k_dense_replace = get_opt(&v, "first_k_dense_replace")
+        let first_k_dense_replace = get_opt(v, "first_k_dense_replace")
             .and_then(|x| x.as_usize())
             .unwrap_or(0);
-        let routed_scaling_factor = get_opt(&v, "routed_scaling_factor")
+        let routed_scaling_factor = get_opt(v, "routed_scaling_factor")
             .and_then(|x| x.as_f64())
             .unwrap_or(1.0) as f32;
-        let n_group = get_opt(&v, "n_group").and_then(|x| x.as_usize()).unwrap_or(1);
-        let topk_group = get_opt(&v, "topk_group").and_then(|x| x.as_usize()).unwrap_or(1);
+        let n_group = get_opt(v, "n_group").and_then(|x| x.as_usize()).unwrap_or(1);
+        let topk_group = get_opt(v, "topk_group").and_then(|x| x.as_usize()).unwrap_or(1);
 
-        let default_scoring = if model_type == "deepseek_v3" { "sigmoid" } else { "softmax" };
-        let scoring_str = get_opt(&v, "scoring_func")
+        let default_scoring = if model_type == "deepseek_v2" { "softmax" } else { "sigmoid" };
+        let scoring_str = get_opt(v, "scoring_func")
             .and_then(|x| x.as_str())
             .unwrap_or(default_scoring);
         let scoring_func = match scoring_str {
@@ -178,19 +208,22 @@ impl DeepSeekV3Config {
             }
         };
 
-        let norm_topk_prob = get_opt(&v, "norm_topk_prob")
+        let norm_topk_prob = get_opt(v, "norm_topk_prob")
             .and_then(|x| x.as_bool())
-            .unwrap_or(model_type == "deepseek_v3");
-        let rms_norm_eps = get_opt(&v, "rms_norm_eps")
+            .unwrap_or(model_type != "deepseek_v2");
+        let rms_norm_eps = get_opt(v, "rms_norm_eps")
             .and_then(|x| x.as_f64())
             .unwrap_or(1e-6) as f32;
-        let rope_theta = get_opt(&v, "rope_theta")
+        // Support both legacy top-level `rope_theta` and transformers-v5 `rope_parameters.rope_theta` (GLM-5/5.3).
+        let rope_params = v.get("rope_parameters").filter(|x| x.as_obj().is_some());
+        let rope_theta = get_opt(v, "rope_theta")
+            .or_else(|| rope_params.and_then(|rp| rp.get("rope_theta")))
             .and_then(|x| x.as_f64())
             .unwrap_or(10000.0);
-        let max_position_embeddings = get_opt(&v, "max_position_embeddings")
+        let max_position_embeddings = get_opt(v, "max_position_embeddings")
             .and_then(|x| x.as_usize())
             .unwrap_or(163840);
-        let rs = v.get("rope_scaling");
+        let rs = v.get("rope_scaling").filter(|x| x.as_obj().is_some()).or(rope_params);
         let is_yarn = rs
             .and_then(|o| o.get("type").or_else(|| o.get("rope_type")))
             .and_then(|x| x.as_str())
@@ -211,17 +244,20 @@ impl DeepSeekV3Config {
         let rope_beta_slow = rs.and_then(|o| o.get("beta_slow")).and_then(|x| x.as_f64()).unwrap_or(1.0);
         let rope_mscale = rs.and_then(|o| o.get("mscale")).and_then(|x| x.as_f64()).unwrap_or(1.0);
         let rope_mscale_all_dim = rs.and_then(|o| o.get("mscale_all_dim")).and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let tie_word_embeddings = get_opt(&v, "tie_word_embeddings")
+        let tie_word_embeddings = get_opt(v, "tie_word_embeddings")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let index_head_dim = get_opt(v, "index_head_dim").and_then(|x| x.as_usize()).unwrap_or(0);
+        let index_n_heads = get_opt(v, "index_n_heads").and_then(|x| x.as_usize()).unwrap_or(0);
+        let index_topk = get_opt(v, "index_topk").and_then(|x| x.as_usize()).unwrap_or(0);
 
         let cfg = Self {
             model_type: model_type.to_string(),
-            vocab_size: get_usize(&v, "vocab_size")?,
+            vocab_size: get_usize(v, "vocab_size")?,
             hidden_size,
-            num_hidden_layers: get_usize(&v, "num_hidden_layers")?,
-            intermediate_size: get_usize(&v, "intermediate_size")?,
-            moe_intermediate_size: get_opt(&v, "moe_intermediate_size")
+            num_hidden_layers: get_usize(v, "num_hidden_layers")?,
+            intermediate_size: get_usize(v, "intermediate_size")?,
+            moe_intermediate_size: get_opt(v, "moe_intermediate_size")
                 .and_then(|x| x.as_usize())
                 .unwrap_or(0),
             num_attention_heads,
@@ -250,6 +286,9 @@ impl DeepSeekV3Config {
             rope_mscale_all_dim,
             max_position_embeddings,
             tie_word_embeddings,
+            index_head_dim,
+            index_n_heads,
+            index_topk,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -394,14 +433,179 @@ impl DeepSeekV3Config {
         Self::from_json(&Self::deepseek_v2_lite_json()).expect("valid deepseek-v2-lite preset")
     }
 
-    /// Look up a built-in DeepSeek preset by short name (case-insensitive).
+    /// Whether DSA (DeepSeek Sparse Attention / GLM-5) Lightning Indexer parameters are configured.
+    pub fn is_dsa(&self) -> bool {
+        self.index_topk > 0 && self.index_head_dim > 0 && self.index_n_heads > 0
+    }
+
+    /// Look up a built-in MLA+MoE preset by short name (case-insensitive).
     pub fn from_preset(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "deepseek-v3" | "deepseek_v3" => Some(Self::deepseek_v3()),
             "deepseek-r1" | "deepseek_r1" => Some(Self::deepseek_r1()),
             "deepseek-v2-lite" | "deepseek_v2_lite" => Some(Self::deepseek_v2_lite()),
+            "glm-4.7-flash" | "glm4.7-flash" | "glm4_moe_lite" => Some(Self::glm_4_7_flash()),
+            "glm-5" | "glm5" => Some(Self::glm_5()),
+            "glm-5.3" | "glm5.3" => Some(Self::glm_5_3()),
+            "moonlight-16b" | "moonlight" => Some(Self::moonlight_16b()),
+            "kimi-k2" | "kimi_k2" => Some(Self::kimi_k2()),
+            "kimi-k2.5" | "kimi_k25" | "kimi-k2.7-code" => Some(Self::kimi_k2_5()),
             _ => None,
         }
+    }
+
+    /// Built-in preset: GLM-4.7-Flash (30B total / 3B active, `glm4_moe_lite`).
+    pub fn glm_4_7_flash() -> Self {
+        Self::from_json(r#"{
+  "architectures": ["Glm4MoeLiteForCausalLM"],
+  "model_type": "glm4_moe_lite",
+  "vocab_size": 154880,
+  "hidden_size": 2048,
+  "num_hidden_layers": 47,
+  "intermediate_size": 10240,
+  "moe_intermediate_size": 1536,
+  "num_attention_heads": 20,
+  "num_key_value_heads": 20,
+  "q_lora_rank": 768,
+  "kv_lora_rank": 512,
+  "qk_nope_head_dim": 192,
+  "qk_rope_head_dim": 64,
+  "v_head_dim": 256,
+  "n_routed_experts": 64,
+  "n_shared_experts": 1,
+  "num_experts_per_tok": 4,
+  "first_k_dense_replace": 1,
+  "routed_scaling_factor": 1.8,
+  "n_group": 1,
+  "topk_group": 1,
+  "scoring_func": "sigmoid",
+  "norm_topk_prob": true,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 1000000.0,
+  "max_position_embeddings": 202752,
+  "tie_word_embeddings": false
+}"#).expect("valid glm-4.7-flash preset")
+    }
+
+    /// Built-in preset: GLM-5 (744B total / 40B active, `glm_moe_dsa`, 202K ctx).
+    pub fn glm_5() -> Self {
+        Self::from_json(r#"{
+  "architectures": ["GlmMoeDsaForCausalLM"],
+  "model_type": "glm_moe_dsa",
+  "vocab_size": 154880,
+  "hidden_size": 6144,
+  "num_hidden_layers": 78,
+  "intermediate_size": 12288,
+  "moe_intermediate_size": 2048,
+  "num_attention_heads": 64,
+  "num_key_value_heads": 64,
+  "q_lora_rank": 2048,
+  "kv_lora_rank": 512,
+  "qk_nope_head_dim": 192,
+  "qk_rope_head_dim": 64,
+  "v_head_dim": 256,
+  "n_routed_experts": 256,
+  "n_shared_experts": 1,
+  "num_experts_per_tok": 8,
+  "first_k_dense_replace": 3,
+  "routed_scaling_factor": 2.5,
+  "n_group": 1,
+  "topk_group": 1,
+  "scoring_func": "sigmoid",
+  "norm_topk_prob": true,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 1000000.0,
+  "max_position_embeddings": 202752,
+  "tie_word_embeddings": false,
+  "index_head_dim": 128,
+  "index_n_heads": 32,
+  "index_topk": 2048
+}"#).expect("valid glm-5 preset")
+    }
+
+    /// Built-in preset: GLM-5.3 (744B total / 40B active, `glm_moe_dsa`, 1M ctx).
+    pub fn glm_5_3() -> Self {
+        let mut c = Self::glm_5();
+        c.rope_theta = 8_000_000.0;
+        c.max_position_embeddings = 1_048_576;
+        c
+    }
+
+    /// Built-in preset: Moonshot Moonlight-16B-A3B (`deepseek_v3`, 16B total / 3B active).
+    pub fn moonlight_16b() -> Self {
+        Self::from_json(r#"{
+  "architectures": ["DeepseekV3ForCausalLM"],
+  "model_type": "deepseek_v3",
+  "vocab_size": 163840,
+  "hidden_size": 2048,
+  "num_hidden_layers": 27,
+  "intermediate_size": 11264,
+  "moe_intermediate_size": 1408,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 16,
+  "q_lora_rank": null,
+  "kv_lora_rank": 512,
+  "qk_nope_head_dim": 128,
+  "qk_rope_head_dim": 64,
+  "v_head_dim": 128,
+  "n_routed_experts": 64,
+  "n_shared_experts": 2,
+  "num_experts_per_tok": 6,
+  "first_k_dense_replace": 1,
+  "routed_scaling_factor": 2.446,
+  "n_group": 1,
+  "topk_group": 1,
+  "scoring_func": "sigmoid",
+  "norm_topk_prob": true,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 50000.0,
+  "max_position_embeddings": 8192,
+  "tie_word_embeddings": false
+}"#).expect("valid moonlight-16b preset")
+    }
+
+    /// Built-in preset: Kimi-K2 (1T total / 32B active, `kimi_k2`, 128K ctx).
+    pub fn kimi_k2() -> Self {
+        Self::from_json(r#"{
+  "architectures": ["DeepseekV3ForCausalLM"],
+  "model_type": "kimi_k2",
+  "vocab_size": 163840,
+  "hidden_size": 7168,
+  "num_hidden_layers": 61,
+  "intermediate_size": 18432,
+  "moe_intermediate_size": 2048,
+  "num_attention_heads": 64,
+  "num_key_value_heads": 64,
+  "q_lora_rank": 1536,
+  "kv_lora_rank": 512,
+  "qk_nope_head_dim": 128,
+  "qk_rope_head_dim": 64,
+  "v_head_dim": 128,
+  "n_routed_experts": 384,
+  "n_shared_experts": 1,
+  "num_experts_per_tok": 8,
+  "first_k_dense_replace": 1,
+  "routed_scaling_factor": 2.827,
+  "n_group": 1,
+  "topk_group": 1,
+  "scoring_func": "sigmoid",
+  "norm_topk_prob": true,
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 50000.0,
+  "rope_scaling": {"type": "yarn", "factor": 32.0, "original_max_position_embeddings": 4096, "beta_fast": 1.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0},
+  "max_position_embeddings": 131072,
+  "tie_word_embeddings": false
+}"#).expect("valid kimi-k2 preset")
+    }
+
+    /// Built-in preset: Kimi-K2.5 / Kimi-K2.7-Code (1T total / 32B active, `kimi_k25`, 256K ctx).
+    pub fn kimi_k2_5() -> Self {
+        let mut c = Self::kimi_k2();
+        c.model_type = "kimi_k25".into();
+        c.max_position_embeddings = 262_144;
+        c.rope_yarn_factor = 64.0;
+        c.rope_beta_fast = 32.0;
+        c
     }
 
     /// Canonical HuggingFace `config.json` for DeepSeek-V3 (671B-A37B).
@@ -479,10 +683,11 @@ impl DeepSeekV3Config {
 
     /// Serialize this configuration to a HuggingFace-compatible `config.json` string.
     pub fn to_json(&self) -> String {
-        let arch = if self.model_type == "deepseek_v2" {
-            "DeepseekV2ForCausalLM"
-        } else {
-            "DeepseekV3ForCausalLM"
+        let arch = match self.model_type.as_str() {
+            "deepseek_v2" => "DeepseekV2ForCausalLM",
+            "glm4_moe_lite" => "Glm4MoeLiteForCausalLM",
+            "glm_moe_dsa" => "GlmMoeDsaForCausalLM",
+            _ => "DeepseekV3ForCausalLM",
         };
         let q_lora_rank = match self.q_lora_rank {
             Some(r) if r > 0 => r.to_string(),
@@ -493,6 +698,14 @@ impl DeepSeekV3Config {
             format!(
                 ",\n  \"rope_scaling\": {{\"type\": \"yarn\", \"factor\": {}, \"original_max_position_embeddings\": {}, \"beta_fast\": {}, \"beta_slow\": {}, \"mscale\": {}, \"mscale_all_dim\": {}}}",
                 self.rope_yarn_factor, orig, self.rope_beta_fast, self.rope_beta_slow, self.rope_mscale, self.rope_mscale_all_dim
+            )
+        } else {
+            String::new()
+        };
+        let dsa_line = if self.is_dsa() {
+            format!(
+                ",\n  \"index_head_dim\": {},\n  \"index_n_heads\": {},\n  \"index_topk\": {}",
+                self.index_head_dim, self.index_n_heads, self.index_topk
             )
         } else {
             String::new()
@@ -525,7 +738,7 @@ impl DeepSeekV3Config {
   "rms_norm_eps": {:e},
   "rope_theta": {},
   "max_position_embeddings": {},
-  "tie_word_embeddings": {}{rope_scaling_line}
+  "tie_word_embeddings": {}{rope_scaling_line}{dsa_line}
 }}
 "#,
             json_str(&self.model_type),
@@ -1757,6 +1970,10 @@ fn load_st_tensor(st: &StCollection, name: &str, expected_shape: &[usize]) -> Re
     file.read_f32(name)
 }
 
+fn load_st_linear(st: &StCollection, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+    st.read_f32_linear(name, rows, cols)
+}
+
 impl DeepSeekV3Model {
     /// Construct a tiny randomly initialized DeepSeek-V3/V2 model for testing and verification.
     pub fn random_tiny(cfg: DeepSeekV3Config, seed: u64) -> Self {
@@ -1787,14 +2004,20 @@ impl DeepSeekV3Model {
         Self { cfg, embed_tokens, layers, norm, lm_head }
     }
 
-    /// Load a DeepSeek-V2 / V3 / R1 model from a HuggingFace checkpoint directory
-    /// (`config.json` + single-file or sharded `*.safetensors` in F32, BF16, or F16).
+    /// Load a DeepSeek-V2/V3/R1, GLM-4.7-Flash, GLM-5/5.3, or Kimi-K2/K2.5 model from a HuggingFace directory
+    /// (`config.json` + single-file or sharded `*.safetensors` in F32, BF16, F16, FP8, MXFP4, or packed INT4).
     pub fn load_hf_dir(dir: &Path) -> Result<Self, String> {
         let cfg_path = dir.join("config.json");
         let cfg_text = std::fs::read_to_string(&cfg_path)
             .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
         let cfg = DeepSeekV3Config::from_json(&cfg_text)?;
         let st = StCollection::open_dir(dir)?;
+
+        let root_pfx = if st.has("language_model.model.embed_tokens.weight") {
+            "language_model."
+        } else {
+            ""
+        };
 
         let h = cfg.hidden_size;
         let nh = cfg.num_attention_heads;
@@ -1803,9 +2026,12 @@ impl DeepSeekV3Model {
         let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
         let o_in = nh * cfg.v_head_dim;
 
-        let embed_tokens = load_st_tensor(&st, "model.embed_tokens.weight", &[cfg.vocab_size, h])?;
-        let norm = load_st_tensor(&st, "model.norm.weight", &[h])?;
-        let lm_head = if st.has("lm_head.weight") {
+        let embed_tokens = load_st_tensor(&st, &format!("{root_pfx}model.embed_tokens.weight"), &[cfg.vocab_size, h])?;
+        let norm = load_st_tensor(&st, &format!("{root_pfx}model.norm.weight"), &[h])?;
+        let lm_head_name = format!("{root_pfx}lm_head.weight");
+        let lm_head = if st.has(&lm_head_name) {
+            load_st_tensor(&st, &lm_head_name, &[cfg.vocab_size, h])?
+        } else if st.has("lm_head.weight") {
             load_st_tensor(&st, "lm_head.weight", &[cfg.vocab_size, h])?
         } else {
             embed_tokens.clone()
@@ -1815,30 +2041,30 @@ impl DeepSeekV3Model {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
 
         for l in 0..cfg.num_hidden_layers {
-            let pfx = format!("model.layers.{l}");
+            let pfx = format!("{root_pfx}model.layers.{l}");
             let input_layernorm = load_st_tensor(&st, &format!("{pfx}.input_layernorm.weight"), &[h])?;
             let post_attention_layernorm =
                 load_st_tensor(&st, &format!("{pfx}.post_attention_layernorm.weight"), &[h])?;
 
             let q_path = if cfg.has_q_lora() {
                 let qr = cfg.q_lora_rank.unwrap();
-                let q_a_proj = load_st_tensor(&st, &format!("{pfx}.self_attn.q_a_proj.weight"), &[qr, h])?;
+                let q_a_proj = load_st_linear(&st, &format!("{pfx}.self_attn.q_a_proj.weight"), qr, h)?;
                 let q_a_layernorm = load_st_tensor(&st, &format!("{pfx}.self_attn.q_a_layernorm.weight"), &[qr])?;
                 let q_b_proj =
-                    load_st_tensor(&st, &format!("{pfx}.self_attn.q_b_proj.weight"), &[nh * qk_d, qr])?;
+                    load_st_linear(&st, &format!("{pfx}.self_attn.q_b_proj.weight"), nh * qk_d, qr)?;
                 MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj, q_lora_rank: qr }
             } else {
-                let q_proj = load_st_tensor(&st, &format!("{pfx}.self_attn.q_proj.weight"), &[nh * qk_d, h])?;
+                let q_proj = load_st_linear(&st, &format!("{pfx}.self_attn.q_proj.weight"), nh * qk_d, h)?;
                 MlaQProj::Direct { q_proj }
             };
 
             let kv_a_proj_with_mqa =
-                load_st_tensor(&st, &format!("{pfx}.self_attn.kv_a_proj_with_mqa.weight"), &[kv_a_out, h])?;
+                load_st_linear(&st, &format!("{pfx}.self_attn.kv_a_proj_with_mqa.weight"), kv_a_out, h)?;
             let kv_a_layernorm =
                 load_st_tensor(&st, &format!("{pfx}.self_attn.kv_a_layernorm.weight"), &[cfg.kv_lora_rank])?;
             let kv_b_proj =
-                load_st_tensor(&st, &format!("{pfx}.self_attn.kv_b_proj.weight"), &[kv_b_out, cfg.kv_lora_rank])?;
-            let o_proj = load_st_tensor(&st, &format!("{pfx}.self_attn.o_proj.weight"), &[h, o_in])?;
+                load_st_linear(&st, &format!("{pfx}.self_attn.kv_b_proj.weight"), kv_b_out, cfg.kv_lora_rank)?;
+            let o_proj = load_st_linear(&st, &format!("{pfx}.self_attn.o_proj.weight"), h, o_in)?;
 
             let self_attn = MlaLayer {
                 hidden_size: h,
@@ -1860,9 +2086,9 @@ impl DeepSeekV3Model {
 
             let ffn = if !cfg.is_moe_layer(l) {
                 let im = cfg.intermediate_size;
-                let gate_proj = load_st_tensor(&st, &format!("{pfx}.mlp.gate_proj.weight"), &[im, h])?;
-                let up_proj = load_st_tensor(&st, &format!("{pfx}.mlp.up_proj.weight"), &[im, h])?;
-                let down_proj = load_st_tensor(&st, &format!("{pfx}.mlp.down_proj.weight"), &[h, im])?;
+                let gate_proj = load_st_linear(&st, &format!("{pfx}.mlp.gate_proj.weight"), im, h)?;
+                let up_proj = load_st_linear(&st, &format!("{pfx}.mlp.up_proj.weight"), im, h)?;
+                let down_proj = load_st_linear(&st, &format!("{pfx}.mlp.down_proj.weight"), h, im)?;
                 DeepSeekFfn::Dense(SwiGluMlp {
                     hidden_size: h,
                     intermediate_size: im,
@@ -1873,7 +2099,7 @@ impl DeepSeekV3Model {
             } else {
                 let n_exp = cfg.n_routed_experts;
                 let moe_im = cfg.moe_intermediate_size;
-                let gate_weight = load_st_tensor(&st, &format!("{pfx}.mlp.gate.weight"), &[n_exp, h])?;
+                let gate_weight = load_st_linear(&st, &format!("{pfx}.mlp.gate.weight"), n_exp, h)?;
                 let bias_name = format!("{pfx}.mlp.gate.e_score_correction_bias");
                 let e_score_correction_bias = if st.has(&bias_name) {
                     Some(load_st_tensor(&st, &bias_name, &[n_exp])?)
@@ -1883,9 +2109,9 @@ impl DeepSeekV3Model {
                 let mut experts = Vec::with_capacity(n_exp);
                 for e in 0..n_exp {
                     let epfx = format!("{pfx}.mlp.experts.{e}");
-                    let gate_proj = load_st_tensor(&st, &format!("{epfx}.gate_proj.weight"), &[moe_im, h])?;
-                    let up_proj = load_st_tensor(&st, &format!("{epfx}.up_proj.weight"), &[moe_im, h])?;
-                    let down_proj = load_st_tensor(&st, &format!("{epfx}.down_proj.weight"), &[h, moe_im])?;
+                    let gate_proj = load_st_linear(&st, &format!("{epfx}.gate_proj.weight"), moe_im, h)?;
+                    let up_proj = load_st_linear(&st, &format!("{epfx}.up_proj.weight"), moe_im, h)?;
+                    let down_proj = load_st_linear(&st, &format!("{epfx}.down_proj.weight"), h, moe_im)?;
                     experts.push(SwiGluMlp {
                         hidden_size: h,
                         intermediate_size: moe_im,
@@ -1897,11 +2123,11 @@ impl DeepSeekV3Model {
                 let shared_experts = if cfg.n_shared_experts > 0 {
                     let shared_im = cfg.n_shared_experts * moe_im;
                     let gate_proj =
-                        load_st_tensor(&st, &format!("{pfx}.mlp.shared_experts.gate_proj.weight"), &[shared_im, h])?;
+                        load_st_linear(&st, &format!("{pfx}.mlp.shared_experts.gate_proj.weight"), shared_im, h)?;
                     let up_proj =
-                        load_st_tensor(&st, &format!("{pfx}.mlp.shared_experts.up_proj.weight"), &[shared_im, h])?;
+                        load_st_linear(&st, &format!("{pfx}.mlp.shared_experts.up_proj.weight"), shared_im, h)?;
                     let down_proj =
-                        load_st_tensor(&st, &format!("{pfx}.mlp.shared_experts.down_proj.weight"), &[h, shared_im])?;
+                        load_st_linear(&st, &format!("{pfx}.mlp.shared_experts.down_proj.weight"), h, shared_im)?;
                     Some(SwiGluMlp {
                         hidden_size: h,
                         intermediate_size: shared_im,
@@ -2382,6 +2608,9 @@ mod tests {
             rope_mscale_all_dim: 0.0,
             max_position_embeddings: 1024,
             tie_word_embeddings: false,
+            index_head_dim: 0,
+            index_n_heads: 0,
+            index_topk: 0,
         }
     }
 
@@ -2835,5 +3064,46 @@ mod tests {
         let s2 = model.generate_with_sampler(&prompt, 5, &samp_cfg, 123, &[], |_| {}).unwrap();
         assert_eq!(s1, s2);
         assert_eq!(s1.len(), 5);
+    }
+
+    #[test]
+    fn glm_and_kimi_configs_and_presets_parse_cleanly() {
+        for name in ["glm-4.7-flash", "glm-5", "glm-5.3", "moonlight-16b", "kimi-k2", "kimi-k2.5"] {
+            let c = DeepSeekV3Config::from_preset(name).expect(name);
+            let round = DeepSeekV3Config::from_json(&c.to_json()).expect(name);
+            assert_eq!(c, round, "roundtrip mismatch for preset {name}");
+        }
+        // Nested `rope_parameters.rope_theta` (transformers v5 GLM-5.3)
+        let glm53_raw = r#"{
+            "model_type": "glm_moe_dsa", "vocab_size": 154880, "hidden_size": 6144,
+            "num_hidden_layers": 78, "intermediate_size": 12288, "moe_intermediate_size": 2048,
+            "num_attention_heads": 64, "num_key_value_heads": 64, "q_lora_rank": 2048,
+            "kv_lora_rank": 512, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256,
+            "n_routed_experts": 256, "n_shared_experts": 1, "num_experts_per_tok": 8,
+            "first_k_dense_replace": 3, "routed_scaling_factor": 2.5,
+            "rope_parameters": {"rope_theta": 8000000, "rope_type": "default"},
+            "index_head_dim": 128, "index_n_heads": 32, "index_topk": 2048
+        }"#;
+        let g = DeepSeekV3Config::from_json(glm53_raw).unwrap();
+        assert_eq!(g.rope_theta, 8_000_000.0);
+        assert!(g.is_dsa());
+        assert_eq!(g.index_topk, 2048);
+
+        // Multimodal wrapper `kimi_k25` -> unwraps `text_config`
+        let k25_raw = r#"{
+            "model_type": "kimi_k25",
+            "text_config": {
+                "model_type": "kimi_k2", "vocab_size": 163840, "hidden_size": 7168,
+                "num_hidden_layers": 61, "intermediate_size": 18432, "moe_intermediate_size": 2048,
+                "num_attention_heads": 64, "num_key_value_heads": 64, "q_lora_rank": 1536,
+                "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
+                "n_routed_experts": 384, "n_shared_experts": 1, "num_experts_per_tok": 8,
+                "first_k_dense_replace": 1, "routed_scaling_factor": 2.827, "rope_theta": 50000.0
+            }
+        }"#;
+        let k = DeepSeekV3Config::from_json(k25_raw).unwrap();
+        assert_eq!(k.model_type, "kimi_k25");
+        assert_eq!(k.n_routed_experts, 384);
+        assert_eq!(k.scoring_func, ScoringFunc::Sigmoid);
     }
 }

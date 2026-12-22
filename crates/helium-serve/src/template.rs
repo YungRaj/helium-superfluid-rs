@@ -124,6 +124,13 @@ fn tokenizer_has_token(tok: &Tokenizer, needle: &str) -> bool {
                 return true;
             }
         }
+        Tokenizer::TikToken(tt) => {
+            if tt.token_to_id.contains_key(needle)
+                || tt.added_tokens.iter().any(|(s, _)| s == needle)
+            {
+                return true;
+            }
+        }
     }
     let ids = tok.encode(needle);
     ids.len() == 1 && tok.decode(&ids) == needle
@@ -200,6 +207,7 @@ pub fn stop_token_ids(dialect: ModelDialect, tok: &Tokenizer) -> Vec<i32> {
                     None
                 }
             }
+            Tokenizer::TikToken(tt) => tt.token_id(s),
         };
         if let Some(id) = found {
             if !ids.contains(&id) {

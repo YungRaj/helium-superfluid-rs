@@ -36,10 +36,10 @@ impl ModelOpts {
             Some(t) => PathBuf::from(t),
             None => {
                 let d = model_aux_dir(&model);
-                if d.join("tokenizer.json").is_file() {
+                if d.join("tokenizer.json").is_file() || d.join("tiktoken.model").is_file() {
                     d
                 } else {
-                    return Err(format!("no tokenizer.json next to {}; pass --tokenizer <tokenizer.json|dir>", model.display()));
+                    return Err(format!("no tokenizer.json or tiktoken.model next to {}; pass --tokenizer <tokenizer.json|tiktoken.model|dir>", model.display()));
                 }
             }
         };

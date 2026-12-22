@@ -1916,6 +1916,131 @@ impl Backend for HostBackend {
         }
         self.wr(dst, &out)
     }
+    fn ds_v3_route(
+        &self, logits: DPtr, bias: DPtr, topk_idx: DPtr, topk_weights: DPtr,
+        tokens: usize, n_experts: usize, top_k: usize, n_group: usize, topk_group: usize,
+        scoring: usize, norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_v3_route(
+                    logits, bias, topk_idx, topk_weights, tokens, n_experts, top_k, n_group, topk_group,
+                    scoring, norm_topk_prob, routed_scaling_factor,
+                )
+            }));
+        }
+        if tokens == 0 {
+            return Ok(());
+        }
+        let lv = self.rd::<f32>(logits, tokens * n_experts)?;
+        let bv = if bias != 0 { Some(self.rd::<f32>(bias, n_experts)?) } else { None };
+        let sf = if scoring == 0 {
+            crate::deepseek::ScoringFunc::Sigmoid
+        } else {
+            crate::deepseek::ScoringFunc::Softmax
+        };
+        let rr = crate::deepseek::route_group_limited(
+            &lv, tokens, n_experts, top_k, n_group, topk_group, sf,
+            bv.as_deref(), norm_topk_prob, routed_scaling_factor,
+        );
+        let idx_i32: Vec<i32> = rr.indices.iter().map(|&x| x as i32).collect();
+        self.wr(topk_idx, &idx_i32)?;
+        self.wr(topk_weights, &rr.weights)
+    }
+    fn ds_argmax(&self, logits: DPtr, out_idx: DPtr, vocab: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.ds_argmax(logits, out_idx, vocab)));
+        }
+        let lv = self.rd::<f32>(logits, vocab)?;
+        let mut best_i = 0i32;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in lv.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i as i32;
+            }
+        }
+        self.wr(out_idx, &[best_i])
+    }
+    fn mxfp4_moe_gate_up_swiglu_decode(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize, limit: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.mxfp4_moe_gate_up_swiglu_decode(
+                    x, gate_codes, gate_scales, up_codes, up_scales, topk_idx, act_out, hidden, inter, top_k, limit,
+                )
+            }));
+        }
+        let xv = self.rd::<f32>(x, hidden)?;
+        let idxs = if topk_idx != 0 { self.rd::<i32>(topk_idx, top_k)? } else { vec![0i32; top_k] };
+        let row_code_bytes = hidden / 2;
+        let row_scale_bytes = hidden / 32;
+        let exp_code_bytes = (inter * row_code_bytes) as u64;
+        let exp_scale_bytes = (inter * row_scale_bytes) as u64;
+        let mut out = vec![0.0f32; top_k * inter];
+        for slot in 0..top_k {
+            let eid = idxs[slot] as u64;
+            let gc = self.rd::<u8>(gate_codes + eid * exp_code_bytes, inter * row_code_bytes)?;
+            let gs = self.rd::<u8>(gate_scales + eid * exp_scale_bytes, inter * row_scale_bytes)?;
+            let uc = self.rd::<u8>(up_codes + eid * exp_code_bytes, inter * row_code_bytes)?;
+            let us = self.rd::<u8>(up_scales + eid * exp_scale_bytes, inter * row_scale_bytes)?;
+            let gw = helium_kernels::mxfp4_dequantize_host(&gc, &gs, inter, hidden)?;
+            let uw = helium_kernels::mxfp4_dequantize_host(&uc, &us, inter, hidden)?;
+            for n in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                let off = n * hidden;
+                for k in 0..hidden {
+                    g += xv[k] * gw[off + k];
+                    u += xv[k] * uw[off + k];
+                }
+                if limit > 0.0 {
+                    g = g.min(limit);
+                    u = u.clamp(-limit, limit);
+                }
+                let sig = 1.0 / (1.0 + (-g).exp());
+                out[slot * inter + n] = g * sig * u;
+            }
+        }
+        self.wr(act_out, &out)
+    }
+    fn mxfp4_moe_down_reduce_decode(
+        &self, act: DPtr, down_codes: DPtr, down_scales: DPtr,
+        topk_idx: DPtr, topk_w: DPtr, y: DPtr, hidden: usize, inter: usize, top_k: usize, acc: bool,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.mxfp4_moe_down_reduce_decode(act, down_codes, down_scales, topk_idx, topk_w, y, hidden, inter, top_k, acc)
+            }));
+        }
+        let av = self.rd::<f32>(act, top_k * inter)?;
+        let idxs = if topk_idx != 0 { self.rd::<i32>(topk_idx, top_k)? } else { vec![0i32; top_k] };
+        let wts = if topk_w != 0 { self.rd::<f32>(topk_w, top_k)? } else { vec![1.0f32; top_k] };
+        let row_code_bytes = inter / 2;
+        let row_scale_bytes = inter / 32;
+        let exp_code_bytes = (hidden * row_code_bytes) as u64;
+        let exp_scale_bytes = (hidden * row_scale_bytes) as u64;
+        let mut yv = if acc { self.rd::<f32>(y, hidden)? } else { vec![0.0f32; hidden] };
+        for slot in 0..top_k {
+            let eid = idxs[slot] as u64;
+            let wt = wts[slot];
+            let dc = self.rd::<u8>(down_codes + eid * exp_code_bytes, hidden * row_code_bytes)?;
+            let ds = self.rd::<u8>(down_scales + eid * exp_scale_bytes, hidden * row_scale_bytes)?;
+            let dw = helium_kernels::mxfp4_dequantize_host(&dc, &ds, hidden, inter)?;
+            let a_row = &av[slot * inter..(slot + 1) * inter];
+            for n in 0..hidden {
+                let mut dot = 0.0f32;
+                let off = n * inter;
+                for k in 0..inter {
+                    dot += a_row[k] * dw[off + k];
+                }
+                yv[n] += wt * dot;
+            }
+        }
+        self.wr(y, &yv)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

@@ -105,6 +105,38 @@ fn tokenizer_to_gguf(tok: &Tokenizer, model_vocab_size: usize) -> GgufTokenizer 
                 eos_token_id: helium_tokenizer::EOS_ID as u32,
             }
         }
+        Tokenizer::TikToken(tt) => {
+            let b2u = gpt2_byte_to_unicode();
+            let target_vocab = tt.vocab_size().max(model_vocab_size);
+            let mut tokens = vec![String::new(); target_vocab];
+            let mut token_types = vec![1i32; target_vocab];
+            for (i, bytes) in tt.vocab.iter().enumerate() {
+                if i < target_vocab && !bytes.is_empty() {
+                    tokens[i] = bytes.iter().map(|&b| b2u[b as usize]).collect();
+                }
+            }
+            for (s, id) in &tt.added_tokens {
+                if *id >= 0 && (*id as usize) < target_vocab {
+                    tokens[*id as usize] = s.clone();
+                    token_types[*id as usize] = 3i32;
+                }
+            }
+            for i in 0..target_vocab {
+                if tokens[i].is_empty() {
+                    tokens[i] = format!("<|extra_{i}|>");
+                    token_types[i] = 3i32;
+                }
+            }
+            GgufTokenizer {
+                model: "gpt2".into(),
+                tokens,
+                scores: Vec::new(),
+                token_types,
+                merges: Vec::new(),
+                bos_token_id: tt.bos_id.max(0) as u32,
+                eos_token_id: tt.eos_id.max(0) as u32,
+            }
+        }
         Tokenizer::Hf(hf) => {
             let target_vocab = hf.vocab_size().max(model_vocab_size);
             let mut tokens = vec![String::new(); target_vocab];

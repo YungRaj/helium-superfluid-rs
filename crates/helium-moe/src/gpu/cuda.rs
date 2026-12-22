@@ -777,6 +777,61 @@ impl Backend for CudaBackend {
             "hsf_ds_rope_interleaved_merge",
         ))
     }
+    fn ds_v3_route(
+        &self, logits: DPtr, bias: DPtr, topk_idx: DPtr, topk_weights: DPtr,
+        tokens: usize, n_experts: usize, top_k: usize, n_group: usize, topk_group: usize,
+        scoring: usize, norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult {
+        if tokens == 0 {
+            return Ok(());
+        }
+        self.t("hsf_ds_v3_route", || rc(
+            unsafe {
+                hk::hsf_ds_v3_route(
+                    p(logits), p(bias), p(topk_idx), p(topk_weights),
+                    i(tokens, "tokens")?, i(n_experts, "n_experts")?, i(top_k, "top_k")?,
+                    i(n_group, "n_group")?, i(topk_group, "topk_group")?,
+                    i(scoring, "scoring")?, i32::from(norm_topk_prob), routed_scaling_factor,
+                )
+            },
+            "hsf_ds_v3_route",
+        ))
+    }
+    fn ds_argmax(&self, logits: DPtr, out_idx: DPtr, vocab: usize) -> BResult {
+        self.t("hsf_ds_argmax", || rc(
+            unsafe { hk::hsf_ds_argmax(p(logits), p(out_idx), i(vocab, "vocab")?) },
+            "hsf_ds_argmax",
+        ))
+    }
+    fn mxfp4_moe_gate_up_swiglu_decode(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize, limit: f32,
+    ) -> BResult {
+        self.t("hsf_mxfp4_moe_gu_dec", || rc(
+            unsafe {
+                hk::hsf_mxfp4_moe_gate_up_swiglu_decode(
+                    p(x), p(gate_codes), p(gate_scales), p(up_codes), p(up_scales),
+                    p(topk_idx), p(act_out),
+                    i(hidden, "hidden")?, i(inter, "inter")?, i(top_k, "top_k")?, limit,
+                )
+            },
+            "hsf_mxfp4_moe_gate_up_swiglu_decode",
+        ))
+    }
+    fn mxfp4_moe_down_reduce_decode(
+        &self, act: DPtr, down_codes: DPtr, down_scales: DPtr,
+        topk_idx: DPtr, topk_w: DPtr, y: DPtr, hidden: usize, inter: usize, top_k: usize, acc: bool,
+    ) -> BResult {
+        self.t("hsf_mxfp4_moe_dn_dec", || rc(
+            unsafe {
+                hk::hsf_mxfp4_moe_down_reduce_decode(
+                    p(act), p(down_codes), p(down_scales), p(topk_idx), p(topk_w), p(y),
+                    i(hidden, "hidden")?, i(inter, "inter")?, i(top_k, "top_k")?, i32::from(acc),
+                )
+            },
+            "hsf_mxfp4_moe_down_reduce_decode",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

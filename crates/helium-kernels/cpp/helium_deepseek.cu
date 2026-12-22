@@ -262,6 +262,21 @@ int32_t hsf_ds_rope_interleaved_merge(
     return 0;
 }
 
+int32_t hsf_ds_v3_route(
+    const float* logits, const float* bias, int32_t* topk_idx, float* topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k, int32_t n_group, int32_t topk_group,
+    int32_t scoring, int32_t norm_topk_prob, float routed_scaling_factor) {
+    (void)logits; (void)bias; (void)topk_idx; (void)topk_weights;
+    (void)tokens; (void)n_experts; (void)top_k; (void)n_group; (void)topk_group;
+    (void)scoring; (void)norm_topk_prob; (void)routed_scaling_factor;
+    return 0;
+}
+
+int32_t hsf_ds_argmax(const float* logits, int32_t* out_idx, int32_t vocab) {
+    (void)logits; (void)out_idx; (void)vocab;
+    return 0;
+}
+
 }  // extern "C"
 
 #else
@@ -866,7 +881,10 @@ int32_t hsf_ds_csa_attn_fwd(
     if (n_q == 0) return 1;
 
     const dim3 grid(static_cast<unsigned>(n_q), static_cast<unsigned>(n_heads));
-    const size_t smem = static_cast<size_t>(v_dim) * sizeof(float);
+    const size_t qn_stride = static_cast<size_t>((nope_dim + 3) & ~3);
+    const size_t qr_stride = static_cast<size_t>((rope_dim + 3) & ~3);
+    const size_t v_stride = static_cast<size_t>((v_dim + 3) & ~3);
+    const size_t smem = (qn_stride + qr_stride + 4 * v_stride) * sizeof(float);
     helium_ds::ds_csa_attn_fwd_kernel<<<grid, 128, smem, ds_stream()>>>(
         q_nope, q_rope, k_nope, k_pe, v, sparse_idx, sparse_len, out, lse_out,
         n_q, total_kv, start_pos, n_heads, n_kv_heads, nope_dim, rope_dim, v_dim, index_topk, scale);
@@ -956,7 +974,10 @@ int32_t hsf_ds_csa_attn_bwd(
     if (n_q == 0) return 1;
 
     const dim3 grid(static_cast<unsigned>(n_q), static_cast<unsigned>(n_heads));
-    const size_t smem = static_cast<size_t>(nope_dim + rope_dim) * sizeof(float);
+    const size_t qn_stride = static_cast<size_t>((nope_dim + 3) & ~3);
+    const size_t qr_stride = static_cast<size_t>((rope_dim + 3) & ~3);
+    const size_t v_stride = static_cast<size_t>((v_dim + 3) & ~3);
+    const size_t smem = (5 * qn_stride + 5 * qr_stride + v_stride) * sizeof(float);
     helium_ds::ds_csa_attn_bwd_kernel<<<grid, 128, smem, ds_stream()>>>(
         q_nope, q_rope, k_nope, k_pe, v, out, lse, dout, sparse_idx, sparse_len,
         dq_nope, dq_rope, dk_nope, dk_pe, dv,
@@ -1122,6 +1143,31 @@ int32_t hsf_ds_rope_interleaved_merge(
     if (rows == 0) return 1;
     ds_rope_interleaved_merge_kernel<<<static_cast<unsigned>(rows), 256, 0, ds_stream()>>>(
         nope, rope, inv_freq, dst, n_heads, nope_dim, rope_dim, start_pos, inverse, acc);
+    return ds_status();
+}
+
+int32_t hsf_ds_v3_route(
+    const float* logits, const float* bias, int32_t* topk_idx, float* topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k, int32_t n_group, int32_t topk_group,
+    int32_t scoring, int32_t norm_topk_prob, float routed_scaling_factor) {
+    if (!logits || !topk_idx || !topk_weights || tokens < 0 || n_experts <= 0 || top_k <= 0
+        || top_k > n_experts || top_k > helium_ds::DS_MAX_TOPK || n_group <= 0
+        || (n_experts % n_group) != 0 || topk_group <= 0 || topk_group > n_group || n_group > 64) {
+        return -1;
+    }
+    if (!ds_has_device()) return 0;
+    if (tokens == 0) return 1;
+    const size_t smem = static_cast<size_t>(n_experts) * 2 * sizeof(float);
+    helium_ds::ds_v3_route_kernel<<<static_cast<unsigned>(tokens), 256, smem, ds_stream()>>>(
+        logits, bias, topk_idx, topk_weights, tokens, n_experts, top_k, n_group, topk_group,
+        scoring, norm_topk_prob, routed_scaling_factor);
+    return ds_status();
+}
+
+int32_t hsf_ds_argmax(const float* logits, int32_t* out_idx, int32_t vocab) {
+    if (!logits || !out_idx || vocab <= 0) return -1;
+    if (!ds_has_device()) return 0;
+    helium_ds::ds_argmax_kernel<<<1, 256, 0, ds_stream()>>>(logits, out_idx, vocab);
     return ds_status();
 }
 

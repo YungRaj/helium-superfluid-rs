@@ -253,6 +253,15 @@ int32_t hsf_ds_mhc_bwd_mix(
 int32_t hsf_ds_rope_interleaved_merge(
     const float* nope, const float* rope, const float* inv_freq, float* dst,
     int32_t n_tok, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t start_pos, int32_t inverse, int32_t acc);
+/* DeepSeek-V3 / Moonlight / GLM / Kimi group-limited MoE router:
+ * scoring: 0 = Sigmoid, 1 = Softmax; optional bias [n_experts] (NULL if unused).
+ * Writes topk_idx [tokens, top_k] and topk_weights [tokens, top_k] on device (zero D2H sync). */
+int32_t hsf_ds_v3_route(
+    const float* logits, const float* bias, int32_t* topk_idx, float* topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k, int32_t n_group, int32_t topk_group,
+    int32_t scoring, int32_t norm_topk_prob, float routed_scaling_factor);
+/* Greedy argmax over logits[vocab] -> *out_idx (tie-break lower index). */
+int32_t hsf_ds_argmax(const float* logits, int32_t* out_idx, int32_t vocab);
 
 #ifdef __cplusplus
 }

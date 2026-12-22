@@ -180,6 +180,12 @@ unsafe extern "C" {
         nope: *const f32, rope: *const f32, inv_freq: *const f32, dst: *mut f32,
         n_tok: i32, n_heads: i32, nope_dim: i32, rope_dim: i32, start_pos: i32, inverse: i32, acc: i32,
     ) -> i32;
+    pub fn hsf_ds_v3_route(
+        logits: *const f32, bias: *const f32, topk_idx: *mut i32, topk_weights: *mut f32,
+        tokens: i32, n_experts: i32, top_k: i32, n_group: i32, topk_group: i32,
+        scoring: i32, norm_topk_prob: i32, routed_scaling_factor: f32,
+    ) -> i32;
+    pub fn hsf_ds_argmax(logits: *const f32, out_idx: *mut i32, vocab: i32) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

@@ -24,19 +24,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const USAGE: &str = r#"helium moe — Qwen3-MoE & DeepSeek-V2/V3/V4 QLoRA / Inference (auto-detects deepseek_v2/v3/v4 dirs & .hsfq)
+pub const USAGE: &str = r#"helium moe — Qwen3-MoE, DeepSeek-V2/V3/V4, GLM-4.7/5 & Kimi-K2/K2.5/Moonlight QLoRA / Inference
 
 USAGE: helium moe <command> [flags]
 
 COMMANDS
   fixture   --out <dir> [--variant 0|1] [--deepseek | --deepseek-v2-lite | --deepseek-v4] [--seed N]   tiny random Qwen3-MoE or DeepSeek + tokenizer
   convert   --model <hf_dir> --out <model.hsfq> [--quant nf4|mxfp4] [--format nf4|mxfp4|bf16|f32] [--jobs N]
-            HF safetensors -> Helium quantized (.hsfq) file (auto-detects Qwen3/Dense/DeepSeek-V3/V4)
+            HF safetensors -> Helium quantized (.hsfq) file (auto-detects Qwen3/Dense/DeepSeek/GLM/Kimi)
             --hf-repo <org/repo> [--revision main] --out <model.hsfq> [--quant nf4|mxfp4] [--download-dir d] [--keep 3] [--dl-jobs 3]
             [--jobs N] [--keep-shards] [--plan-only]   stream: download shards with curl, convert as they arrive,
             delete consumed shards (peak disk ~ .hsfq + a few shards; HF_TOKEN honoured)
   inspect   --model <model.hsfq>   display .hsfq metadata, quant format (nf4/mxfp4/bf16/f32), architecture and size
-  plan      [--model | --preset] <hf_dir|config.json|model.hsfq|30b|235b|deepseek-v3|deepseek-v4-pro|deepseek-v4-flash|...>
+  plan      [--model | --preset] <hf_dir|config.json|model.hsfq|30b|235b|deepseek-v3|deepseek-v4-flash|glm-4.7-flash|glm-5|glm-5.3|moonlight-16b|kimi-k2|kimi-k2.5|...>
             [--quant nf4|mxfp4] [--batch 1] [--seq 2048] [--devices 0,1] [--split a,b] [--gpu-mem-gb 80[,80]]  per-device memory estimate (no GPU needed)
   eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
   generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
@@ -224,20 +224,29 @@ pub fn cmd_moe(argv: &[String]) -> Result<(), String> {
 
 // ------------------------------------------------------------------------------------------------ fixture / convert / plan
 
-/// Return the DeepSeek `model_type` if `path` is a DeepSeek-V2/V3/V4 HF directory or `.hsfq` file.
+/// Return the MLA+MoE / DeepSeek `model_type` if `path` is a DeepSeek-V2/V3/V4, GLM-4.7/5, or Kimi-K2/K2.5/Moonlight
+/// HF directory or `.hsfq` file.
 pub fn detect_deepseek_kind(path: &Path) -> Option<String> {
+    let is_supported = |mt: &str| {
+        helium_moe::deepseek::is_mla_moe_model_type(mt) || matches!(mt, "deepseek_v4" | "deepseek_v41")
+    };
     if path.is_dir() {
         let cfg_path = path.join("config.json");
         let text = std::fs::read_to_string(&cfg_path).ok()?;
         let v = helium_core::json::parse_json(&text).ok()?;
-        let mt = v.get("model_type").and_then(|x| x.as_str())?;
-        if matches!(mt, "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v41") {
+        let mt = v.get("model_type").and_then(|x| x.as_str()).unwrap_or("");
+        if is_supported(mt) {
             return Some(mt.to_string());
+        }
+        if let Some(inner) = v.get("text_config").and_then(|tc| tc.get("model_type")).and_then(|x| x.as_str()) {
+            if is_supported(inner) {
+                return Some(if !mt.is_empty() { mt.to_string() } else { inner.to_string() });
+            }
         }
         None
     } else {
         let mt = helium_moe::deepseek_gpu::detect_hsfq_model_type(path)?;
-        if matches!(mt.as_str(), "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v41") {
+        if is_supported(&mt) {
             Some(mt)
         } else {
             None
@@ -296,6 +305,9 @@ pub fn write_deepseek_fixture(dir: &Path, v2_lite: bool, seed: u64) -> Result<()
         rope_mscale_all_dim: 0.0,
         max_position_embeddings: 1024,
         tie_word_embeddings: false,
+        index_head_dim: 0,
+        index_n_heads: 0,
+        index_topk: 0,
     };
     if v2_lite {
         cfg.model_type = "deepseek_v2".into();
@@ -365,7 +377,7 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
     println!("[moe convert] wrote {} ({:.2} GB, {}) in {:.1}s", out.display(), n as f64 / 1e9, fmt.name(), t.elapsed().as_secs_f64());
     if !a.has("--no-copy-tokenizer") {
         let od = model_aux_dir(&out);
-        for f in ["tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"] {
+        for f in ["tokenizer.json", "tiktoken.model", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"] {
             let (s, d) = (src.join(f), od.join(f));
             if s.is_file() && !d.exists() {
                 std::fs::copy(&s, &d).map_err(|e| format!("copy {f}: {e}"))?;
@@ -586,6 +598,53 @@ fn cmd_plan(a: &Args) -> Result<(), String> {
         return Ok(());
     }
 
+    // MLA+MoE (DeepSeek-V2/V3/R1, GLM-4.7-Flash, GLM-5/5.3, Moonlight-16B, Kimi-K2/K2.5) planning path
+    let v3_cfg = plan::deepseek_preset_config(&model_arg).or_else(|| {
+        let p = Path::new(&model_arg);
+        if p.is_dir() {
+            helium_moe::deepseek::DeepSeekV3Config::from_file(&p.join("config.json")).ok()
+        } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+            helium_moe::deepseek::DeepSeekV3Config::from_file(p).ok()
+        } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("hsfq") {
+            match helium_moe::deepseek_gpu::inspect_deepseek_hsfq(p).ok()?.kind {
+                helium_moe::deepseek_gpu::DeepSeekHsfqKind::V3(c) => Some(c),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    if let Some(cfg) = v3_cfg {
+        let batch: usize = a.num("--batch", 1)?;
+        let seq: usize = a.num("--seq", 2048)?;
+        let devices = a.list("--devices")?.unwrap_or_else(|| vec![0]);
+        let mems: Vec<f64> = a
+            .get("--gpu-mem-gb")
+            .unwrap_or_else(|| "80".into())
+            .split(',')
+            .map(|s| s.trim().parse::<f64>().map_err(|_| format!("--gpu-mem-gb: bad value '{s}'")))
+            .collect::<Result<_, _>>()?;
+        let caps: Vec<u64> = (0..devices.len())
+            .map(|i| (mems[i.min(mems.len() - 1)] * (1u64 << 30) as f64) as u64)
+            .collect();
+        let split = match a.list("--split")? {
+            Some(s) => s,
+            None => match plan::deepseek_auto_split(&cfg, batch, seq, &caps) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("auto split failed: {e}");
+                    let l = cfg.num_hidden_layers;
+                    let n = devices.len();
+                    (0..n).map(|i| l / n + usize::from(i < l % n)).collect()
+                }
+            },
+        };
+        let est = plan::deepseek_estimate(&cfg, batch, seq, &devices, &split)?;
+        println!("quant: {} ({:.2} bpw)", quant.name(), quant.bits_per_weight());
+        print!("{}", plan::deepseek_format_report(&cfg, batch, seq, &est));
+        return Ok(());
+    }
+
     let cfg = match plan::preset_config_json(&model_arg) {
         Some(json) => helium_moe::Qwen3MoeConfig::from_json_str(&json)?,
         None => model_config(Path::new(&model_arg))?,
@@ -798,10 +857,16 @@ fn load_deepseek_bundle_with_options(
     let mut tmpl = chat::ChatTemplate::from_dir(&tdir)
         .or_else(|_| chat::ChatTemplate::from_dir(&aux))
         .unwrap_or_default();
-    let kind = detect_deepseek_kind(&o.model).ok_or_else(|| format!("{} is not a DeepSeek checkpoint", o.model.display()))?;
+    let kind = detect_deepseek_kind(&o.model).ok_or_else(|| format!("{} is not a DeepSeek/GLM/Kimi MLA checkpoint", o.model.display()))?;
     let is_v4 = matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
-    if is_v4 && tmpl.source == "builtin qwen3" {
-        tmpl = chat::ChatTemplate::deepseek_v4();
+    if tmpl.source == "builtin qwen3" {
+        match kind.as_str() {
+            "deepseek_v4" | "deepseek_v41" => tmpl = chat::ChatTemplate::deepseek_v4(),
+            "glm4_moe_lite" | "glm_moe_dsa" => tmpl = chat::ChatTemplate::glm(),
+            "kimi_k2" => tmpl = chat::ChatTemplate::kimi(false),
+            "kimi_k25" => tmpl = chat::ChatTemplate::kimi(true),
+            _ => {}
+        }
     }
     let use_runner = !o.model.is_dir() || !adapters.is_empty() || o.backend == "cuda" || o.devices.len() > 1;
     let model = if !use_runner {
@@ -854,6 +919,9 @@ fn load_deepseek_bundle_with_options(
         ));
     }
     let mut stops = chat::stop_ids(&tok, Some(&aux), &[]);
+    if tdir != aux {
+        stops.extend(chat::stop_ids(&tok, Some(&tdir), &[]));
+    }
     for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
         if let Some(id) = tok.token_id(s) {
             if !stops.contains(&id) {
@@ -1360,12 +1428,19 @@ fn load_deepseek_tok_tmpl_stops(
         .unwrap_or_default();
     if tmpl.source == "builtin qwen3" {
         if let Some(kind) = detect_deepseek_kind(&o.model) {
-            if matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41") {
-                tmpl = chat::ChatTemplate::deepseek_v4();
+            match kind.as_str() {
+                "deepseek_v4" | "deepseek_v41" => tmpl = chat::ChatTemplate::deepseek_v4(),
+                "glm4_moe_lite" | "glm_moe_dsa" => tmpl = chat::ChatTemplate::glm(),
+                "kimi_k2" => tmpl = chat::ChatTemplate::kimi(false),
+                "kimi_k25" => tmpl = chat::ChatTemplate::kimi(true),
+                _ => {}
             }
         }
     }
     let mut stops = chat::stop_ids(&tok, Some(&aux), &[]);
+    if tdir != aux {
+        stops.extend(chat::stop_ids(&tok, Some(&tdir), &[]));
+    }
     for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
         if let Some(id) = tok.token_id(s) {
             if !stops.contains(&id) {

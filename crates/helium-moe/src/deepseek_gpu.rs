@@ -527,71 +527,6 @@ pub fn inspect_deepseek_hsfq(path: &Path) -> Result<DeepSeekHsfqInfo, String> {
 
 // ----------------------------------------------------------------------------------------------- .hsfq Conversion
 
-enum HsfqEntry {
-    Linear(String, Linear),
-    F32(String, Vec<usize>, Vec<f32>),
-    Bf16(String, Vec<usize>, Vec<u16>),
-    #[allow(dead_code)]
-    I64(String, Vec<usize>, Vec<i64>),
-}
-
-fn write_hsfq_entries(
-    out: &Path,
-    entries: &[HsfqEntry],
-    meta: &BTreeMap<String, String>,
-) -> Result<u64, String> {
-    let mut plan: Vec<(String, Dtype, Vec<usize>)> = Vec::new();
-    for e in entries {
-        match e {
-            HsfqEntry::Linear(name, l) => match &l.w {
-                WeightStore::Nf4(_) => {
-                    plan.push((format!("{name}.nf4"), Dtype::U8, vec![l.out_dim, l.in_dim / 2]));
-                    plan.push((
-                        format!("{name}.absmax"),
-                        Dtype::F32,
-                        vec![l.out_dim, l.in_dim / NF4_BLOCK],
-                    ));
-                }
-                WeightStore::MxFp4(_) => {
-                    plan.push((format!("{name}.mxfp4"), Dtype::U8, vec![l.out_dim, l.in_dim / 2]));
-                    plan.push((
-                        format!("{name}.e8m0"),
-                        Dtype::U8,
-                        vec![l.out_dim, l.in_dim / MXFP4_BLOCK],
-                    ));
-                }
-                WeightStore::Bf16(_) => plan.push((name.clone(), Dtype::BF16, vec![l.out_dim, l.in_dim])),
-                WeightStore::F32(_) => plan.push((name.clone(), Dtype::F32, vec![l.out_dim, l.in_dim])),
-            },
-            HsfqEntry::F32(name, shape, _) => plan.push((name.clone(), Dtype::F32, shape.clone())),
-            HsfqEntry::Bf16(name, shape, _) => plan.push((name.clone(), Dtype::BF16, shape.clone())),
-            HsfqEntry::I64(name, shape, _) => plan.push((name.clone(), Dtype::I64, shape.clone())),
-        }
-    }
-    let mut w = StWriter::create(out, plan, meta)?;
-    for e in entries {
-        match e {
-            HsfqEntry::Linear(name, l) => match &l.w {
-                WeightStore::Nf4(q) => {
-                    w.write(&format!("{name}.nf4"), &q.codes)?;
-                    w.write_f32(&format!("{name}.absmax"), &q.absmax)?;
-                }
-                WeightStore::MxFp4(q) => {
-                    w.write(&format!("{name}.mxfp4"), &q.codes)?;
-                    w.write(&format!("{name}.e8m0"), &q.scales)?;
-                }
-                WeightStore::Bf16(b) => w.write_u16(name, b)?,
-                WeightStore::F32(f) => w.write_f32(name, f)?,
-            },
-            HsfqEntry::F32(name, _, v) => w.write_f32(name, v)?,
-            HsfqEntry::Bf16(name, _, v) => w.write_u16(name, v)?,
-            HsfqEntry::I64(name, _, v) => w.write_i64(name, v)?,
-        }
-    }
-    w.finish()?;
-    Ok(std::fs::metadata(out).map_err(|e| e.to_string())?.len())
-}
-
 fn to_bf16_vec(v: &[f32]) -> Vec<u16> {
     v.iter().map(|&x| f32_to_bf16(x)).collect()
 }
@@ -610,10 +545,21 @@ fn quantize_deepseek_linear(w: &[f32], out: usize, inp: usize, fmt: LinearFormat
     Linear::from_f32(w, out, inp, eff)
 }
 
-/// Convert a HuggingFace DeepSeek-V3 / V2 checkpoint directory to a quantized `.hsfq` file (NF4 or MXFP4).
+/// Convert a HuggingFace MLA+MoE checkpoint directory (DeepSeek-V2/V3/R1, GLM-4.7-Flash, GLM-5/5.3,
+/// Kimi-K2, Kimi-K2.5, Moonlight-16B) to a quantized `.hsfq` file (NF4 or MXFP4).
+///
+/// Streams tensor-by-tensor directly from safetensors (peak RAM is one tensor) so 30B–1T checkpoints
+/// convert cleanly without materializing FP32 weights in host RAM. Transparently handles BF16/F16/F32,
+/// FP8 E4M3FN block-128 (`weight_scale_inv`), `compressed-tensors` INT4 (`weight_packed` + `weight_scale`),
+/// native MXFP4 lossless raw copy, and multimodal `language_model.` tensor prefixes (`kimi_k25`).
 pub fn convert_deepseek_v3_to_hsfq(src_dir: &Path, out: &Path, fmt: LinearFormat) -> Result<u64, String> {
-    let model = DeepSeekV3Model::load_hf_dir(src_dir)?;
-    let cfg = &model.cfg;
+    let cfg = DeepSeekV3Config::from_file(&src_dir.join("config.json"))?;
+    let st = StCollection::open_dir(src_dir)?;
+    let root_pfx = if st.has("language_model.model.embed_tokens.weight") {
+        "language_model."
+    } else {
+        ""
+    };
     let h = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
     let qk_d = cfg.qk_head_dim();
@@ -621,141 +567,112 @@ pub fn convert_deepseek_v3_to_hsfq(src_dir: &Path, out: &Path, fmt: LinearFormat
     let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
     let o_in = nh * cfg.v_head_dim;
 
-    let mut entries = Vec::new();
-    entries.push(HsfqEntry::Bf16(
-        "model.embed_tokens.weight".into(),
-        vec![cfg.vocab_size, h],
-        to_bf16_vec(&model.embed_tokens),
-    ));
+    enum Task {
+        Linear { dst: String, src: String, out: usize, inp: usize, eff: LinearFormat },
+        F32 { dst: String, src: String },
+        F32Vec { dst: String, data: Vec<f32> },
+        Bf16 { dst: String, src: String },
+    }
 
-    for (li, layer) in model.layers.iter().enumerate() {
-        let p = format!("model.layers.{li}");
-        entries.push(HsfqEntry::F32(
-            format!("{p}.input_layernorm.weight"),
-            vec![h],
-            layer.input_layernorm.clone(),
-        ));
-        match &layer.self_attn.q_path {
-            MlaQProj::Lora {
-                q_a_proj,
-                q_a_layernorm,
-                q_b_proj,
-                q_lora_rank,
-            } => {
-                entries.push(HsfqEntry::Linear(
-                    format!("{p}.self_attn.q_a_proj.weight"),
-                    Linear::from_f32(q_a_proj, *q_lora_rank, h, fmt)?,
-                ));
-                entries.push(HsfqEntry::F32(
-                    format!("{p}.self_attn.q_a_layernorm.weight"),
-                    vec![*q_lora_rank],
-                    q_a_layernorm.clone(),
-                ));
-                entries.push(HsfqEntry::Linear(
-                    format!("{p}.self_attn.q_b_proj.weight"),
-                    Linear::from_f32(q_b_proj, nh * qk_d, *q_lora_rank, fmt)?,
-                ));
+    let mut plan: Vec<(String, Dtype, Vec<usize>)> = Vec::new();
+    let mut tasks: Vec<Task> = Vec::new();
+
+    let push_lin = |plan: &mut Vec<(String, Dtype, Vec<usize>)>,
+                    tasks: &mut Vec<Task>,
+                    dst: String,
+                    src: String,
+                    out_d: usize,
+                    in_d: usize,
+                    req_fmt: LinearFormat| {
+        let eff = effective_v4_linear_fmt(out_d, in_d, req_fmt);
+        match eff {
+            LinearFormat::Nf4 => {
+                plan.push((format!("{dst}.nf4"), Dtype::U8, vec![out_d, in_d / 2]));
+                plan.push((format!("{dst}.absmax"), Dtype::F32, vec![out_d, in_d / NF4_BLOCK]));
             }
-            MlaQProj::Direct { q_proj } => {
-                entries.push(HsfqEntry::Linear(
-                    format!("{p}.self_attn.q_proj.weight"),
-                    Linear::from_f32(q_proj, nh * qk_d, h, fmt)?,
-                ));
+            LinearFormat::MxFp4 => {
+                plan.push((format!("{dst}.mxfp4"), Dtype::U8, vec![out_d, in_d / 2]));
+                plan.push((format!("{dst}.e8m0"), Dtype::U8, vec![out_d, in_d / MXFP4_BLOCK]));
             }
+            LinearFormat::Bf16 => plan.push((dst.clone(), Dtype::BF16, vec![out_d, in_d])),
+            LinearFormat::F32 => plan.push((dst.clone(), Dtype::F32, vec![out_d, in_d])),
         }
-        entries.push(HsfqEntry::Linear(
-            format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
-            Linear::from_f32(&layer.self_attn.kv_a_proj_with_mqa, kv_a_out, h, fmt)?,
-        ));
-        entries.push(HsfqEntry::F32(
-            format!("{p}.self_attn.kv_a_layernorm.weight"),
-            vec![cfg.kv_lora_rank],
-            layer.self_attn.kv_a_layernorm.clone(),
-        ));
-        entries.push(HsfqEntry::Linear(
-            format!("{p}.self_attn.kv_b_proj.weight"),
-            Linear::from_f32(&layer.self_attn.kv_b_proj, kv_b_out, cfg.kv_lora_rank, fmt)?,
-        ));
-        entries.push(HsfqEntry::Linear(
-            format!("{p}.self_attn.o_proj.weight"),
-            Linear::from_f32(&layer.self_attn.o_proj, h, o_in, fmt)?,
-        ));
-        entries.push(HsfqEntry::F32(
-            format!("{p}.post_attention_layernorm.weight"),
-            vec![h],
-            layer.post_attention_layernorm.clone(),
-        ));
+        tasks.push(Task::Linear { dst, src, out: out_d, inp: in_d, eff });
+    };
+    let push_f32 = |plan: &mut Vec<(String, Dtype, Vec<usize>)>, tasks: &mut Vec<Task>, dst: String, src: String, shape: Vec<usize>| {
+        plan.push((dst.clone(), Dtype::F32, shape));
+        tasks.push(Task::F32 { dst, src });
+    };
+    let push_bf16 = |plan: &mut Vec<(String, Dtype, Vec<usize>)>, tasks: &mut Vec<Task>, dst: String, src: String, shape: Vec<usize>| {
+        plan.push((dst.clone(), Dtype::BF16, shape));
+        tasks.push(Task::Bf16 { dst, src });
+    };
 
-        match &layer.ffn {
-            DeepSeekFfn::Dense(mlp) => {
-                let im = mlp.intermediate_size;
-                entries.push(HsfqEntry::Linear(
-                    format!("{p}.mlp.gate_proj.weight"),
-                    Linear::from_f32(&mlp.gate_proj, im, h, fmt)?,
-                ));
-                entries.push(HsfqEntry::Linear(
-                    format!("{p}.mlp.up_proj.weight"),
-                    Linear::from_f32(&mlp.up_proj, im, h, fmt)?,
-                ));
-                entries.push(HsfqEntry::Linear(
-                    format!("{p}.mlp.down_proj.weight"),
-                    Linear::from_f32(&mlp.down_proj, h, im, fmt)?,
-                ));
+    push_bf16(
+        &mut plan,
+        &mut tasks,
+        "model.embed_tokens.weight".into(),
+        format!("{root_pfx}model.embed_tokens.weight"),
+        vec![cfg.vocab_size, h],
+    );
+
+    for li in 0..cfg.num_hidden_layers {
+        let p = format!("model.layers.{li}");
+        let sp = format!("{root_pfx}model.layers.{li}");
+
+        push_f32(&mut plan, &mut tasks, format!("{p}.input_layernorm.weight"), format!("{sp}.input_layernorm.weight"), vec![h]);
+        if let Some(qr) = cfg.q_lora_rank {
+            push_lin(&mut plan, &mut tasks, format!("{p}.self_attn.q_a_proj.weight"), format!("{sp}.self_attn.q_a_proj.weight"), qr, h, fmt);
+            push_f32(&mut plan, &mut tasks, format!("{p}.self_attn.q_a_layernorm.weight"), format!("{sp}.self_attn.q_a_layernorm.weight"), vec![qr]);
+            push_lin(&mut plan, &mut tasks, format!("{p}.self_attn.q_b_proj.weight"), format!("{sp}.self_attn.q_b_proj.weight"), nh * qk_d, qr, fmt);
+        } else {
+            push_lin(&mut plan, &mut tasks, format!("{p}.self_attn.q_proj.weight"), format!("{sp}.self_attn.q_proj.weight"), nh * qk_d, h, fmt);
+        }
+        push_lin(&mut plan, &mut tasks, format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), format!("{sp}.self_attn.kv_a_proj_with_mqa.weight"), kv_a_out, h, fmt);
+        push_f32(&mut plan, &mut tasks, format!("{p}.self_attn.kv_a_layernorm.weight"), format!("{sp}.self_attn.kv_a_layernorm.weight"), vec![cfg.kv_lora_rank]);
+        push_lin(&mut plan, &mut tasks, format!("{p}.self_attn.kv_b_proj.weight"), format!("{sp}.self_attn.kv_b_proj.weight"), kv_b_out, cfg.kv_lora_rank, fmt);
+        push_lin(&mut plan, &mut tasks, format!("{p}.self_attn.o_proj.weight"), format!("{sp}.self_attn.o_proj.weight"), h, o_in, fmt);
+        push_f32(&mut plan, &mut tasks, format!("{p}.post_attention_layernorm.weight"), format!("{sp}.post_attention_layernorm.weight"), vec![h]);
+
+        if !cfg.is_moe_layer(li) {
+            let im = cfg.intermediate_size;
+            push_lin(&mut plan, &mut tasks, format!("{p}.mlp.gate_proj.weight"), format!("{sp}.mlp.gate_proj.weight"), im, h, fmt);
+            push_lin(&mut plan, &mut tasks, format!("{p}.mlp.up_proj.weight"), format!("{sp}.mlp.up_proj.weight"), im, h, fmt);
+            push_lin(&mut plan, &mut tasks, format!("{p}.mlp.down_proj.weight"), format!("{sp}.mlp.down_proj.weight"), h, im, fmt);
+        } else {
+            let n_exp = cfg.n_routed_experts;
+            let im = cfg.moe_intermediate_size;
+            push_bf16(&mut plan, &mut tasks, format!("{p}.mlp.gate.weight"), format!("{sp}.mlp.gate.weight"), vec![n_exp, h]);
+            let bias_src = format!("{sp}.mlp.gate.e_score_correction_bias");
+            if st.has(&bias_src) {
+                push_f32(&mut plan, &mut tasks, format!("{p}.mlp.gate.e_score_correction_bias"), bias_src, vec![n_exp]);
+            } else {
+                let dst = format!("{p}.mlp.gate.e_score_correction_bias");
+                plan.push((dst.clone(), Dtype::F32, vec![n_exp]));
+                tasks.push(Task::F32Vec { dst, data: vec![0.0; n_exp] });
             }
-            DeepSeekFfn::Moe(moe) => {
-                entries.push(HsfqEntry::Bf16(
-                    format!("{p}.mlp.gate.weight"),
-                    vec![moe.n_routed_experts, h],
-                    to_bf16_vec(&moe.gate_weight),
-                ));
-                if let Some(ref b) = moe.e_score_correction_bias {
-                    entries.push(HsfqEntry::F32(
-                        format!("{p}.mlp.gate.e_score_correction_bias"),
-                        vec![moe.n_routed_experts],
-                        b.clone(),
-                    ));
-                }
-                if let Some(ref sh) = moe.shared_experts {
-                    let sim = sh.intermediate_size;
-                    entries.push(HsfqEntry::Linear(
-                        format!("{p}.mlp.shared_experts.gate_proj.weight"),
-                        Linear::from_f32(&sh.gate_proj, sim, h, fmt)?,
-                    ));
-                    entries.push(HsfqEntry::Linear(
-                        format!("{p}.mlp.shared_experts.up_proj.weight"),
-                        Linear::from_f32(&sh.up_proj, sim, h, fmt)?,
-                    ));
-                    entries.push(HsfqEntry::Linear(
-                        format!("{p}.mlp.shared_experts.down_proj.weight"),
-                        Linear::from_f32(&sh.down_proj, h, sim, fmt)?,
-                    ));
-                }
-                for (ei, ex) in moe.experts.iter().enumerate() {
-                    let im = ex.intermediate_size;
-                    entries.push(HsfqEntry::Linear(
-                        format!("{p}.mlp.experts.{ei}.gate_proj.weight"),
-                        Linear::from_f32(&ex.gate_proj, im, h, fmt)?,
-                    ));
-                    entries.push(HsfqEntry::Linear(
-                        format!("{p}.mlp.experts.{ei}.up_proj.weight"),
-                        Linear::from_f32(&ex.up_proj, im, h, fmt)?,
-                    ));
-                    entries.push(HsfqEntry::Linear(
-                        format!("{p}.mlp.experts.{ei}.down_proj.weight"),
-                        Linear::from_f32(&ex.down_proj, h, im, fmt)?,
-                    ));
-                }
+            if cfg.n_shared_experts > 0 {
+                let sim = cfg.n_shared_experts * im;
+                push_lin(&mut plan, &mut tasks, format!("{p}.mlp.shared_experts.gate_proj.weight"), format!("{sp}.mlp.shared_experts.gate_proj.weight"), sim, h, fmt);
+                push_lin(&mut plan, &mut tasks, format!("{p}.mlp.shared_experts.up_proj.weight"), format!("{sp}.mlp.shared_experts.up_proj.weight"), sim, h, fmt);
+                push_lin(&mut plan, &mut tasks, format!("{p}.mlp.shared_experts.down_proj.weight"), format!("{sp}.mlp.shared_experts.down_proj.weight"), h, sim, fmt);
+            }
+            for ei in 0..n_exp {
+                push_lin(&mut plan, &mut tasks, format!("{p}.mlp.experts.{ei}.gate_proj.weight"), format!("{sp}.mlp.experts.{ei}.gate_proj.weight"), im, h, fmt);
+                push_lin(&mut plan, &mut tasks, format!("{p}.mlp.experts.{ei}.up_proj.weight"), format!("{sp}.mlp.experts.{ei}.up_proj.weight"), im, h, fmt);
+                push_lin(&mut plan, &mut tasks, format!("{p}.mlp.experts.{ei}.down_proj.weight"), format!("{sp}.mlp.experts.{ei}.down_proj.weight"), h, im, fmt);
             }
         }
     }
 
-    entries.push(HsfqEntry::F32("model.norm.weight".into(), vec![h], model.norm.clone()));
+    push_f32(&mut plan, &mut tasks, "model.norm.weight".into(), format!("{root_pfx}model.norm.weight"), vec![h]);
     if !cfg.tie_word_embeddings {
-        entries.push(HsfqEntry::Bf16(
-            "lm_head.weight".into(),
-            vec![cfg.vocab_size, h],
-            to_bf16_vec(&model.lm_head),
-        ));
+        let head_src = if st.has(&format!("{root_pfx}lm_head.weight")) {
+            format!("{root_pfx}lm_head.weight")
+        } else {
+            "lm_head.weight".into()
+        };
+        push_bf16(&mut plan, &mut tasks, "lm_head.weight".into(), head_src, vec![cfg.vocab_size, h]);
     }
 
     let mut meta = BTreeMap::new();
@@ -764,7 +681,64 @@ pub fn convert_deepseek_v3_to_hsfq(src_dir: &Path, out: &Path, fmt: LinearFormat
     meta.insert("model_type".into(), cfg.model_type.clone());
     meta.insert("linear_format".into(), fmt.name().into());
     meta.insert("config_json".into(), cfg.to_json());
-    write_hsfq_entries(out, &entries, &meta)
+    let mut w = StWriter::create(out, plan, &meta)?;
+
+    let mut raw_copied = 0usize;
+    let total_tasks = tasks.len();
+    for (ti, task) in tasks.into_iter().enumerate() {
+        if ti > 0 && ti % 4000 == 0 {
+            eprintln!("[convert-v3] {ti}/{total_tasks} tensors written ({raw_copied} raw MXFP4)...");
+        }
+        match task {
+            Task::Linear { dst, src, out: out_d, inp: in_d, eff } => {
+                if eff == LinearFormat::MxFp4 {
+                    if let Some((codes, scales)) = st.read_mxfp4_raw(&src, out_d, in_d)? {
+                        w.write(&format!("{dst}.mxfp4"), &codes)?;
+                        w.write(&format!("{dst}.e8m0"), &scales)?;
+                        raw_copied += 1;
+                        continue;
+                    }
+                }
+                let data = st.read_f32_linear(&src, out_d, in_d)?;
+                let lin = Linear::from_f32(&data, out_d, in_d, eff)?;
+                match lin.w {
+                    WeightStore::Nf4(q) => {
+                        w.write(&format!("{dst}.nf4"), &q.codes)?;
+                        w.write_f32(&format!("{dst}.absmax"), &q.absmax)?;
+                    }
+                    WeightStore::MxFp4(q) => {
+                        w.write(&format!("{dst}.mxfp4"), &q.codes)?;
+                        w.write(&format!("{dst}.e8m0"), &q.scales)?;
+                    }
+                    WeightStore::Bf16(b) => w.write_u16(&dst, &b)?,
+                    WeightStore::F32(f) => w.write_f32(&dst, &f)?,
+                }
+            }
+            Task::F32 { dst, src } => {
+                let v = st.file_of(&src)?.read_f32(&src)?;
+                w.write_f32(&dst, &v)?;
+            }
+            Task::F32Vec { dst, data } => {
+                w.write_f32(&dst, &data)?;
+            }
+            Task::Bf16 { dst, src } => {
+                let f = st.file_of(&src)?;
+                let info = f.info(&src).unwrap().clone();
+                if info.dtype == Dtype::BF16 {
+                    let raw = f.read_bytes(&src)?;
+                    w.write(&dst, &raw)?;
+                } else {
+                    let v = f.read_f32(&src)?;
+                    w.write_u16(&dst, &to_bf16_vec(&v))?;
+                }
+            }
+        }
+    }
+    w.finish()?;
+    if total_tasks > 1000 {
+        eprintln!("[convert-v3] done: {total_tasks} tensors ({raw_copied} raw MXFP4 lossless copies)");
+    }
+    Ok(std::fs::metadata(out).map_err(|e| e.to_string())?.len())
 }
 
 fn effective_v4_linear_fmt(out: usize, inp: usize, fmt: LinearFormat) -> LinearFormat {
@@ -1186,7 +1160,12 @@ impl DevLinear {
             DevStorage::Nf4 { codes, scales } => be.nf4_fwd(dx, *codes, *scales, dy, m, self.in_dim, self.out_dim, false),
             DevStorage::MxFp4 { codes, scales } => be.mxfp4_fwd(dx, *codes, *scales, dy, m, self.in_dim, self.out_dim, false),
             DevStorage::Bf16 { w } => be.lm_logits(dx, *w, dy, bf16_sc, m, self.in_dim, self.out_dim),
-            DevStorage::F32(_) => Err("forward_dev called on host F32 DevLinear".into()),
+            DevStorage::F32(w) => {
+                let x: Vec<f32> = download(be, dx, m * self.in_dim)?;
+                let mut y = vec![0.0f32; m * self.out_dim];
+                sgemm(false, true, m, self.out_dim, self.in_dim, 1.0, &x, w, 0.0, &mut y);
+                upload(be, dy, &y)
+            }
         }
     }
 
@@ -1195,7 +1174,16 @@ impl DevLinear {
             DevStorage::Nf4 { codes, scales } => be.nf4_bwd(d_dy, *codes, *scales, d_dx, m, self.in_dim, self.out_dim, acc),
             DevStorage::MxFp4 { codes, scales } => be.mxfp4_bwd(d_dy, *codes, *scales, d_dx, m, self.in_dim, self.out_dim, acc),
             DevStorage::Bf16 { w } => be.lm_dx(d_dy, *w, d_dx, bf16_sc, m, self.in_dim, self.out_dim, acc),
-            DevStorage::F32(_) => Err("backward_dx_dev called on host F32 DevLinear".into()),
+            DevStorage::F32(w) => {
+                let dy_h: Vec<f32> = download(be, d_dy, m * self.out_dim)?;
+                let mut dx_h = if acc {
+                    download(be, d_dx, m * self.in_dim)?
+                } else {
+                    vec![0.0f32; m * self.in_dim]
+                };
+                sgemm(false, false, m, self.in_dim, self.out_dim, 1.0, &dy_h, w, if acc { 1.0 } else { 0.0 }, &mut dx_h);
+                upload(be, d_dx, &dx_h)
+            }
         }
     }
 
@@ -1544,13 +1532,6 @@ impl<'a, B: Backend> DevArena<'a, B> {
         self.ptrs.push(p);
         Ok(p)
     }
-    fn alloc_zeroed<T: Pod>(&mut self, n: usize) -> BResult<DPtr> {
-        let bytes = (n * std::mem::size_of::<T>()).max(4);
-        let p = self.be.alloc(bytes)?;
-        self.ptrs.push(p);
-        self.be.memset0(p, bytes)?;
-        Ok(p)
-    }
     fn upload_slice<T: Pod>(&mut self, data: &[T]) -> BResult<DPtr> {
         let p = self.alloc_typed::<T>(data.len())?;
         if !data.is_empty() {
@@ -1861,10 +1842,6 @@ impl DevMlp {
         Ok((y, dx))
     }
 
-    fn forward<B: Backend>(&self, be: &B, sc: &mut DevScratch, x: &[f32], n_tok: usize) -> BResult<Vec<f32>> {
-        self.forward_clamped(be, sc, x, n_tok, 0.0)
-    }
-
     fn forward_clamped<B: Backend>(&self, be: &B, sc: &mut DevScratch, x: &[f32], n_tok: usize, lim: f32) -> BResult<Vec<f32>> {
         if n_tok == 0 {
             return Ok(Vec::new());
@@ -1892,10 +1869,6 @@ impl DevMlp {
             }
         }
         self.down_proj.forward(be, sc, &g, n_tok)
-    }
-
-    fn backward<B: Backend>(&self, be: &B, sc: &mut DevScratch, x: &[f32], dout: &[f32], n_tok: usize, dx: &mut [f32]) -> BResult {
-        self.backward_clamped(be, sc, x, dout, n_tok, 0.0, dx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1964,14 +1937,6 @@ impl AdamState {
             let vh = v[i] / bc2;
             p[i] -= lr * (mh / (vh.sqrt() + eps) + wd * p[i]);
         }
-    }
-}
-
-fn rope_cs_simple(inv: &[f32], pos: usize, cos: &mut [f32], sin: &mut [f32]) {
-    for (i, &f) in inv.iter().enumerate() {
-        let a = (pos as f64) * (f as f64);
-        cos[i] = a.cos() as f32;
-        sin[i] = a.sin() as f32;
     }
 }
 
@@ -2555,7 +2520,7 @@ fn load_v4_lora_file(path: &Path, cfg: &DeepSeekV4Config) -> Result<DeepSeekV4Lo
 enum DevMlaQ {
     Lora {
         q_a: DevLinear,
-        q_a_norm: Vec<f32>,
+        d_q_a_norm: DPtr,
         q_b: DevLinear,
         q_lora_rank: usize,
     },
@@ -2567,7 +2532,7 @@ enum DevMlaQ {
 enum DevV3Ffn {
     Dense(DevMlp),
     Moe {
-        gate_weight: Vec<f32>,
+        gate_weight: DevLinear,
         e_score_correction_bias: Option<Vec<f32>>,
         shared_experts: Option<DevMlp>,
         experts: Vec<DevMlp>,
@@ -2575,14 +2540,125 @@ enum DevV3Ffn {
 }
 
 struct DevV3Layer {
-    input_layernorm: Vec<f32>,
+    d_input_ln: DPtr,
     q_path: DevMlaQ,
     kv_a_proj: DevLinear,
-    kv_a_norm: Vec<f32>,
+    d_kv_a_norm: DPtr,
     kv_b_proj: DevLinear,
     o_proj: DevLinear,
-    post_attention_layernorm: Vec<f32>,
+    d_post_ln: DPtr,
     ffn: DevV3Ffn,
+}
+
+/// GPU-resident expanded MLA KV cache per local layer (`[cap, nh * nope]`, `[cap, rd]`, `[cap, nh * vd]`)
+/// so autoregressive decode projects ONLY the 1 new token through `kv_b_proj` (O(1) instead of O(seq))
+/// with zero PCIe roundtrips per decode step.
+struct V3GpuKvLayer {
+    d_k_nope: DPtr,
+    d_k_pe: DPtr,
+    d_v: DPtr,
+    cap: usize,
+}
+
+struct V3GpuKvCache {
+    layers: Vec<V3GpuKvLayer>,
+    seq_len: usize,
+    /// Fingerprint of `(adapter_id, host_prefix_hash)` to detect prefix-cache swaps cleanly.
+    sync_tag: u64,
+}
+
+impl V3GpuKvCache {
+    fn new(n_layers: usize) -> Self {
+        Self {
+            layers: (0..n_layers)
+                .map(|_| V3GpuKvLayer { d_k_nope: 0, d_k_pe: 0, d_v: 0, cap: 0 })
+                .collect(),
+            seq_len: 0,
+            sync_tag: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.seq_len = 0;
+        self.sync_tag = 0;
+    }
+
+    fn free_all<B: Backend>(&mut self, be: &B) {
+        for l in &mut self.layers {
+            if l.d_k_nope != 0 { be.free(l.d_k_nope); l.d_k_nope = 0; }
+            if l.d_k_pe != 0 { be.free(l.d_k_pe); l.d_k_pe = 0; }
+            if l.d_v != 0 { be.free(l.d_v); l.d_v = 0; }
+            l.cap = 0;
+        }
+        self.seq_len = 0;
+        self.sync_tag = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_layer_cap<B: Backend>(
+        &mut self,
+        be: &B,
+        local_li: usize,
+        need_len: usize,
+        valid_len: usize,
+        nh: usize,
+        nope: usize,
+        rd: usize,
+        vd: usize,
+    ) -> BResult<(DPtr, DPtr, DPtr)> {
+        let l = &mut self.layers[local_li];
+        if need_len > l.cap {
+            let new_cap = need_len.max(512).next_power_of_two();
+            let kn_row = nh * nope * 4;
+            let kp_row = rd * 4;
+            let v_row = nh * vd * 4;
+            let new_kn = be.alloc(new_cap * kn_row)?;
+            let new_kp = if rd > 0 { be.alloc(new_cap * kp_row)? } else { 0 };
+            let new_v = be.alloc(new_cap * v_row)?;
+            if valid_len > 0 && l.cap > 0 {
+                let copy_n = valid_len.min(l.cap);
+                be.copy_d2d(new_kn, l.d_k_nope, copy_n * kn_row)?;
+                if rd > 0 && l.d_k_pe != 0 {
+                    be.copy_d2d(new_kp, l.d_k_pe, copy_n * kp_row)?;
+                }
+                be.copy_d2d(new_v, l.d_v, copy_n * v_row)?;
+            }
+            if l.d_k_nope != 0 { be.free(l.d_k_nope); }
+            if l.d_k_pe != 0 { be.free(l.d_k_pe); }
+            if l.d_v != 0 { be.free(l.d_v); }
+            l.d_k_nope = new_kn;
+            l.d_k_pe = new_kp;
+            l.d_v = new_v;
+            l.cap = new_cap;
+        }
+        Ok((l.d_k_nope, l.d_k_pe, l.d_v))
+    }
+}
+
+fn v3_host_cache_tag(cache: &MlaKvCache, first_global_li: usize, adapter_id: u64) -> u64 {
+    let mut h = adapter_id ^ 0x9e37_79b9_7f4a_7c15u64;
+    if cache.seq_len == 0 {
+        return h;
+    }
+    let buf = &cache.layers[first_global_li];
+    let ed = cache.entry_dim();
+    let sample_idxs = [0usize, (cache.seq_len - 1) * ed, buf.len().saturating_sub(1)];
+    for idx in sample_idxs {
+        if let Some(&v) = buf.get(idx) {
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(v.to_bits() as u64);
+        }
+    }
+    h
+}
+
+fn alloc_upload_f32<B: Backend>(be: &B, data: &[f32], allocs: &mut Vec<DPtr>) -> BResult<DPtr> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let p = be.alloc(data.len() * 4)?;
+    allocs.push(p);
+    upload(be, p, data)?;
+    Ok(p)
 }
 
 fn load_v3_layer_hsfq<B: Backend>(
@@ -2600,23 +2676,28 @@ fn load_v3_layer_hsfq<B: Backend>(
     let o_in = nh * cfg.v_head_dim;
     let p = format!("model.layers.{li}");
     let input_layernorm = f.read_f32(&format!("{p}.input_layernorm.weight"))?;
+    let d_input_ln = alloc_upload_f32(be, &input_layernorm, allocs)?;
     let q_path = if let Some(qr) = cfg.q_lora_rank {
         let q_a = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_a_proj.weight"), qr, h)?, allocs)?;
         let q_a_norm = f.read_f32(&format!("{p}.self_attn.q_a_layernorm.weight"))?;
+        let d_q_a_norm = alloc_upload_f32(be, &q_a_norm, allocs)?;
         let q_b = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_b_proj.weight"), nh * qk_d, qr)?, allocs)?;
-        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank: qr }
+        DevMlaQ::Lora { q_a, d_q_a_norm, q_b, q_lora_rank: qr }
     } else {
         let q_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.q_proj.weight"), nh * qk_d, h)?, allocs)?;
         DevMlaQ::Direct { q_proj }
     };
     let kv_a_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), kv_a_out, h)?, allocs)?;
     let kv_a_norm = f.read_f32(&format!("{p}.self_attn.kv_a_layernorm.weight"))?;
+    let d_kv_a_norm = alloc_upload_f32(be, &kv_a_norm, allocs)?;
     let kv_b_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.kv_b_proj.weight"), kv_b_out, cfg.kv_lora_rank)?, allocs)?;
     let o_proj = DevLinear::upload(be, &read_hsfq_linear(f, &format!("{p}.self_attn.o_proj.weight"), h, o_in)?, allocs)?;
     let post_attention_layernorm = f.read_f32(&format!("{p}.post_attention_layernorm.weight"))?;
+    let d_post_ln = alloc_upload_f32(be, &post_attention_layernorm, allocs)?;
 
     let ffn = if cfg.is_moe_layer(li) {
-        let gate_weight = f.read_f32(&format!("{p}.mlp.gate.weight"))?;
+        let gw_f32 = f.read_f32(&format!("{p}.mlp.gate.weight"))?;
+        let gate_weight = DevLinear::from_f32_dense(be, &gw_f32, cfg.n_routed_experts, h, true, allocs)?;
         let bias_name = format!("{p}.mlp.gate.e_score_correction_bias");
         let e_score_correction_bias = if f.info(&bias_name).is_some() {
             Some(f.read_f32(&bias_name)?)
@@ -2653,13 +2734,13 @@ fn load_v3_layer_hsfq<B: Backend>(
     };
 
     Ok(DevV3Layer {
-        input_layernorm,
+        d_input_ln,
         q_path,
         kv_a_proj,
-        kv_a_norm,
+        d_kv_a_norm,
         kv_b_proj,
         o_proj,
-        post_attention_layernorm,
+        d_post_ln,
         ffn,
     })
 }
@@ -2677,10 +2758,11 @@ fn load_v3_layer_model<B: Backend>(
     let kv_a_out = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
     let kv_b_out = nh * (cfg.qk_nope_head_dim + cfg.v_head_dim);
     let o_in = nh * cfg.v_head_dim;
+    let d_input_ln = alloc_upload_f32(be, &layer.input_layernorm, allocs)?;
     let q_path = match &layer.self_attn.q_path {
         MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj, q_lora_rank } => DevMlaQ::Lora {
             q_a: DevLinear::from_f32(be, q_a_proj, *q_lora_rank, h, fmt, allocs)?,
-            q_a_norm: q_a_layernorm.clone(),
+            d_q_a_norm: alloc_upload_f32(be, q_a_layernorm, allocs)?,
             q_b: DevLinear::from_f32(be, q_b_proj, nh * qk_d, *q_lora_rank, fmt, allocs)?,
             q_lora_rank: *q_lora_rank,
         },
@@ -2688,6 +2770,8 @@ fn load_v3_layer_model<B: Backend>(
             q_proj: DevLinear::from_f32(be, q_proj, nh * qk_d, h, fmt, allocs)?,
         },
     };
+    let d_kv_a_norm = alloc_upload_f32(be, &layer.self_attn.kv_a_layernorm, allocs)?;
+    let d_post_ln = alloc_upload_f32(be, &layer.post_attention_layernorm, allocs)?;
     let ffn = match &layer.ffn {
         DeepSeekFfn::Dense(m) => DevV3Ffn::Dense(DevMlp {
             gate_proj: DevLinear::from_f32(be, &m.gate_proj, m.intermediate_size, h, fmt, allocs)?,
@@ -2711,8 +2795,9 @@ fn load_v3_layer_model<B: Backend>(
                     down_proj: DevLinear::from_f32(be, &ex.down_proj, h, ex.intermediate_size, fmt, allocs)?,
                 });
             }
+            let gate_weight = DevLinear::from_f32_dense(be, &moe.gate_weight, cfg.n_routed_experts, h, true, allocs)?;
             DevV3Ffn::Moe {
-                gate_weight: moe.gate_weight.clone(),
+                gate_weight,
                 e_score_correction_bias: moe.e_score_correction_bias.clone(),
                 shared_experts,
                 experts,
@@ -2720,13 +2805,13 @@ fn load_v3_layer_model<B: Backend>(
         }
     };
     Ok(DevV3Layer {
-        input_layernorm: layer.input_layernorm.clone(),
+        d_input_ln,
         q_path,
         kv_a_proj: DevLinear::from_f32(be, &layer.self_attn.kv_a_proj_with_mqa, kv_a_out, h, fmt, allocs)?,
-        kv_a_norm: layer.self_attn.kv_a_layernorm.clone(),
+        d_kv_a_norm,
         kv_b_proj: DevLinear::from_f32(be, &layer.self_attn.kv_b_proj, kv_b_out, cfg.kv_lora_rank, fmt, allocs)?,
         o_proj: DevLinear::from_f32(be, &layer.self_attn.o_proj, h, o_in, fmt, allocs)?,
-        post_attention_layernorm: layer.post_attention_layernorm.clone(),
+        d_post_ln,
         ffn,
     })
 }
@@ -2761,191 +2846,53 @@ fn count_v3_quantized_layers(layers: &[DevV3Layer]) -> usize {
 
 struct V3Saved {
     h_in: Vec<f32>,
-    inv1: Vec<f32>,
-    x_norm1: Vec<f32>,
-    q_lat: Vec<f32>,
-    q_lat_inv: Vec<f32>,
-    q_lat_norm: Vec<f32>,
-    q_nope: Vec<f32>,
-    q_rope: Vec<f32>,
-    c_kv_raw: Vec<f32>,
-    c_kv_inv: Vec<f32>,
-    c_kv: Vec<f32>,
-    k_pe: Vec<f32>,
-    k_nope: Vec<f32>,
-    v_all: Vec<f32>,
+    h_mid: Vec<f32>,
     lse: Vec<f32>,
     ctx: Vec<f32>,
-    h_mid: Vec<f32>,
-    inv2: Vec<f32>,
-    x_norm2: Vec<f32>,
     route: Option<RouteResult>,
+    tmp_qa: Vec<f32>,
+    tmp_qb: Vec<f32>,
+    tmp_qp: Vec<f32>,
+    tmp_kva: Vec<f32>,
+    tmp_kvb: Vec<f32>,
+    tmp_o: Vec<f32>,
 }
 
+/// GPU-resident V3 FFN / MoE forward (`d_x [n_tok, h]` -> `d_out [n_tok, h]`).
+/// Uses single-token fused `ds_axpy` accumulation for `n_tok == 1` decode and expert-grouped
+/// `ds_gather_rows` + batched Tensor-Core GEMMs + `ds_scatter_add_rows` for `n_tok > 1` prefill/training.
 #[allow(clippy::too_many_arguments)]
-fn v3_mla_forward_infer<B: Backend>(
-    be: &B,
-    scratch: &mut DevScratch,
-    cfg: &DeepSeekV3Config,
-    rope_inv_freq: &[f32],
-    layer: &DevV3Layer,
-    global_li: usize,
-    x: &[f32],
-    n_tok: usize,
-    lora: Option<&MlaLoraLayer>,
-    lscale: f32,
-    cache: Option<&mut MlaKvCache>,
-) -> BResult<Vec<f32>> {
-    let nh = cfg.num_attention_heads;
-    let nope = cfg.qk_nope_head_dim;
-    let rd = cfg.qk_rope_head_dim;
-    let vd = cfg.v_head_dim;
-    let qk_d = nope + rd;
-    let kvr = cfg.kv_lora_rank;
-    let start_pos = cache.as_ref().map_or(0, |c| c.seq_len);
-
-    let q_full = match &layer.q_path {
-        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
-            let qa_ad = lora.and_then(|l| l.q_a.as_ref());
-            let qb_ad = lora.and_then(|l| l.q_b.as_ref());
-            let q_lat = q_a.forward_lora(be, scratch, x, n_tok, qa_ad, lscale)?;
-            let mut q_lat_norm = vec![0.0f32; n_tok * *q_lora_rank];
-            let mut inv = vec![0.0f32; n_tok];
-            rmsnorm_rows(&q_lat, q_a_norm, n_tok, *q_lora_rank, cfg.rms_norm_eps, &mut q_lat_norm, &mut inv);
-            q_b.forward_lora(be, scratch, &q_lat_norm, n_tok, qb_ad, lscale)?
-        }
-        DevMlaQ::Direct { q_proj } => {
-            let qp_ad = lora.and_then(|l| l.q_proj.as_ref());
-            q_proj.forward_lora(be, scratch, x, n_tok, qp_ad, lscale)?
-        }
-    };
-
-    let mut q_nope = vec![0.0f32; n_tok * nh * nope];
-    let mut q_rope = vec![0.0f32; n_tok * nh * rd];
-    let mut cos = vec![0.0f32; rd / 2];
-    let mut sin = vec![0.0f32; rd / 2];
-    let cs_scale = cfg.rope_cos_sin_scale();
-    for t in 0..n_tok {
-        rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
-        if cs_scale != 1.0 {
-            for v in &mut cos { *v *= cs_scale; }
-            for v in &mut sin { *v *= cs_scale; }
-        }
-        for head in 0..nh {
-            let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-            q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
-            let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            qr.copy_from_slice(&src[nope..]);
-            rope_apply_interleaved(qr, &cos, &sin);
-        }
-    }
-
-    let kva_ad = lora.and_then(|l| l.kv_a.as_ref());
-    let kv_a = layer.kv_a_proj.forward_lora(be, scratch, x, n_tok, kva_ad, lscale)?;
-    let kv_out = kvr + rd;
-    let mut c_kv_raw = vec![0.0f32; n_tok * kvr];
-    let mut k_pe_new = vec![0.0f32; n_tok * rd];
-    for t in 0..n_tok {
-        rope_cs_simple(rope_inv_freq, start_pos + t, &mut cos, &mut sin);
-        if cs_scale != 1.0 {
-            for v in &mut cos { *v *= cs_scale; }
-            for v in &mut sin { *v *= cs_scale; }
-        }
-        c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
-        let kp = &mut k_pe_new[t * rd..(t + 1) * rd];
-        kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
-        rope_apply_interleaved(kp, &cos, &sin);
-    }
-    let mut c_kv_new = vec![0.0f32; n_tok * kvr];
-    let mut inv = vec![0.0f32; n_tok];
-    rmsnorm_rows(&c_kv_raw, &layer.kv_a_norm, n_tok, kvr, cfg.rms_norm_eps, &mut c_kv_new, &mut inv);
-
-    let (total_kv, c_kv_all, k_pe_all) = if let Some(c) = cache {
-        let ed = c.entry_dim();
-        let mut packed = vec![0.0f32; n_tok * ed];
-        for t in 0..n_tok {
-            packed[t * ed..t * ed + kvr].copy_from_slice(&c_kv_new[t * kvr..(t + 1) * kvr]);
-            packed[t * ed + kvr..(t + 1) * ed].copy_from_slice(&k_pe_new[t * rd..(t + 1) * rd]);
-        }
-        c.append(global_li, &packed);
-        let total = start_pos + n_tok;
-        let buf = &c.layers[global_li];
-        let mut ck = vec![0.0f32; total * kvr];
-        let mut kp = vec![0.0f32; total * rd];
-        for s in 0..total {
-            ck[s * kvr..(s + 1) * kvr].copy_from_slice(&buf[s * ed..s * ed + kvr]);
-            kp[s * rd..(s + 1) * rd].copy_from_slice(&buf[s * ed + kvr..(s + 1) * ed]);
-        }
-        (total, ck, kp)
-    } else {
-        (n_tok, c_kv_new, k_pe_new)
-    };
-
-    let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
-    let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv_all, total_kv, kvb_ad, lscale)?;
-    let kv_b_stride = nope + vd;
-    let attn_scale = cfg.attn_scale();
-
-    let mut k_nope = vec![0.0f32; total_kv * nh * nope];
-    let mut v_all = vec![0.0f32; total_kv * nh * vd];
-    for s in 0..total_kv {
-        for head in 0..nh {
-            let src = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head + 1) * kv_b_stride];
-            k_nope[(s * nh + head) * nope..(s * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
-            v_all[(s * nh + head) * vd..(s * nh + head + 1) * vd].copy_from_slice(&src[nope..]);
-        }
-    }
-    let ctx = {
-        let d_qn = scratch.upload_slot(be, 0, &q_nope)?;
-        let d_qr = if rd > 0 { scratch.upload_slot(be, 1, &q_rope)? } else { 0 };
-        let d_kn = scratch.upload_slot(be, 2, &k_nope)?;
-        let d_kp = if rd > 0 { scratch.upload_slot(be, 3, &k_pe_all)? } else { 0 };
-        let d_v = scratch.upload_slot(be, 4, &v_all)?;
-        let d_out = scratch.slot(be, 5, n_tok * nh * vd * 4)?;
-        be.ds_csa_attn_fwd(
-            d_qn,
-            d_qr,
-            d_kn,
-            d_kp,
-            d_v,
-            0,
-            0,
-            d_out,
-            0,
-            n_tok,
-            total_kv,
-            start_pos,
-            nh,
-            nh,
-            nope,
-            rd,
-            vd,
-            0,
-            attn_scale,
-        )?;
-        download::<B, f32>(be, d_out, n_tok * nh * vd)?
-    };
-
-    let o_ad = lora.and_then(|l| l.o_proj.as_ref());
-    layer.o_proj.forward_lora(be, scratch, &ctx, n_tok, o_ad, lscale)
-}
-
-fn v3_ffn_forward<B: Backend>(
+fn v3_ffn_forward_dev<B: Backend>(
     be: &B,
     scratch: &mut DevScratch,
     cfg: &DeepSeekV3Config,
     layer: &DevV3Layer,
-    x: &[f32],
+    d_x: DPtr,
+    d_out: DPtr,
     n_tok: usize,
-) -> BResult<(Vec<f32>, Option<RouteResult>)> {
+) -> BResult<Option<RouteResult>> {
     let h = cfg.hidden_size;
     match &layer.ffn {
-        DevV3Ffn::Dense(m) => Ok((m.forward(be, scratch, x, n_tok)?, None)),
+        DevV3Ffn::Dense(m) => {
+            let im = m.gate_proj.out_dim;
+            let d_g = scratch.slot(be, 22, n_tok * im * 4)?;
+            let d_u = scratch.slot(be, 23, n_tok * im * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(im) * 2)?;
+            m.forward_clamped_dev(be, bf16_sc, d_x, d_g, d_u, d_out, n_tok, 0.0)?;
+            Ok(None)
+        }
         DevV3Ffn::Moe { gate_weight, e_score_correction_bias, shared_experts, experts } => {
             let e = cfg.n_routed_experts;
             let k = cfg.num_experts_per_tok;
-            let mut logits = vec![0.0f32; n_tok * e];
-            sgemm(false, true, n_tok, e, h, 1.0, x, gate_weight, 0.0, &mut logits);
+            let logits = if gate_weight.is_device() {
+                let d_logits = scratch.slot(be, 33, n_tok * e * 4)?;
+                let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(e) * 2)?;
+                gate_weight.forward_dev(be, bf16_sc, d_x, d_logits, n_tok)?;
+                download(be, d_logits, n_tok * e)?
+            } else {
+                let x_host: Vec<f32> = download(be, d_x, n_tok * h)?;
+                gate_weight.forward(be, scratch, &x_host, n_tok)?
+            };
             let route = route_group_limited(
                 &logits,
                 n_tok,
@@ -2958,202 +2905,328 @@ fn v3_ffn_forward<B: Backend>(
                 cfg.norm_topk_prob,
                 cfg.routed_scaling_factor,
             );
-            let mut out = match shared_experts {
-                Some(sh) => sh.forward(be, scratch, x, n_tok)?,
-                None => vec![0.0f32; n_tok * h],
-            };
-            for t in 0..n_tok {
-                let xt = &x[t * h..(t + 1) * h];
+            let max_im = shared_experts
+                .as_ref()
+                .map_or(0, |s| s.gate_proj.out_dim)
+                .max(experts[0].gate_proj.out_dim);
+
+            if n_tok == 1 {
+                let d_g = scratch.slot(be, 22, max_im * 4)?;
+                let d_u = scratch.slot(be, 23, max_im * 4)?;
+                let d_y = scratch.slot(be, 27, h * 4)?;
+                let bf16_sc = scratch.ensure_bf16(be, h.max(max_im) * 2)?;
+                if let Some(sh) = shared_experts {
+                    sh.forward_clamped_dev(be, bf16_sc, d_x, d_g, d_u, d_out, 1, 0.0)?;
+                } else {
+                    be.memset0(d_out, h * 4)?;
+                }
                 for j in 0..k {
-                    let eid = route.indices[t * k + j];
-                    let w = route.weights[t * k + j];
-                    let y = experts[eid].forward(be, scratch, xt, 1)?;
-                    for d in 0..h {
-                        out[t * h + d] += w * y[d];
-                    }
+                    let eid = route.indices[j];
+                    let w = route.weights[j];
+                    experts[eid].forward_clamped_dev(be, bf16_sc, d_x, d_g, d_u, d_y, 1, 0.0)?;
+                    be.ds_axpy(d_y, d_out, h, w)?;
+                }
+                return Ok(Some(route));
+            }
+
+            // Batched expert-grouped path for n_tok > 1 (prefill & training)
+            let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e];
+            for t in 0..n_tok {
+                for j in 0..k {
+                    buckets[route.indices[t * k + j]].push((t, route.weights[t * k + j]));
                 }
             }
-            Ok((out, Some(route)))
+            let mut flat_idx: Vec<i32> = Vec::with_capacity(n_tok * k);
+            let mut flat_w: Vec<f32> = Vec::with_capacity(n_tok * k);
+            let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+            let mut max_m_b = 0usize;
+            for (eid, items) in buckets.iter().enumerate() {
+                if items.is_empty() {
+                    continue;
+                }
+                let start = flat_idx.len();
+                max_m_b = max_m_b.max(items.len());
+                for &(t, w) in items {
+                    flat_idx.push(t as i32);
+                    flat_w.push(w);
+                }
+                spans.push((eid, start, items.len()));
+            }
+            let total_routed = flat_idx.len();
+            let work_m = n_tok.max(max_m_b);
+            let d_g = scratch.slot(be, 22, work_m * max_im * 4)?;
+            let d_u = scratch.slot(be, 23, work_m * max_im * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, work_m * h.max(max_im) * 2)?;
+            if let Some(sh) = shared_experts {
+                sh.forward_clamped_dev(be, bf16_sc, d_x, d_g, d_u, d_out, n_tok, 0.0)?;
+            } else {
+                be.memset0(d_out, n_tok * h * 4)?;
+            }
+            if total_routed > 0 {
+                let d_tok_idx = scratch.upload_slot(be, 37, &flat_idx)?;
+                let d_tok_w = scratch.upload_slot(be, 38, &flat_w)?;
+                let d_x_pack = scratch.slot(be, 50, total_routed * h * 4)?;
+                let d_y_pack = scratch.slot(be, 51, total_routed * h * 4)?;
+                be.ds_gather_rows(d_x, d_tok_idx, 0, d_x_pack, total_routed, h)?;
+                for (eid, start, m_b) in spans {
+                    let off = (start * h * 4) as u64;
+                    experts[eid].forward_clamped_dev(
+                        be, bf16_sc, d_x_pack + off, d_g, d_u, d_y_pack + off, m_b, 0.0,
+                    )?;
+                }
+                be.ds_scatter_add_rows(d_y_pack, d_tok_idx, d_tok_w, d_out, total_routed, h)?;
+            }
+            Ok(Some(route))
         }
     }
 }
 
+/// GPU-resident V3 MLA forward (`d_x [n_tok, h]` -> `d_out [n_tok, h]`).
+/// When `gpu_kv` is provided, maintains an O(1)-append expanded KV cache on GPU so each decode
+/// token projects ONLY `n_tok = 1` row through `kv_b_proj` with zero CPU copies.
 #[allow(clippy::too_many_arguments)]
-fn v3_layer_forward_infer<B: Backend>(
+fn v3_mla_forward_infer_dev<B: Backend>(
     be: &B,
     scratch: &mut DevScratch,
     cfg: &DeepSeekV3Config,
-    rope_inv_freq: &[f32],
+    d_inv_freq: DPtr,
     layer: &DevV3Layer,
+    local_li: usize,
     global_li: usize,
-    hidden: &mut [f32],
+    d_x: DPtr,
+    d_out: DPtr,
     n_tok: usize,
+    start_pos: usize,
     lora: Option<&MlaLoraLayer>,
     lscale: f32,
-    cache: Option<&mut MlaKvCache>,
+    gpu_kv: Option<&mut V3GpuKvCache>,
+    host_cache: Option<&mut MlaKvCache>,
+    need_repopulate_gpu_kv: bool,
 ) -> BResult {
-    let h = cfg.hidden_size;
-    let mut x_norm = vec![0.0f32; n_tok * h];
-    let mut inv = vec![0.0f32; n_tok];
-    rmsnorm_rows(hidden, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
-    let attn = v3_mla_forward_infer(be, scratch, cfg, rope_inv_freq, layer, global_li, &x_norm, n_tok, lora, lscale, cache)?;
-    for i in 0..n_tok * h {
-        hidden[i] += attn[i];
-    }
-    rmsnorm_rows(hidden, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm, &mut inv);
-    let (ffn_out, _) = v3_ffn_forward(be, scratch, cfg, layer, &x_norm, n_tok)?;
-    for i in 0..n_tok * h {
-        hidden[i] += ffn_out[i];
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn v3_layer_forward_train<B: Backend>(
-    be: &B,
-    scratch: &mut DevScratch,
-    cfg: &DeepSeekV3Config,
-    rope_inv_freq: &[f32],
-    layer: &DevV3Layer,
-    hidden: &mut [f32],
-    n_tok: usize,
-    lora: Option<&MlaLoraLayer>,
-    lscale: f32,
-) -> BResult<V3Saved> {
-    let h = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
     let nope = cfg.qk_nope_head_dim;
     let rd = cfg.qk_rope_head_dim;
     let vd = cfg.v_head_dim;
     let qk_d = nope + rd;
     let kvr = cfg.kv_lora_rank;
-    let mut cos = vec![0.0f32; rd / 2];
-    let mut sin = vec![0.0f32; rd / 2];
+    let cs_scale = cfg.rope_cos_sin_scale();
+    let attn_scale = cfg.attn_scale();
 
-    let h_in = hidden.to_vec();
-    let mut x_norm1 = vec![0.0f32; n_tok * h];
-    let mut inv1 = vec![0.0f32; n_tok];
-    rmsnorm_rows(&h_in, &layer.input_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm1, &mut inv1);
-
-    let (q_lat, q_lat_inv, q_lat_norm, q_full) = match &layer.q_path {
-        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
-            let qa_ad = lora.and_then(|l| l.q_a.as_ref());
-            let qb_ad = lora.and_then(|l| l.q_b.as_ref());
-            let ql = q_a.forward_lora(be, scratch, &x_norm1, n_tok, qa_ad, lscale)?;
-            let mut qln = vec![0.0f32; n_tok * *q_lora_rank];
-            let mut qli = vec![0.0f32; n_tok];
-            rmsnorm_rows(&ql, q_a_norm, n_tok, *q_lora_rank, cfg.rms_norm_eps, &mut qln, &mut qli);
-            let qf = q_b.forward_lora(be, scratch, &qln, n_tok, qb_ad, lscale)?;
-            (ql, qli, qln, qf)
+    // 1. Q path on GPU
+    let d_q_full = scratch.slot(be, 2, n_tok * nh * qk_d * 4)?;
+    match &layer.q_path {
+        DevMlaQ::Lora { q_a, d_q_a_norm, q_b, q_lora_rank, .. } => {
+            let qr = *q_lora_rank;
+            let d_q_lat = scratch.slot(be, 0, n_tok * qr * 4)?;
+            let d_q_lat_norm = scratch.slot(be, 1, n_tok * qr * 4)?;
+            q_a.forward_lora_dev(be, scratch, d_x, d_q_lat, n_tok, lora.and_then(|l| l.q_a.as_ref()), lscale)?;
+            be.rmsnorm_fwd(d_q_lat, *d_q_a_norm, d_q_lat_norm, n_tok, qr, cfg.rms_norm_eps)?;
+            q_b.forward_lora_dev(be, scratch, d_q_lat_norm, d_q_full, n_tok, lora.and_then(|l| l.q_b.as_ref()), lscale)?;
         }
         DevMlaQ::Direct { q_proj } => {
-            let qp_ad = lora.and_then(|l| l.q_proj.as_ref());
-            let qf = q_proj.forward_lora(be, scratch, &x_norm1, n_tok, qp_ad, lscale)?;
-            (Vec::new(), Vec::new(), Vec::new(), qf)
-        }
-    };
-
-    let mut q_nope = vec![0.0f32; n_tok * nh * nope];
-    let mut q_rope = vec![0.0f32; n_tok * nh * rd];
-    let cs_scale = cfg.rope_cos_sin_scale();
-    for t in 0..n_tok {
-        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
-        if cs_scale != 1.0 {
-            for v in &mut cos { *v *= cs_scale; }
-            for v in &mut sin { *v *= cs_scale; }
-        }
-        for head in 0..nh {
-            let src = &q_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-            q_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
-            let qr = &mut q_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            qr.copy_from_slice(&src[nope..]);
-            rope_apply_interleaved(qr, &cos, &sin);
+            q_proj.forward_lora_dev(be, scratch, d_x, d_q_full, n_tok, lora.and_then(|l| l.q_proj.as_ref()), lscale)?;
         }
     }
+    let d_qn = scratch.slot(be, 3, n_tok * nh * nope * 4)?;
+    let d_qr = if rd > 0 { scratch.slot(be, 4, n_tok * nh * rd * 4)? } else { 0 };
+    be.ds_rope_interleaved_split(d_q_full, d_inv_freq, d_qn, d_qr, n_tok, nh, nope, rd, start_pos)?;
+    if rd > 0 && cs_scale != 1.0 {
+        be.ds_axpy(d_qr, d_qr, n_tok * nh * rd, cs_scale - 1.0)?;
+    }
 
-    let kva_ad = lora.and_then(|l| l.kv_a.as_ref());
-    let kv_a = layer.kv_a_proj.forward_lora(be, scratch, &x_norm1, n_tok, kva_ad, lscale)?;
+    // 2. KV latent compression + RoPE on k_pe + RMSNorm on c_kv (100% GPU)
     let kv_out = kvr + rd;
-    let mut c_kv_raw = vec![0.0f32; n_tok * kvr];
-    let mut k_pe = vec![0.0f32; n_tok * rd];
-    for t in 0..n_tok {
-        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
-        if cs_scale != 1.0 {
-            for v in &mut cos { *v *= cs_scale; }
-            for v in &mut sin { *v *= cs_scale; }
-        }
-        c_kv_raw[t * kvr..(t + 1) * kvr].copy_from_slice(&kv_a[t * kv_out..t * kv_out + kvr]);
-        let kp = &mut k_pe[t * rd..(t + 1) * rd];
-        kp.copy_from_slice(&kv_a[t * kv_out + kvr..(t + 1) * kv_out]);
-        rope_apply_interleaved(kp, &cos, &sin);
+    let d_kv_a = scratch.slot(be, 5, n_tok * kv_out * 4)?;
+    layer.kv_a_proj.forward_lora_dev(be, scratch, d_x, d_kv_a, n_tok, lora.and_then(|l| l.kv_a.as_ref()), lscale)?;
+    let d_c_kv_raw = scratch.slot(be, 6, n_tok * kvr * 4)?;
+    let d_k_pe_new = if rd > 0 { scratch.slot(be, 7, n_tok * rd * 4)? } else { 0 };
+    be.ds_rope_interleaved_split(d_kv_a, d_inv_freq, d_c_kv_raw, d_k_pe_new, n_tok, 1, kvr, rd, start_pos)?;
+    if rd > 0 && cs_scale != 1.0 {
+        be.ds_axpy(d_k_pe_new, d_k_pe_new, n_tok * rd, cs_scale - 1.0)?;
     }
-    let mut c_kv = vec![0.0f32; n_tok * kvr];
-    let mut c_kv_inv = vec![0.0f32; n_tok];
-    rmsnorm_rows(&c_kv_raw, &layer.kv_a_norm, n_tok, kvr, cfg.rms_norm_eps, &mut c_kv, &mut c_kv_inv);
+    let d_c_kv_new = scratch.slot(be, 8, n_tok * kvr * 4)?;
+    be.rmsnorm_fwd(d_c_kv_raw, layer.d_kv_a_norm, d_c_kv_new, n_tok, kvr, cfg.rms_norm_eps)?;
 
-    let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
-    let kv_b = layer.kv_b_proj.forward_lora(be, scratch, &c_kv, n_tok, kvb_ad, lscale)?;
+    // 3. Expand K/V & update cache
+    let total_kv = start_pos + n_tok;
     let kv_b_stride = nope + vd;
-    let mut k_nope = vec![0.0f32; n_tok * nh * nope];
-    let mut v_all = vec![0.0f32; n_tok * nh * vd];
-    for s in 0..n_tok {
-        for head in 0..nh {
-            let src = &kv_b[(s * nh + head) * kv_b_stride..(s * nh + head + 1) * kv_b_stride];
-            k_nope[(s * nh + head) * nope..(s * nh + head + 1) * nope].copy_from_slice(&src[..nope]);
-            v_all[(s * nh + head) * vd..(s * nh + head + 1) * vd].copy_from_slice(&src[nope..]);
+    let kvb_ad = lora.and_then(|l| l.kv_b.as_ref());
+
+    let (d_kn_all, d_kp_all, d_v_all) = if let Some(gkv) = gpu_kv {
+        // Optional host MlaKvCache sync (needed for prefix cache / forward_with_cache callers)
+        if let Some(hc) = host_cache {
+            if need_repopulate_gpu_kv && start_pos > 0 {
+                // One-time GPU batch expansion of restored prefix [0..start_pos]
+                let ed = hc.entry_dim();
+                let buf = &hc.layers[global_li];
+                let mut ck_pre = vec![0.0f32; start_pos * kvr];
+                let mut kp_pre = vec![0.0f32; start_pos * rd];
+                for s in 0..start_pos {
+                    ck_pre[s * kvr..(s + 1) * kvr].copy_from_slice(&buf[s * ed..s * ed + kvr]);
+                    if rd > 0 {
+                        kp_pre[s * rd..(s + 1) * rd].copy_from_slice(&buf[s * ed + kvr..(s + 1) * ed]);
+                    }
+                }
+                let (d_kn_buf, d_kp_buf, d_v_buf) =
+                    gkv.ensure_layer_cap(be, local_li, total_kv, 0, nh, nope, rd, vd)?;
+                let d_ck_pre = scratch.upload_slot(be, 10, &ck_pre)?;
+                let d_kvb_pre = scratch.slot(be, 9, start_pos * nh * kv_b_stride * 4)?;
+                layer.kv_b_proj.forward_lora_dev(be, scratch, d_ck_pre, d_kvb_pre, start_pos, kvb_ad, lscale)?;
+                be.ds_rope_interleaved_split(d_kvb_pre, 0, d_kn_buf, d_v_buf, start_pos, nh, nope, vd, 0)?;
+                if rd > 0 {
+                    upload(be, d_kp_buf, &kp_pre)?;
+                }
+            }
+            // Append only the n_tok new compressed rows to host MlaKvCache
+            let c_new_h: Vec<f32> = download(be, d_c_kv_new, n_tok * kvr)?;
+            let kp_new_h: Vec<f32> = if rd > 0 { download(be, d_k_pe_new, n_tok * rd)? } else { Vec::new() };
+            let ed = hc.entry_dim();
+            let mut packed = vec![0.0f32; n_tok * ed];
+            for t in 0..n_tok {
+                packed[t * ed..t * ed + kvr].copy_from_slice(&c_new_h[t * kvr..(t + 1) * kvr]);
+                if rd > 0 {
+                    packed[t * ed + kvr..(t + 1) * ed].copy_from_slice(&kp_new_h[t * rd..(t + 1) * rd]);
+                }
+            }
+            hc.append(global_li, &packed);
         }
-    }
-    let attn_scale = cfg.attn_scale();
-    let (ctx, lse) = {
-        let mut arena = DevArena::new(be);
-        let d_qn = arena.upload_slice(&q_nope)?;
-        let d_qr = if rd > 0 { arena.upload_slice(&q_rope)? } else { 0 };
-        let d_kn = arena.upload_slice(&k_nope)?;
-        let d_kp = if rd > 0 { arena.upload_slice(&k_pe)? } else { 0 };
-        let d_v = arena.upload_slice(&v_all)?;
-        let d_out = arena.alloc_typed::<f32>(n_tok * nh * vd)?;
-        let d_lse = arena.alloc_typed::<f32>(n_tok * nh)?;
-        be.ds_csa_attn_fwd(
-            d_qn, d_qr, d_kn, d_kp, d_v, 0, 0, d_out, d_lse, n_tok, n_tok, 0, nh, nh, nope, rd, vd, 0, attn_scale,
-        )?;
-        (
-            download::<B, f32>(be, d_out, n_tok * nh * vd)?,
-            download::<B, f32>(be, d_lse, n_tok * nh)?,
-        )
+        let valid_before = if need_repopulate_gpu_kv { start_pos } else { gkv.seq_len.min(start_pos) };
+        let (d_kn_buf, d_kp_buf, d_v_buf) =
+            gkv.ensure_layer_cap(be, local_li, total_kv, valid_before, nh, nope, rd, vd)?;
+        // Project ONLY the n_tok new tokens through kv_b_proj and write directly into GPU KV cache at offset start_pos!
+        let d_kvb_new = scratch.slot(be, 9, n_tok * nh * kv_b_stride * 4)?;
+        layer.kv_b_proj.forward_lora_dev(be, scratch, d_c_kv_new, d_kvb_new, n_tok, kvb_ad, lscale)?;
+        let kn_dst = d_kn_buf + (start_pos * nh * nope * 4) as u64;
+        let v_dst = d_v_buf + (start_pos * nh * vd * 4) as u64;
+        be.ds_rope_interleaved_split(d_kvb_new, 0, kn_dst, v_dst, n_tok, nh, nope, vd, 0)?;
+        if rd > 0 {
+            let kp_dst = d_kp_buf + (start_pos * rd * 4) as u64;
+            be.copy_d2d(kp_dst, d_k_pe_new, n_tok * rd * 4)?;
+        }
+        (d_kn_buf, d_kp_buf, d_v_buf)
+    } else {
+        // Non-cached full forward pass (n_tok == total_kv, start_pos == 0)
+        let d_kv_b = scratch.slot(be, 9, n_tok * nh * kv_b_stride * 4)?;
+        layer.kv_b_proj.forward_lora_dev(be, scratch, d_c_kv_new, d_kv_b, n_tok, kvb_ad, lscale)?;
+        let d_kn = scratch.slot(be, 10, n_tok * nh * nope * 4)?;
+        let d_v = scratch.slot(be, 11, n_tok * nh * vd * 4)?;
+        be.ds_rope_interleaved_split(d_kv_b, 0, d_kn, d_v, n_tok, nh, nope, vd, 0)?;
+        (d_kn, d_k_pe_new, d_v)
     };
-    let o_ad = lora.and_then(|l| l.o_proj.as_ref());
-    let attn_out = layer.o_proj.forward_lora(be, scratch, &ctx, n_tok, o_ad, lscale)?;
-    for i in 0..n_tok * h {
-        hidden[i] += attn_out[i];
-    }
-    let h_mid = hidden.to_vec();
-    let mut x_norm2 = vec![0.0f32; n_tok * h];
-    let mut inv2 = vec![0.0f32; n_tok];
-    rmsnorm_rows(&h_mid, &layer.post_attention_layernorm, n_tok, h, cfg.rms_norm_eps, &mut x_norm2, &mut inv2);
-    let (ffn_out, route) = v3_ffn_forward(be, scratch, cfg, layer, &x_norm2, n_tok)?;
-    for i in 0..n_tok * h {
-        hidden[i] += ffn_out[i];
-    }
-    Ok(V3Saved {
-        h_in, inv1, x_norm1, q_lat, q_lat_inv, q_lat_norm, q_nope, q_rope,
-        c_kv_raw, c_kv_inv, c_kv, k_pe, k_nope, v_all, lse, ctx, h_mid, inv2, x_norm2, route,
-    })
+
+    // 4. Causal attention + output projection (100% GPU)
+    let d_ctx = scratch.slot(be, 12, n_tok * nh * vd * 4)?;
+    be.ds_csa_attn_fwd(
+        d_qn, d_qr, d_kn_all, d_kp_all, d_v_all, 0, 0, d_ctx, 0,
+        n_tok, total_kv, start_pos, nh, nh, nope, rd, vd, 0, attn_scale,
+    )?;
+    layer.o_proj.forward_lora_dev(be, scratch, d_ctx, d_out, n_tok, lora.and_then(|l| l.o_proj.as_ref()), lscale)
 }
 
+/// Run a contiguous slice of V3 layers 100% GPU-resident (`d_hidden` stays in slot `70` across all layers).
 #[allow(clippy::too_many_arguments)]
-fn v3_layer_backward_train<B: Backend>(
+fn v3_run_layers_infer_dev<B: Backend>(
     be: &B,
     scratch: &mut DevScratch,
     cfg: &DeepSeekV3Config,
-    rope_inv_freq: &[f32],
-    layer: &DevV3Layer,
-    s: &V3Saved,
-    dh: Vec<f32>,
+    d_inv_freq: DPtr,
+    layers: &[DevV3Layer],
+    global_start: usize,
+    hidden_in: &[f32],
     n_tok: usize,
-    lora: Option<&MlaLoraLayer>,
-    mut grad: Option<&mut MlaLoraLayer>,
+    start_pos: usize,
+    lora: Option<&[MlaLoraLayer]>,
     lscale: f32,
+    mut gpu_kv: Option<&mut V3GpuKvCache>,
+    mut host_cache: Option<&mut MlaKvCache>,
+    need_repopulate_gpu_kv: bool,
+) -> BResult<DPtr> {
+    let h = cfg.hidden_size;
+    let d_hidden = scratch.upload_slot(be, 70, &hidden_in[..n_tok * h])?;
+    let d_x_norm = scratch.slot(be, 71, n_tok * h * 4)?;
+    let d_sub_out = scratch.slot(be, 72, n_tok * h * 4)?;
+
+    for (local_i, layer) in layers.iter().enumerate() {
+        let global_li = global_start + local_i;
+        let lora_l = lora.map(|s| &s[local_i]);
+        be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, n_tok, h, cfg.rms_norm_eps)?;
+        v3_mla_forward_infer_dev(
+            be,
+            scratch,
+            cfg,
+            d_inv_freq,
+            layer,
+            local_i,
+            global_li,
+            d_x_norm,
+            d_sub_out,
+            n_tok,
+            start_pos,
+            lora_l,
+            lscale,
+            gpu_kv.as_deref_mut(),
+            host_cache.as_deref_mut(),
+            need_repopulate_gpu_kv,
+        )?;
+        be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+
+        be.rmsnorm_fwd(d_hidden, layer.d_post_ln, d_x_norm, n_tok, h, cfg.rms_norm_eps)?;
+        v3_ffn_forward_dev(be, scratch, cfg, layer, d_x_norm, d_sub_out, n_tok)?;
+        be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+    }
+    if let Some(gkv) = gpu_kv {
+        gkv.seq_len = start_pos + n_tok;
+    }
+    Ok(d_hidden)
+}
+
+/// GPU-resident final RMSNorm + `lm_head` projection (`last_only` computes only the final row).
+#[allow(clippy::too_many_arguments)]
+fn v3_head_forward_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_hidden: DPtr,
+    d_norm: DPtr,
+    d_lm_head: &DevLinear,
+    n_tok: usize,
+    last_only: bool,
+    h: usize,
+    vocab: usize,
+    eps: f32,
 ) -> BResult<Vec<f32>> {
+    let (d_in, m_out) = if last_only {
+        (d_hidden + ((n_tok - 1) * h * 4) as u64, 1usize)
+    } else {
+        (d_hidden, n_tok)
+    };
+    let d_x_norm = scratch.slot(be, 71, m_out * h * 4)?;
+    be.rmsnorm_fwd(d_in, d_norm, d_x_norm, m_out, h, eps)?;
+    if d_lm_head.is_device() {
+        let d_logits = scratch.slot(be, 55, m_out * vocab * 4)?;
+        let bf16_sc = scratch.ensure_bf16(be, m_out * h.max(vocab) * 2)?;
+        d_lm_head.forward_dev(be, bf16_sc, d_x_norm, d_logits, m_out)?;
+        download(be, d_logits, m_out * vocab)
+    } else {
+        let x_norm: Vec<f32> = download(be, d_x_norm, m_out * h)?;
+        d_lm_head.forward(be, scratch, &x_norm, m_out)
+    }
+}
+
+/// GPU-resident V3 training forward pass across a contiguous slice of layers.
+/// Saves only compact `V3Saved` (`h_in`, `h_mid`, `lse`, `ctx`, `route`, tiny `[n_tok, r]` LoRA intermediates)
+/// and recomputes Q/K/V/norm intermediates on GPU during backward to slash PCIe traffic.
+#[allow(clippy::too_many_arguments)]
+fn v3_run_layers_train_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    d_inv_freq: DPtr,
+    layers: &[DevV3Layer],
+    hidden_in: &[f32],
+    n_tok: usize,
+    lora: Option<&[MlaLoraLayer]>,
+    lscale: f32,
+) -> BResult<(DPtr, Vec<V3Saved>)> {
     let h = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
     let nope = cfg.qk_nope_head_dim;
@@ -3161,248 +3234,409 @@ fn v3_layer_backward_train<B: Backend>(
     let vd = cfg.v_head_dim;
     let qk_d = nope + rd;
     let kvr = cfg.kv_lora_rank;
-    let attn_scale = cfg.attn_scale();
     let kv_b_stride = nope + vd;
-    let mut cos = vec![0.0f32; rd / 2];
-    let mut sin = vec![0.0f32; rd / 2];
+    let cs_scale = cfg.rope_cos_sin_scale();
+    let attn_scale = cfg.attn_scale();
 
-    let mut dx_norm2 = vec![0.0f32; n_tok * h];
-    match &layer.ffn {
-        DevV3Ffn::Dense(mlp) => mlp.backward(be, scratch, &s.x_norm2, &dh, n_tok, &mut dx_norm2)?,
-        DevV3Ffn::Moe { gate_weight, shared_experts, experts, .. } => {
-            if let Some(sh) = shared_experts {
-                sh.backward(be, scratch, &s.x_norm2, &dh, n_tok, &mut dx_norm2)?;
+    let d_hidden = scratch.upload_slot(be, 70, &hidden_in[..n_tok * h])?;
+    let d_x_norm = scratch.slot(be, 71, n_tok * h * 4)?;
+    let d_sub_out = scratch.slot(be, 72, n_tok * h * 4)?;
+    let mut saved = Vec::with_capacity(layers.len());
+
+    for (local_i, layer) in layers.iter().enumerate() {
+        let lora_l = lora.map(|s| &s[local_i]);
+        let h_in: Vec<f32> = download(be, d_hidden, n_tok * h)?;
+        be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, n_tok, h, cfg.rms_norm_eps)?;
+
+        // 1. Q path + save tiny LoRA tmp
+        let d_q_full = scratch.slot(be, 2, n_tok * nh * qk_d * 4)?;
+        let (tmp_qa, tmp_qb, tmp_qp) = match &layer.q_path {
+            DevMlaQ::Lora { q_a, d_q_a_norm, q_b, q_lora_rank, .. } => {
+                let qr = *q_lora_rank;
+                let d_q_lat = scratch.slot(be, 0, n_tok * qr * 4)?;
+                let d_q_lat_norm = scratch.slot(be, 1, n_tok * qr * 4)?;
+                let tqa = q_a.forward_lora_dev_tmp(be, scratch, d_x_norm, d_q_lat, n_tok, lora_l.and_then(|l| l.q_a.as_ref()), lscale)?;
+                be.rmsnorm_fwd(d_q_lat, *d_q_a_norm, d_q_lat_norm, n_tok, qr, cfg.rms_norm_eps)?;
+                let tqb = q_b.forward_lora_dev_tmp(be, scratch, d_q_lat_norm, d_q_full, n_tok, lora_l.and_then(|l| l.q_b.as_ref()), lscale)?;
+                (tqa, tqb, Vec::new())
             }
-            let route = s.route.as_ref().unwrap();
-            let e = cfg.n_routed_experts;
-            let k = cfg.num_experts_per_tok;
-            let mut dgate_l = vec![0.0f32; n_tok * e];
-            let mut scaled_dout = vec![0.0f32; h];
-            let mut dw = vec![0.0f32; k];
-            let mut dsc = vec![0.0f32; k];
-            for t in 0..n_tok {
-                let xt = &s.x_norm2[t * h..(t + 1) * h];
-                let dxt = &mut dx_norm2[t * h..(t + 1) * h];
-                let dt = &dh[t * h..(t + 1) * h];
-                for j in 0..k {
-                    let eid = route.indices[t * k + j];
-                    let w = route.weights[t * k + j];
-                    let y = experts[eid].forward(be, scratch, xt, 1)?;
-                    let mut d = 0.0f32;
-                    for i in 0..h {
-                        d += dt[i] * y[i];
-                        scaled_dout[i] = dt[i] * w;
-                    }
-                    dw[j] = d;
-                    experts[eid].backward(be, scratch, xt, &scaled_dout, 1, dxt)?;
-                }
-                let sc_row = &route.scores[t * e..(t + 1) * e];
-                if cfg.norm_topk_prob && k > 1 {
-                    let sum_s: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]]).sum();
-                    let denom = sum_s + 1e-20;
-                    let dot_ws: f32 = (0..k)
-                        .map(|j| dw[j] * cfg.routed_scaling_factor * (sc_row[route.indices[t * k + j]] / denom))
-                        .sum();
-                    for j in 0..k {
-                        dsc[j] = (dw[j] * cfg.routed_scaling_factor - dot_ws) / denom;
-                    }
-                } else {
-                    for j in 0..k {
-                        dsc[j] = dw[j] * cfg.routed_scaling_factor;
-                    }
-                }
-                let dl = &mut dgate_l[t * e..(t + 1) * e];
-                match cfg.scoring_func {
-                    ScoringFunc::Sigmoid => {
-                        for j in 0..k {
-                            let eid = route.indices[t * k + j];
-                            let sv = sc_row[eid];
-                            dl[eid] += dsc[j] * sv * (1.0 - sv);
-                        }
-                    }
-                    ScoringFunc::Softmax => {
-                        let dot_p: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]] * dsc[j]).sum();
-                        for j in 0..k {
-                            let eid = route.indices[t * k + j];
-                            dl[eid] += sc_row[eid] * dsc[j];
-                        }
-                        for eid in 0..e {
-                            dl[eid] -= sc_row[eid] * dot_p;
-                        }
-                    }
-                }
+            DevMlaQ::Direct { q_proj } => {
+                let tqp = q_proj.forward_lora_dev_tmp(be, scratch, d_x_norm, d_q_full, n_tok, lora_l.and_then(|l| l.q_proj.as_ref()), lscale)?;
+                (Vec::new(), Vec::new(), tqp)
             }
-            sgemm(false, false, n_tok, h, e, 1.0, &dgate_l, gate_weight, 1.0, &mut dx_norm2);
+        };
+        let d_qn = scratch.slot(be, 3, n_tok * nh * nope * 4)?;
+        let d_qr = if rd > 0 { scratch.slot(be, 4, n_tok * nh * rd * 4)? } else { 0 };
+        be.ds_rope_interleaved_split(d_q_full, d_inv_freq, d_qn, d_qr, n_tok, nh, nope, rd, 0)?;
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_qr, d_qr, n_tok * nh * rd, cs_scale - 1.0)?;
         }
+
+        // 2. KV path
+        let kv_out = kvr + rd;
+        let d_kv_a = scratch.slot(be, 5, n_tok * kv_out * 4)?;
+        let tmp_kva = layer.kv_a_proj.forward_lora_dev_tmp(be, scratch, d_x_norm, d_kv_a, n_tok, lora_l.and_then(|l| l.kv_a.as_ref()), lscale)?;
+        let d_c_kv_raw = scratch.slot(be, 6, n_tok * kvr * 4)?;
+        let d_k_pe = if rd > 0 { scratch.slot(be, 7, n_tok * rd * 4)? } else { 0 };
+        be.ds_rope_interleaved_split(d_kv_a, d_inv_freq, d_c_kv_raw, d_k_pe, n_tok, 1, kvr, rd, 0)?;
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_k_pe, d_k_pe, n_tok * rd, cs_scale - 1.0)?;
+        }
+        let d_c_kv = scratch.slot(be, 8, n_tok * kvr * 4)?;
+        be.rmsnorm_fwd(d_c_kv_raw, layer.d_kv_a_norm, d_c_kv, n_tok, kvr, cfg.rms_norm_eps)?;
+        let d_kv_b = scratch.slot(be, 9, n_tok * nh * kv_b_stride * 4)?;
+        let tmp_kvb = layer.kv_b_proj.forward_lora_dev_tmp(be, scratch, d_c_kv, d_kv_b, n_tok, lora_l.and_then(|l| l.kv_b.as_ref()), lscale)?;
+        let d_kn = scratch.slot(be, 10, n_tok * nh * nope * 4)?;
+        let d_v = scratch.slot(be, 11, n_tok * nh * vd * 4)?;
+        be.ds_rope_interleaved_split(d_kv_b, 0, d_kn, d_v, n_tok, nh, nope, vd, 0)?;
+
+        // 3. Causal attention + o_proj
+        let d_ctx = scratch.slot(be, 12, n_tok * nh * vd * 4)?;
+        let d_lse = scratch.slot(be, 13, n_tok * nh * 4)?;
+        be.ds_csa_attn_fwd(
+            d_qn, d_qr, d_kn, d_k_pe, d_v, 0, 0, d_ctx, d_lse,
+            n_tok, n_tok, 0, nh, nh, nope, rd, vd, 0, attn_scale,
+        )?;
+        let ctx: Vec<f32> = download(be, d_ctx, n_tok * nh * vd)?;
+        let lse: Vec<f32> = download(be, d_lse, n_tok * nh)?;
+        let tmp_o = layer.o_proj.forward_lora_dev_tmp(be, scratch, d_ctx, d_sub_out, n_tok, lora_l.and_then(|l| l.o_proj.as_ref()), lscale)?;
+        be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+
+        // 4. FFN / MoE on GPU
+        let h_mid: Vec<f32> = download(be, d_hidden, n_tok * h)?;
+        be.rmsnorm_fwd(d_hidden, layer.d_post_ln, d_x_norm, n_tok, h, cfg.rms_norm_eps)?;
+        let route = v3_ffn_forward_dev(be, scratch, cfg, layer, d_x_norm, d_sub_out, n_tok)?;
+        be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+
+        saved.push(V3Saved { h_in, h_mid, lse, ctx, route, tmp_qa, tmp_qb, tmp_qp, tmp_kva, tmp_kvb, tmp_o });
     }
-    let mut dh_mid = dh;
-    rmsnorm_rows_bwd(&s.h_mid, &layer.post_attention_layernorm, &s.inv2, &dx_norm2, n_tok, h, &mut dh_mid);
+    Ok((d_hidden, saved))
+}
 
-    let mut dctx = vec![0.0f32; n_tok * nh * vd];
-    layer.o_proj.backward_lora(
-        be,
-        scratch,
-        &s.ctx,
-        &dh_mid,
-        n_tok,
-        lora.and_then(|l| l.o_proj.as_ref()),
-        grad.as_deref_mut().and_then(|g| g.o_proj.as_mut()),
-        lscale,
-        &mut dctx,
-    )?;
+/// GPU-resident V3 training backward pass across a contiguous slice of layers (`d_dh` stays on GPU in slot `70`).
+#[allow(clippy::too_many_arguments)]
+fn v3_run_layers_backward_train_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    d_inv_freq: DPtr,
+    layers: &[DevV3Layer],
+    saved: &[V3Saved],
+    d_dh: DPtr,
+    n_tok: usize,
+    lora: Option<&[MlaLoraLayer]>,
+    mut grads: Option<&mut [MlaLoraLayer]>,
+    lscale: f32,
+) -> BResult<DPtr> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let nope = cfg.qk_nope_head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let vd = cfg.v_head_dim;
+    let qk_d = nope + rd;
+    let kvr = cfg.kv_lora_rank;
+    let kv_b_stride = nope + vd;
+    let cs_scale = cfg.rope_cos_sin_scale();
+    let attn_scale = cfg.attn_scale();
 
-    let (dq_nope, mut dq_rope, dk_nope, mut dk_pe, dv) = {
-        let mut arena = DevArena::new(be);
-        let d_qn = arena.upload_slice(&s.q_nope)?;
-        let d_qr = if rd > 0 { arena.upload_slice(&s.q_rope)? } else { 0 };
-        let d_kn = arena.upload_slice(&s.k_nope)?;
-        let d_kp = if rd > 0 { arena.upload_slice(&s.k_pe)? } else { 0 };
-        let d_v = arena.upload_slice(&s.v_all)?;
-        let d_out = arena.upload_slice(&s.ctx)?;
-        let d_lse = arena.upload_slice(&s.lse)?;
-        let d_dout = arena.upload_slice(&dctx)?;
-        let d_dqn = arena.alloc_typed::<f32>(n_tok * nh * nope)?;
-        let d_dqr = if rd > 0 { arena.alloc_typed::<f32>(n_tok * nh * rd)? } else { 0 };
-        let d_dkn = arena.alloc_zeroed::<f32>(n_tok * nh * nope)?;
-        let d_dkp = if rd > 0 { arena.alloc_zeroed::<f32>(n_tok * rd)? } else { 0 };
-        let d_dv = arena.alloc_zeroed::<f32>(n_tok * nh * vd)?;
+    for local_i in (0..layers.len()).rev() {
+        let layer = &layers[local_i];
+        let s = &saved[local_i];
+        let lora_l = lora.map(|sl| &sl[local_i]);
+        let mut grad_l = grads.as_deref_mut().map(|g| &mut g[local_i]);
+
+        // 1. FFN / MoE backward on GPU (batched expert-grouped!)
+        let d_h_mid = scratch.upload_slot(be, 73, &s.h_mid)?;
+        let d_x_norm2 = scratch.slot(be, 71, n_tok * h * 4)?;
+        be.rmsnorm_fwd(d_h_mid, layer.d_post_ln, d_x_norm2, n_tok, h, cfg.rms_norm_eps)?;
+        let d_dx_norm2 = scratch.slot(be, 34, n_tok * h * 4)?;
+
+        match &layer.ffn {
+            DevV3Ffn::Dense(mlp) => {
+                let im = mlp.gate_proj.out_dim;
+                let d_g = scratch.slot(be, 22, n_tok * im * 4)?;
+                let d_u = scratch.slot(be, 23, n_tok * im * 4)?;
+                let d_act = scratch.slot(be, 24, n_tok * im * 4)?;
+                let d_dg = scratch.slot(be, 25, n_tok * im * 4)?;
+                let d_du = scratch.slot(be, 26, n_tok * im * 4)?;
+                let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(im) * 2)?;
+                mlp.backward_clamped_dev(be, bf16_sc, d_x_norm2, d_dh, d_g, d_u, d_act, d_dg, d_du, d_dx_norm2, n_tok, 0.0, false)?;
+            }
+            DevV3Ffn::Moe { gate_weight, shared_experts, experts, .. } => {
+                let route = s.route.as_ref().unwrap();
+                let e = cfg.n_routed_experts;
+                let k = cfg.num_experts_per_tok;
+                let mut buckets: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); e];
+                for t in 0..n_tok {
+                    for j in 0..k {
+                        buckets[route.indices[t * k + j]].push((t, j, route.weights[t * k + j]));
+                    }
+                }
+                let mut flat_tok: Vec<i32> = Vec::with_capacity(n_tok * k);
+                let mut flat_w: Vec<f32> = Vec::with_capacity(n_tok * k);
+                let mut flat_slot: Vec<usize> = Vec::with_capacity(n_tok * k);
+                let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+                let mut max_m_b = 0usize;
+                for (eid, items) in buckets.iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let start = flat_tok.len();
+                    max_m_b = max_m_b.max(items.len());
+                    for &(t, j, w) in items {
+                        flat_tok.push(t as i32);
+                        flat_w.push(w);
+                        flat_slot.push(t * k + j);
+                    }
+                    spans.push((eid, start, items.len()));
+                }
+                let total_routed = flat_tok.len();
+                let max_im = shared_experts.as_ref().map_or(0, |sh| sh.gate_proj.out_dim).max(experts[0].gate_proj.out_dim);
+                let work_m = n_tok.max(max_m_b);
+                let d_g = scratch.slot(be, 22, work_m * max_im * 4)?;
+                let d_u = scratch.slot(be, 23, work_m * max_im * 4)?;
+                let d_act = scratch.slot(be, 24, work_m * max_im * 4)?;
+                let d_dg = scratch.slot(be, 25, work_m * max_im * 4)?;
+                let d_du = scratch.slot(be, 26, work_m * max_im * 4)?;
+                let bf16_sc = scratch.ensure_bf16(be, work_m * h.max(max_im) * 2)?;
+                if let Some(sh) = shared_experts {
+                    sh.backward_clamped_dev(be, bf16_sc, d_x_norm2, d_dh, d_g, d_u, d_act, d_dg, d_du, d_dx_norm2, n_tok, 0.0, false)?;
+                } else {
+                    be.memset0(d_dx_norm2, n_tok * h * 4)?;
+                }
+                let mut dw_all = vec![0.0f32; n_tok * k];
+                if total_routed > 0 {
+                    let d_tok_idx = scratch.upload_slot(be, 37, &flat_tok)?;
+                    let d_tok_w = scratch.upload_slot(be, 38, &flat_w)?;
+                    let d_dw = scratch.slot(be, 39, total_routed * 4)?;
+                    let d_x_pack = scratch.slot(be, 50, total_routed * h * 4)?;
+                    let d_sd_pack = scratch.slot(be, 51, total_routed * h * 4)?;
+                    let d_y_tmp = scratch.slot(be, 27, max_m_b * h * 4)?;
+                    let d_dx_tmp = scratch.slot(be, 28, max_m_b * h * 4)?;
+                    be.ds_gather_rows(d_x_norm2, d_tok_idx, 0, d_x_pack, total_routed, h)?;
+                    be.ds_gather_rows(d_dh, d_tok_idx, d_tok_w, d_sd_pack, total_routed, h)?;
+                    for (eid, start, m_b) in spans {
+                        let row_off = (start * h * 4) as u64;
+                        let idx_off = (start * 4) as u64;
+                        experts[eid].forward_and_backward_clamped_dev(
+                            be, bf16_sc, d_x_pack + row_off, d_sd_pack + row_off,
+                            d_g, d_u, d_act, d_y_tmp, d_dg, d_du, d_dx_tmp, m_b, 0.0,
+                        )?;
+                        be.ds_row_dot_gather(d_dh, d_tok_idx + idx_off, d_y_tmp, d_dw + idx_off, m_b, h)?;
+                        be.ds_scatter_add_rows(d_dx_tmp, d_tok_idx + idx_off, 0, d_dx_norm2, m_b, h)?;
+                    }
+                    let dw_flat: Vec<f32> = download(be, d_dw, total_routed)?;
+                    for (i, &slot) in flat_slot.iter().enumerate() {
+                        dw_all[slot] = dw_flat[i];
+                    }
+                }
+                let mut dgate_l = vec![0.0f32; n_tok * e];
+                let mut dsc = vec![0.0f32; k];
+                for t in 0..n_tok {
+                    let dw = &dw_all[t * k..(t + 1) * k];
+                    let sc_row = &route.scores[t * e..(t + 1) * e];
+                    if cfg.norm_topk_prob && k > 1 {
+                        let sum_s: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]]).sum();
+                        let denom = sum_s + 1e-20;
+                        let dot_ws: f32 = (0..k)
+                            .map(|j| dw[j] * cfg.routed_scaling_factor * (sc_row[route.indices[t * k + j]] / denom))
+                            .sum();
+                        for j in 0..k {
+                            dsc[j] = (dw[j] * cfg.routed_scaling_factor - dot_ws) / denom;
+                        }
+                    } else {
+                        for j in 0..k {
+                            dsc[j] = dw[j] * cfg.routed_scaling_factor;
+                        }
+                    }
+                    let dl = &mut dgate_l[t * e..(t + 1) * e];
+                    match cfg.scoring_func {
+                        ScoringFunc::Sigmoid => {
+                            for j in 0..k {
+                                let eid = route.indices[t * k + j];
+                                let sv = sc_row[eid];
+                                dl[eid] += dsc[j] * sv * (1.0 - sv);
+                            }
+                        }
+                        ScoringFunc::Softmax => {
+                            let dot_p: f32 = (0..k).map(|j| sc_row[route.indices[t * k + j]] * dsc[j]).sum();
+                            for j in 0..k {
+                                let eid = route.indices[t * k + j];
+                                dl[eid] += sc_row[eid] * dsc[j];
+                            }
+                            for eid in 0..e {
+                                dl[eid] -= sc_row[eid] * dot_p;
+                            }
+                        }
+                    }
+                }
+                if gate_weight.is_device() {
+                    let d_dgl = scratch.upload_slot(be, 33, &dgate_l)?;
+                    let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(e) * 2)?;
+                    gate_weight.backward_dx_dev(be, bf16_sc, d_dgl, d_dx_norm2, n_tok, true)?;
+                } else {
+                    let mut dx_gate = vec![0.0f32; n_tok * h];
+                    gate_weight.backward_dx(be, scratch, &dgate_l, n_tok, &mut dx_gate)?;
+                    let d_dxg = scratch.upload_slot(be, 33, &dx_gate)?;
+                    be.ds_axpy(d_dxg, d_dx_norm2, n_tok * h, 1.0)?;
+                }
+            }
+        }
+        // Residual + post_attention_layernorm backward: d_dh += rmsnorm_bwd(h_mid, post_ln, dx_norm2)
+        be.rmsnorm_bwd(d_h_mid, layer.d_post_ln, d_dx_norm2, d_dh, n_tok, h, cfg.rms_norm_eps, true)?;
+
+        // 2. o_proj backward on GPU
+        let d_ctx = scratch.upload_slot(be, 12, &s.ctx)?;
+        let d_dctx = scratch.slot(be, 14, n_tok * nh * vd * 4)?;
+        layer.o_proj.backward_lora_dev(
+            be, scratch, d_ctx, d_dh, d_dctx, n_tok, &s.tmp_o,
+            lora_l.and_then(|l| l.o_proj.as_ref()),
+            grad_l.as_deref_mut().and_then(|g| g.o_proj.as_mut()),
+            lscale, false,
+        )?;
+
+        // 3. Recompute MLA Q/K/V intermediates on GPU from h_in (eliminating large PCIe transfers!)
+        let d_h_in = scratch.upload_slot(be, 73, &s.h_in)?;
+        let d_x_norm1 = scratch.slot(be, 71, n_tok * h * 4)?;
+        be.rmsnorm_fwd(d_h_in, layer.d_input_ln, d_x_norm1, n_tok, h, cfg.rms_norm_eps)?;
+
+        let d_q_full = scratch.slot(be, 2, n_tok * nh * qk_d * 4)?;
+        match &layer.q_path {
+            DevMlaQ::Lora { q_a, d_q_a_norm, q_b, q_lora_rank, .. } => {
+                let qr = *q_lora_rank;
+                let d_q_lat = scratch.slot(be, 0, n_tok * qr * 4)?;
+                let d_q_lat_norm = scratch.slot(be, 1, n_tok * qr * 4)?;
+                q_a.forward_lora_dev(be, scratch, d_x_norm1, d_q_lat, n_tok, lora_l.and_then(|l| l.q_a.as_ref()), lscale)?;
+                be.rmsnorm_fwd(d_q_lat, *d_q_a_norm, d_q_lat_norm, n_tok, qr, cfg.rms_norm_eps)?;
+                q_b.forward_lora_dev(be, scratch, d_q_lat_norm, d_q_full, n_tok, lora_l.and_then(|l| l.q_b.as_ref()), lscale)?;
+            }
+            DevMlaQ::Direct { q_proj } => {
+                q_proj.forward_lora_dev(be, scratch, d_x_norm1, d_q_full, n_tok, lora_l.and_then(|l| l.q_proj.as_ref()), lscale)?;
+            }
+        }
+        let d_qn = scratch.slot(be, 3, n_tok * nh * nope * 4)?;
+        let d_qr = if rd > 0 { scratch.slot(be, 4, n_tok * nh * rd * 4)? } else { 0 };
+        be.ds_rope_interleaved_split(d_q_full, d_inv_freq, d_qn, d_qr, n_tok, nh, nope, rd, 0)?;
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_qr, d_qr, n_tok * nh * rd, cs_scale - 1.0)?;
+        }
+
+        let kv_out = kvr + rd;
+        let d_kv_a = scratch.slot(be, 5, n_tok * kv_out * 4)?;
+        layer.kv_a_proj.forward_lora_dev(be, scratch, d_x_norm1, d_kv_a, n_tok, lora_l.and_then(|l| l.kv_a.as_ref()), lscale)?;
+        let d_c_kv_raw = scratch.slot(be, 6, n_tok * kvr * 4)?;
+        let d_k_pe = if rd > 0 { scratch.slot(be, 7, n_tok * rd * 4)? } else { 0 };
+        be.ds_rope_interleaved_split(d_kv_a, d_inv_freq, d_c_kv_raw, d_k_pe, n_tok, 1, kvr, rd, 0)?;
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_k_pe, d_k_pe, n_tok * rd, cs_scale - 1.0)?;
+        }
+        let d_c_kv = scratch.slot(be, 8, n_tok * kvr * 4)?;
+        be.rmsnorm_fwd(d_c_kv_raw, layer.d_kv_a_norm, d_c_kv, n_tok, kvr, cfg.rms_norm_eps)?;
+        let d_kv_b = scratch.slot(be, 9, n_tok * nh * kv_b_stride * 4)?;
+        layer.kv_b_proj.forward_lora_dev(be, scratch, d_c_kv, d_kv_b, n_tok, lora_l.and_then(|l| l.kv_b.as_ref()), lscale)?;
+        let d_kn = scratch.slot(be, 10, n_tok * nh * nope * 4)?;
+        let d_v = scratch.slot(be, 11, n_tok * nh * vd * 4)?;
+        be.ds_rope_interleaved_split(d_kv_b, 0, d_kn, d_v, n_tok, nh, nope, vd, 0)?;
+
+        // 4. Attention backward on GPU
+        let d_lse = scratch.upload_slot(be, 13, &s.lse)?;
+        let d_dqn = scratch.slot(be, 15, n_tok * nh * nope * 4)?;
+        let d_dqr = if rd > 0 { scratch.slot(be, 16, n_tok * nh * rd * 4)? } else { 0 };
+        let d_dkn = scratch.slot(be, 17, n_tok * nh * nope * 4)?;
+        let d_dkp = if rd > 0 { scratch.slot(be, 18, n_tok * rd * 4)? } else { 0 };
+        let d_dv = scratch.slot(be, 19, n_tok * nh * vd * 4)?;
+        be.memset0(d_dkn, n_tok * nh * nope * 4)?;
+        if rd > 0 {
+            be.memset0(d_dkp, n_tok * rd * 4)?;
+        }
+        be.memset0(d_dv, n_tok * nh * vd * 4)?;
         be.ds_csa_attn_bwd(
-            d_qn, d_qr, d_kn, d_kp, d_v, d_out, d_lse, d_dout, 0, 0,
+            d_qn, d_qr, d_kn, d_k_pe, d_v, d_ctx, d_lse, d_dctx, 0, 0,
             d_dqn, d_dqr, d_dkn, d_dkp, d_dv,
             n_tok, n_tok, 0, nh, nh, nope, rd, vd, 0, attn_scale,
         )?;
-        (
-            download::<B, f32>(be, d_dqn, n_tok * nh * nope)?,
-            if rd > 0 { download::<B, f32>(be, d_dqr, n_tok * nh * rd)? } else { Vec::new() },
-            download::<B, f32>(be, d_dkn, n_tok * nh * nope)?,
-            if rd > 0 { download::<B, f32>(be, d_dkp, n_tok * rd)? } else { Vec::new() },
-            download::<B, f32>(be, d_dv, n_tok * nh * vd)?,
-        )
-    };
-    let mut dkv_b = vec![0.0f32; n_tok * nh * kv_b_stride];
-    for ss in 0..n_tok {
-        for head in 0..nh {
-            let dst = &mut dkv_b[(ss * nh + head) * kv_b_stride..(ss * nh + head + 1) * kv_b_stride];
-            dst[..nope].copy_from_slice(&dk_nope[(ss * nh + head) * nope..(ss * nh + head + 1) * nope]);
-            dst[nope..].copy_from_slice(&dv[(ss * nh + head) * vd..(ss * nh + head + 1) * vd]);
-        }
-    }
 
-    let mut dc_kv = vec![0.0f32; n_tok * kvr];
-    layer.kv_b_proj.backward_lora(
-        be,
-        scratch,
-        &s.c_kv,
-        &dkv_b,
-        n_tok,
-        lora.and_then(|l| l.kv_b.as_ref()),
-        grad.as_deref_mut().and_then(|g| g.kv_b.as_mut()),
-        lscale,
-        &mut dc_kv,
-    )?;
-    let mut dc_kv_raw = vec![0.0f32; n_tok * kvr];
-    rmsnorm_rows_bwd(&s.c_kv_raw, &layer.kv_a_norm, &s.c_kv_inv, &dc_kv, n_tok, kvr, &mut dc_kv_raw);
-    let kv_out = kvr + rd;
-    let mut dkv_a = vec![0.0f32; n_tok * kv_out];
-    let cs_scale = cfg.rope_cos_sin_scale();
-    for t in 0..n_tok {
-        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
-        if cs_scale != 1.0 {
-            for v in &mut cos { *v *= cs_scale; }
-            for v in &mut sin { *v *= cs_scale; }
+        // 5. Pack [dk_nope, dv] -> dkv_b -> kv_b backward -> kv_a_norm bwd -> pack [dc_kv_raw, inv_rope(dk_pe)] -> kv_a backward
+        let d_dkv_b = scratch.slot(be, 20, n_tok * nh * kv_b_stride * 4)?;
+        be.ds_rope_interleaved_merge(d_dkn, d_dv, 0, d_dkv_b, n_tok, nh, nope, vd, 0, false, false)?;
+        let d_dc_kv = scratch.slot(be, 21, n_tok * kvr * 4)?;
+        layer.kv_b_proj.backward_lora_dev(
+            be, scratch, d_c_kv, d_dkv_b, d_dc_kv, n_tok, &s.tmp_kvb,
+            lora_l.and_then(|l| l.kv_b.as_ref()),
+            grad_l.as_deref_mut().and_then(|g| g.kv_b.as_mut()),
+            lscale, false,
+        )?;
+        let d_dc_kv_raw = scratch.slot(be, 17, n_tok * kvr * 4)?;
+        be.rmsnorm_bwd(d_c_kv_raw, layer.d_kv_a_norm, d_dc_kv, d_dc_kv_raw, n_tok, kvr, cfg.rms_norm_eps, false)?;
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_dkp, d_dkp, n_tok * rd, cs_scale - 1.0)?;
         }
-        dkv_a[t * kv_out..t * kv_out + kvr].copy_from_slice(&dc_kv_raw[t * kvr..(t + 1) * kvr]);
-        let dkp = &mut dk_pe[t * rd..(t + 1) * rd];
-        rope_apply_interleaved_bwd(dkp, &cos, &sin);
-        dkv_a[t * kv_out + kvr..(t + 1) * kv_out].copy_from_slice(dkp);
-    }
-    let mut dx_norm1 = vec![0.0f32; n_tok * h];
-    layer.kv_a_proj.backward_lora(
-        be,
-        scratch,
-        &s.x_norm1,
-        &dkv_a,
-        n_tok,
-        lora.and_then(|l| l.kv_a.as_ref()),
-        grad.as_deref_mut().and_then(|g| g.kv_a.as_mut()),
-        lscale,
-        &mut dx_norm1,
-    )?;
+        let d_dkv_a = scratch.slot(be, 20, n_tok * kv_out * 4)?;
+        be.ds_rope_interleaved_merge(d_dc_kv_raw, d_dkp, d_inv_freq, d_dkv_a, n_tok, 1, kvr, rd, 0, true, false)?;
+        let d_dx_norm1 = scratch.slot(be, 29, n_tok * h * 4)?;
+        layer.kv_a_proj.backward_lora_dev(
+            be, scratch, d_x_norm1, d_dkv_a, d_dx_norm1, n_tok, &s.tmp_kva,
+            lora_l.and_then(|l| l.kv_a.as_ref()),
+            grad_l.as_deref_mut().and_then(|g| g.kv_a.as_mut()),
+            lscale, false,
+        )?;
 
-    let mut dq_full = vec![0.0f32; n_tok * nh * qk_d];
-    for t in 0..n_tok {
-        rope_cs_simple(rope_inv_freq, t, &mut cos, &mut sin);
-        if cs_scale != 1.0 {
-            for v in &mut cos { *v *= cs_scale; }
-            for v in &mut sin { *v *= cs_scale; }
+        // 6. Pack [dq_nope, inv_rope(dq_rope)] -> dq_full -> Q path backward (accumulating into d_dx_norm1)
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_dqr, d_dqr, n_tok * nh * rd, cs_scale - 1.0)?;
         }
-        for head in 0..nh {
-            let dqr = &mut dq_rope[(t * nh + head) * rd..(t * nh + head + 1) * rd];
-            rope_apply_interleaved_bwd(dqr, &cos, &sin);
-            let dst = &mut dq_full[(t * nh + head) * qk_d..(t * nh + head + 1) * qk_d];
-            dst[..nope].copy_from_slice(&dq_nope[(t * nh + head) * nope..(t * nh + head + 1) * nope]);
-            dst[nope..].copy_from_slice(dqr);
+        let d_dq_full = scratch.slot(be, 20, n_tok * nh * qk_d * 4)?;
+        be.ds_rope_interleaved_merge(d_dqn, d_dqr, d_inv_freq, d_dq_full, n_tok, nh, nope, rd, 0, true, false)?;
+        match &layer.q_path {
+            DevMlaQ::Lora { q_a, d_q_a_norm, q_b, q_lora_rank, .. } => {
+                let qr = *q_lora_rank;
+                let d_q_lat = scratch.slot(be, 0, n_tok * qr * 4)?;
+                let d_q_lat_norm = scratch.slot(be, 1, n_tok * qr * 4)?;
+                let d_dq_lat_norm = scratch.slot(be, 21, n_tok * qr * 4)?;
+                q_b.backward_lora_dev(
+                    be, scratch, d_q_lat_norm, d_dq_full, d_dq_lat_norm, n_tok, &s.tmp_qb,
+                    lora_l.and_then(|l| l.q_b.as_ref()),
+                    grad_l.as_deref_mut().and_then(|g| g.q_b.as_mut()),
+                    lscale, false,
+                )?;
+                let d_dq_lat = scratch.slot(be, 17, n_tok * qr * 4)?;
+                be.rmsnorm_bwd(d_q_lat, *d_q_a_norm, d_dq_lat_norm, d_dq_lat, n_tok, qr, cfg.rms_norm_eps, false)?;
+                q_a.backward_lora_dev(
+                    be, scratch, d_x_norm1, d_dq_lat, d_dx_norm1, n_tok, &s.tmp_qa,
+                    lora_l.and_then(|l| l.q_a.as_ref()),
+                    grad_l.as_deref_mut().and_then(|g| g.q_a.as_mut()),
+                    lscale, true,
+                )?;
+            }
+            DevMlaQ::Direct { q_proj } => {
+                q_proj.backward_lora_dev(
+                    be, scratch, d_x_norm1, d_dq_full, d_dx_norm1, n_tok, &s.tmp_qp,
+                    lora_l.and_then(|l| l.q_proj.as_ref()),
+                    grad_l.as_deref_mut().and_then(|g| g.q_proj.as_mut()),
+                    lscale, true,
+                )?;
+            }
         }
+
+        // 7. Residual + input_layernorm backward: d_dh += rmsnorm_bwd(h_in, input_ln, dx_norm1)
+        be.rmsnorm_bwd(d_h_in, layer.d_input_ln, d_dx_norm1, d_dh, n_tok, h, cfg.rms_norm_eps, true)?;
     }
-    match &layer.q_path {
-        DevMlaQ::Lora { q_a, q_a_norm, q_b, q_lora_rank } => {
-            let mut dq_lat_norm = vec![0.0f32; n_tok * *q_lora_rank];
-            q_b.backward_lora(
-                be,
-                scratch,
-                &s.q_lat_norm,
-                &dq_full,
-                n_tok,
-                lora.and_then(|l| l.q_b.as_ref()),
-                grad.as_deref_mut().and_then(|g| g.q_b.as_mut()),
-                lscale,
-                &mut dq_lat_norm,
-            )?;
-            let mut dq_lat = vec![0.0f32; n_tok * *q_lora_rank];
-            rmsnorm_rows_bwd(&s.q_lat, q_a_norm, &s.q_lat_inv, &dq_lat_norm, n_tok, *q_lora_rank, &mut dq_lat);
-            q_a.backward_lora(
-                be,
-                scratch,
-                &s.x_norm1,
-                &dq_lat,
-                n_tok,
-                lora.and_then(|l| l.q_a.as_ref()),
-                grad.as_deref_mut().and_then(|g| g.q_a.as_mut()),
-                lscale,
-                &mut dx_norm1,
-            )?;
-        }
-        DevMlaQ::Direct { q_proj } => {
-            q_proj.backward_lora(
-                be,
-                scratch,
-                &s.x_norm1,
-                &dq_full,
-                n_tok,
-                lora.and_then(|l| l.q_proj.as_ref()),
-                grad.as_deref_mut().and_then(|g| g.q_proj.as_mut()),
-                lscale,
-                &mut dx_norm1,
-            )?;
-        }
-    }
-    let mut dh_prev = dh_mid;
-    rmsnorm_rows_bwd(&s.h_in, &layer.input_layernorm, &s.inv1, &dx_norm1, n_tok, h, &mut dh_prev);
-    Ok(dh_prev)
+    Ok(d_dh)
 }
 
-/// Quantized DeepSeek-V3 / V2 runner generic over any `Backend` (`HostBackend` or `CudaBackend`).
+/// Quantized DeepSeek-V3 / V2 / GLM / Kimi runner generic over any `Backend` (`HostBackend` or `CudaBackend`).
 pub struct DeepSeekV3BackendRunner<B: Backend> {
     pub be: B,
     pub cfg: DeepSeekV3Config,
     pub linear_format: LinearFormat,
     embed_tokens: Vec<f32>,
     layers: Vec<DevV3Layer>,
-    norm: Vec<f32>,
-    lm_head: Vec<f32>,
-    rope_inv_freq: Vec<f32>,
+    d_norm: DPtr,
+    d_lm_head: DevLinear,
+    d_rope_inv_freq: DPtr,
     allocs: Vec<DPtr>,
     scratch: DevScratch,
+    gpu_kv: V3GpuKvCache,
     pub lora: Option<DeepSeekLoraSet>,
     lora_enabled: bool,
     lora_registry: DsLoraRegistry<DeepSeekLoraSet>,
@@ -3412,6 +3646,7 @@ pub struct DeepSeekV3BackendRunner<B: Backend> {
 
 impl<B: Backend> Drop for DeepSeekV3BackendRunner<B> {
     fn drop(&mut self) {
+        self.gpu_kv.free_all(&self.be);
         self.scratch.free_all(&self.be);
         for &p in &self.allocs {
             self.be.free(p);
@@ -3420,7 +3655,7 @@ impl<B: Backend> Drop for DeepSeekV3BackendRunner<B> {
 }
 
 impl<B: Backend> DeepSeekV3BackendRunner<B> {
-    /// Load a DeepSeek-V3/V2 `.hsfq` file onto `be` (device 0).
+    /// Load a DeepSeek-V3/V2/GLM/Kimi `.hsfq` file onto `be` (device 0).
     pub fn load_hsfq(be: B, path: &Path) -> Result<Self, String> {
         be.set_device(0)?;
         let f = StFile::open(path)?;
@@ -3432,30 +3667,35 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
 
         let embed_tokens = f.read_f32("model.embed_tokens.weight")?;
         let norm = f.read_f32("model.norm.weight")?;
-        let lm_head = if f.info("lm_head.weight").is_some() {
+        let lm_head_f32 = if f.info("lm_head.weight").is_some() {
             f.read_f32("lm_head.weight")?
         } else {
             embed_tokens.clone()
         };
 
         let mut allocs = Vec::new();
+        let d_norm = alloc_upload_f32(&be, &norm, &mut allocs)?;
+        let d_lm_head = DevLinear::from_f32_dense(&be, &lm_head_f32, cfg.vocab_size, cfg.hidden_size, true, &mut allocs)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for li in 0..cfg.num_hidden_layers {
             layers.push(load_v3_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
         }
 
         let rope_inv_freq = cfg.rope_inv_freq();
+        let d_rope_inv_freq = alloc_upload_f32(&be, &rope_inv_freq, &mut allocs)?;
+        let n_layers = cfg.num_hidden_layers;
         Ok(Self {
             be,
             cfg,
             linear_format,
             embed_tokens,
             layers,
-            norm,
-            lm_head,
-            rope_inv_freq,
+            d_norm,
+            d_lm_head,
+            d_rope_inv_freq,
             allocs,
             scratch: DevScratch::new(),
+            gpu_kv: V3GpuKvCache::new(n_layers),
             lora: None,
             lora_enabled: true,
             lora_registry: DsLoraRegistry::new(),
@@ -3464,28 +3704,33 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         })
     }
 
-    /// Load a DeepSeek-V3/V2 HF directory directly onto `be`, quantizing linears on the fly.
+    /// Load a DeepSeek-V3/V2/GLM/Kimi HF directory directly onto `be`, quantizing linears on the fly.
     pub fn load_hf_dir(be: B, dir: &Path, fmt: LinearFormat) -> Result<Self, String> {
         be.set_device(0)?;
         let model = DeepSeekV3Model::load_hf_dir(dir)?;
         let cfg = model.cfg.clone();
         let mut allocs = Vec::new();
+        let d_norm = alloc_upload_f32(&be, &model.norm, &mut allocs)?;
+        let d_lm_head = DevLinear::from_f32_dense(&be, &model.lm_head, cfg.vocab_size, cfg.hidden_size, true, &mut allocs)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for layer in &model.layers {
             layers.push(load_v3_layer_model(&be, &cfg, layer, fmt, &mut allocs)?);
         }
         let rope_inv_freq = cfg.rope_inv_freq();
+        let d_rope_inv_freq = alloc_upload_f32(&be, &rope_inv_freq, &mut allocs)?;
+        let n_layers = cfg.num_hidden_layers;
         Ok(Self {
             be,
             cfg,
             linear_format: fmt,
             embed_tokens: model.embed_tokens,
             layers,
-            norm: model.norm,
-            lm_head: model.lm_head,
-            rope_inv_freq,
+            d_norm,
+            d_lm_head,
+            d_rope_inv_freq,
             allocs,
             scratch: DevScratch::new(),
+            gpu_kv: V3GpuKvCache::new(n_layers),
             lora: None,
             lora_enabled: true,
             lora_registry: DsLoraRegistry::new(),
@@ -3510,11 +3755,15 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         self.lora_registry.set_active(id, None);
         self.adam = Some(AdamState::new(total));
         self.prefix_cache.clear();
+        self.gpu_kv.reset();
     }
 
     /// Temporarily enable or disable LoRA adapters (e.g. for frozen base reference logprobs).
     pub fn set_lora_enabled(&mut self, enabled: bool) {
-        self.lora_enabled = enabled;
+        if self.lora_enabled != enabled {
+            self.lora_enabled = enabled;
+            self.gpu_kv.reset();
+        }
     }
 
     /// Register a named LoRA adapter in memory for zero-reload hot-swapping.
@@ -3528,6 +3777,9 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
     pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
         match name.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("base") => {
+                if self.lora_enabled || self.lora_registry.active_id() != 0 {
+                    self.gpu_kv.reset();
+                }
                 self.lora_enabled = false;
                 self.lora_registry.set_active(0, None);
                 Ok(0)
@@ -3544,6 +3796,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
                 self.lora = Some(cloned);
                 self.lora_enabled = true;
                 self.lora_registry.set_active(id, Some(n.to_string()));
+                self.gpu_kv.reset();
                 Ok(id)
             }
         }
@@ -3585,6 +3838,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
     /// Clear all cached prefix KV states.
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+        self.gpu_kv.reset();
     }
 
     /// Save LoRA adapters to a safetensors file.
@@ -3603,6 +3857,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         self.lora_registry.set_active(id, None);
         self.adam = Some(AdamState::new(total));
         self.prefix_cache.clear();
+        self.gpu_kv.reset();
         Ok(())
     }
 
@@ -3621,38 +3876,21 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
-        let mut hidden = self.embed(tokens);
+        let hidden = self.embed(tokens);
         let lscale = if self.lora_enabled {
             self.lora.as_ref().map_or(0.0, |l| l.scale())
         } else {
             0.0
         };
-        for li in 0..self.cfg.num_hidden_layers {
-            let lora_l = if self.lora_enabled {
-                self.lora.as_ref().map(|l| &l.layers[li])
-            } else {
-                None
-            };
-            v3_layer_forward_infer(
-                &self.be,
-                &mut self.scratch,
-                &self.cfg,
-                &self.rope_inv_freq,
-                &self.layers[li],
-                li,
-                &mut hidden,
-                n_tok,
-                lora_l,
-                lscale,
-                None,
-            )?;
-        }
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
-        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
-        Ok(logits)
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let d_hidden = v3_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers, 0,
+            &hidden, n_tok, 0, lora_sl, lscale, None, None, false,
+        )?;
+        v3_head_forward_dev(
+            &self.be, &mut self.scratch, d_hidden, self.d_norm, &self.d_lm_head,
+            n_tok, false, h, self.cfg.vocab_size, self.cfg.rms_norm_eps,
+        )
     }
 
     /// Mean-pooled, L2-normalized final hidden states before `lm_head` (`[hidden_size]`).
@@ -3663,41 +3901,25 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
-        let mut hidden = self.embed(tokens);
+        let hidden = self.embed(tokens);
         let lscale = if self.lora_enabled {
             self.lora.as_ref().map_or(0.0, |l| l.scale())
         } else {
             0.0
         };
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
         let mut scratch = DevScratch::new();
-        let layer_res: BResult<()> = (|| {
-            for li in 0..self.cfg.num_hidden_layers {
-                let lora_l = if self.lora_enabled {
-                    self.lora.as_ref().map(|l| &l.layers[li])
-                } else {
-                    None
-                };
-                v3_layer_forward_infer(
-                    &self.be,
-                    &mut scratch,
-                    &self.cfg,
-                    &self.rope_inv_freq,
-                    &self.layers[li],
-                    li,
-                    &mut hidden,
-                    n_tok,
-                    lora_l,
-                    lscale,
-                    None,
-                )?;
-            }
-            Ok(())
+        let x_norm_res: BResult<Vec<f32>> = (|| {
+            let d_hidden = v3_run_layers_infer_dev(
+                &self.be, &mut scratch, &self.cfg, self.d_rope_inv_freq, &self.layers, 0,
+                &hidden, n_tok, 0, lora_sl, lscale, None, None, false,
+            )?;
+            let d_x_norm = scratch.slot(&self.be, 71, n_tok * h * 4)?;
+            self.be.rmsnorm_fwd(d_hidden, self.d_norm, d_x_norm, n_tok, h, self.cfg.rms_norm_eps)?;
+            download(&self.be, d_x_norm, n_tok * h)
         })();
         scratch.free_all(&self.be);
-        layer_res?;
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
+        let x_norm = x_norm_res?;
         Ok(mean_pool_l2_normalize(&x_norm, n_tok, h))
     }
 
@@ -3708,47 +3930,63 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         Ok((logits, lp))
     }
 
-    /// Incremental quantized forward pass with compressed `MlaKvCache`.
+    /// Incremental quantized forward pass with compressed `MlaKvCache` + O(1) GPU KV cache.
     pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut MlaKvCache) -> BResult<Vec<f32>> {
+        self.forward_with_cache_inner(tokens, Some(cache), 0, false)
+    }
+
+    fn forward_with_cache_inner(
+        &mut self,
+        tokens: &[u32],
+        mut cache: Option<&mut MlaKvCache>,
+        gpu_only_start_pos: usize,
+        last_only: bool,
+    ) -> BResult<Vec<f32>> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
-        let mut hidden = self.embed(tokens);
+        let hidden = self.embed(tokens);
         let lscale = if self.lora_enabled {
             self.lora.as_ref().map_or(0.0, |l| l.scale())
         } else {
             0.0
         };
-        for li in 0..self.cfg.num_hidden_layers {
-            let lora_l = if self.lora_enabled {
-                self.lora.as_ref().map(|l| &l.layers[li])
-            } else {
-                None
-            };
-            v3_layer_forward_infer(
-                &self.be,
-                &mut self.scratch,
-                &self.cfg,
-                &self.rope_inv_freq,
-                &self.layers[li],
-                li,
-                &mut hidden,
-                n_tok,
-                lora_l,
-                lscale,
-                Some(cache),
-            )?;
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let adapter_id = self.active_adapter_id();
+        let (start_pos, need_repopulate) = match cache.as_deref() {
+            Some(c) => {
+                let tag = v3_host_cache_tag(c, 0, adapter_id);
+                let repop = c.seq_len > 0 && (self.gpu_kv.seq_len != c.seq_len || self.gpu_kv.sync_tag != tag);
+                if c.seq_len == 0 {
+                    self.gpu_kv.reset();
+                }
+                (c.seq_len, repop)
+            }
+            None => {
+                if gpu_only_start_pos == 0 {
+                    self.gpu_kv.reset();
+                }
+                (gpu_only_start_pos, false)
+            }
+        };
+        let d_hidden = v3_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers, 0,
+            &hidden, n_tok, start_pos, lora_sl, lscale, Some(&mut self.gpu_kv), cache.as_deref_mut(), need_repopulate,
+        )?;
+        if let Some(c) = cache {
+            c.advance(n_tok);
+            self.gpu_kv.sync_tag = v3_host_cache_tag(c, 0, adapter_id);
+        } else {
+            self.gpu_kv.sync_tag = adapter_id ^ 0x517c_c1b7_2722_0a95u64;
         }
-        cache.advance(n_tok);
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
-        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
-        Ok(logits)
+        v3_head_forward_dev(
+            &self.be, &mut self.scratch, d_hidden, self.d_norm, &self.d_lm_head,
+            n_tok, last_only, h, self.cfg.vocab_size, self.cfg.rms_norm_eps,
+        )
     }
 
     /// Autoregressive quantized generation with optional logits processor (e.g. JSON schema constraint).
+    /// Runs 100% GPU-resident with O(1) GPU KV cache and single-row `lm_head` projection.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_with_sampler(
         &mut self,
@@ -3766,19 +4004,17 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         if max_new == 0 {
             return Ok(Vec::new());
         }
-        let v = self.cfg.vocab_size;
-        let mut cache = MlaKvCache::new(&self.cfg);
         let mut rng = Rng::new(seed);
         let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        let mut logits = self.forward_with_cache(prompt, &mut cache)?;
+        let mut pos = 0usize;
+        let mut logits = self.forward_with_cache_inner(prompt, None, pos, true)?;
+        pos += prompt.len();
         let mut generated = Vec::with_capacity(max_new);
         for step in 0..max_new {
-            let start = logits.len() - v;
-            let last = &mut logits[start..];
             if let Some(ref mut proc_fn) = on_logits {
-                proc_fn(last);
+                proc_fn(&mut logits);
             }
-            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            let next = helium_core::sample_token(&logits, &history, sampler, &mut rng) as u32;
             generated.push(next);
             history.push(next as i32);
             on_token(next);
@@ -3786,7 +4022,8 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
                 break;
             }
             if step + 1 < max_new {
-                logits = self.forward_with_cache(&[next], &mut cache)?;
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
             }
         }
         Ok(generated)
@@ -3819,17 +4056,17 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
                     if let Some(last_l) = exact_logits {
                         (cached, last_l)
                     } else {
-                        let l = self.forward_with_cache(&prompt[matched_len - 1..], &mut cached)?;
+                        let l = self.forward_with_cache_inner(&prompt[matched_len - 1..], Some(&mut cached), 0, true)?;
                         (cached, l)
                     }
                 } else {
-                    let l = self.forward_with_cache(&prompt[matched_len..], &mut cached)?;
+                    let l = self.forward_with_cache_inner(&prompt[matched_len..], Some(&mut cached), 0, true)?;
                     (cached, l)
                 }
             }
             _ => {
                 let mut fresh = MlaKvCache::new(&self.cfg);
-                let l = self.forward_with_cache(prompt, &mut fresh)?;
+                let l = self.forward_with_cache_inner(prompt, Some(&mut fresh), 0, true)?;
                 (fresh, l)
             }
         };
@@ -3858,7 +4095,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
                 break;
             }
             if step + 1 < max_new {
-                logits = self.forward_with_cache(&[next], &mut cache)?;
+                logits = self.forward_with_cache_inner(&[next], Some(&mut cache), 0, true)?;
             }
         }
         if cache.seq_len > prompt.len() {
@@ -3877,41 +4114,29 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         Ok(generated)
     }
 
-    fn forward_train(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<V3Saved>)> {
+    fn forward_train(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<V3Saved>)> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
         let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
-        let mut hidden = self.embed(tokens);
-        let mut saved = Vec::with_capacity(self.cfg.num_hidden_layers);
-        for li in 0..self.cfg.num_hidden_layers {
-            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
-            let s = v3_layer_forward_train(
-                &self.be,
-                &mut self.scratch,
-                &self.cfg,
-                &self.rope_inv_freq,
-                &self.layers[li],
-                &mut hidden,
-                n_tok,
-                lora_l,
-                lscale,
-            )?;
-            saved.push(s);
-        }
-        let mut h_final = vec![0.0f32; n_tok * h];
-        let mut inv_final = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
-        let mut logits = vec![0.0f32; n_tok * v];
-        sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
-        Ok((logits, hidden, inv_final, saved))
+        let hidden_in = self.embed(tokens);
+        let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+        let (d_hidden, saved) = v3_run_layers_train_dev(
+            &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+            &hidden_in, n_tok, lora_sl, lscale,
+        )?;
+        let hidden_out: Vec<f32> = download(&self.be, d_hidden, n_tok * h)?;
+        let logits = v3_head_forward_dev(
+            &self.be, &mut self.scratch, d_hidden, self.d_norm, &self.d_lm_head,
+            n_tok, false, h, v, self.cfg.rms_norm_eps,
+        )?;
+        Ok((logits, hidden_out, saved))
     }
 
     fn backward_from_dlogits(
         &mut self,
         hidden: &[f32],
-        inv_final: &[f32],
         saved: &[V3Saved],
         dlogits: &[f32],
         n_tok: usize,
@@ -3921,27 +4146,20 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
         let lscale = self.lora.as_ref().ok_or("call init_lora first")?.scale();
-        let mut dh_final = vec![0.0f32; n_tok * h];
-        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
-        let mut dh = vec![0.0f32; n_tok * h];
-        rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
 
-        for li in (0..self.cfg.num_hidden_layers).rev() {
-            let lora_l = self.lora.as_ref().map(|l| &l.layers[li]);
-            dh = v3_layer_backward_train(
-                &self.be,
-                &mut self.scratch,
-                &self.cfg,
-                &self.rope_inv_freq,
-                &self.layers[li],
-                &saved[li],
-                dh,
-                n_tok,
-                lora_l,
-                Some(&mut grads[li]),
-                lscale,
-            )?;
-        }
+        let d_dlogits = self.scratch.upload_slot(&self.be, 55, &dlogits[..n_tok * v])?;
+        let d_dh_final = self.scratch.slot(&self.be, 71, n_tok * h * 4)?;
+        let bf16_sc = self.scratch.ensure_bf16(&self.be, n_tok * h.max(v) * 2)?;
+        self.d_lm_head.backward_dx_dev(&self.be, bf16_sc, d_dlogits, d_dh_final, n_tok, false)?;
+        let d_hidden = self.scratch.upload_slot(&self.be, 73, &hidden[..n_tok * h])?;
+        let d_dh = self.scratch.slot(&self.be, 70, n_tok * h * 4)?;
+        self.be.rmsnorm_bwd(d_hidden, self.d_norm, d_dh_final, d_dh, n_tok, h, self.cfg.rms_norm_eps, false)?;
+
+        let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+        v3_run_layers_backward_train_dev(
+            &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+            saved, d_dh, n_tok, lora_sl, Some(grads), lscale,
+        )?;
         Ok(())
     }
 
@@ -3963,7 +4181,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
         for &(tokens, targets) in batch {
-            let (logits, hidden, inv_final, saved) = self.forward_train(tokens)?;
+            let (logits, hidden, saved) = self.forward_train(tokens)?;
             let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
             if batch.len() > 1 {
                 for g in &mut dlogits {
@@ -3971,7 +4189,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
                 }
             }
             loss_sum += loss * scale;
-            self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, tokens.len(), &mut grads)?;
+            self.backward_from_dlogits(&hidden, &saved, &dlogits, tokens.len(), &mut grads)?;
         }
         v3_adam_update_layers(
             &mut self.lora.as_mut().unwrap().layers,
@@ -3980,6 +4198,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             lr,
             weight_decay,
         );
+        self.gpu_kv.reset();
         Ok(loss_sum)
     }
 
@@ -4035,11 +4254,11 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train(c_toks)?;
+            let (logits_c, hidden_c, saved_c) = self.forward_train(c_toks)?;
             let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
             let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train(r_toks)?;
+            let (logits_r, hidden_r, saved_r) = self.forward_train(r_toks)?;
             let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
             let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
@@ -4050,10 +4269,10 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
             let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_from_dlogits(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+            self.backward_from_dlogits(&hidden_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
 
             let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_from_dlogits(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+            self.backward_from_dlogits(&hidden_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
 
             let cr = beta * (pi_c - ref_c);
             let rjr = beta * (pi_r - ref_r);
@@ -4070,6 +4289,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             lr,
             weight_decay,
         );
+        self.gpu_kv.reset();
         Ok(st)
     }
 
@@ -4110,7 +4330,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
 
         for idxs in group_grpo_sample_indices(samples, beta) {
             let s0 = &samples[idxs[0]];
-            let (logits, hidden, inv_final, saved) = self.forward_train(s0.tokens)?;
+            let (logits, hidden, saved) = self.forward_train(s0.tokens)?;
             let lp = logprobs_from_logits(&logits, s0.targets, v);
             let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
             let mut grp_tokens = 0usize;
@@ -4143,7 +4363,7 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
             if grp_tokens > 0 {
                 if dlogp_sum.iter().any(|&g| g != 0.0) {
                     let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
-                    self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut grads)?;
+                    self.backward_from_dlogits(&hidden, &saved, &dlogits, s0.tokens.len(), &mut grads)?;
                 }
                 total_tokens += grp_tokens;
             }
@@ -4173,8 +4393,12 @@ struct DeepSeekV3Stage<B: Backend> {
     device_id: usize,
     range: Range<usize>,
     layers: Vec<DevV3Layer>,
+    d_rope_inv_freq: DPtr,
+    d_norm: Option<DPtr>,
+    d_lm_head: Option<DevLinear>,
     allocs: Vec<DPtr>,
     scratch: DevScratch,
+    gpu_kv: V3GpuKvCache,
     lora: Option<Vec<MlaLoraLayer>>,
     adam: Option<AdamState>,
 }
@@ -4182,6 +4406,7 @@ struct DeepSeekV3Stage<B: Backend> {
 impl<B: Backend> Drop for DeepSeekV3Stage<B> {
     fn drop(&mut self) {
         let _ = self.be.set_device(self.device_id);
+        self.gpu_kv.free_all(&self.be);
         self.scratch.free_all(&self.be);
         for &p in &self.allocs {
             self.be.free(p);
@@ -4189,16 +4414,13 @@ impl<B: Backend> Drop for DeepSeekV3Stage<B> {
     }
 }
 
-/// Multi-GPU GPipe layer-sharded runner for DeepSeek-V3 / R1 / V2-Lite.
+/// Multi-GPU GPipe layer-sharded runner for DeepSeek-V3 / R1 / V2-Lite / GLM / Kimi.
 /// Each pipeline stage owns only its slice of quantized NF4/MXFP4 layers and LoRA weights on its assigned `Backend`.
 pub struct DeepSeekV3PipeRunner<B: Backend> {
     pub cfg: DeepSeekV3Config,
     pub linear_format: LinearFormat,
     embed_tokens: Vec<f32>,
     stages: Vec<DeepSeekV3Stage<B>>,
-    norm: Vec<f32>,
-    lm_head: Vec<f32>,
-    rope_inv_freq: Vec<f32>,
     lora_r: usize,
     lora_alpha: f32,
     lora_enabled: bool,
@@ -4251,35 +4473,46 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             embed_tokens.clone()
         };
 
-        let mut stages = Vec::with_capacity(backends.len());
-        for ((be, &dev), range) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()) {
+        let rope_inv_freq = cfg.rope_inv_freq();
+        let n_stages = backends.len();
+        let mut stages = Vec::with_capacity(n_stages);
+        for (si, ((be, &dev), range)) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()).enumerate() {
             be.set_device(dev)?;
             let mut allocs = Vec::new();
-            let mut layers = Vec::with_capacity(range.len());
+            let n_loc = range.len();
+            let mut layers = Vec::with_capacity(n_loc);
             for li in range.clone() {
                 layers.push(load_v3_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
             }
+            let d_rope_inv_freq = alloc_upload_f32(&be, &rope_inv_freq, &mut allocs)?;
+            let (d_norm, d_lm_head) = if si + 1 == n_stages {
+                let dn = alloc_upload_f32(&be, &norm, &mut allocs)?;
+                let dl = DevLinear::from_f32_dense(&be, &lm_head, cfg.vocab_size, cfg.hidden_size, true, &mut allocs)?;
+                (Some(dn), Some(dl))
+            } else {
+                (None, None)
+            };
             stages.push(DeepSeekV3Stage {
                 be,
                 device_id: dev,
                 range,
                 layers,
+                d_rope_inv_freq,
+                d_norm,
+                d_lm_head,
                 allocs,
                 scratch: DevScratch::new(),
+                gpu_kv: V3GpuKvCache::new(n_loc),
                 lora: None,
                 adam: None,
             });
         }
 
-        let rope_inv_freq = cfg.rope_inv_freq();
         let mut runner = Self {
             cfg,
             linear_format,
             embed_tokens,
             stages,
-            norm,
-            lm_head,
-            rope_inv_freq,
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
@@ -4327,35 +4560,46 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         let cfg = model.cfg.clone();
         let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
 
-        let mut stages = Vec::with_capacity(backends.len());
-        for ((be, &dev), range) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()) {
+        let rope_inv_freq = cfg.rope_inv_freq();
+        let n_stages = backends.len();
+        let mut stages = Vec::with_capacity(n_stages);
+        for (si, ((be, &dev), range)) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()).enumerate() {
             be.set_device(dev)?;
             let mut allocs = Vec::new();
-            let mut layers = Vec::with_capacity(range.len());
+            let n_loc = range.len();
+            let mut layers = Vec::with_capacity(n_loc);
             for li in range.clone() {
                 layers.push(load_v3_layer_model(&be, &cfg, &model.layers[li], fmt, &mut allocs)?);
             }
+            let d_rope_inv_freq = alloc_upload_f32(&be, &rope_inv_freq, &mut allocs)?;
+            let (d_norm, d_lm_head) = if si + 1 == n_stages {
+                let dn = alloc_upload_f32(&be, &model.norm, &mut allocs)?;
+                let dl = DevLinear::from_f32_dense(&be, &model.lm_head, cfg.vocab_size, cfg.hidden_size, true, &mut allocs)?;
+                (Some(dn), Some(dl))
+            } else {
+                (None, None)
+            };
             stages.push(DeepSeekV3Stage {
                 be,
                 device_id: dev,
                 range,
                 layers,
+                d_rope_inv_freq,
+                d_norm,
+                d_lm_head,
                 allocs,
                 scratch: DevScratch::new(),
+                gpu_kv: V3GpuKvCache::new(n_loc),
                 lora: None,
                 adam: None,
             });
         }
 
-        let rope_inv_freq = cfg.rope_inv_freq();
         let mut runner = Self {
             cfg,
             linear_format: fmt,
             embed_tokens: model.embed_tokens,
             stages,
-            norm: model.norm,
-            lm_head: model.lm_head,
-            rope_inv_freq,
             lora_r: 0,
             lora_alpha: 0.0,
             lora_enabled: true,
@@ -4386,6 +4630,9 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
     /// Clear all cached prefix KV states.
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+        for st in &mut self.stages {
+            st.gpu_kv.reset();
+        }
     }
 
     /// Total quantized linear layers across all stages.
@@ -4407,12 +4654,18 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             let total = v3_lora_layers_numel(&slice);
             st.lora = Some(slice);
             st.adam = Some(AdamState::new(total));
+            st.gpu_kv.reset();
         }
         self.prefix_cache.clear();
     }
 
     pub fn set_lora_enabled(&mut self, enabled: bool) {
-        self.lora_enabled = enabled;
+        if self.lora_enabled != enabled {
+            self.lora_enabled = enabled;
+            for st in &mut self.stages {
+                st.gpu_kv.reset();
+            }
+        }
     }
 
     /// Register a named LoRA adapter in memory for zero-reload hot-swapping across all GPipe stages.
@@ -4425,6 +4678,11 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
     pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
         match name.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("base") => {
+                if self.lora_enabled || self.lora_registry.active_id() != 0 {
+                    for st in &mut self.stages {
+                        st.gpu_kv.reset();
+                    }
+                }
                 self.lora_enabled = false;
                 self.lora_registry.set_active(0, None);
                 Ok(0)
@@ -4449,6 +4707,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                 self.lora_enabled = true;
                 for (st, slice) in self.stages.iter_mut().zip(stage_slices.into_iter()) {
                     st.lora = Some(slice);
+                    st.gpu_kv.reset();
                 }
                 self.lora_registry.set_active(id, Some(n.to_string()));
                 Ok(id)
@@ -4503,6 +4762,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                 st.adam = Some(AdamState::new(total));
             }
             st.lora = Some(slice);
+            st.gpu_kv.reset();
         }
         Ok(())
     }
@@ -4524,6 +4784,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             let total = v3_lora_layers_numel(&slice);
             st.lora = Some(slice);
             st.adam = Some(AdamState::new(total));
+            st.gpu_kv.reset();
         }
         self.prefix_cache.clear();
         Ok(())
@@ -4547,42 +4808,29 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         out
     }
 
-    /// Full-sequence sharded forward pass across all GPipe stages.
+    /// Full-sequence sharded forward pass across all GPipe stages (100% GPU-resident within each stage).
     pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let mut hidden = self.embed(tokens);
         let lscale = self.lora_scale();
-        for st in &mut self.stages {
+        let n_stages = self.stages.len();
+        for (si, st) in self.stages.iter_mut().enumerate() {
             st.be.set_device(st.device_id)?;
-            for (local_i, layer) in st.layers.iter().enumerate() {
-                let global_li = st.range.start + local_i;
-                let lora_l = if self.lora_enabled {
-                    st.lora.as_ref().map(|v| &v[local_i])
-                } else {
-                    None
-                };
-                v3_layer_forward_infer(
-                    &st.be,
-                    &mut st.scratch,
-                    &self.cfg,
-                    &self.rope_inv_freq,
-                    layer,
-                    global_li,
-                    &mut hidden,
-                    n_tok,
-                    lora_l,
-                    lscale,
-                    None,
-                )?;
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let d_h = v3_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers, st.range.start,
+                &hidden, n_tok, 0, lora_sl, lscale, None, None, false,
+            )?;
+            if si + 1 == n_stages {
+                return v3_head_forward_dev(
+                    &st.be, &mut st.scratch, d_h, st.d_norm.unwrap(), st.d_lm_head.as_ref().unwrap(),
+                    n_tok, false, h, self.cfg.vocab_size, self.cfg.rms_norm_eps,
+                );
             }
+            hidden = download(&st.be, d_h, n_tok * h)?;
         }
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
-        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
-        Ok(logits)
+        Err("gpipe v3: no stages".into())
     }
 
     /// Sharded forward pass returning `(logits [n_tok, vocab], target_logprobs [targets.len()])`.
@@ -4592,43 +4840,67 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         Ok((logits, lp))
     }
 
-    /// Incremental sharded forward pass with compressed `MlaKvCache`.
+    /// Incremental sharded forward pass with compressed `MlaKvCache` + per-stage O(1) GPU KV cache.
     pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut MlaKvCache) -> BResult<Vec<f32>> {
+        self.forward_with_cache_inner(tokens, Some(cache), 0, false)
+    }
+
+    fn forward_with_cache_inner(
+        &mut self,
+        tokens: &[u32],
+        mut cache: Option<&mut MlaKvCache>,
+        gpu_only_start_pos: usize,
+        last_only: bool,
+    ) -> BResult<Vec<f32>> {
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
         let mut hidden = self.embed(tokens);
         let lscale = self.lora_scale();
-        for st in &mut self.stages {
+        let adapter_id = self.active_adapter_id();
+        let n_stages = self.stages.len();
+        for (si, st) in self.stages.iter_mut().enumerate() {
             st.be.set_device(st.device_id)?;
-            for (local_i, layer) in st.layers.iter().enumerate() {
-                let global_li = st.range.start + local_i;
-                let lora_l = if self.lora_enabled {
-                    st.lora.as_ref().map(|v| &v[local_i])
-                } else {
-                    None
-                };
-                v3_layer_forward_infer(
-                    &st.be,
-                    &mut st.scratch,
-                    &self.cfg,
-                    &self.rope_inv_freq,
-                    layer,
-                    global_li,
-                    &mut hidden,
-                    n_tok,
-                    lora_l,
-                    lscale,
-                    Some(cache),
-                )?;
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let (start_pos, need_repop) = match cache.as_deref() {
+                Some(c) => {
+                    let tag = v3_host_cache_tag(c, st.range.start, adapter_id);
+                    let repop = c.seq_len > 0 && (st.gpu_kv.seq_len != c.seq_len || st.gpu_kv.sync_tag != tag);
+                    if c.seq_len == 0 {
+                        st.gpu_kv.reset();
+                    }
+                    (c.seq_len, repop)
+                }
+                None => {
+                    if gpu_only_start_pos == 0 {
+                        st.gpu_kv.reset();
+                    }
+                    (gpu_only_start_pos, false)
+                }
+            };
+            let d_h = v3_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers, st.range.start,
+                &hidden, n_tok, start_pos, lora_sl, lscale, Some(&mut st.gpu_kv), cache.as_deref_mut(), need_repop,
+            )?;
+            if si + 1 == n_stages {
+                if let Some(c) = cache.as_deref_mut() {
+                    c.advance(n_tok);
+                }
+                for st_u in &mut self.stages {
+                    if let Some(c) = cache.as_deref() {
+                        st_u.gpu_kv.sync_tag = v3_host_cache_tag(c, st_u.range.start, adapter_id);
+                    } else {
+                        st_u.gpu_kv.sync_tag = adapter_id ^ 0x517c_c1b7_2722_0a95u64;
+                    }
+                }
+                let last = &mut self.stages[n_stages - 1];
+                return v3_head_forward_dev(
+                    &last.be, &mut last.scratch, d_h, last.d_norm.unwrap(), last.d_lm_head.as_ref().unwrap(),
+                    n_tok, last_only, h, self.cfg.vocab_size, self.cfg.rms_norm_eps,
+                );
             }
+            hidden = download(&st.be, d_h, n_tok * h)?;
         }
-        cache.advance(n_tok);
-        let mut x_norm = vec![0.0f32; n_tok * h];
-        let mut inv = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut x_norm, &mut inv);
-        let mut logits = vec![0.0f32; n_tok * self.cfg.vocab_size];
-        sgemm(false, true, n_tok, self.cfg.vocab_size, h, 1.0, &x_norm, &self.lm_head, 0.0, &mut logits);
-        Ok(logits)
+        Err("gpipe v3: no stages".into())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4648,19 +4920,17 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         if max_new == 0 {
             return Ok(Vec::new());
         }
-        let v = self.cfg.vocab_size;
-        let mut cache = MlaKvCache::new(&self.cfg);
         let mut rng = Rng::new(seed);
         let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        let mut logits = self.forward_with_cache(prompt, &mut cache)?;
+        let mut pos = 0usize;
+        let mut logits = self.forward_with_cache_inner(prompt, None, pos, true)?;
+        pos += prompt.len();
         let mut generated = Vec::with_capacity(max_new);
         for step in 0..max_new {
-            let start = logits.len() - v;
-            let last = &mut logits[start..];
             if let Some(ref mut proc_fn) = on_logits {
-                proc_fn(last);
+                proc_fn(&mut logits);
             }
-            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            let next = helium_core::sample_token(&logits, &history, sampler, &mut rng) as u32;
             generated.push(next);
             history.push(next as i32);
             on_token(next);
@@ -4668,7 +4938,8 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                 break;
             }
             if step + 1 < max_new {
-                logits = self.forward_with_cache(&[next], &mut cache)?;
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
             }
         }
         Ok(generated)
@@ -4700,17 +4971,17 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                     if let Some(last_l) = exact_logits {
                         (cached, last_l)
                     } else {
-                        let l = self.forward_with_cache(&prompt[matched_len - 1..], &mut cached)?;
+                        let l = self.forward_with_cache_inner(&prompt[matched_len - 1..], Some(&mut cached), 0, true)?;
                         (cached, l)
                     }
                 } else {
-                    let l = self.forward_with_cache(&prompt[matched_len..], &mut cached)?;
+                    let l = self.forward_with_cache_inner(&prompt[matched_len..], Some(&mut cached), 0, true)?;
                     (cached, l)
                 }
             }
             _ => {
                 let mut fresh = MlaKvCache::new(&self.cfg);
-                let l = self.forward_with_cache(prompt, &mut fresh)?;
+                let l = self.forward_with_cache_inner(prompt, Some(&mut fresh), 0, true)?;
                 (fresh, l)
             }
         };
@@ -4739,7 +5010,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                 break;
             }
             if step + 1 < max_new {
-                logits = self.forward_with_cache(&[next], &mut cache)?;
+                logits = self.forward_with_cache_inner(&[next], Some(&mut cache), 0, true)?;
             }
         }
         if cache.seq_len > prompt.len() {
@@ -4758,7 +5029,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         Ok(generated)
     }
 
-    fn forward_train_stages(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<Vec<V3Saved>>)> {
+    fn forward_train_stages(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<Vec<V3Saved>>)> {
         if self.lora_r == 0 {
             return Err("gpipe v3: call init_lora first".into());
         }
@@ -4767,39 +5038,31 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         let v = self.cfg.vocab_size;
         let lscale = self.lora_alpha / self.lora_r as f32;
         let mut hidden = self.embed(tokens);
-        let mut stage_saved = Vec::with_capacity(self.stages.len());
-        for st in &mut self.stages {
+        let n_stages = self.stages.len();
+        let mut stage_saved = Vec::with_capacity(n_stages);
+        for (si, st) in self.stages.iter_mut().enumerate() {
             st.be.set_device(st.device_id)?;
-            let mut saved = Vec::with_capacity(st.layers.len());
-            for (local_i, layer) in st.layers.iter().enumerate() {
-                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
-                let s = v3_layer_forward_train(
-                    &st.be,
-                    &mut st.scratch,
-                    &self.cfg,
-                    &self.rope_inv_freq,
-                    layer,
-                    &mut hidden,
-                    n_tok,
-                    lora_l,
-                    lscale,
-                )?;
-                saved.push(s);
-            }
+            let lora_sl = st.lora.as_deref();
+            let (d_h, saved) = v3_run_layers_train_dev(
+                &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers,
+                &hidden, n_tok, lora_sl, lscale,
+            )?;
+            hidden = download(&st.be, d_h, n_tok * h)?;
             stage_saved.push(saved);
+            if si + 1 == n_stages {
+                let logits = v3_head_forward_dev(
+                    &st.be, &mut st.scratch, d_h, st.d_norm.unwrap(), st.d_lm_head.as_ref().unwrap(),
+                    n_tok, false, h, v, self.cfg.rms_norm_eps,
+                )?;
+                return Ok((logits, hidden, stage_saved));
+            }
         }
-        let mut h_final = vec![0.0f32; n_tok * h];
-        let mut inv_final = vec![0.0f32; n_tok];
-        rmsnorm_rows(&hidden, &self.norm, n_tok, h, self.cfg.rms_norm_eps, &mut h_final, &mut inv_final);
-        let mut logits = vec![0.0f32; n_tok * v];
-        sgemm(false, true, n_tok, v, h, 1.0, &h_final, &self.lm_head, 0.0, &mut logits);
-        Ok((logits, hidden, inv_final, stage_saved))
+        Err("gpipe v3: no stages".into())
     }
 
     fn backward_train_stages(
         &mut self,
         hidden: &[f32],
-        inv_final: &[f32],
         stage_saved: &[Vec<V3Saved>],
         dlogits: &[f32],
         n_tok: usize,
@@ -4808,29 +5071,31 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         let h = self.cfg.hidden_size;
         let v = self.cfg.vocab_size;
         let lscale = self.lora_alpha / self.lora_r as f32;
-        let mut dh_final = vec![0.0f32; n_tok * h];
-        sgemm(false, false, n_tok, h, v, 1.0, dlogits, &self.lm_head, 0.0, &mut dh_final);
-        let mut dh = vec![0.0f32; n_tok * h];
-        rmsnorm_rows_bwd(hidden, &self.norm, inv_final, &dh_final, n_tok, h, &mut dh);
+        let n_stages = self.stages.len();
+        let mut dh_host: Vec<f32> = Vec::new();
 
-        for si in (0..self.stages.len()).rev() {
+        for si in (0..n_stages).rev() {
             let st = &mut self.stages[si];
             st.be.set_device(st.device_id)?;
-            for local_i in (0..st.layers.len()).rev() {
-                let lora_l = st.lora.as_ref().map(|v| &v[local_i]);
-                dh = v3_layer_backward_train(
-                    &st.be,
-                    &mut st.scratch,
-                    &self.cfg,
-                    &self.rope_inv_freq,
-                    &st.layers[local_i],
-                    &stage_saved[si][local_i],
-                    dh,
-                    n_tok,
-                    lora_l,
-                    Some(&mut stage_grads[si][local_i]),
-                    lscale,
-                )?;
+            let d_dh = if si + 1 == n_stages {
+                let d_dl = st.scratch.upload_slot(&st.be, 55, &dlogits[..n_tok * v])?;
+                let d_dh_final = st.scratch.slot(&st.be, 71, n_tok * h * 4)?;
+                let bf16_sc = st.scratch.ensure_bf16(&st.be, n_tok * h.max(v) * 2)?;
+                st.d_lm_head.as_ref().unwrap().backward_dx_dev(&st.be, bf16_sc, d_dl, d_dh_final, n_tok, false)?;
+                let d_h = st.scratch.upload_slot(&st.be, 73, &hidden[..n_tok * h])?;
+                let d_out = st.scratch.slot(&st.be, 70, n_tok * h * 4)?;
+                st.be.rmsnorm_bwd(d_h, st.d_norm.unwrap(), d_dh_final, d_out, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                d_out
+            } else {
+                st.scratch.upload_slot(&st.be, 70, &dh_host)?
+            };
+            let lora_sl = st.lora.as_deref();
+            let d_dh_out = v3_run_layers_backward_train_dev(
+                &st.be, &mut st.scratch, &self.cfg, st.d_rope_inv_freq, &st.layers,
+                &stage_saved[si], d_dh, n_tok, lora_sl, Some(&mut stage_grads[si]), lscale,
+            )?;
+            if si > 0 {
+                dh_host = download(&st.be, d_dh_out, n_tok * h)?;
             }
         }
         Ok(())
@@ -4854,6 +5119,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                 lr,
                 weight_decay,
             );
+            st.gpu_kv.reset();
         }
     }
 
@@ -4872,7 +5138,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
         for &(tokens, targets) in batch {
-            let (logits, hidden, inv_final, stage_saved) = self.forward_train_stages(tokens)?;
+            let (logits, hidden, stage_saved) = self.forward_train_stages(tokens)?;
             let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
             if batch.len() > 1 {
                 for g in &mut dlogits {
@@ -4880,7 +5146,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
                 }
             }
             loss_sum += loss * scale;
-            self.backward_train_stages(&hidden, &inv_final, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
+            self.backward_train_stages(&hidden, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
         }
         self.apply_stage_adam(&stage_grads, lr, weight_decay);
         Ok(loss_sum)
@@ -4935,11 +5201,11 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train_stages(c_toks)?;
+            let (logits_c, hidden_c, saved_c) = self.forward_train_stages(c_toks)?;
             let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
             let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train_stages(r_toks)?;
+            let (logits_r, hidden_r, saved_r) = self.forward_train_stages(r_toks)?;
             let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
             let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
@@ -4950,10 +5216,10 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
             let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_train_stages(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+            self.backward_train_stages(&hidden_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
 
             let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_train_stages(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+            self.backward_train_stages(&hidden_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
 
             let cr = beta * (pi_c - ref_c);
             let rjr = beta * (pi_r - ref_r);
@@ -5001,7 +5267,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
 
         for idxs in group_grpo_sample_indices(samples, beta) {
             let s0 = &samples[idxs[0]];
-            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s0.tokens)?;
+            let (logits, hidden, saved) = self.forward_train_stages(s0.tokens)?;
             let lp = logprobs_from_logits(&logits, s0.targets, v);
             let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
             let mut grp_tokens = 0usize;
@@ -5034,7 +5300,7 @@ impl<B: Backend> DeepSeekV3PipeRunner<B> {
             if grp_tokens > 0 {
                 if dlogp_sum.iter().any(|&g| g != 0.0) {
                     let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
-                    self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut stage_grads)?;
+                    self.backward_train_stages(&hidden, &saved, &dlogits, s0.tokens.len(), &mut stage_grads)?;
                 }
                 total_tokens += grp_tokens;
             }
@@ -8194,7 +8460,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
         for &(tokens, targets) in batch {
-            let (logits, hidden, inv_final, saved) = self.forward_train(tokens)?;
+            let (logits, hidden, h_norm, saved) = self.forward_train(tokens)?;
             let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
             if batch.len() > 1 {
                 for g in &mut dlogits {
@@ -8202,7 +8468,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
                 }
             }
             loss_sum += loss * scale;
-            self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, tokens.len(), &mut grads)?;
+            self.backward_from_dlogits(&hidden, &h_norm, &saved, &dlogits, tokens.len(), &mut grads)?;
         }
         v4_adam_update_layers(
             &mut self.lora.as_mut().unwrap().layers,
@@ -8266,11 +8532,11 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train(c_toks)?;
+            let (logits_c, hidden_c, h_norm_c, saved_c) = self.forward_train(c_toks)?;
             let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
             let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train(r_toks)?;
+            let (logits_r, hidden_r, h_norm_r, saved_r) = self.forward_train(r_toks)?;
             let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
             let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
@@ -8281,10 +8547,10 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
             let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_from_dlogits(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
+            self.backward_from_dlogits(&hidden_c, &h_norm_c, &saved_c, &dlogits_c, c_toks.len(), &mut grads)?;
 
             let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_from_dlogits(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
+            self.backward_from_dlogits(&hidden_r, &h_norm_r, &saved_r, &dlogits_r, r_toks.len(), &mut grads)?;
 
             let cr = beta * (pi_c - ref_c);
             let rjr = beta * (pi_r - ref_r);
@@ -8341,7 +8607,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
 
         for idxs in group_grpo_sample_indices(samples, beta) {
             let s0 = &samples[idxs[0]];
-            let (logits, hidden, inv_final, saved) = self.forward_train(s0.tokens)?;
+            let (logits, hidden, h_norm, saved) = self.forward_train(s0.tokens)?;
             let lp = logprobs_from_logits(&logits, s0.targets, v);
             let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
             let mut grp_tokens = 0usize;
@@ -8374,7 +8640,7 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
             if grp_tokens > 0 {
                 if dlogp_sum.iter().any(|&g| g != 0.0) {
                     let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
-                    self.backward_from_dlogits(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut grads)?;
+                    self.backward_from_dlogits(&hidden, &h_norm, &saved, &dlogits, s0.tokens.len(), &mut grads)?;
                 }
                 total_tokens += grp_tokens;
             }
@@ -9159,7 +9425,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         let scale = 1.0 / batch.len() as f32;
         let mut loss_sum = 0.0f32;
         for &(tokens, targets) in batch {
-            let (logits, hidden, inv_final, stage_saved) = self.forward_train_stages(tokens)?;
+            let (logits, hidden, h_norm, stage_saved) = self.forward_train_stages(tokens)?;
             let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
             if batch.len() > 1 {
                 for g in &mut dlogits {
@@ -9167,7 +9433,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
                 }
             }
             loss_sum += loss * scale;
-            self.backward_train_stages(&hidden, &inv_final, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
+            self.backward_train_stages(&hidden, &h_norm, &stage_saved, &dlogits, tokens.len(), &mut stage_grads)?;
         }
         self.apply_stage_adam(&stage_grads, lr, weight_decay);
         Ok(loss_sum)
@@ -9222,11 +9488,11 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
         let n_pairs = pairs.len() as f64;
         let mut st = DeepSeekDpoStats::default();
         for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
-            let (logits_c, hidden_c, inv_c, saved_c) = self.forward_train_stages(c_toks)?;
+            let (logits_c, hidden_c, h_norm_c, saved_c) = self.forward_train_stages(c_toks)?;
             let lp_c = logprobs_from_logits(&logits_c, c_tgs, v);
             let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
 
-            let (logits_r, hidden_r, inv_r, saved_r) = self.forward_train_stages(r_toks)?;
+            let (logits_r, hidden_r, h_norm_r, saved_r) = self.forward_train_stages(r_toks)?;
             let lp_r = logprobs_from_logits(&logits_r, r_tgs, v);
             let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
 
@@ -9237,10 +9503,10 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             let dlogp_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
 
             let dlogits_c = dlogits_from_dlogp(&logits_c, c_tgs, &dlogp_c, v);
-            self.backward_train_stages(&hidden_c, &inv_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
+            self.backward_train_stages(&hidden_c, &h_norm_c, &saved_c, &dlogits_c, c_toks.len(), &mut stage_grads)?;
 
             let dlogits_r = dlogits_from_dlogp(&logits_r, r_tgs, &dlogp_r, v);
-            self.backward_train_stages(&hidden_r, &inv_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
+            self.backward_train_stages(&hidden_r, &h_norm_r, &saved_r, &dlogits_r, r_toks.len(), &mut stage_grads)?;
 
             let cr = beta * (pi_c - ref_c);
             let rjr = beta * (pi_r - ref_r);
@@ -9288,7 +9554,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
 
         for idxs in group_grpo_sample_indices(samples, beta) {
             let s0 = &samples[idxs[0]];
-            let (logits, hidden, inv_final, saved) = self.forward_train_stages(s0.tokens)?;
+            let (logits, hidden, h_norm, saved) = self.forward_train_stages(s0.tokens)?;
             let lp = logprobs_from_logits(&logits, s0.targets, v);
             let mut dlogp_sum = vec![0.0f32; s0.targets.len()];
             let mut grp_tokens = 0usize;
@@ -9321,7 +9587,7 @@ impl<B: Backend> DeepSeekV4PipeRunner<B> {
             if grp_tokens > 0 {
                 if dlogp_sum.iter().any(|&g| g != 0.0) {
                     let dlogits = dlogits_from_dlogp(&logits, s0.targets, &dlogp_sum, v);
-                    self.backward_train_stages(&hidden, &inv_final, &saved, &dlogits, s0.tokens.len(), &mut stage_grads)?;
+                    self.backward_train_stages(&hidden, &h_norm, &saved, &dlogits, s0.tokens.len(), &mut stage_grads)?;
                 }
                 total_tokens += grp_tokens;
             }
@@ -9379,6 +9645,9 @@ mod tests {
             rope_mscale_all_dim: 0.0,
             max_position_embeddings: 512,
             tie_word_embeddings: false,
+            index_head_dim: 0,
+            index_n_heads: 0,
+            index_topk: 0,
         }
     }
 

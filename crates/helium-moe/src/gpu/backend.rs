@@ -309,6 +309,27 @@ pub trait Backend {
         &self, nope: DPtr, rope: DPtr, inv_freq: DPtr, dst: DPtr,
         n_tok: usize, n_heads: usize, nope_dim: usize, rope_dim: usize, start_pos: usize, inverse: bool, acc: bool,
     ) -> BResult;
+    /// DeepSeek-V3 / Moonlight / GLM / Kimi group-limited router on device (`scoring`: 0 = Sigmoid, 1 = Softmax).
+    #[allow(clippy::too_many_arguments)]
+    fn ds_v3_route(
+        &self, logits: DPtr, bias: DPtr, topk_idx: DPtr, topk_weights: DPtr,
+        tokens: usize, n_experts: usize, top_k: usize, n_group: usize, topk_group: usize,
+        scoring: usize, norm_topk_prob: bool, routed_scaling_factor: f32,
+    ) -> BResult;
+    /// Greedy argmax over `logits[vocab]` -> `*out_idx` (`i32`) on device.
+    fn ds_argmax(&self, logits: DPtr, out_idx: DPtr, vocab: usize) -> BResult;
+    /// Single-token fused MXFP4 multi-expert `gate + up + SwiGLU` decode kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn mxfp4_moe_gate_up_swiglu_decode(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize, limit: f32,
+    ) -> BResult;
+    /// Single-token fused MXFP4 multi-expert `down_proj` + weighted reduction decode kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn mxfp4_moe_down_reduce_decode(
+        &self, act: DPtr, down_codes: DPtr, down_scales: DPtr,
+        topk_idx: DPtr, topk_w: DPtr, y: DPtr, hidden: usize, inter: usize, top_k: usize, acc: bool,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

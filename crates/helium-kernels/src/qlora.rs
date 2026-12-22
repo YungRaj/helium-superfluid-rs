@@ -80,6 +80,18 @@ unsafe extern "C" {
     pub fn hsf_mxfp4_gemm_bwd(
         dy: *const f32, codes: *const u8, scales: *const u8, dx: *mut f32, m: i32, in_features: i32, out_features: i32, accumulate: i32,
     ) -> i32;
+    /// Single-token fused MXFP4 multi-expert `gate + up + SwiGLU` decode kernel.
+    pub fn hsf_mxfp4_moe_gate_up_swiglu_decode(
+        x: *const f32, gate_codes: *const u8, gate_scales: *const u8,
+        up_codes: *const u8, up_scales: *const u8, topk_idx: *const i32,
+        act_out: *mut f32, hidden: i32, inter: i32, top_k: i32, limit: f32,
+    ) -> i32;
+    /// Single-token fused MXFP4 multi-expert `down_proj` + weighted reduction decode kernel.
+    pub fn hsf_mxfp4_moe_down_reduce_decode(
+        act: *const f32, down_codes: *const u8, down_scales: *const u8,
+        topk_idx: *const i32, topk_w: *const f32, y: *mut f32,
+        hidden: i32, inter: i32, top_k: i32, accumulate: i32,
+    ) -> i32;
     /// GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference.
     pub fn hsf_mxfp4_selftest(seed: u64, errs_out: *mut f32) -> i32;
 }

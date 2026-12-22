@@ -3,7 +3,9 @@
 //! and Fill-In-the-Middle (`<|fim_prefix|>`, `<|fim_middle|>`, `<|fim_suffix|>`).
 
 pub mod hf_json;
+pub mod tiktoken;
 pub use hf_json::HfTokenizer;
+pub use tiktoken::TikTokenTokenizer;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -60,24 +62,35 @@ pub const SPECIAL_TOKENS: [&str; 14] = [
 const BYTE_OFFSET: usize = SPECIAL_TOKENS.len(); // 14
 const BASE_VOCAB: usize = BYTE_OFFSET + 256;    // 270
 
-/// Unified tokenizer supporting native `.hsftok` BPE and HuggingFace `tokenizer.json`.
+/// Unified tokenizer supporting native `.hsftok` BPE, HuggingFace `tokenizer.json`, and TikToken `tiktoken.model`.
 #[derive(Clone, Debug)]
 pub enum Tokenizer {
     /// Native Helium Byte-Level BPE tokenizer (`.hsftok`).
     Helium(BpeTokenizer),
     /// HuggingFace `tokenizer.json` BPE / Metaspace tokenizer.
     Hf(HfTokenizer),
+    /// TikToken `tiktoken.model` BPE tokenizer (Kimi / Moonlight / OpenAI).
+    TikToken(TikTokenTokenizer),
 }
 
 impl Tokenizer {
-    /// Auto-detect and load a `.hsftok` file, `tokenizer.json`, or HF model directory.
+    /// Auto-detect and load a `.hsftok` file, `tokenizer.json`, `tiktoken.model`, or HF model directory.
     pub fn load_auto(path: &Path) -> Result<Self, String> {
         if path.is_dir() {
             let tj = path.join("tokenizer.json");
             if tj.is_file() {
                 return Ok(Self::Hf(HfTokenizer::from_file(&tj)?));
             }
-            return Err(format!("No tokenizer.json found inside {}", path.display()));
+            let tt = path.join("tiktoken.model");
+            if tt.is_file() {
+                return Ok(Self::TikToken(TikTokenTokenizer::from_file(&tt)?));
+            }
+            return Err(format!("No tokenizer.json or tiktoken.model found inside {}", path.display()));
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("tiktoken.model")
+            || path.extension().and_then(|e| e.to_str()) == Some("model")
+        {
+            return Ok(Self::TikToken(TikTokenTokenizer::from_file(path)?));
         }
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             let is_hsftok = std::fs::File::open(path)
@@ -236,6 +249,7 @@ impl Tokenizer {
         match self {
             Self::Helium(_) => BOS_ID,
             Self::Hf(t) => t.bos_id,
+            Self::TikToken(t) => t.bos_id,
         }
     }
 
@@ -244,6 +258,7 @@ impl Tokenizer {
         match self {
             Self::Helium(_) => Some(IM_START_ID),
             Self::Hf(t) => t.im_start_id,
+            Self::TikToken(t) => t.im_start_id,
         }
     }
 
@@ -252,6 +267,7 @@ impl Tokenizer {
         match self {
             Self::Helium(t) => t.vocab_size(),
             Self::Hf(t) => t.vocab_size(),
+            Self::TikToken(t) => t.vocab_size(),
         }
     }
 
@@ -260,6 +276,7 @@ impl Tokenizer {
         match self {
             Self::Helium(t) => t.encode(text),
             Self::Hf(t) => t.encode(text),
+            Self::TikToken(t) => t.encode(text),
         }
     }
 
@@ -268,6 +285,7 @@ impl Tokenizer {
         match self {
             Self::Helium(t) => t.encode_parallel(text, threads),
             Self::Hf(t) => t.encode(text),
+            Self::TikToken(t) => t.encode(text),
         }
     }
 
@@ -276,6 +294,7 @@ impl Tokenizer {
         match self {
             Self::Helium(t) => t.decode(tokens),
             Self::Hf(t) => t.decode(tokens),
+            Self::TikToken(t) => t.decode(tokens),
         }
     }
 
@@ -284,6 +303,7 @@ impl Tokenizer {
         match self {
             Self::Helium(_) => EOS_ID,
             Self::Hf(t) => t.eos_id,
+            Self::TikToken(t) => t.eos_id,
         }
     }
 
@@ -292,6 +312,7 @@ impl Tokenizer {
         match self {
             Self::Helium(_) => IM_END_ID,
             Self::Hf(t) => t.im_end_id.unwrap_or(t.eos_id),
+            Self::TikToken(t) => t.im_end_id.unwrap_or(t.eos_id),
         }
     }
 }

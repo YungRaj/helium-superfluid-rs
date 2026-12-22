@@ -366,6 +366,18 @@ pub trait Backend {
         &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
         out: DPtr, n: usize, k: usize,
     ) -> BResult;
+    /// GPU-resident Gemma 4 MoE router: softmax -> top-k -> renormalize -> per_expert_scale (0 D2H sync).
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_route_fwd(
+        &self, logits: DPtr, per_expert_scale: DPtr, topk_idx: DPtr, topk_weights: DPtr,
+        tokens: usize, n_experts: usize, top_k: usize,
+    ) -> BResult;
+    /// Single-token fused MXFP4 multi-expert `gate + up + Gemma GeGLU` decode kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn mxfp4_moe_gate_up_geglu_decode(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

@@ -1227,12 +1227,22 @@ __global__ void ds_argmax_kernel(const float* __restrict__ logits, int32_t* __re
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = static_cast<int>(blockDim.x) >> 5;
-    __shared__ float s_val[8];
-    __shared__ int32_t s_idx[8];
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
 
     float best_v = -INFINITY;
     int32_t best_i = 0;
-    for (int i = tid; i < vocab; i += static_cast<int>(blockDim.x)) {
+    const int v4 = vocab >> 2;
+    const float4* l4 = reinterpret_cast<const float4*>(logits);
+    for (int i4 = tid; i4 < v4; i4 += static_cast<int>(blockDim.x)) {
+        const float4 v = __ldg(&l4[i4]);
+        const int base = i4 << 2;
+        if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
+        if (v.y > best_v || (v.y == best_v && base + 1 < best_i)) { best_v = v.y; best_i = base + 1; }
+        if (v.z > best_v || (v.z == best_v && base + 2 < best_i)) { best_v = v.z; best_i = base + 2; }
+        if (v.w > best_v || (v.w == best_v && base + 3 < best_i)) { best_v = v.w; best_i = base + 3; }
+    }
+    for (int i = (v4 << 2) + tid; i < vocab; i += static_cast<int>(blockDim.x)) {
         const float v = __ldg(&logits[i]);
         if (v > best_v || (v == best_v && i < best_i)) {
             best_v = v;

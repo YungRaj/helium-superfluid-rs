@@ -288,6 +288,11 @@ int32_t hsf_gemma_attn_bwd(
  * residual[r, d] = (residual[r, d] + rmsnorm(x[r], w)[d]) * post_scale (w may be NULL for unit norm). */
 int32_t hsf_gemma_rmsnorm_add_fwd(
     const float* x, const float* w, float* residual, int32_t rows, int32_t dim, float eps, float post_scale);
+/* GPU-resident Gemma 4 MoE router: softmax(logits[t, 0..E]) -> top_k (tie-break lower id) ->
+ * renormalize top_k probs -> multiply by per_expert_scale[eid] (NULL -> 1.0). Zero D2H sync. */
+int32_t hsf_gemma_route_fwd(
+    const float* logits, const float* per_expert_scale, int32_t* topk_idx, float* topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k);
 
 #ifdef __cplusplus
 }

@@ -1091,6 +1091,11 @@ impl DevLinear {
         }
     }
 
+    /// Construct a non-owning MXFP4 view pointing into a contiguous packed expert buffer.
+    pub(crate) fn from_mxfp4_view(codes: DPtr, scales: DPtr, out_dim: usize, in_dim: usize) -> Self {
+        Self { storage: DevStorage::MxFp4 { codes, scales }, out_dim, in_dim }
+    }
+
     pub(crate) fn upload<B: Backend>(be: &B, lin: &Linear, allocs: &mut Vec<DPtr>) -> BResult<Self> {
         let storage = match &lin.w {
             WeightStore::Nf4(q) if q.out_dim % NF4_BLOCK == 0 && q.in_dim % NF4_BLOCK == 0 => {

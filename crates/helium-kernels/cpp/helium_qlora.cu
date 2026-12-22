@@ -510,6 +510,20 @@ int32_t hsf_mxfp4_gate_up_geglu_fwd(
     return ql_status();
 }
 
+int32_t hsf_mxfp4_moe_gate_up_geglu_decode(
+    const float* x, const uint8_t* gate_codes, const uint8_t* gate_scales,
+    const uint8_t* up_codes, const uint8_t* up_scales, const int32_t* topk_idx,
+    float* act_out, int32_t hidden, int32_t inter, int32_t top_k) {
+    if (!x || !gate_codes || !gate_scales || !up_codes || !up_scales || !act_out
+        || hidden <= 0 || inter <= 0 || top_k <= 0 || (hidden % HSF_MXFP4_BLOCK_SIZE) != 0) {
+        return -1;
+    }
+    if (!fp4_supported()) return 0;
+    fp4_moe_gate_up_geglu_decode_launch(
+        x, gate_codes, gate_scales, up_codes, up_scales, topk_idx, act_out, hidden, inter, top_k);
+    return ql_status();
+}
+
 int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out) {
     if (!errs_out) return -1;
     if (!fp4_supported()) return 0;

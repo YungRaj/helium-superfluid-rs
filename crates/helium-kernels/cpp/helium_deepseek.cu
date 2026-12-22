@@ -312,6 +312,13 @@ int32_t hsf_gemma_rmsnorm_add_fwd(
     (void)x; (void)w; (void)residual; (void)rows; (void)dim; (void)eps; (void)post_scale;
     return 0;
 }
+int32_t hsf_gemma_route_fwd(
+    const float* logits, const float* per_expert_scale, int32_t* topk_idx, float* topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k) {
+    (void)logits; (void)per_expert_scale; (void)topk_idx; (void)topk_weights;
+    (void)tokens; (void)n_experts; (void)top_k;
+    return 0;
+}
 
 }  // extern "C"
 
@@ -1203,7 +1210,7 @@ int32_t hsf_ds_v3_route(
 int32_t hsf_ds_argmax(const float* logits, int32_t* out_idx, int32_t vocab) {
     if (!logits || !out_idx || vocab <= 0) return -1;
     if (!ds_has_device()) return 0;
-    helium_ds::ds_argmax_kernel<<<1, 256, 0, ds_stream()>>>(logits, out_idx, vocab);
+    helium_ds::ds_argmax_kernel<<<1, 1024, 0, ds_stream()>>>(logits, out_idx, vocab);
     return ds_status();
 }
 
@@ -1532,6 +1539,81 @@ __global__ void __launch_bounds__(256) gemma_rmsnorm_add_fwd_kernel(
     }
 }
 
+// GPU-resident Gemma 4 MoE router: 1 warp (32 threads) per token, zero D2H sync.
+// Supports n_experts <= 512, top_k <= 32.
+__global__ void __launch_bounds__(32) gemma_route_fwd_kernel(
+    const float* __restrict__ logits, const float* __restrict__ per_expert_scale,
+    int32_t* __restrict__ topk_idx, float* __restrict__ topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= tokens) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const float* row = logits + static_cast<size_t>(t) * n_experts;
+
+    __shared__ float sm_p[512];
+    __shared__ int32_t sm_sel_idx[32];
+    __shared__ float sm_sel_p[32];
+
+    float mx = -INFINITY;
+    for (int e = lane; e < n_experts; e += 32) {
+        mx = fmaxf(mx, __ldg(&row[e]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    }
+
+    float sum = 0.0f;
+    for (int e = lane; e < n_experts; e += 32) {
+        const float p = expf(__ldg(&row[e]) - mx);
+        sm_p[e] = p;
+        sum += p;
+    }
+    sum = gemma_warp_sum(sum);
+    const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int e = lane; e < n_experts; e += 32) {
+        sm_p[e] *= inv_sum;
+    }
+    __syncwarp();
+
+    float top_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1.0f;
+        int best_e = n_experts;
+        for (int e = lane; e < n_experts; e += 32) {
+            const float v = sm_p[e];
+            if (v > best_v || (v == best_v && e < best_e)) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            sm_sel_idx[k] = best_e;
+            sm_sel_p[k] = best_v;
+            sm_p[best_e] = -2.0f;
+            top_sum += best_v;
+        }
+        __syncwarp();
+    }
+    top_sum = __shfl_sync(0xffffffffu, top_sum, 0);
+    const float inv_top = 1.0f / fmaxf(top_sum, 1e-20f);
+    if (lane < top_k) {
+        const int32_t eid = sm_sel_idx[lane];
+        const float esc = per_expert_scale ? __ldg(&per_expert_scale[eid]) : 1.0f;
+        topk_idx[static_cast<size_t>(t) * top_k + lane] = eid;
+        topk_weights[static_cast<size_t>(t) * top_k + lane] = (sm_sel_p[lane] * inv_top) * esc;
+    }
+}
+
 // 4 warps/block (128 threads), 1 warp per (q_tok, head), register-resident for head_dim <= 512.
 __global__ void gemma_attn_fwd_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
@@ -1836,6 +1918,19 @@ int32_t hsf_gemma_rmsnorm_add_fwd(
     if (rows == 0) return 1;
     gemma_rmsnorm_add_fwd_kernel<<<static_cast<unsigned>(rows), 256, 0, ds_stream()>>>(
         x, w, residual, rows, dim, eps, post_scale);
+    return ds_status();
+}
+
+int32_t hsf_gemma_route_fwd(
+    const float* logits, const float* per_expert_scale, int32_t* topk_idx, float* topk_weights,
+    int32_t tokens, int32_t n_experts, int32_t top_k) {
+    if (!logits || !topk_idx || !topk_weights || tokens < 0 || n_experts <= 0 || n_experts > 512 || top_k <= 0 || top_k > 32 || top_k > n_experts) {
+        return -1;
+    }
+    if (!ds_has_device()) return 0;
+    if (tokens == 0) return 1;
+    gemma_route_fwd_kernel<<<static_cast<unsigned>(tokens), 32, 0, ds_stream()>>>(
+        logits, per_expert_scale, topk_idx, topk_weights, tokens, n_experts, top_k);
     return ds_status();
 }
 

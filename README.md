@@ -36,12 +36,14 @@ Helium is designed to take general-purpose open-weight foundational models and s
 
 - **GPU-Resident MLA / Gemma 4 / MXFP4 MoE Engine (single GPU):**
   - `Gemma-4-E2B-it` (5B total / 2.3B effective PLE + 20 Shared-KV layers, MXFP4 `6.5 GiB`): **`198.0 tok/s`** greedy decode (`2.58×` speedup via vectorized `float4` FlashDecoding, fused MXFP4 `gate+up+GeGLU`, fused `rmsnorm_add` + `layer_scalar`, zero-copy GPU Shared-KV & PLE), live QLoRA SFT/DPO + multi-LoRA `/v1/chat/completions` serving.
+  - `Gemma-4-26B-A4B-it` (26B / 4B active, 128-expert parallel MoE + `K=V`, MXFP4 `14.5 GiB`): **`132.3 tok/s`** greedy decode (zero-sync GPU router + contiguous packed multi-expert MXFP4 `gate+up+GeGLU` & `down_reduce` decode), **`349.6 tok/s`** QLoRA SFT.
   - `Moonlight-16B-A3B` (16B / 3B active, MXFP4 `9.5 GiB`): **`161.0 tok/s`** decode (`8.3×` speedup), **`1,831.3 tok/s`** packed QLoRA SFT (`--pack --seq 1024`, `100%` GPU util).
   - `GLM-4.7-Flash` (30B / 3B active, MXFP4 `17.2 GiB`): **`99.2 tok/s`** decode (`6.9×` speedup), **`777.9 tok/s`** packed QLoRA SFT (`--pack --seq 1024`, `100%` GPU util).
   - `DeepSeek-V4-Flash` (284B / 13B active, 2× GPU GPipe MXFP4): **`~460 tok/s`** CSA + Lightning Indexer prefill (`4.4 min` full 197-item eval), **`88–100 tok/s`** QLoRA CPT/RAFT-SFT (`53.8 min` full CPT + SFT + DPO + GRPO pipeline).
 - **Locked H2-2026 Security Specialization Benchmark (`197` items, `0` parse fails):**
   - `DeepSeek-V4-Flash` (284B, 2× GPU): `base 73.10%` (`base+RAG 72.08%`) → **`77.66%` ungated / `78.68%` gated** (`+5.58 pts`, `p = 0.027`).
   - `GLM-4.7-Flash` (30B-A3B, 1× GPU, ~9 min QLoRA): `base 71.07%` (`base+RAG 60.41%`) → `dpo+RAG 71.07%` (`+10.66 pts` vs `base+RAG`, `N1 63.7%`) / **`72.59%` gated**.
+  - `Gemma-4-26B-A4B` (26B-A4B, 1× GPU, ~13 min QLoRA): `base 66.50%` (`base+RAG 51.78%`) → **`dpo 69.54%`** (`+3.04 pts` vs `base`, `W3 91.0%`) and `dpo+RAG 67.51%` (`+15.73 pts` vs `base+RAG`, truncations `56 → 9`).
   - `Moonlight-16B-A3B` (16B-A3B, 1× GPU, ~5.5 min QLoRA): `base 67.01%` (`base+RAG 65.48%`) → **`dpo+RAG 71.07%`** (`+4.06 pts` vs `base`, `+5.59 pts` vs `base+RAG`) / **`72.08%` gated**.
 - **From-Scratch Pretraining (`helium_304m_1b`):** `304.1M` params trained from scratch on `1.00B` code + domain tokens (2× GPU DDP + ZeRO-1 + BF16 MMA FlashAttention + Muon + WSD, `89.8k tok/s`, `3 hr 10 min`) — val perplexity `2.56`, BPB `1.3528 → 0.5878` (`2.30×` lower), exported cleanly to HF BF16 and GGUF `Q8_0`.
 

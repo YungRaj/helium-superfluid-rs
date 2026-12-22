@@ -420,13 +420,27 @@ struct DevGemmaMlp {
     inter: usize,
 }
 
+/// Contiguous packed MXFP4 storage across all `E` experts in one Gemma 4 MoE layer
+/// (zero extra VRAM: `experts[e]` holds views into these 6 buffers, enabling 1-launch multi-expert decode!).
+struct DevGemmaMoEPacked {
+    gate_codes: DPtr,
+    gate_scales: DPtr,
+    up_codes: DPtr,
+    up_scales: DPtr,
+    down_codes: DPtr,
+    down_scales: DPtr,
+    inter: usize,
+}
+
 struct DevGemmaMoE {
     router_proj: Vec<f32>,      // [E, h] (host copy for exact router bwd)
     router_proj_dev: DevLinear, // [E, h] on device for zero-D2H inference routing
     router_scale: Vec<f32>,     // [h]
     d_router_scale_root: DPtr,  // [h] = router_scale * h^{-0.5} on device
     per_expert_scale: Vec<f32>, // [E]
+    d_per_expert_scale: DPtr,   // [E] on device for zero-D2H GPU routing
     experts: Vec<DevGemmaMlp>,
+    packed: Option<DevGemmaMoEPacked>,
     d_pre_ffn_ln_2: DPtr,
     d_post_ffn_ln_1: DPtr,
     d_post_ffn_ln_2: DPtr,
@@ -601,25 +615,93 @@ fn load_dev_gemma_layer_hsfq<B: Backend>(
         let router_scale_root: Vec<f32> = router_scale.iter().map(|&x| x * root_size).collect();
         let d_router_scale_root = upload_f32_vec(be, &router_scale_root, allocs)?;
         let per_expert_scale = f.read_f32(&format!("{lp}.router.per_expert_scale"))?;
+        let d_per_expert_scale = upload_f32_vec(be, &per_expert_scale, allocs)?;
         let d_pre_ffn_ln_2 = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.pre_feedforward_layernorm_2.weight"))?, add1), allocs)?;
         let d_post_ffn_ln_1 = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_feedforward_layernorm_1.weight"))?, add1), allocs)?;
         let d_post_ffn_ln_2 = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_feedforward_layernorm_2.weight"))?, add1), allocs)?;
-        let mut experts = Vec::with_capacity(cfg.num_experts);
-        for e in 0..cfg.num_experts {
-            experts.push(DevGemmaMlp {
-                gate_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.gate_proj.weight"), ei, h, allocs)?,
-                up_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.up_proj.weight"), ei, h, allocs)?,
-                down_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.down_proj.weight"), h, ei, allocs)?,
-                inter: ei,
-            });
-        }
+        let ne = cfg.num_experts;
+        let can_pack_mxfp4 = ne > 0
+            && h % MXFP4_BLOCK == 0
+            && ei % MXFP4_BLOCK == 0
+            && f.info(&format!("{lp}.experts.0.gate_proj.weight.mxfp4")).is_some()
+            && f.info(&format!("{lp}.experts.0.up_proj.weight.mxfp4")).is_some()
+            && f.info(&format!("{lp}.experts.0.down_proj.weight.mxfp4")).is_some();
+        let (experts, packed) = if can_pack_mxfp4 {
+            let gu_c_per = ei * (h / 2);
+            let gu_s_per = ei * (h / MXFP4_BLOCK);
+            let dn_c_per = h * (ei / 2);
+            let dn_s_per = h * (ei / MXFP4_BLOCK);
+            let mut gc_all = Vec::with_capacity(ne * gu_c_per);
+            let mut gs_all = Vec::with_capacity(ne * gu_s_per);
+            let mut uc_all = Vec::with_capacity(ne * gu_c_per);
+            let mut us_all = Vec::with_capacity(ne * gu_s_per);
+            let mut dc_all = Vec::with_capacity(ne * dn_c_per);
+            let mut ds_all = Vec::with_capacity(ne * dn_s_per);
+            for e in 0..ne {
+                gc_all.extend_from_slice(&f.read_bytes(&format!("{lp}.experts.{e}.gate_proj.weight.mxfp4"))?);
+                gs_all.extend_from_slice(&f.read_bytes(&format!("{lp}.experts.{e}.gate_proj.weight.e8m0"))?);
+                uc_all.extend_from_slice(&f.read_bytes(&format!("{lp}.experts.{e}.up_proj.weight.mxfp4"))?);
+                us_all.extend_from_slice(&f.read_bytes(&format!("{lp}.experts.{e}.up_proj.weight.e8m0"))?);
+                dc_all.extend_from_slice(&f.read_bytes(&format!("{lp}.experts.{e}.down_proj.weight.mxfp4"))?);
+                ds_all.extend_from_slice(&f.read_bytes(&format!("{lp}.experts.{e}.down_proj.weight.e8m0"))?);
+            }
+            let gate_codes = be.alloc(gc_all.len())?; allocs.push(gate_codes); be.h2d(gate_codes, &gc_all)?;
+            let gate_scales = be.alloc(gs_all.len())?; allocs.push(gate_scales); be.h2d(gate_scales, &gs_all)?;
+            let up_codes = be.alloc(uc_all.len())?; allocs.push(up_codes); be.h2d(up_codes, &uc_all)?;
+            let up_scales = be.alloc(us_all.len())?; allocs.push(up_scales); be.h2d(up_scales, &us_all)?;
+            let down_codes = be.alloc(dc_all.len())?; allocs.push(down_codes); be.h2d(down_codes, &dc_all)?;
+            let down_scales = be.alloc(ds_all.len())?; allocs.push(down_scales); be.h2d(down_scales, &ds_all)?;
+            let mut exs = Vec::with_capacity(ne);
+            for e in 0..ne {
+                exs.push(DevGemmaMlp {
+                    gate_proj: DevLinear::from_mxfp4_view(
+                        gate_codes + (e * gu_c_per) as u64,
+                        gate_scales + (e * gu_s_per) as u64,
+                        ei,
+                        h,
+                    ),
+                    up_proj: DevLinear::from_mxfp4_view(
+                        up_codes + (e * gu_c_per) as u64,
+                        up_scales + (e * gu_s_per) as u64,
+                        ei,
+                        h,
+                    ),
+                    down_proj: DevLinear::from_mxfp4_view(
+                        down_codes + (e * dn_c_per) as u64,
+                        down_scales + (e * dn_s_per) as u64,
+                        h,
+                        ei,
+                    ),
+                    inter: ei,
+                });
+            }
+            (
+                exs,
+                Some(DevGemmaMoEPacked {
+                    gate_codes, gate_scales, up_codes, up_scales, down_codes, down_scales, inter: ei,
+                }),
+            )
+        } else {
+            let mut exs = Vec::with_capacity(ne);
+            for e in 0..ne {
+                exs.push(DevGemmaMlp {
+                    gate_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.gate_proj.weight"), ei, h, allocs)?,
+                    up_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.up_proj.weight"), ei, h, allocs)?,
+                    down_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.down_proj.weight"), h, ei, allocs)?,
+                    inter: ei,
+                });
+            }
+            (exs, None)
+        };
         Some(DevGemmaMoE {
             router_proj,
             router_proj_dev,
             router_scale,
             d_router_scale_root,
             per_expert_scale,
+            d_per_expert_scale,
             experts,
+            packed,
             d_pre_ffn_ln_2,
             d_post_ffn_ln_1,
             d_post_ffn_ln_2,
@@ -677,26 +759,70 @@ fn load_dev_gemma_layer_model<B: Backend>(
         inter: layer.mlp.inter,
     };
     let moe = if let Some(m) = &layer.moe {
-        let mut experts = Vec::with_capacity(m.experts.len());
-        for ex in &m.experts {
-            experts.push(DevGemmaMlp {
-                gate_proj: DevLinear::from_f32(be, &ex.gate_proj, ex.inter, h, fmt, allocs)?,
-                up_proj: DevLinear::from_f32(be, &ex.up_proj, ex.inter, h, fmt, allocs)?,
-                down_proj: DevLinear::from_f32(be, &ex.down_proj, h, ex.inter, fmt, allocs)?,
-                inter: ex.inter,
-            });
-        }
+        let ne = m.experts.len();
+        let ei = m.experts.first().map_or(0, |e| e.inter);
+        let can_pack_mxfp4 = fmt == LinearFormat::MxFp4 && ne > 0 && h % MXFP4_BLOCK == 0 && ei % MXFP4_BLOCK == 0;
+        let (experts, packed) = if can_pack_mxfp4 {
+            let gu_c_per = ei * (h / 2);
+            let gu_s_per = ei * (h / MXFP4_BLOCK);
+            let dn_c_per = h * (ei / 2);
+            let dn_s_per = h * (ei / MXFP4_BLOCK);
+            let mut gc_all = Vec::with_capacity(ne * gu_c_per);
+            let mut gs_all = Vec::with_capacity(ne * gu_s_per);
+            let mut uc_all = Vec::with_capacity(ne * gu_c_per);
+            let mut us_all = Vec::with_capacity(ne * gu_s_per);
+            let mut dc_all = Vec::with_capacity(ne * dn_c_per);
+            let mut ds_all = Vec::with_capacity(ne * dn_s_per);
+            for ex in &m.experts {
+                let gq = MxFp4Tensor::quantize(&ex.gate_proj, ei, h)?;
+                let uq = MxFp4Tensor::quantize(&ex.up_proj, ei, h)?;
+                let dq = MxFp4Tensor::quantize(&ex.down_proj, h, ei)?;
+                gc_all.extend_from_slice(&gq.codes); gs_all.extend_from_slice(&gq.scales);
+                uc_all.extend_from_slice(&uq.codes); us_all.extend_from_slice(&uq.scales);
+                dc_all.extend_from_slice(&dq.codes); ds_all.extend_from_slice(&dq.scales);
+            }
+            let gate_codes = be.alloc(gc_all.len())?; allocs.push(gate_codes); be.h2d(gate_codes, &gc_all)?;
+            let gate_scales = be.alloc(gs_all.len())?; allocs.push(gate_scales); be.h2d(gate_scales, &gs_all)?;
+            let up_codes = be.alloc(uc_all.len())?; allocs.push(up_codes); be.h2d(up_codes, &uc_all)?;
+            let up_scales = be.alloc(us_all.len())?; allocs.push(up_scales); be.h2d(up_scales, &us_all)?;
+            let down_codes = be.alloc(dc_all.len())?; allocs.push(down_codes); be.h2d(down_codes, &dc_all)?;
+            let down_scales = be.alloc(ds_all.len())?; allocs.push(down_scales); be.h2d(down_scales, &ds_all)?;
+            let mut exs = Vec::with_capacity(ne);
+            for e in 0..ne {
+                exs.push(DevGemmaMlp {
+                    gate_proj: DevLinear::from_mxfp4_view(gate_codes + (e * gu_c_per) as u64, gate_scales + (e * gu_s_per) as u64, ei, h),
+                    up_proj: DevLinear::from_mxfp4_view(up_codes + (e * gu_c_per) as u64, up_scales + (e * gu_s_per) as u64, ei, h),
+                    down_proj: DevLinear::from_mxfp4_view(down_codes + (e * dn_c_per) as u64, down_scales + (e * dn_s_per) as u64, h, ei),
+                    inter: ei,
+                });
+            }
+            (exs, Some(DevGemmaMoEPacked { gate_codes, gate_scales, up_codes, up_scales, down_codes, down_scales, inter: ei }))
+        } else {
+            let mut exs = Vec::with_capacity(ne);
+            for ex in &m.experts {
+                exs.push(DevGemmaMlp {
+                    gate_proj: DevLinear::from_f32(be, &ex.gate_proj, ex.inter, h, fmt, allocs)?,
+                    up_proj: DevLinear::from_f32(be, &ex.up_proj, ex.inter, h, fmt, allocs)?,
+                    down_proj: DevLinear::from_f32(be, &ex.down_proj, h, ex.inter, fmt, allocs)?,
+                    inter: ex.inter,
+                });
+            }
+            (exs, None)
+        };
         let root_size = (h as f32).powf(-0.5);
         let router_scale_root: Vec<f32> = m.router_scale.iter().map(|&x| x * root_size).collect();
         let router_proj_dev = DevLinear::from_f32_dense(be, &m.router_proj, cfg.num_experts, h, !be.is_exact(), allocs)?;
         let d_router_scale_root = upload_f32_vec(be, &router_scale_root, allocs)?;
+        let d_per_expert_scale = upload_f32_vec(be, &m.per_expert_scale, allocs)?;
         Some(DevGemmaMoE {
             router_proj: m.router_proj.clone(),
             router_proj_dev,
             router_scale: m.router_scale.clone(),
             d_router_scale_root,
             per_expert_scale: m.per_expert_scale.clone(),
+            d_per_expert_scale,
             experts,
+            packed,
             d_pre_ffn_ln_2: upload_f32_vec(be, &m.pre_ffn_ln_2, allocs)?,
             d_post_ffn_ln_1: upload_f32_vec(be, &m.post_ffn_ln_1, allocs)?,
             d_post_ffn_ln_2: upload_f32_vec(be, &m.post_ffn_ln_2, allocs)?,
@@ -1146,33 +1272,62 @@ fn gemma_run_layers_infer_dev<B: Backend>(
         }
         layer.mlp.down_proj.forward_lora_dev(be, scratch, d_g, d_sub_out, n_tok, ll.and_then(|l| l.down_proj.as_ref()), lscale)?;
 
-        if let Some(ref moe) = layer.moe {
+        let d_ffn_out = if let Some(ref moe) = layer.moe {
             let d_h1 = scratch.slot(be, 22, n_tok * h * 4)?;
             be.rmsnorm_fwd(d_sub_out, moe.d_post_ffn_ln_1, d_h1, n_tok, h, eps)?;
 
-            // GPU-resident router: rmsnorm(d_hidden, router_scale * h^{-0.5}) -> router_proj -> download only [n_tok, E]
             let ne = cfg.num_experts;
+            let top_k = cfg.top_k_experts;
             let d_r_in = scratch.slot(be, 25, n_tok * h * 4)?;
             let d_r_logits = scratch.slot(be, 26, n_tok * ne * 4)?;
             be.rmsnorm_fwd(d_hidden, moe.d_router_scale_root, d_r_in, n_tok, h, eps)?;
             let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(ne) * 2)?;
             moe.router_proj_dev.forward_dev(be, bf16_sc, d_r_in, d_r_logits, n_tok)?;
-            let r_logits: Vec<f32> = download(be, d_r_logits, n_tok * ne)?;
-            let (topk_idx, topk_w) = gemma4_topk_from_logits(&r_logits, &moe.per_expert_scale, n_tok, ne, cfg.top_k_experts);
-
             be.rmsnorm_fwd(d_hidden, moe.d_pre_ffn_ln_2, d_x_norm, n_tok, h, eps)?;
-            let d_moe_raw = scratch.zero_slot(be, 23, n_tok * h * 4)?;
-            gemma4_moe_experts_fwd_dev(be, scratch, d_x_norm, &moe.experts, &topk_idx, &topk_w, d_moe_raw, n_tok, h, cfg.top_k_experts)?;
-            be.copy_d2d(d_sub_out, d_h1, n_tok * h * 4)?;
-            be.gemma_rmsnorm_add_fwd(d_moe_raw, moe.d_post_ffn_ln_2, d_sub_out, n_tok, h, eps, 1.0)?;
-        }
+
+            let d_moe_raw = if n_tok == 1 && ne <= 512 && top_k <= 32 {
+                if let Some(ref pk) = moe.packed {
+                    // Zero-D2H GPU routing + 2-launch fused multi-expert MXFP4 decode (8.7x fewer launches, 0 syncs!).
+                    let d_topk_idx = scratch.slot(be, 30, top_k * 4)?;
+                    let d_topk_w = scratch.slot(be, 31, top_k * 4)?;
+                    be.gemma_route_fwd(d_r_logits, moe.d_per_expert_scale, d_topk_idx, d_topk_w, 1, ne, top_k)?;
+                    let d_act = scratch.slot(be, 33, top_k * pk.inter * 4)?;
+                    be.mxfp4_moe_gate_up_geglu_decode(
+                        d_x_norm, pk.gate_codes, pk.gate_scales, pk.up_codes, pk.up_scales,
+                        d_topk_idx, d_act, h, pk.inter, top_k,
+                    )?;
+                    let d_mr = scratch.slot(be, 23, h * 4)?;
+                    be.mxfp4_moe_down_reduce_decode(
+                        d_act, pk.down_codes, pk.down_scales, d_topk_idx, d_topk_w, d_mr, h, pk.inter, top_k, false,
+                    )?;
+                    d_mr
+                } else {
+                    let r_logits: Vec<f32> = download(be, d_r_logits, ne)?;
+                    let (topk_idx, topk_w) = gemma4_topk_from_logits(&r_logits, &moe.per_expert_scale, 1, ne, top_k);
+                    let d_mr = scratch.zero_slot(be, 23, h * 4)?;
+                    gemma4_moe_experts_fwd_dev(be, scratch, d_x_norm, &moe.experts, &topk_idx, &topk_w, d_mr, 1, h, top_k)?;
+                    d_mr
+                }
+            } else {
+                let r_logits: Vec<f32> = download(be, d_r_logits, n_tok * ne)?;
+                let (topk_idx, topk_w) = gemma4_topk_from_logits(&r_logits, &moe.per_expert_scale, n_tok, ne, top_k);
+                let d_mr = scratch.zero_slot(be, 23, n_tok * h * 4)?;
+                gemma4_moe_experts_fwd_dev(be, scratch, d_x_norm, &moe.experts, &topk_idx, &topk_w, d_mr, n_tok, h, top_k)?;
+                d_mr
+            };
+            // Fuse post_ffn_ln_2(d_moe_raw) directly into d_h1 (eliminates copy_d2d!).
+            be.gemma_rmsnorm_add_fwd(d_moe_raw, moe.d_post_ffn_ln_2, d_h1, n_tok, h, eps, 1.0)?;
+            d_h1
+        } else {
+            d_sub_out
+        };
 
         let has_ple = layer.ple.is_some() && d_ple_stage.is_some();
         let ffn_post_scale = if has_ple { 1.0 } else { layer.layer_scalar };
         if layer.d_post_ffn_ln != 0 {
-            be.gemma_rmsnorm_add_fwd(d_sub_out, layer.d_post_ffn_ln, d_hidden, n_tok, h, eps, ffn_post_scale)?;
+            be.gemma_rmsnorm_add_fwd(d_ffn_out, layer.d_post_ffn_ln, d_hidden, n_tok, h, eps, ffn_post_scale)?;
         } else {
-            be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+            be.ds_axpy(d_ffn_out, d_hidden, n_tok * h, 1.0)?;
             if ffn_post_scale != 1.0 {
                 be.ds_axpy(d_hidden, d_hidden, n_tok * h, ffn_post_scale - 1.0)?;
             }
@@ -4095,6 +4250,65 @@ mod tests {
             be.mxfp4_gate_up_geglu_fwd(dx, dgc, dgs, duc, dus, dout, n_out, k_in).unwrap();
             let got = download::<B, f32>(be, dout, n_out).unwrap();
             assert!(max_diff(&got, &ref_y) < 1e-3, "mxfp4_gate_up_geglu diff={}", max_diff(&got, &ref_y));
+        }
+        // 7. GPU Gemma 4 router + packed multi-expert MXFP4 gate+up+GeGLU + down_reduce decode
+        {
+            let (ne, top_k, h_dim, ei) = (16usize, 4usize, 128usize, 64usize);
+            let logits: Vec<f32> = (0..ne).map(|i| ((i as f32) * 0.73).sin() * 2.5).collect();
+            let pes: Vec<f32> = (0..ne).map(|i| 0.7 + 0.5 * ((i as f32) * 0.31).cos()).collect();
+            let (ref_idx, ref_w) = gemma4_topk_from_logits(&logits, &pes, 1, ne, top_k);
+            let d_l = sc.upload_slot(be, 30, &logits).unwrap();
+            let d_pes = sc.upload_slot(be, 31, &pes).unwrap();
+            let d_idx = sc.slot(be, 32, top_k * 4).unwrap();
+            let d_wt = sc.slot(be, 33, top_k * 4).unwrap();
+            be.gemma_route_fwd(d_l, d_pes, d_idx, d_wt, 1, ne, top_k).unwrap();
+            let got_idx: Vec<i32> = download(be, d_idx, top_k).unwrap();
+            let got_w: Vec<f32> = download(be, d_wt, top_k).unwrap();
+            assert_eq!(got_idx.iter().map(|&x| x as usize).collect::<Vec<_>>(), ref_idx, "gemma_route_fwd idx");
+            assert!(max_diff(&got_w, &ref_w) < 1e-5, "gemma_route_fwd w diff={}", max_diff(&got_w, &ref_w));
+
+            let x: Vec<f32> = (0..h_dim).map(|i| ((i as f32) * 0.11).sin() * 0.8).collect();
+            let mut gc = Vec::new(); let mut gs = Vec::new();
+            let mut uc = Vec::new(); let mut us = Vec::new();
+            let mut dc = Vec::new(); let mut ds = Vec::new();
+            let mut ref_y = vec![0.0f32; h_dim];
+            for e in 0..ne {
+                let gw: Vec<f32> = (0..ei * h_dim).map(|i| (((e * 131 + i) as f32) * 0.02).sin() * 0.4).collect();
+                let uw: Vec<f32> = (0..ei * h_dim).map(|i| (((e * 197 + i) as f32) * 0.03).cos() * 0.4).collect();
+                let dw: Vec<f32> = (0..h_dim * ei).map(|i| (((e * 251 + i) as f32) * 0.025).sin() * 0.4).collect();
+                let gq = MxFp4Tensor::quantize(&gw, ei, h_dim).unwrap();
+                let uq = MxFp4Tensor::quantize(&uw, ei, h_dim).unwrap();
+                let dq = MxFp4Tensor::quantize(&dw, h_dim, ei).unwrap();
+                if let Some(pos) = ref_idx.iter().position(|&id| id == e) {
+                    let gd = gq.dequantize(); let ud = uq.dequantize(); let dd = dq.dequantize();
+                    let mut act = vec![0.0f32; ei];
+                    for r in 0..ei {
+                        let dg: f32 = (0..h_dim).map(|j| x[j] * gd[r * h_dim + j]).sum();
+                        let du: f32 = (0..h_dim).map(|j| x[j] * ud[r * h_dim + j]).sum();
+                        act[r] = crate::gemma::gelu_tanh(dg) * du;
+                    }
+                    for r in 0..h_dim {
+                        let dy: f32 = (0..ei).map(|j| act[j] * dd[r * ei + j]).sum();
+                        ref_y[r] += ref_w[pos] * dy;
+                    }
+                }
+                gc.extend_from_slice(&gq.codes); gs.extend_from_slice(&gq.scales);
+                uc.extend_from_slice(&uq.codes); us.extend_from_slice(&uq.scales);
+                dc.extend_from_slice(&dq.codes); ds.extend_from_slice(&dq.scales);
+            }
+            let dx = sc.upload_slot(be, 34, &x).unwrap();
+            let dgc = sc.upload_slot(be, 35, &gc).unwrap();
+            let dgs = sc.upload_slot(be, 36, &gs).unwrap();
+            let duc = sc.upload_slot(be, 37, &uc).unwrap();
+            let dus = sc.upload_slot(be, 38, &us).unwrap();
+            let ddc = sc.upload_slot(be, 39, &dc).unwrap();
+            let dds = sc.upload_slot(be, 40, &ds).unwrap();
+            let dact = sc.slot(be, 41, top_k * ei * 4).unwrap();
+            let dout = sc.slot(be, 42, h_dim * 4).unwrap();
+            be.mxfp4_moe_gate_up_geglu_decode(dx, dgc, dgs, duc, dus, d_idx, dact, h_dim, ei, top_k).unwrap();
+            be.mxfp4_moe_down_reduce_decode(dact, ddc, dds, d_idx, d_wt, dout, h_dim, ei, top_k, false).unwrap();
+            let got_y: Vec<f32> = download(be, dout, h_dim).unwrap();
+            assert!(max_diff(&got_y, &ref_y) < 1e-3, "packed moe decode diff={}", max_diff(&got_y, &ref_y));
         }
         sc.free_all(be);
     }

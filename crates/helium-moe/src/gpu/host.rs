@@ -2233,6 +2233,81 @@ impl Backend for HostBackend {
         }
         self.wr(out, &ov)
     }
+
+    fn gemma_route_fwd(
+        &self, logits: DPtr, per_expert_scale: DPtr, topk_idx: DPtr, topk_weights: DPtr,
+        tokens: usize, n_experts: usize, top_k: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.gemma_route_fwd(logits, per_expert_scale, topk_idx, topk_weights, tokens, n_experts, top_k)
+            }));
+        }
+        if tokens == 0 { return Ok(()); }
+        let lv = self.rd::<f32>(logits, tokens * n_experts)?;
+        let pes = if per_expert_scale != 0 {
+            self.rd::<f32>(per_expert_scale, n_experts)?
+        } else {
+            vec![1.0f32; n_experts]
+        };
+        let mut idx_out = vec![0i32; tokens * top_k];
+        let mut w_out = vec![0.0f32; tokens * top_k];
+        for t in 0..tokens {
+            let row = &lv[t * n_experts..(t + 1) * n_experts];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs: Vec<f32> = row.iter().map(|&x| (x - mx).exp()).collect();
+            let sum: f32 = probs.iter().sum();
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for p in &mut probs { *p *= inv; }
+            let mut pairs: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_sum: f32 = pairs[..top_k].iter().map(|p| p.1).sum::<f32>().max(1e-20);
+            for k in 0..top_k {
+                let (e, p) = pairs[k];
+                idx_out[t * top_k + k] = e as i32;
+                w_out[t * top_k + k] = (p / top_sum) * pes[e];
+            }
+        }
+        self.wr(topk_idx, &idx_out)?;
+        self.wr(topk_weights, &w_out)
+    }
+
+    fn mxfp4_moe_gate_up_geglu_decode(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.mxfp4_moe_gate_up_geglu_decode(x, gate_codes, gate_scales, up_codes, up_scales, topk_idx, act_out, hidden, inter, top_k)
+            }));
+        }
+        if inter == 0 || top_k == 0 { return Ok(()); }
+        let xv = self.rd::<f32>(x, hidden)?;
+        let eids = if topk_idx != 0 { self.rd::<i32>(topk_idx, top_k)? } else { vec![0i32; top_k] };
+        let c_stride = inter * (hidden / 2);
+        let s_stride = inter * (hidden / crate::mxfp4::MXFP4_BLOCK);
+        let mut out = vec![0.0f32; top_k * inter];
+        for (slot, &eid) in eids.iter().enumerate() {
+            let e = eid as usize;
+            let gc = self.rd::<u8>(gate_codes + (e * c_stride) as u64, c_stride)?;
+            let gs = self.rd::<u8>(gate_scales + (e * s_stride) as u64, s_stride)?;
+            let uc = self.rd::<u8>(up_codes + (e * c_stride) as u64, c_stride)?;
+            let us = self.rd::<u8>(up_scales + (e * s_stride) as u64, s_stride)?;
+            let gw = crate::mxfp4::MxFp4Tensor { out_dim: inter, in_dim: hidden, codes: gc, scales: gs }.dequantize();
+            let uw = crate::mxfp4::MxFp4Tensor { out_dim: inter, in_dim: hidden, codes: uc, scales: us }.dequantize();
+            for row in 0..inter {
+                let base = row * hidden;
+                let mut dg = 0.0f32;
+                let mut du = 0.0f32;
+                for j in 0..hidden {
+                    dg += xv[j] * gw[base + j];
+                    du += xv[j] * uw[base + j];
+                }
+                out[slot * inter + row] = crate::gemma::gelu_tanh(dg) * du;
+            }
+        }
+        self.wr(act_out, &out)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

@@ -922,6 +922,36 @@ impl Backend for CudaBackend {
             "hsf_mxfp4_gate_up_geglu_fwd",
         ))
     }
+    fn gemma_route_fwd(
+        &self, logits: DPtr, per_expert_scale: DPtr, topk_idx: DPtr, topk_weights: DPtr,
+        tokens: usize, n_experts: usize, top_k: usize,
+    ) -> BResult {
+        if tokens == 0 { return Ok(()); }
+        self.t("hsf_gemma_route_fwd", || rc(
+            unsafe {
+                hk::hsf_gemma_route_fwd(
+                    p(logits), p(per_expert_scale), p(topk_idx), p(topk_weights),
+                    i(tokens, "tokens")?, i(n_experts, "n_experts")?, i(top_k, "top_k")?,
+                )
+            },
+            "hsf_gemma_route_fwd",
+        ))
+    }
+    fn mxfp4_moe_gate_up_geglu_decode(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize,
+    ) -> BResult {
+        if inter == 0 || top_k == 0 { return Ok(()); }
+        self.t("mxfp4_moe_geglu_dec", || rc(
+            unsafe {
+                hk::hsf_mxfp4_moe_gate_up_geglu_decode(
+                    p(x), p(gate_codes), p(gate_scales), p(up_codes), p(up_scales), p(topk_idx),
+                    p(act_out), i(hidden, "hidden")?, i(inter, "inter")?, i(top_k, "top_k")?,
+                )
+            },
+            "hsf_mxfp4_moe_gate_up_geglu_decode",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

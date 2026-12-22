@@ -726,10 +726,11 @@ inline void fp4_gemm_fwd_launch(
     }
 }
 
-// Single-token fused multi-expert MXFP4 gate+up+SwiGLU decode kernel:
+// Single-token fused multi-expert MXFP4 gate+up+(SwiGLU or GeGLU) decode kernel:
 // Launches grid((inter + 7) / 8, top_k), block(256) so ALL top_k experts run in parallel
-// across Blackwell SMs, reading x[hidden] ONCE per block-32 from L1 and fusing gate+up+SiLU.
-__global__ void __launch_bounds__(256) fp4_moe_gate_up_swiglu_decode_kernel(
+// across Blackwell SMs, reading x[hidden] ONCE per block-32 from L1 and fusing gate+up+activation.
+template <bool IS_GEGLU>
+__global__ void __launch_bounds__(256) fp4_moe_gate_up_decode_kernel(
     const float* __restrict__ X,
     const uint8_t* __restrict__ gate_codes,
     const uint8_t* __restrict__ gate_scales,
@@ -807,13 +808,19 @@ __global__ void __launch_bounds__(256) fp4_moe_gate_up_swiglu_decode_kernel(
     }
 
     if (lane == 0) {
-        if (limit > 0.0f) {
-            g_acc = fminf(g_acc, limit);
-            u_acc = fminf(fmaxf(u_acc, -limit), limit);
+        float act;
+        if constexpr (IS_GEGLU) {
+            const float inner = 0.7978845608028654f * (g_acc + 0.044715f * g_acc * g_acc * g_acc);
+            act = 0.5f * g_acc * (1.0f + tanhf(inner)) * u_acc;
+        } else {
+            if (limit > 0.0f) {
+                g_acc = fminf(g_acc, limit);
+                u_acc = fminf(fmaxf(u_acc, -limit), limit);
+            }
+            const float sig = 1.0f / (1.0f + expf(-g_acc));
+            act = (g_acc * sig) * u_acc;
         }
-        const float sig = 1.0f / (1.0f + expf(-g_acc));
-        act_out[static_cast<size_t>(slot) * static_cast<size_t>(inter) + static_cast<size_t>(n)] =
-            (g_acc * sig) * u_acc;
+        act_out[static_cast<size_t>(slot) * static_cast<size_t>(inter) + static_cast<size_t>(n)] = act;
     }
 }
 
@@ -991,8 +998,19 @@ inline void fp4_moe_gate_up_swiglu_decode_launch(
 ) {
     if (inter <= 0 || top_k <= 0) return;
     const dim3 grid(static_cast<unsigned>((inter + 7) / 8), static_cast<unsigned>(top_k));
-    QL_LAUNCH(fp4_moe_gate_up_swiglu_decode_kernel, grid, 256, 0,
+    QL_LAUNCH(fp4_moe_gate_up_decode_kernel<false>, grid, 256, 0,
               x, gate_codes, gate_scales, up_codes, up_scales, topk_idx, act_out, hidden, inter, limit);
+}
+
+inline void fp4_moe_gate_up_geglu_decode_launch(
+    const float* x, const uint8_t* gate_codes, const uint8_t* gate_scales,
+    const uint8_t* up_codes, const uint8_t* up_scales, const int32_t* topk_idx,
+    float* act_out, int hidden, int inter, int top_k
+) {
+    if (inter <= 0 || top_k <= 0) return;
+    const dim3 grid(static_cast<unsigned>((inter + 7) / 8), static_cast<unsigned>(top_k));
+    QL_LAUNCH(fp4_moe_gate_up_decode_kernel<true>, grid, 256, 0,
+              x, gate_codes, gate_scales, up_codes, up_scales, topk_idx, act_out, hidden, inter, 0.0f);
 }
 
 inline void fp4_moe_down_reduce_decode_launch(

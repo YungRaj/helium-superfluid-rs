@@ -204,6 +204,10 @@ unsafe extern "C" {
     pub fn hsf_gemma_rmsnorm_add_fwd(
         x: *const f32, w: *const f32, residual: *mut f32, rows: i32, dim: i32, eps: f32, post_scale: f32,
     ) -> i32;
+    pub fn hsf_gemma_route_fwd(
+        logits: *const f32, per_expert_scale: *const f32, topk_idx: *mut i32, topk_weights: *mut f32,
+        tokens: i32, n_experts: i32, top_k: i32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

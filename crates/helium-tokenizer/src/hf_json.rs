@@ -210,19 +210,33 @@ impl HfTokenizer {
             }
         }
 
-        // Auto-detect SentencePiece / Metaspace (Gemma) vs GPT-2 ByteLevel (Qwen / Llama-3)
-        let has_metaspace = token_to_id.contains_key("\u{2581}")
-            || token_to_id.contains_key("<0x20>")
-            || token_to_id.keys().any(|k| k.starts_with('\u{2581}'));
-        let has_gpt2_space = token_to_id.contains_key("\u{0120}");
-        let is_metaspace = has_metaspace && !has_gpt2_space;
+        // Auto-detect SentencePiece / Metaspace (Gemma 1/2/3/4, Llama 1/2) vs GPT-2 ByteLevel (Qwen / Llama-3).
+        // NOTE: Large multilingual SentencePiece vocabs (e.g. Gemma 3/4 262k) contain the literal Maltese letter
+        // `Ġ` (U+0120), so checking `token_to_id.contains_key("\u{0120}")` alone misclassifies Gemma as ByteLevel.
+        let json_has_byte_level = text.contains("\"ByteLevel\"");
+        let json_has_metaspace = text.contains("\"Metaspace\"")
+            || text.contains("\"ByteFallback\"")
+            || text.contains("\"content\":\"\u{2581}\"")
+            || text.contains("\"content\": \"\u{2581}\"")
+            || text.contains("\"String\":\"\u{2581}\"")
+            || text.contains("\"String\": \"\u{2581}\"");
+        let metaspace_count = token_to_id.keys().filter(|k| k.starts_with('\u{2581}')).count();
+        let gpt2_count = token_to_id.keys().filter(|k| k.starts_with('\u{0120}')).count();
+        let has_metaspace = metaspace_count > 0 || token_to_id.contains_key("<0x20>");
+        let is_metaspace = if json_has_metaspace && !json_has_byte_level {
+            true
+        } else if json_has_byte_level && !json_has_metaspace {
+            false
+        } else {
+            has_metaspace && metaspace_count >= gpt2_count
+        };
 
+        let added_ids: std::collections::HashSet<i32> = added_tokens.iter().map(|(_, aid)| *aid).collect();
         let max_id = token_to_id.values().copied().max().unwrap_or(0).max(0) as usize;
         let mut vocab = vec![Vec::new(); max_id + 1];
         for (tok, &id) in &token_to_id {
             if id >= 0 && (id as usize) < vocab.len() {
-                let is_added = added_tokens.iter().any(|(_, aid)| *aid == id);
-                if is_added {
+                if added_ids.contains(&id) {
                     vocab[id as usize] = tok.as_bytes().to_vec();
                 } else if is_metaspace {
                     if let Some(byte) = parse_hex_byte_token(tok) {
@@ -268,10 +282,12 @@ impl HfTokenizer {
             .unwrap_or(1);
         let im_start_id = token_to_id
             .get("<|im_start|>")
+            .or_else(|| token_to_id.get("<|turn>"))
             .or_else(|| token_to_id.get("<start_of_turn>"))
             .copied();
         let im_end_id = token_to_id
             .get("<|im_end|>")
+            .or_else(|| token_to_id.get("<turn|>"))
             .or_else(|| token_to_id.get("<end_of_turn>"))
             .copied();
 

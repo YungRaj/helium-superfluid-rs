@@ -186,6 +186,24 @@ unsafe extern "C" {
         scoring: i32, norm_topk_prob: i32, routed_scaling_factor: f32,
     ) -> i32;
     pub fn hsf_ds_argmax(logits: *const f32, out_idx: *mut i32, vocab: i32) -> i32;
+    pub fn hsf_gemma_geglu_fwd(g: *const f32, u: *const f32, out: *mut f32, n: i64) -> i32;
+    pub fn hsf_gemma_geglu_bwd(dact: *const f32, g: *const f32, u: *const f32, dg: *mut f32, du: *mut f32, n: i64) -> i32;
+    pub fn hsf_gemma_softcap_fwd(x: *mut f32, n: i64, cap: f32) -> i32;
+    pub fn hsf_gemma_softcap_bwd(pre_cap: *const f32, dy: *const f32, dx: *mut f32, n: i64, cap: f32) -> i32;
+    pub fn hsf_gemma_attn_fwd(
+        q: *const f32, k: *const f32, v: *const f32, out: *mut f32, lse_out: *mut f32,
+        n_q: i32, total_kv: i32, start_pos: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32,
+        scale: f32, sliding_window: i32, softcap: f32,
+    ) -> i32;
+    pub fn hsf_gemma_attn_bwd(
+        q: *const f32, k: *const f32, v: *const f32, out: *const f32, lse: *const f32, dout: *const f32,
+        dq: *mut f32, dk: *mut f32, dv: *mut f32,
+        n_q: i32, total_kv: i32, start_pos: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32,
+        scale: f32, sliding_window: i32, softcap: f32,
+    ) -> i32;
+    pub fn hsf_gemma_rmsnorm_add_fwd(
+        x: *const f32, w: *const f32, residual: *mut f32, rows: i32, dim: i32, eps: f32, post_scale: f32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

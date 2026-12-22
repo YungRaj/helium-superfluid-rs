@@ -1319,6 +1319,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg.clone(), 7).unwrap();
         let base_down = model.layers[1].w_down.data.clone();
@@ -1402,6 +1403,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg, 5).unwrap();
         let orig = model.layers[1].w_down.data.clone();
@@ -1442,6 +1444,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 99).unwrap();
         let gguf_tok = tokenizer_to_gguf(&tok, cfg.vocab_size);
@@ -1501,6 +1504,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut m_native = Transformer::new(cfg.clone(), 42).unwrap();
         let mut m_peft = Transformer::new(cfg, 42).unwrap();

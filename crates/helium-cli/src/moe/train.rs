@@ -14,6 +14,8 @@ use helium_moe::deepseek_gpu::{
     DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner,
 };
 use helium_moe::deepseek_v4::DeepSeekV4Lora;
+use helium_moe::gemma::GemmaLoraSet;
+use helium_moe::gemma_gpu::{GemmaBackendRunner, GemmaPipeRunner};
 use helium_moe::gpu::{AdamWConfig, Backend, Batch, Input, PipeLoss, TokenLoss};
 use helium_moe::LoraSet;
 use std::io::Write;
@@ -910,19 +912,22 @@ pub fn grpo<B: Backend>(eng: &mut Engine<B>, c: &GrpoCfg, prompts: &[GrpoPrompt]
 
 // ------------------------------------------------------------------------------------------------ DeepSeek-V3 / V4 Training
 
-/// Snapshot of DeepSeek LoRA weights for GRPO reference policy (`--ref init`).
+/// Snapshot of DeepSeek / Gemma LoRA weights for GRPO reference policy (`--ref init`).
 #[derive(Clone)]
 pub enum DeepSeekLoraSnapshot {
     V3(DeepSeekLoraSet),
     V4(DeepSeekV4Lora),
+    Gemma(GemmaLoraSet),
 }
 
-/// Unified single-device / multi-GPU GPipe trainer for DeepSeek-V2/V3/R1 and DeepSeek-V4.
+/// Unified single-device / multi-GPU GPipe trainer for DeepSeek-V2/V3/R1, DeepSeek-V4, and Gemma 1/2/3/4.
 pub enum DeepSeekTrainer<B: Backend> {
     V3Single(DeepSeekV3BackendRunner<B>),
     V3Pipe(DeepSeekV3PipeRunner<B>),
     V4Single(DeepSeekV4BackendRunner<B>),
     V4Pipe(DeepSeekV4PipeRunner<B>),
+    GemmaSingle(GemmaBackendRunner<B>),
+    GemmaPipe(GemmaPipeRunner<B>),
 }
 
 impl<B: Backend> DeepSeekTrainer<B> {
@@ -932,6 +937,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => &r.cfg.model_type,
             Self::V4Single(r) => &r.cfg.model_type,
             Self::V4Pipe(r) => &r.cfg.model_type,
+            Self::GemmaSingle(r) => &r.cfg.model_type,
+            Self::GemmaPipe(r) => &r.cfg.model_type,
         }
     }
 
@@ -941,6 +948,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.cfg.vocab_size,
             Self::V4Single(r) => r.cfg.vocab_size,
             Self::V4Pipe(r) => r.cfg.vocab_size,
+            Self::GemmaSingle(r) => r.cfg.vocab_size,
+            Self::GemmaPipe(r) => r.cfg.vocab_size,
         }
     }
 
@@ -950,14 +959,17 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.cfg.max_position_embeddings,
             Self::V4Single(r) => r.cfg.max_position_embeddings,
             Self::V4Pipe(r) => r.cfg.max_position_embeddings,
+            Self::GemmaSingle(r) => r.cfg.max_position_embeddings,
+            Self::GemmaPipe(r) => r.cfg.max_position_embeddings,
         }
     }
 
     pub fn stage_count(&self) -> usize {
         match self {
-            Self::V3Single(_) | Self::V4Single(_) => 1,
+            Self::V3Single(_) | Self::V4Single(_) | Self::GemmaSingle(_) => 1,
             Self::V3Pipe(r) => r.stage_ranges().len(),
             Self::V4Pipe(r) => r.stage_ranges().len(),
+            Self::GemmaPipe(r) => r.stage_ranges().len(),
         }
     }
 
@@ -967,6 +979,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.lora_snapshot().map_or((0, 0.0), |l| (l.r, l.alpha)),
             Self::V4Single(r) => r.lora.as_ref().map_or((0, 0.0), |l| (l.r, l.alpha)),
             Self::V4Pipe(r) => r.lora_snapshot().map_or((0, 0.0), |l| (l.r, l.alpha)),
+            Self::GemmaSingle(r) => r.lora.as_ref().map_or((0, 0.0), |l| (l.r, l.alpha)),
+            Self::GemmaPipe(r) => r.lora_snapshot().map_or((0, 0.0), |l| (l.r, l.alpha)),
         }
     }
 
@@ -976,6 +990,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.set_lora_enabled(enabled),
             Self::V4Single(r) => r.set_lora_enabled(enabled),
             Self::V4Pipe(r) => r.set_lora_enabled(enabled),
+            Self::GemmaSingle(r) => r.set_lora_enabled(enabled),
+            Self::GemmaPipe(r) => r.set_lora_enabled(enabled),
         }
     }
 
@@ -985,6 +1001,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.lora_snapshot().map(DeepSeekLoraSnapshot::V3),
             Self::V4Single(r) => r.lora.clone().map(DeepSeekLoraSnapshot::V4),
             Self::V4Pipe(r) => r.lora_snapshot().map(DeepSeekLoraSnapshot::V4),
+            Self::GemmaSingle(r) => r.lora.clone().map(DeepSeekLoraSnapshot::Gemma),
+            Self::GemmaPipe(r) => r.lora_snapshot().map(DeepSeekLoraSnapshot::Gemma),
         }
     }
 
@@ -1000,7 +1018,12 @@ impl<B: Backend> DeepSeekTrainer<B> {
                 Ok(())
             }
             (Self::V4Pipe(r), DeepSeekLoraSnapshot::V4(s)) => r.set_lora_snapshot(s),
-            _ => Err("DeepSeek lora snapshot architecture mismatch".into()),
+            (Self::GemmaSingle(r), DeepSeekLoraSnapshot::Gemma(s)) => {
+                r.lora = Some(s.clone());
+                Ok(())
+            }
+            (Self::GemmaPipe(r), DeepSeekLoraSnapshot::Gemma(s)) => r.set_lora_snapshot(s),
+            _ => Err("LoRA snapshot architecture mismatch".into()),
         }
     }
 
@@ -1010,6 +1033,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.forward_logprobs(tokens, targets),
             Self::V4Single(r) => r.forward_logprobs(tokens, targets),
             Self::V4Pipe(r) => r.forward_logprobs(tokens, targets),
+            Self::GemmaSingle(r) => r.forward_logprobs(tokens, targets),
+            Self::GemmaPipe(r) => r.forward_logprobs(tokens, targets),
         }
     }
 
@@ -1026,6 +1051,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
             Self::V4Single(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
             Self::V4Pipe(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
+            Self::GemmaSingle(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
+            Self::GemmaPipe(r) => r.generate_with_sampler(prompt, max_new, sampler, seed, stop_tokens, None, |_| {}),
         }
     }
 
@@ -1035,6 +1062,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.sft_step_batch(batch, lr, weight_decay),
             Self::V4Single(r) => r.sft_step_batch(batch, lr, weight_decay),
             Self::V4Pipe(r) => r.sft_step_batch(batch, lr, weight_decay),
+            Self::GemmaSingle(r) => r.sft_step_batch(batch, lr, weight_decay),
+            Self::GemmaPipe(r) => r.sft_step_batch(batch, lr, weight_decay),
         }
     }
 
@@ -1052,6 +1081,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
             Self::V4Single(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
             Self::V4Pipe(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
+            Self::GemmaSingle(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
+            Self::GemmaPipe(r) => r.dpo_step_batch(pairs, beta, label_smoothing, lr, weight_decay),
         }
     }
 
@@ -1071,6 +1102,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
             Self::V4Single(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
             Self::V4Pipe(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
+            Self::GemmaSingle(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
+            Self::GemmaPipe(r) => r.grpo_step(samples, eps_lo, eps_hi, beta, token_norm, lr, weight_decay),
         }
     }
 
@@ -1080,6 +1113,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.save_lora(path),
             Self::V4Single(r) => r.save_lora(path),
             Self::V4Pipe(r) => r.save_lora(path),
+            Self::GemmaSingle(r) => r.save_lora(path),
+            Self::GemmaPipe(r) => r.save_lora(path),
         }
     }
 
@@ -1089,6 +1124,8 @@ impl<B: Backend> DeepSeekTrainer<B> {
             Self::V3Pipe(r) => r.load_lora(path),
             Self::V4Single(r) => r.load_lora(path),
             Self::V4Pipe(r) => r.load_lora(path),
+            Self::GemmaSingle(r) => r.load_lora(path),
+            Self::GemmaPipe(r) => r.load_lora(path),
         }
     }
 }

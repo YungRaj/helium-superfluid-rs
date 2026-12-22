@@ -430,7 +430,7 @@ fn resolve_lora_safetensors_path(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
-fn mean_pool_l2_normalize(x_norm: &[f32], n_tok: usize, h: usize) -> Vec<f32> {
+pub(crate) fn mean_pool_l2_normalize(x_norm: &[f32], n_tok: usize, h: usize) -> Vec<f32> {
     let mut pooled = vec![0.0f32; h];
     let inv_n = 1.0 / (n_tok.max(1) as f32);
     for t in 0..n_tok {
@@ -1005,7 +1005,7 @@ pub fn convert_deepseek_v4_to_hsfq(src_dir: &Path, out: &Path, fmt: LinearFormat
 
 // ----------------------------------------------------------------------------------------------- Device Linear + Scratch
 
-fn read_hsfq_linear(f: &StFile, name: &str, out: usize, inp: usize) -> Result<Linear, String> {
+pub(crate) fn read_hsfq_linear(f: &StFile, name: &str, out: usize, inp: usize) -> Result<Linear, String> {
     let nf = format!("{name}.nf4");
     if let Some(info) = f.info(&nf) {
         if info.shape != [out, inp / 2] {
@@ -1073,18 +1073,25 @@ enum DevStorage {
 }
 
 /// Device-resident linear layer: executes NF4/MXFP4/BF16 via `Backend` and falls back to host `sgemm` for F32.
-struct DevLinear {
-    out_dim: usize,
-    in_dim: usize,
+pub(crate) struct DevLinear {
+    pub(crate) out_dim: usize,
+    pub(crate) in_dim: usize,
     storage: DevStorage,
 }
 
 impl DevLinear {
-    fn is_device(&self) -> bool {
+    pub(crate) fn is_device(&self) -> bool {
         !matches!(self.storage, DevStorage::F32(_))
     }
 
-    fn upload<B: Backend>(be: &B, lin: &Linear, allocs: &mut Vec<DPtr>) -> BResult<Self> {
+    pub(crate) fn mxfp4_ptrs(&self) -> Option<(DPtr, DPtr)> {
+        match self.storage {
+            DevStorage::MxFp4 { codes, scales } => Some((codes, scales)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn upload<B: Backend>(be: &B, lin: &Linear, allocs: &mut Vec<DPtr>) -> BResult<Self> {
         let storage = match &lin.w {
             WeightStore::Nf4(q) if q.out_dim % NF4_BLOCK == 0 && q.in_dim % NF4_BLOCK == 0 => {
                 let codes = be.alloc(q.codes.len())?;
@@ -1121,7 +1128,7 @@ impl DevLinear {
         })
     }
 
-    fn from_bf16_slice<B: Backend>(be: &B, b: &[u16], out: usize, inp: usize, allocs: &mut Vec<DPtr>) -> BResult<Self> {
+    pub(crate) fn from_bf16_slice<B: Backend>(be: &B, b: &[u16], out: usize, inp: usize, allocs: &mut Vec<DPtr>) -> BResult<Self> {
         let storage = if !be.is_exact() && b.len() == out * inp {
             let w = be.alloc(b.len() * 2)?;
             allocs.push(w);
@@ -1134,7 +1141,7 @@ impl DevLinear {
         Ok(Self { out_dim: out, in_dim: inp, storage })
     }
 
-    fn from_f32<B: Backend>(
+    pub(crate) fn from_f32<B: Backend>(
         be: &B,
         w: &[f32],
         out: usize,
@@ -1146,7 +1153,7 @@ impl DevLinear {
         Self::upload(be, &lin, allocs)
     }
 
-    fn from_f32_dense<B: Backend>(be: &B, w: &[f32], out: usize, inp: usize, prefer_bf16: bool, allocs: &mut Vec<DPtr>) -> BResult<Self> {
+    pub(crate) fn from_f32_dense<B: Backend>(be: &B, w: &[f32], out: usize, inp: usize, prefer_bf16: bool, allocs: &mut Vec<DPtr>) -> BResult<Self> {
         if prefer_bf16 && !be.is_exact() && w.len() == out * inp {
             let b: Vec<u16> = w.iter().map(|&v| f32_to_bf16(v)).collect();
             Self::from_bf16_slice(be, &b, out, inp, allocs)
@@ -1155,7 +1162,7 @@ impl DevLinear {
         }
     }
 
-    fn forward_dev<B: Backend>(&self, be: &B, bf16_sc: DPtr, dx: DPtr, dy: DPtr, m: usize) -> BResult {
+    pub(crate) fn forward_dev<B: Backend>(&self, be: &B, bf16_sc: DPtr, dx: DPtr, dy: DPtr, m: usize) -> BResult {
         match &self.storage {
             DevStorage::Nf4 { codes, scales } => be.nf4_fwd(dx, *codes, *scales, dy, m, self.in_dim, self.out_dim, false),
             DevStorage::MxFp4 { codes, scales } => be.mxfp4_fwd(dx, *codes, *scales, dy, m, self.in_dim, self.out_dim, false),
@@ -1169,7 +1176,7 @@ impl DevLinear {
         }
     }
 
-    fn backward_dx_dev<B: Backend>(&self, be: &B, bf16_sc: DPtr, d_dy: DPtr, d_dx: DPtr, m: usize, acc: bool) -> BResult {
+    pub(crate) fn backward_dx_dev<B: Backend>(&self, be: &B, bf16_sc: DPtr, d_dy: DPtr, d_dx: DPtr, m: usize, acc: bool) -> BResult {
         match &self.storage {
             DevStorage::Nf4 { codes, scales } => be.nf4_bwd(d_dy, *codes, *scales, d_dx, m, self.in_dim, self.out_dim, acc),
             DevStorage::MxFp4 { codes, scales } => be.mxfp4_bwd(d_dy, *codes, *scales, d_dx, m, self.in_dim, self.out_dim, acc),
@@ -1187,7 +1194,7 @@ impl DevLinear {
         }
     }
 
-    fn forward<B: Backend>(&self, be: &B, scratch: &mut DevScratch, x: &[f32], m: usize) -> BResult<Vec<f32>> {
+    pub(crate) fn forward<B: Backend>(&self, be: &B, scratch: &mut DevScratch, x: &[f32], m: usize) -> BResult<Vec<f32>> {
         if m == 0 {
             return Ok(Vec::new());
         }
@@ -1220,7 +1227,7 @@ impl DevLinear {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_lora_dev<B: Backend>(
+    pub(crate) fn forward_lora_dev<B: Backend>(
         &self,
         be: &B,
         scratch: &mut DevScratch,
@@ -1271,7 +1278,7 @@ impl DevLinear {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn backward_lora_dev<B: Backend>(
+    pub(crate) fn backward_lora_dev<B: Backend>(
         &self,
         be: &B,
         scratch: &mut DevScratch,
@@ -1304,6 +1311,41 @@ impl DevLinear {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backward_lora_recompute_dev<B: Backend>(
+        &self,
+        be: &B,
+        scratch: &mut DevScratch,
+        d_x: DPtr,
+        d_dy: DPtr,
+        d_dx: DPtr,
+        m: usize,
+        adapter: Option<&LoraAdapter>,
+        grad: Option<&mut LoraAdapter>,
+        scale: f32,
+        acc: bool,
+    ) -> BResult {
+        if m == 0 {
+            return Ok(());
+        }
+        let bf16_sc = scratch.ensure_bf16(be, m * self.in_dim.max(self.out_dim) * 2)?;
+        self.backward_dx_dev(be, bf16_sc, d_dy, d_dx, m, acc)?;
+        if let (Some(ad), Some(g)) = (adapter, grad) {
+            let d_a = scratch.upload_slot(be, 60, &ad.a)?;
+            let d_b = scratch.upload_slot(be, 61, &ad.b)?;
+            let d_tmp = scratch.slot(be, 62, m * ad.r * 4)?;
+            let d_dummy = scratch.zero_slot(be, 67, m * ad.out_dim * 4)?;
+            be.lora_fwd(d_x, d_a, d_b, d_tmp, d_dummy, m, ad.in_dim, ad.out_dim, ad.r, 1.0)?;
+            let d_dtmp = scratch.slot(be, 64, m * ad.r * 4)?;
+            let d_da = scratch.upload_slot(be, 65, &g.a)?;
+            let d_db = scratch.upload_slot(be, 66, &g.b)?;
+            be.lora_bwd(d_x, d_a, d_b, d_tmp, d_dy, d_dtmp, d_dx, d_da, d_db, m, ad.in_dim, ad.out_dim, ad.r, scale)?;
+            g.a = download(be, d_da, g.a.len())?;
+            g.b = download(be, d_db, g.b.len())?;
+        }
+        Ok(())
+    }
+
     fn forward_lora<B: Backend>(
         &self,
         be: &B,
@@ -1322,7 +1364,7 @@ impl DevLinear {
         Ok(y)
     }
 
-    fn backward_dx<B: Backend>(
+    pub(crate) fn backward_dx<B: Backend>(
         &self,
         be: &B,
         scratch: &mut DevScratch,
@@ -1400,7 +1442,7 @@ impl DevLinear {
     }
 }
 
-struct DevScratch {
+pub(crate) struct DevScratch {
     a: DPtr,
     a_cap: usize,
     b: DPtr,
@@ -1412,11 +1454,11 @@ struct DevScratch {
 }
 
 impl DevScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { a: 0, a_cap: 0, b: 0, b_cap: 0, bf16: 0, bf16_cap: 0, ones_cap: 0, slots: Vec::new() }
     }
 
-    fn ones<B: Backend>(&mut self, be: &B, n: usize) -> BResult<DPtr> {
+    pub(crate) fn ones<B: Backend>(&mut self, be: &B, n: usize) -> BResult<DPtr> {
         if n == 0 {
             return self.slot(be, 63, 4);
         }
@@ -1428,7 +1470,7 @@ impl DevScratch {
         Ok(self.slots[63].0)
     }
 
-    fn ensure_bf16<B: Backend>(&mut self, be: &B, bytes: usize) -> BResult<DPtr> {
+    pub(crate) fn ensure_bf16<B: Backend>(&mut self, be: &B, bytes: usize) -> BResult<DPtr> {
         if bytes > self.bf16_cap {
             if self.bf16 != 0 {
                 be.free(self.bf16);
@@ -1440,7 +1482,7 @@ impl DevScratch {
         Ok(self.bf16)
     }
 
-    fn slot<B: Backend>(&mut self, be: &B, idx: usize, bytes: usize) -> BResult<DPtr> {
+    pub(crate) fn slot<B: Backend>(&mut self, be: &B, idx: usize, bytes: usize) -> BResult<DPtr> {
         if idx >= self.slots.len() {
             self.slots.resize(idx + 1, (0, 0));
         }
@@ -1455,7 +1497,7 @@ impl DevScratch {
         Ok(self.slots[idx].0)
     }
 
-    fn upload_slot<B: Backend, T: Pod>(&mut self, be: &B, idx: usize, data: &[T]) -> BResult<DPtr> {
+    pub(crate) fn upload_slot<B: Backend, T: Pod>(&mut self, be: &B, idx: usize, data: &[T]) -> BResult<DPtr> {
         let p = self.slot(be, idx, std::mem::size_of_val(data))?;
         if !data.is_empty() {
             upload(be, p, data)?;
@@ -1463,7 +1505,7 @@ impl DevScratch {
         Ok(p)
     }
 
-    fn zero_slot<B: Backend>(&mut self, be: &B, idx: usize, bytes: usize) -> BResult<DPtr> {
+    pub(crate) fn zero_slot<B: Backend>(&mut self, be: &B, idx: usize, bytes: usize) -> BResult<DPtr> {
         let p = self.slot(be, idx, bytes)?;
         if bytes > 0 {
             be.memset0(p, bytes)?;
@@ -1491,7 +1533,7 @@ impl DevScratch {
         Ok((self.a, self.b))
     }
 
-    fn free_all<B: Backend>(&mut self, be: &B) {
+    pub(crate) fn free_all<B: Backend>(&mut self, be: &B) {
         if self.a != 0 {
             be.free(self.a);
             self.a = 0;
@@ -1990,7 +2032,7 @@ fn sigmoid_f64(x: f64) -> f64 {
 }
 
 /// Exact Bradley-Terry DPO loss + gradients w.r.t. `(pi_c, pi_r)` (with optional cDPO label smoothing).
-fn dpo_pair_loss(
+pub(crate) fn dpo_pair_loss(
     pi_c: f64,
     pi_r: f64,
     ref_c: f64,
@@ -2032,7 +2074,7 @@ fn clipped_surrogate_f64(
 }
 
 /// Compute per-token log-probabilities for `targets` (returns `0.0` at ignored `-100` positions).
-fn logprobs_from_logits(logits: &[f32], targets: &[i32], vocab: usize) -> Vec<f32> {
+pub(crate) fn logprobs_from_logits(logits: &[f32], targets: &[i32], vocab: usize) -> Vec<f32> {
     let n = targets.len();
     let mut out = vec![0.0f32; n];
     for t in 0..n {
@@ -2079,7 +2121,7 @@ fn group_grpo_sample_indices(samples: &[DeepSeekGrpoSample<'_>], beta: f64) -> V
     groups
 }
 
-fn dlogits_from_dlogp(logits: &[f32], targets: &[i32], dlogp: &[f32], vocab: usize) -> Vec<f32> {
+pub(crate) fn dlogits_from_dlogp(logits: &[f32], targets: &[i32], dlogp: &[f32], vocab: usize) -> Vec<f32> {
     let n = targets.len();
     let mut dlogits = vec![0.0f32; n * vocab];
     for t in 0..n {
@@ -2165,7 +2207,7 @@ pub fn balanced_layer_split(num_layers: usize, num_stages: usize) -> Result<Vec<
     Ok(ranges)
 }
 
-fn ranges_from_split(
+pub(crate) fn ranges_from_split(
     num_layers: usize,
     num_stages: usize,
     split: Option<&[usize]>,
@@ -2583,7 +2625,7 @@ impl V3GpuKvCache {
         self.sync_tag = 0;
     }
 
-    fn free_all<B: Backend>(&mut self, be: &B) {
+    pub(crate) fn free_all<B: Backend>(&mut self, be: &B) {
         for l in &mut self.layers {
             if l.d_k_nope != 0 { be.free(l.d_k_nope); l.d_k_nope = 0; }
             if l.d_k_pe != 0 { be.free(l.d_k_pe); l.d_k_pe = 0; }

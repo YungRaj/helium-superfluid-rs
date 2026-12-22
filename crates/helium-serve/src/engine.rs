@@ -256,6 +256,19 @@ pub fn extract_qwen_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
         rest = &after_open[end + CLOSE.len()..];
     }
     visible.push_str(rest);
+    if calls.is_empty() && text.contains("<|tool_call>") {
+        let parsed = crate::template::parse_assistant_output(text);
+        if !parsed.tool_calls.is_empty() {
+            for (i, tc) in parsed.tool_calls.into_iter().enumerate() {
+                calls.push(ParsedToolCall {
+                    id: format!("call_{i}"),
+                    name: tc.name,
+                    arguments: tc.arguments,
+                });
+            }
+            return (parsed.content.trim().to_string(), calls);
+        }
+    }
     if calls.is_empty() {
         (text.to_string(), calls)
     } else {

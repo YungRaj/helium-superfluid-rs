@@ -263,6 +263,32 @@ int32_t hsf_ds_v3_route(
 /* Greedy argmax over logits[vocab] -> *out_idx (tie-break lower index). */
 int32_t hsf_ds_argmax(const float* logits, int32_t* out_idx, int32_t vocab);
 
+/* ---- Gemma 1 / 2 / 3 / 4 GPU kernels ---- */
+/* GeGLU forward: out[i] = gelu_pytorch_tanh(g[i]) * u[i] (`out` may alias `g`). */
+int32_t hsf_gemma_geglu_fwd(const float* g, const float* u, float* out, int64_t n);
+/* GeGLU backward: dg[i] = dact[i] * u[i] * gelu_tanh'(g[i]), du[i] = dact[i] * gelu_tanh(g[i]). */
+int32_t hsf_gemma_geglu_bwd(const float* dact, const float* g, const float* u, float* dg, float* du, int64_t n);
+/* In-place soft-capping: x[i] = cap * tanh(x[i] / cap). */
+int32_t hsf_gemma_softcap_fwd(float* x, int64_t n, float cap);
+/* Backward of soft-capping: dx[i] = dy[i] * (1 - tanh(pre_cap[i] / cap)^2). */
+int32_t hsf_gemma_softcap_bwd(const float* pre_cap, const float* dy, float* dx, int64_t n, float cap);
+/* Causal GQA attention with optional sliding window (<= 0 = full causal), optional logit soft-capping
+ * (<= 0 = disabled), and arbitrary head_dim <= 512 (register-resident warp-level online softmax). */
+int32_t hsf_gemma_attn_fwd(
+    const float* q, const float* k, const float* v, float* out, float* lse_out,
+    int32_t n_q, int32_t total_kv, int32_t start_pos, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+    float scale, int32_t sliding_window, float softcap);
+/* Exact backward pass for hsf_gemma_attn_fwd. `dq` overwritten; `dk`/`dv` accumulated via atomicAdd (caller zeros). */
+int32_t hsf_gemma_attn_bwd(
+    const float* q, const float* k, const float* v, const float* out, const float* lse, const float* dout,
+    float* dq, float* dk, float* dv,
+    int32_t n_q, int32_t total_kv, int32_t start_pos, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+    float scale, int32_t sliding_window, float softcap);
+/* Fused RMSNorm + residual add + optional post-scale:
+ * residual[r, d] = (residual[r, d] + rmsnorm(x[r], w)[d]) * post_scale (w may be NULL for unit norm). */
+int32_t hsf_gemma_rmsnorm_add_fwd(
+    const float* x, const float* w, float* residual, int32_t rows, int32_t dim, float eps, float post_scale);
+
 #ifdef __cplusplus
 }
 #endif

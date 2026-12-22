@@ -557,6 +557,9 @@ impl SftDataset {
                 let mut examples = Vec::new();
                 let chatml_asst = tok.encode("<|im_start|>assistant\n");
                 let gemma_asst = tok.encode("<start_of_turn>model\n");
+                let gemma4_asst = tok.encode("<|turn>model\n");
+                let gemma_end = tok.encode("<end_of_turn>");
+                let gemma4_end = tok.encode("<turn|>");
                 let tr_start = tok.encode("<|tool_result|>");
                 let tr_end = tok.encode("<|/tool_result|>");
                 let im_end = tok.im_end_id();
@@ -590,6 +593,43 @@ impl SftDataset {
                             in_assistant = true;
                             in_tool_result = false;
                             i += gemma_asst.len();
+                            continue;
+                        }
+                        if !gemma4_asst.is_empty()
+                            && i + gemma4_asst.len() <= seq.len()
+                            && seq[i..i + gemma4_asst.len()] == gemma4_asst[..]
+                        {
+                            in_assistant = true;
+                            in_tool_result = false;
+                            i += gemma4_asst.len();
+                            continue;
+                        }
+                        if !gemma_end.is_empty()
+                            && i + gemma_end.len() <= seq.len()
+                            && seq[i..i + gemma_end.len()] == gemma_end[..]
+                        {
+                            if in_assistant {
+                                for k in 0..gemma_end.len() {
+                                    train_mask[i + k] = true;
+                                }
+                            }
+                            in_assistant = false;
+                            in_tool_result = false;
+                            i += gemma_end.len();
+                            continue;
+                        }
+                        if !gemma4_end.is_empty()
+                            && i + gemma4_end.len() <= seq.len()
+                            && seq[i..i + gemma4_end.len()] == gemma4_end[..]
+                        {
+                            if in_assistant {
+                                for k in 0..gemma4_end.len() {
+                                    train_mask[i + k] = true;
+                                }
+                            }
+                            in_assistant = false;
+                            in_tool_result = false;
+                            i += gemma4_end.len();
                             continue;
                         }
                         if Some(seq[i]) == tok.im_start_id() {

@@ -255,14 +255,22 @@ impl Msg {
     }
 }
 
-/// Split `<think>...</think>` out of an assistant message: `(reasoning, content)` per the Qwen3 template
-/// (`content.split('</think>')[-1].lstrip('\n')`, reasoning = text between the last `<think>` and the first
-/// `</think>`, newline-trimmed).
+/// Split `<think>...</think>` or Gemma 4 `<|channel>thought\n...<channel|>` out of an assistant message.
 pub fn split_think(content: &str) -> (Option<String>, String) {
     if let Some(p) = content.find("</think>") {
         let before = &content[..p];
         let after = content.rsplit("</think>").next().unwrap_or("");
         let reasoning = before.rsplit("<think>").next().unwrap_or(before).trim_start_matches('\n').trim_end_matches('\n');
+        (Some(reasoning.to_string()), after.trim_start_matches('\n').to_string())
+    } else if let Some(p) = content.find("<channel|>") {
+        let before = &content[..p];
+        let after = content.rsplit("<channel|>").next().unwrap_or("");
+        let reasoning = before
+            .rsplit("<|channel>thought")
+            .next()
+            .unwrap_or(before)
+            .trim_start_matches('\n')
+            .trim_end_matches('\n');
         (Some(reasoning.to_string()), after.trim_start_matches('\n').to_string())
     } else {
         (None, content.to_string())
@@ -290,7 +298,7 @@ pub fn render_tools_system_block(tools_json: &[String]) -> String {
     out
 }
 
-/// Template family: Qwen ChatML, Llama-3, DeepSeek-V4/V2, GLM-4.7/5, or Kimi (Moonlight/K2/K2.5).
+/// Template family: Qwen ChatML, Llama-3, DeepSeek-V4/V2, GLM-4.7/5, Kimi, Gemma 1-3, or Gemma 4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TemplateFamily {
     #[default]
@@ -305,6 +313,10 @@ pub enum TemplateFamily {
     Glm,
     /// Kimi / Moonlight / Kimi-K2 / Kimi-K2.5 (`<|im_user|>user<|im_middle|>...<|im_end|>`).
     Kimi,
+    /// Gemma 1 / 2 / 3 (`<bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n...<end_of_turn>\n`).
+    Gemma,
+    /// Gemma 4 (`<bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n[<|channel>thought\n...<channel|>]...<turn|>\n`).
+    Gemma4,
 }
 
 /// Chat template (Qwen ChatML family or Llama-3).
@@ -342,8 +354,31 @@ impl ChatTemplate {
             family: TemplateFamily::Kimi,
         }
     }
+    /// Built-in Gemma 1 / 2 / 3 template (`<bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n`).
+    pub fn gemma() -> Self {
+        Self { mode: ThinkMode::Off, source: "builtin gemma".into(), family: TemplateFamily::Gemma }
+    }
+    /// Built-in Gemma 4 template (`<bos><|turn>user\n...<turn|>\n<|turn>model\n`, hybrid thinking via `<|think|>` / `<|channel>thought`).
+    pub fn gemma4(hybrid_think: bool) -> Self {
+        Self {
+            mode: if hybrid_think { ThinkMode::Hybrid } else { ThinkMode::Off },
+            source: "builtin gemma4".into(),
+            family: TemplateFamily::Gemma4,
+        }
+    }
     /// Detect from a `chat_template` Jinja string (as found in `tokenizer_config.json` or `chat_template.jinja`).
     pub fn from_jinja(t: &str, source: &str) -> Result<Self, String> {
+        if t.contains("<|turn>") && t.contains("<turn|>") {
+            let mode = if t.contains("<|think|>") || t.contains("<|channel>thought") || t.contains("enable_thinking") {
+                ThinkMode::Hybrid
+            } else {
+                ThinkMode::Off
+            };
+            return Ok(Self { mode, source: source.into(), family: TemplateFamily::Gemma4 });
+        }
+        if t.contains("<start_of_turn>") && t.contains("<end_of_turn>") {
+            return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::Gemma });
+        }
         if t.contains("[gMASK]<sop>") || (t.contains("<|user|>") && t.contains("<|assistant|>")) {
             let mode = if t.contains("<think>") || t.contains("</think>") {
                 ThinkMode::Hybrid
@@ -367,7 +402,7 @@ impl ChatTemplate {
             return Ok(Self { mode: ThinkMode::Off, source: source.into(), family: TemplateFamily::DeepSeekV2 });
         }
         if !t.contains("<|im_start|>") || !t.contains("<|im_end|>") {
-            return Err(format!("{source}: chat_template is not a recognized family (ChatML, Llama-3, DeepSeek, GLM, or Kimi)"));
+            return Err(format!("{source}: chat_template is not a recognized family (ChatML, Llama-3, DeepSeek, GLM, Kimi, Gemma, or Gemma4)"));
         }
         // the Jinja source contains the escape `\n` (backslash-n) inside string literals
         let opens_think = t.contains("assistant\\n<think>\\n'") || t.contains("assistant\n<think>\n'");
@@ -435,6 +470,12 @@ impl ChatTemplate {
         }
         if self.family == TemplateFamily::Kimi {
             return self.render_kimi(msgs, add_generation_prompt, enable_thinking, train_all_assistant);
+        }
+        if self.family == TemplateFamily::Gemma {
+            return self.render_gemma(msgs, add_generation_prompt, train_all_assistant);
+        }
+        if self.family == TemplateFamily::Gemma4 {
+            return self.render_gemma4(msgs, add_generation_prompt, enable_thinking, train_all_assistant);
         }
         let mut seg: Vec<(String, bool)> = Vec::new();
         let mut push = |s: String, t: bool| {
@@ -833,6 +874,159 @@ impl ChatTemplate {
         seg
     }
 
+    /// Gemma 1 / 2 / 3 rendering (`<bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n...<end_of_turn>\n`).
+    fn render_gemma(&self, msgs: &[Msg], add_generation_prompt: bool, train_all_assistant: bool) -> Vec<(String, bool)> {
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        push("<bos>".into(), false);
+        let mut sys_parts: Vec<&str> = Vec::new();
+        let mut conv: Vec<&Msg> = Vec::new();
+        for m in msgs {
+            if m.role == "system" || m.role == "developer" {
+                if !m.content.is_empty() {
+                    sys_parts.push(m.content.as_str());
+                }
+            } else {
+                conv.push(m);
+            }
+        }
+        let sys_prefix = sys_parts.join("\n\n");
+        let mut injected = sys_prefix.is_empty();
+        let n = conv.len();
+        for (i, m) in conv.iter().enumerate() {
+            match m.role.as_str() {
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    push("<start_of_turn>model\n".into(), false);
+                    push(m.content.trim().to_string(), trainable);
+                    push("<end_of_turn>".into(), trainable);
+                    push("\n".into(), false);
+                }
+                "tool" => {
+                    push("<start_of_turn>user\n".into(), false);
+                    if !injected {
+                        push(format!("{sys_prefix}\n\n"), false);
+                        injected = true;
+                    }
+                    push(format!("<tool_response>\n{}\n</tool_response><end_of_turn>\n", m.content), false);
+                }
+                _ => {
+                    push("<start_of_turn>user\n".into(), false);
+                    if !injected {
+                        push(format!("{sys_prefix}\n\n"), false);
+                        injected = true;
+                    }
+                    push(format!("{}<end_of_turn>\n", m.content), false);
+                }
+            }
+        }
+        if !injected {
+            push(format!("<start_of_turn>user\n{sys_prefix}<end_of_turn>\n"), false);
+        }
+        if add_generation_prompt {
+            push("<start_of_turn>model\n".into(), false);
+        }
+        seg
+    }
+
+    /// Official Gemma 4 rendering (`<bos><|turn>system\n[<|think|>\n]...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n...<turn|>\n`).
+    fn render_gemma4(
+        &self,
+        msgs: &[Msg],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+        train_all_assistant: bool,
+    ) -> Vec<(String, bool)> {
+        let mut seg: Vec<(String, bool)> = Vec::new();
+        let mut push = |s: String, t: bool| {
+            if s.is_empty() {
+                return;
+            }
+            match seg.last_mut() {
+                Some((last, lt)) if *lt == t => last.push_str(&s),
+                _ => seg.push((s, t)),
+            }
+        };
+        push("<bos>".into(), false);
+        let mut sys_parts: Vec<&str> = Vec::new();
+        let mut conv: Vec<&Msg> = Vec::new();
+        for m in msgs {
+            if m.role == "system" || m.role == "developer" {
+                if !m.content.is_empty() {
+                    sys_parts.push(m.content.as_str());
+                }
+            } else {
+                conv.push(m);
+            }
+        }
+        let sys_text = sys_parts.join("\n\n");
+        let emit_think_sys = self.mode != ThinkMode::Off && enable_thinking;
+        if emit_think_sys || !sys_text.is_empty() {
+            push("<|turn>system\n".into(), false);
+            if emit_think_sys {
+                push("<|think|>\n".into(), false);
+            }
+            if !sys_text.is_empty() {
+                push(sys_text.trim().to_string(), false);
+            }
+            push("<turn|>\n".into(), false);
+        }
+
+        let last_user_idx = conv.iter().enumerate().rev().find(|(_, m)| m.role == "user").map(|(i, _)| i);
+        let n = conv.len();
+        for (i, m) in conv.iter().enumerate() {
+            match m.role.as_str() {
+                "assistant" => {
+                    let trainable = train_all_assistant || i + 1 == n;
+                    let (mut r_opt, mut body) = (m.reasoning.clone(), m.content.clone());
+                    if r_opt.is_none() && self.mode != ThinkMode::Off {
+                        let (r, c) = split_think(&m.content);
+                        if r.is_some() {
+                            r_opt = r;
+                            body = c;
+                        }
+                    }
+                    let after_last_user = last_user_idx.is_none_or(|lu| i > lu);
+                    push("<|turn>model\n".into(), false);
+                    if self.mode == ThinkMode::Off {
+                        push(body.trim().to_string(), trainable);
+                    } else if emit_think_sys && after_last_user && r_opt.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                        let r = r_opt.unwrap_or_default();
+                        push(format!("<|channel>thought\n{}\n<channel|>{}", r.trim(), body.trim()), trainable);
+                    } else {
+                        push("<|channel>thought\n<channel|>".into(), false);
+                        push(body.trim().to_string(), trainable);
+                    }
+                    push("<turn|>".into(), trainable);
+                    push("\n".into(), false);
+                }
+                "tool" => {
+                    push(
+                        format!("<|turn>user\n<|tool_response>response:tool{{value:<|\"|>{}<|\"|>}}<tool_response|><turn|>\n", m.content),
+                        false,
+                    );
+                }
+                role => {
+                    push(format!("<|turn>{role}\n{}<turn|>\n", m.content.trim()), false);
+                }
+            }
+        }
+        if add_generation_prompt {
+            // Official Gemma 4 chat_template.jinja always closes with `<|turn>model\n`:
+            // thinking is controlled exclusively by whether `<|think|>\n` appears in the system turn.
+            push("<|turn>model\n".into(), false);
+        }
+        seg
+    }
+
     /// Whether generated text for this prompt starts inside a think block (reasoning first).
     pub fn starts_in_think(&self) -> bool {
         // DeepSeek-V4, GLM, and hybrid Kimi prompts emit `<think>` directly when thinking is enabled;
@@ -843,11 +1037,12 @@ impl ChatTemplate {
     }
 }
 
-/// Incremental splitter of generated text into reasoning / content (handles `<think>` / `</think>` tags that
-/// arrive split across chunks).
+/// Incremental splitter of generated text into reasoning / content (handles `<think>` / `</think>`
+/// and Gemma 4 `<|channel>thought\n` / `<channel|>` tags that arrive split across chunks).
 #[derive(Clone, Debug)]
 pub struct ThinkSplitter {
     in_think: bool,
+    gemma4_channel: bool,
     seen_any: bool,
     enabled: bool,
     buf: String,
@@ -856,7 +1051,7 @@ pub struct ThinkSplitter {
 impl ThinkSplitter {
     /// `starts_in_think`: the prompt already opened `<think>`; `enabled`: parse tags at all.
     pub fn new(starts_in_think: bool, enabled: bool) -> Self {
-        Self { in_think: starts_in_think && enabled, seen_any: false, enabled, buf: String::new() }
+        Self { in_think: starts_in_think && enabled, gemma4_channel: false, seen_any: false, enabled, buf: String::new() }
     }
 
     /// Feed newly generated text; returns `(is_reasoning, text)` pieces ready to emit.
@@ -867,44 +1062,80 @@ impl ThinkSplitter {
         self.buf.push_str(s);
         let mut out: Vec<(bool, String)> = Vec::new();
         loop {
-            let tag = if self.in_think { "</think>" } else { "<think>" };
-            if let Some(p) = self.buf.find(tag) {
-                let before = self.buf[..p].to_string();
-                // `<think>` only opens a block at the very start of the output
-                if !self.in_think && (self.seen_any || !before.trim().is_empty()) {
-                    // stray tag inside content: emit literally
-                    out.push((false, self.buf[..p + tag.len()].to_string()));
-                    self.buf.drain(..p + tag.len());
+            if self.in_think {
+                let close_tag = if self.gemma4_channel { "<channel|>" } else { "</think>" };
+                if let Some(p) = self.buf.find(close_tag) {
+                    let before = self.buf[..p].to_string();
+                    if !before.is_empty() {
+                        out.push((true, before));
+                    }
+                    self.buf.drain(..p + close_tag.len());
+                    self.in_think = false;
+                    self.gemma4_channel = false;
+                    let t = self.buf.trim_start_matches('\n').to_string();
+                    self.buf = t;
                     self.seen_any = true;
                     continue;
                 }
-                if !before.is_empty() && self.in_think {
-                    out.push((true, before));
+                let keep = (1..close_tag.len())
+                    .rev()
+                    .find(|&k| self.buf.len() >= k && self.buf.is_char_boundary(self.buf.len() - k) && close_tag.starts_with(&self.buf[self.buf.len() - k..]))
+                    .unwrap_or(0);
+                let emit_len = self.buf.len() - keep;
+                if emit_len > 0 {
+                    let piece: String = self.buf[..emit_len].to_string();
+                    out.push((true, piece));
+                    self.buf.drain(..emit_len);
+                    self.seen_any = true;
                 }
-                self.buf.drain(..p + tag.len());
-                self.in_think = !self.in_think;
-                if !self.in_think {
-                    // drop the blank lines after </think>
-                    let t = self.buf.trim_start_matches('\n').to_string();
-                    self.buf = t;
+                break;
+            } else {
+                const TAG_Q: &str = "<think>";
+                const TAG_G4: &str = "<|channel>thought";
+                let found = match (self.buf.find(TAG_Q), self.buf.find(TAG_G4)) {
+                    (Some(a), Some(b)) => if a <= b { Some((a, TAG_Q, false)) } else { Some((b, TAG_G4, true)) },
+                    (Some(a), None) => Some((a, TAG_Q, false)),
+                    (None, Some(b)) => Some((b, TAG_G4, true)),
+                    (None, None) => None,
+                };
+                if let Some((p, tag, is_g4)) = found {
+                    let before = self.buf[..p].to_string();
+                    if self.seen_any || !before.trim().is_empty() {
+                        out.push((false, self.buf[..p + tag.len()].to_string()));
+                        self.buf.drain(..p + tag.len());
+                        self.seen_any = true;
+                        continue;
+                    }
+                    self.buf.drain(..p + tag.len());
+                    if is_g4 && self.buf.starts_with('\n') {
+                        self.buf.drain(..1);
+                    }
+                    self.in_think = true;
+                    self.gemma4_channel = is_g4;
+                    self.seen_any = true;
+                    continue;
                 }
-                self.seen_any = true;
-                continue;
+                let keep_q = (1..TAG_Q.len())
+                    .rev()
+                    .find(|&k| self.buf.len() >= k && self.buf.is_char_boundary(self.buf.len() - k) && TAG_Q.starts_with(&self.buf[self.buf.len() - k..]))
+                    .unwrap_or(0);
+                let keep_g4 = (1..TAG_G4.len())
+                    .rev()
+                    .find(|&k| self.buf.len() >= k && self.buf.is_char_boundary(self.buf.len() - k) && TAG_G4.starts_with(&self.buf[self.buf.len() - k..]))
+                    .unwrap_or(0);
+                let keep = keep_q.max(keep_g4);
+                let emit_len = self.buf.len() - keep;
+                if emit_len > 0 {
+                    let piece: String = self.buf[..emit_len].to_string();
+                    if !self.seen_any && piece.trim().is_empty() {
+                        break;
+                    }
+                    out.push((false, piece));
+                    self.buf.drain(..emit_len);
+                    self.seen_any = true;
+                }
+                break;
             }
-            // keep a possible partial tag at the end
-            let keep = (1..tag.len()).rev().find(|&k| self.buf.len() >= k && self.buf.is_char_boundary(self.buf.len() - k) && tag.starts_with(&self.buf[self.buf.len() - k..])).unwrap_or(0);
-            let emit_len = self.buf.len() - keep;
-            if emit_len > 0 {
-                let piece: String = self.buf[..emit_len].to_string();
-                if !self.in_think && !self.seen_any && piece.trim().is_empty() {
-                    // leading whitespace before a possible <think>: hold it
-                    break;
-                }
-                out.push((self.in_think, piece));
-                self.buf.drain(..emit_len);
-                self.seen_any = true;
-            }
-            break;
         }
         out
     }
@@ -938,7 +1169,7 @@ pub fn parse_messages(v: &JsonValue) -> Result<Vec<Msg>, String> {
 /// model config.
 pub fn stop_ids(tok: &MoeTokenizer, model_dir: Option<&Path>, cfg_eos: &[u32]) -> Vec<i32> {
     let mut v: Vec<i32> = Vec::new();
-    for s in ["<|im_end|>", "<|endoftext|>", "[EOS]", "<|end_of_msg|>"] {
+    for s in ["<|im_end|>", "<|endoftext|>", "[EOS]", "<|end_of_msg|>", "<end_of_turn>", "<turn|>", "<eos>"] {
         if let Some(id) = tok.token_id(s) {
             v.push(id);
         }

@@ -214,6 +214,7 @@ mod tests {
             qkv_bias: false,
             act_fn: helium_core::ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         }
     }
 

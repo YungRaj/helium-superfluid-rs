@@ -3,7 +3,7 @@
 //! Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, and `Q6_K`
 //! with 32-byte alignment and standard Llama / Qwen2 / Qwen3 / Mistral metadata + optional GPT-2 / SentencePiece tokenizer tables.
 
-use crate::config::{ActFn, ModelConfig, RopeScaling};
+use crate::config::{ActFn, GemmaExtraConfig, ModelConfig, RopeScaling};
 use crate::model::{BlockWeights, Transformer};
 use crate::quantized::{
     F32Linear, Q4KLinear, Q4Linear, Q6KLinear, Q8Linear, QuantBlock, QuantFormat, QuantLinear,
@@ -1192,7 +1192,15 @@ pub fn export_gguf(
     }
 
     let cfg = &model.config;
-    let arch = if cfg.qkv_bias { "qwen2" } else { "llama" };
+    let arch = if cfg.gemma.is_some() {
+        if cfg.qk_norm { "gemma3" } else { "gemma2" }
+    } else if cfg.embed_scale {
+        "gemma"
+    } else if cfg.qkv_bias {
+        "qwen2"
+    } else {
+        "llama"
+    };
     let name = model_name.unwrap_or("helium-superfluid").to_string();
 
     // 1. Build metadata key-value pairs.
@@ -1214,6 +1222,28 @@ pub fn export_gguf(
         (format!("{arch}.rope.dimension_count"), GgufValue::Uint32(cfg.head_dim as u32)),
         (format!("{arch}.vocab_size"), GgufValue::Uint32(cfg.vocab_size as u32)),
     ];
+    if let Some(ref g) = cfg.gemma {
+        if let Some(w) = g.sliding_window {
+            kvs.push((format!("{arch}.attention.sliding_window"), GgufValue::Uint32(w as u32)));
+        }
+        if g.sliding_window_pattern > 0 {
+            kvs.push((format!("{arch}.attention.sliding_window_pattern"), GgufValue::Uint32(g.sliding_window_pattern as u32)));
+        }
+        if let Some(cap) = g.attn_logit_softcapping {
+            kvs.push((format!("{arch}.attn_logit_softcapping"), GgufValue::Float32(cap)));
+        }
+        if let Some(cap) = g.final_logit_softcapping {
+            kvs.push((format!("{arch}.final_logit_softcapping"), GgufValue::Float32(cap)));
+        }
+        if let Some(lt) = g.rope_local_theta {
+            kvs.push((format!("{arch}.rope.freq_base_local"), GgufValue::Float32(lt)));
+        }
+        if let Some(sc) = g.attn_scale {
+            if sc > 0.0 {
+                kvs.push((format!("{arch}.attention.query_pre_attn_scalar"), GgufValue::Float32(1.0 / (sc * sc))));
+            }
+        }
+    }
 
     match &cfg.rope_scaling {
         RopeScaling::Default => {}
@@ -1337,10 +1367,16 @@ pub fn export_gguf(
         if let Some(kn) = &blk.k_norm {
             push_tensor(&mut tensors, format!("blk.{l}.attn_k_norm.weight"), kn, quant, false);
         }
+        if let Some(pan) = &blk.post_attn_norm {
+            push_tensor(&mut tensors, format!("blk.{l}.post_attention_norm.weight"), pan, quant, false);
+        }
         push_tensor(&mut tensors, format!("blk.{l}.ffn_norm.weight"), &blk.ffn_norm, quant, false);
         push_tensor(&mut tensors, format!("blk.{l}.ffn_gate.weight"), &blk.w_gate, quant, true);
         push_tensor(&mut tensors, format!("blk.{l}.ffn_up.weight"), &blk.w_up, quant, true);
         push_tensor(&mut tensors, format!("blk.{l}.ffn_down.weight"), &blk.w_down, quant, true);
+        if let Some(pfn) = &blk.post_ffn_norm {
+            push_tensor(&mut tensors, format!("blk.{l}.post_ffw_norm.weight"), pfn, quant, false);
+        }
     }
 
     push_tensor(&mut tensors, "output_norm.weight".into(), &model.norm, quant, false);
@@ -2122,6 +2158,47 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
     let qkv_bias = tensor_map.contains_key("blk.0.attn_q.bias");
     let tie_word_embeddings = !tensor_map.contains_key("output.weight");
     let is_gemma = arch.starts_with("gemma");
+    let has_post_norms = tensor_map.contains_key("blk.0.post_attention_norm.weight")
+        && tensor_map.contains_key("blk.0.post_ffw_norm.weight");
+    let gemma = if has_post_norms || arch == "gemma2" || arch == "gemma3" {
+        let sw = meta
+            .get(&format!("{arch}.attention.sliding_window"))
+            .and_then(|v| v.as_usize())
+            .filter(|&w| w > 0);
+        let sw_pat = meta
+            .get(&format!("{arch}.attention.sliding_window_pattern"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(if arch == "gemma2" { 2 } else if arch == "gemma3" { 6 } else { 0 });
+        let attn_cap = meta
+            .get(&format!("{arch}.attn_logit_softcapping"))
+            .and_then(|v| v.as_f32())
+            .filter(|&v| v > 0.0);
+        let final_cap = meta
+            .get(&format!("{arch}.final_logit_softcapping"))
+            .and_then(|v| v.as_f32())
+            .filter(|&v| v > 0.0);
+        let rope_local = meta
+            .get(&format!("{arch}.rope.freq_base_local"))
+            .and_then(|v| v.as_f32())
+            .or_else(|| if arch == "gemma3" { Some(10_000.0) } else { None });
+        let attn_scale = meta
+            .get(&format!("{arch}.attention.query_pre_attn_scalar"))
+            .and_then(|v| v.as_f32())
+            .filter(|&v| v > 0.0)
+            .map(|v| 1.0 / v.sqrt());
+        Some(GemmaExtraConfig {
+            post_norms: has_post_norms,
+            attn_scale,
+            attn_logit_softcapping: attn_cap,
+            final_logit_softcapping: final_cap,
+            sliding_window: sw,
+            sliding_window_pattern: sw_pat,
+            rope_local_theta: rope_local,
+            norm_add_one: true,
+        })
+    } else {
+        None
+    };
 
     let config = ModelConfig {
         vocab_size,
@@ -2142,6 +2219,7 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
         qkv_bias,
         act_fn: if is_gemma { ActFn::GeluTanh } else { ActFn::Silu },
         embed_scale: is_gemma,
+        gemma,
     };
 
     let q_dim = n_heads * head_dim;
@@ -2242,6 +2320,17 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
             (None, None)
         };
 
+        let post_attn_norm = if has_post_norms {
+            Some(read_gguf_tensor(
+                &mut r,
+                data_start,
+                &tensor_map,
+                &format!("blk.{l}.post_attention_norm.weight"),
+                &[dim],
+            )?)
+        } else {
+            None
+        };
         let ffn_norm = read_gguf_tensor(
             &mut r,
             data_start,
@@ -2270,6 +2359,17 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
             &format!("blk.{l}.ffn_down.weight"),
             &[dim, hidden_dim],
         )?;
+        let post_ffn_norm = if has_post_norms {
+            Some(read_gguf_tensor(
+                &mut r,
+                data_start,
+                &tensor_map,
+                &format!("blk.{l}.post_ffw_norm.weight"),
+                &[dim],
+            )?)
+        } else {
+            None
+        };
 
         layers.push(BlockWeights {
             attn_norm,
@@ -2282,10 +2382,12 @@ pub fn load_gguf(path: &Path) -> Result<(Transformer, Option<GgufTokenizer>), St
             bv,
             q_norm,
             k_norm,
+            post_attn_norm,
             ffn_norm,
             w_gate,
             w_up,
             w_down,
+            post_ffn_norm,
             moe: None,
         });
     }
@@ -2556,6 +2658,47 @@ pub fn load_gguf_quantized(
     let qkv_bias = tensor_map.contains_key("blk.0.attn_q.bias");
     let tie_word_embeddings = !tensor_map.contains_key("output.weight");
     let is_gemma = arch.starts_with("gemma");
+    let has_post_norms = tensor_map.contains_key("blk.0.post_attention_norm.weight")
+        && tensor_map.contains_key("blk.0.post_ffw_norm.weight");
+    let gemma = if has_post_norms || arch == "gemma2" || arch == "gemma3" {
+        let sw = meta
+            .get(&format!("{arch}.attention.sliding_window"))
+            .and_then(|v| v.as_usize())
+            .filter(|&w| w > 0);
+        let sw_pat = meta
+            .get(&format!("{arch}.attention.sliding_window_pattern"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(if arch == "gemma2" { 2 } else if arch == "gemma3" { 6 } else { 0 });
+        let attn_cap = meta
+            .get(&format!("{arch}.attn_logit_softcapping"))
+            .and_then(|v| v.as_f32())
+            .filter(|&v| v > 0.0);
+        let final_cap = meta
+            .get(&format!("{arch}.final_logit_softcapping"))
+            .and_then(|v| v.as_f32())
+            .filter(|&v| v > 0.0);
+        let rope_local = meta
+            .get(&format!("{arch}.rope.freq_base_local"))
+            .and_then(|v| v.as_f32())
+            .or_else(|| if arch == "gemma3" { Some(10_000.0) } else { None });
+        let attn_scale = meta
+            .get(&format!("{arch}.attention.query_pre_attn_scalar"))
+            .and_then(|v| v.as_f32())
+            .filter(|&v| v > 0.0)
+            .map(|v| 1.0 / v.sqrt());
+        Some(GemmaExtraConfig {
+            post_norms: has_post_norms,
+            attn_scale,
+            attn_logit_softcapping: attn_cap,
+            final_logit_softcapping: final_cap,
+            sliding_window: sw,
+            sliding_window_pattern: sw_pat,
+            rope_local_theta: rope_local,
+            norm_add_one: true,
+        })
+    } else {
+        None
+    };
 
     let config = ModelConfig {
         vocab_size,
@@ -2576,6 +2719,7 @@ pub fn load_gguf_quantized(
         qkv_bias,
         act_fn: if is_gemma { ActFn::GeluTanh } else { ActFn::Silu },
         embed_scale: is_gemma,
+        gemma,
     };
 
     let q_dim = n_heads * head_dim;
@@ -2638,6 +2782,11 @@ pub fn load_gguf_quantized(
             (None, None)
         };
 
+        let post_attn_norm = if has_post_norms {
+            Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.post_attention_norm.weight"), &[dim])?.data)
+        } else {
+            None
+        };
         let ffn_norm = read_gguf_tensor(
             &mut r,
             data_start,
@@ -2649,6 +2798,11 @@ pub fn load_gguf_quantized(
         let w_gate = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.ffn_gate.weight"), hidden_dim, dim)?;
         let w_up = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.ffn_up.weight"), hidden_dim, dim)?;
         let w_down = read_gguf_quant_linear(&mut r, data_start, &tensor_map, &format!("blk.{l}.ffn_down.weight"), dim, hidden_dim)?;
+        let post_ffn_norm = if has_post_norms {
+            Some(read_gguf_tensor(&mut r, data_start, &tensor_map, &format!("blk.{l}.post_ffw_norm.weight"), &[dim])?.data)
+        } else {
+            None
+        };
 
         track(&wq);
         track(&wk);
@@ -2669,10 +2823,12 @@ pub fn load_gguf_quantized(
             bv,
             q_norm,
             k_norm,
+            post_attn_norm,
             ffn_norm,
             w_gate,
             w_up,
             w_down,
+            post_ffn_norm,
         });
     }
 
@@ -2868,6 +3024,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 42).unwrap();
 
@@ -3009,6 +3166,7 @@ mod tests {
             qkv_bias: true,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg, 7).unwrap();
         let path = std::env::temp_dir().join("helium_test_qwen2_fallback.gguf");
@@ -3088,6 +3246,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 1337).unwrap();
         let prompt = [3i32, 11, 27, 45, 8];
@@ -3220,6 +3379,7 @@ mod tests {
             qkv_bias: true,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg.clone(), 4242).unwrap();
         // Give non-zero biases so bias loading is exercised in forward pass
@@ -3396,6 +3556,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 777).unwrap();
         let prompt = [2i32, 9, 17, 33, 5];
@@ -3473,6 +3634,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let small_model = Transformer::new(small_cfg.clone(), 123).unwrap();
         let fb_path = std::env::temp_dir().join("helium_test_q4k_fallback_q40.gguf");
@@ -3508,6 +3670,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 9001).unwrap();
         let path = std::env::temp_dir().join("helium_test_native_q4k_quantized.gguf");
@@ -3693,6 +3856,7 @@ mod tests {
             qkv_bias: true,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut q2_model = Transformer::new(qwen2_cfg.clone(), 555).unwrap();
         for (i, v) in q2_model.layers[0].bq.as_mut().unwrap().data.iter_mut().enumerate() {
@@ -3737,6 +3901,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let q3_model = Transformer::new(qwen3_cfg.clone(), 666).unwrap();
         let q3_path = std::env::temp_dir().join("helium_test_qwen3_q4k_quant.gguf");
@@ -3867,6 +4032,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         // Check Llama-3.1 frequency table differs from unscaled at low-frequency dims (large i)
         let freqs = cfg.rope_inv_freq_f32().expect("llama3 inv_freq");

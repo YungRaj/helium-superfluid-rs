@@ -23,6 +23,10 @@ pub enum ModelDialect {
     Llama3,
     /// Mistral / Mixtral with `[INST]` / `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` tags.
     Mistral,
+    /// Gemma 1 / 2 / 3 with `<start_of_turn>` / `<end_of_turn>` turns.
+    Gemma,
+    /// Gemma 4 with `<|turn>` / `<turn|>`, `<|think|>`, `<|channel>thought...<channel|>`, and native `<|tool_call>` tags.
+    Gemma4,
     /// Native Helium Superfluid ChatML with `<|tool_call|>` / `<|tool_result|>` tags.
     Helium,
 }
@@ -40,9 +44,11 @@ impl ModelDialect {
             "deepseek" | "deepseek-v3" | "deepseek-r1" | "deepseek-v4" => Ok(Some(Self::DeepSeek)),
             "llama" | "llama3" | "llama-3" => Ok(Some(Self::Llama3)),
             "mistral" | "mixtral" => Ok(Some(Self::Mistral)),
+            "gemma" | "gemma2" | "gemma-2" | "gemma3" | "gemma-3" => Ok(Some(Self::Gemma)),
+            "gemma4" | "gemma-4" => Ok(Some(Self::Gemma4)),
             "helium" | "hsf" => Ok(Some(Self::Helium)),
             other => Err(format!(
-                "unknown chat template '{other}' (expected: auto, qwen, deepseek, llama3, mistral, helium)"
+                "unknown chat template '{other}' (expected: auto, qwen, deepseek, llama3, mistral, gemma, gemma4, helium)"
             )),
         }
     }
@@ -54,6 +60,8 @@ impl ModelDialect {
             Self::DeepSeek => "deepseek",
             Self::Llama3 => "llama3",
             Self::Mistral => "mistral",
+            Self::Gemma => "gemma",
+            Self::Gemma4 => "gemma4",
             Self::Helium => "helium",
         }
     }
@@ -140,6 +148,17 @@ fn tokenizer_has_token(tok: &Tokenizer, needle: &str) -> bool {
 pub fn detect_dialect(model_id: &str, tok: &Tokenizer) -> ModelDialect {
     let lower = model_id.to_ascii_lowercase();
 
+    if lower.contains("gemma4")
+        || lower.contains("gemma-4")
+        || tokenizer_has_token(tok, "<|turn>")
+    {
+        return ModelDialect::Gemma4;
+    }
+
+    if lower.contains("gemma") || tokenizer_has_token(tok, "<start_of_turn>") {
+        return ModelDialect::Gemma;
+    }
+
     if lower.contains("deepseek")
         || tokenizer_has_token(tok, "<｜User｜>")
         || tokenizer_has_token(tok, "<｜begin▁of▁sentence｜>")
@@ -179,6 +198,8 @@ pub fn stop_token_strings(dialect: ModelDialect) -> &'static [&'static str] {
         ModelDialect::DeepSeek => &["<｜end▁of▁sentence｜>", "<|eos_token|>"],
         ModelDialect::Llama3 => &["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"],
         ModelDialect::Mistral => &["</s>"],
+        ModelDialect::Gemma => &["<end_of_turn>", "<eos>"],
+        ModelDialect::Gemma4 => &["<turn|>", "<eos>"],
         ModelDialect::Helium => &["<|im_end|>", "<|eos|>"],
     }
 }
@@ -239,6 +260,29 @@ fn normalize_args_for_prompt(args: &str) -> String {
 pub fn apply_thinking_switch(dialect: ModelDialect, mut prompt: String, enable_thinking: Option<bool>) -> String {
     if dialect == ModelDialect::Qwen && enable_thinking == Some(false) && prompt.ends_with("<|im_start|>assistant\n") {
         prompt.push_str("<think>\n\n</think>\n\n");
+    } else if dialect == ModelDialect::Gemma4 {
+        match enable_thinking {
+            Some(true) => {
+                if !prompt.contains("<|think|>") {
+                    if let Some(pos) = prompt.find("<|turn>system\n") {
+                        let insert_at = pos + "<|turn>system\n".len();
+                        prompt.insert_str(insert_at, "<|think|>\n");
+                    } else if let Some(rest) = prompt.strip_prefix("<bos>") {
+                        prompt = format!("<bos><|turn>system\n<|think|>\n<turn|>\n{rest}");
+                    } else {
+                        prompt.insert_str(0, "<|turn>system\n<|think|>\n<turn|>\n");
+                    }
+                }
+            }
+            Some(false) | None => {
+                // Official Gemma 4 chat_template.jinja disables thinking by omitting `<|think|>\n`
+                // from the system turn and ending directly with `<|turn>model\n`.
+                if prompt.contains("<|think|>\n") {
+                    prompt = prompt.replace("<|turn>system\n<|think|>\n<turn|>\n", "");
+                    prompt = prompt.replace("<|think|>\n", "");
+                }
+            }
+        }
     }
     prompt
 }
@@ -282,6 +326,8 @@ pub fn format_prompt(
         ModelDialect::DeepSeek => format_deepseek(&sys_text, &conv, &tool_jsons),
         ModelDialect::Llama3 => format_llama3(&sys_text, &conv, &tool_jsons),
         ModelDialect::Mistral => format_mistral(&sys_text, &conv, &tool_jsons),
+        ModelDialect::Gemma => format_gemma(&sys_text, &conv, &tool_jsons),
+        ModelDialect::Gemma4 => format_gemma4(&sys_text, &conv, tools),
         ModelDialect::Helium => format_helium(&sys_text, &conv, &tool_jsons),
     }
 }
@@ -591,6 +637,267 @@ fn format_helium(sys_text: &str, conv: &[&NormalizedMessage], tool_jsons: &[Stri
         }
     }
     out.push_str("<|im_start|>assistant\n");
+    out
+}
+
+/// Gemma 1 / 2 / 3 chat template (`<bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n`).
+/// System prompt and optional tool schemas are prepended to the first user turn (matching official Gemma 2/3 templates).
+fn format_gemma(sys_text: &str, conv: &[&NormalizedMessage], tool_jsons: &[String]) -> String {
+    let mut out = String::from("<bos>");
+    let mut prefix = String::new();
+    if !sys_text.is_empty() {
+        prefix.push_str(sys_text);
+    }
+    if !tool_jsons.is_empty() {
+        if !prefix.is_empty() {
+            prefix.push_str("\n\n");
+        }
+        prefix.push_str(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tj in tool_jsons {
+            prefix.push_str(tj);
+            prefix.push('\n');
+        }
+        prefix.push_str(
+            "</tools>\n\nFor each function call, return a json object with function name and arguments \
+             within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+             {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+        );
+    }
+
+    let mut injected = prefix.is_empty();
+    for m in conv {
+        match m.role.as_str() {
+            "assistant" => {
+                out.push_str("<start_of_turn>model\n");
+                if !m.content.is_empty() {
+                    out.push_str(&m.content);
+                    if !m.tool_calls.is_empty() {
+                        out.push('\n');
+                    }
+                }
+                for tc in &m.tool_calls {
+                    let args = normalize_args_for_prompt(&tc.arguments);
+                    out.push_str(&format!(
+                        "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {args}}}\n</tool_call>\n",
+                        json_escape(&tc.name)
+                    ));
+                }
+                out.push_str("<end_of_turn>\n");
+            }
+            "tool" => {
+                out.push_str("<start_of_turn>user\n");
+                if !injected {
+                    out.push_str(&prefix);
+                    out.push_str("\n\n");
+                    injected = true;
+                }
+                out.push_str("<tool_response>\n");
+                out.push_str(&m.content);
+                out.push_str("\n</tool_response><end_of_turn>\n");
+            }
+            _ => {
+                out.push_str("<start_of_turn>user\n");
+                if !injected {
+                    out.push_str(&prefix);
+                    out.push_str("\n\n");
+                    injected = true;
+                }
+                out.push_str(&m.content);
+                out.push_str("<end_of_turn>\n");
+            }
+        }
+    }
+    if !injected {
+        out.push_str("<start_of_turn>user\n");
+        out.push_str(&prefix);
+        out.push_str("<end_of_turn>\n");
+    }
+    out.push_str("<start_of_turn>model\n");
+    out
+}
+
+/// Format a JSON value using Gemma 4's native `<|"|>` string delimiters and sorted keys.
+fn format_gemma4_arg(val: &JsonValue, escape_keys: bool) -> String {
+    match val {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonValue::Number(n) => {
+            if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        JsonValue::Str(s) => format!("<|\"|>{s}<|\"|>"),
+        JsonValue::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(|v| format_gemma4_arg(v, escape_keys)).collect();
+            format!("[{}]", items.join(","))
+        }
+        JsonValue::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let items: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let ks = if escape_keys { format!("<|\"|>{k}<|\"|>") } else { k.clone() };
+                    format!("{ks}:{}", format_gemma4_arg(&map[k], escape_keys))
+                })
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+    }
+}
+
+fn format_gemma4_params(props: &std::collections::HashMap<String, JsonValue>) -> String {
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    let mut parts = Vec::with_capacity(keys.len());
+    for k in keys {
+        let Some(v) = props.get(k).and_then(JsonValue::as_obj) else {
+            continue;
+        };
+        let mut fields = Vec::new();
+        if let Some(desc) = v.get("description").and_then(JsonValue::as_str) {
+            if !desc.is_empty() {
+                fields.push(format!("description:<|\"|>{desc}<|\"|>"));
+            }
+        }
+        let ty = v.get("type").and_then(JsonValue::as_str).unwrap_or("STRING").to_ascii_uppercase();
+        if ty == "STRING" {
+            if let Some(en) = v.get("enum") {
+                fields.push(format!("enum:{}", format_gemma4_arg(en, true)));
+            }
+        }
+        if let Some(sub_props) = v.get("properties").and_then(JsonValue::as_obj) {
+            fields.push(format!("properties:{{{}}}", format_gemma4_params(sub_props)));
+        }
+        if let Some(req) = v.get("required").and_then(JsonValue::as_arr) {
+            let rs: Vec<String> = req
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(|s| format!("<|\"|>{s}<|\"|>"))
+                .collect();
+            if !rs.is_empty() {
+                fields.push(format!("required:[{}]", rs.join(",")));
+            }
+        }
+        fields.push(format!("type:<|\"|>{ty}<|\"|>"));
+        parts.push(format!("{k}:{{{}}}", fields.join(",")));
+    }
+    parts.join(",")
+}
+
+pub fn format_gemma4_declaration(tool: &JsonValue) -> String {
+    let func = tool.get("function").unwrap_or(tool);
+    let name = func.get("name").and_then(JsonValue::as_str).unwrap_or("unknown");
+    let desc = func.get("description").and_then(JsonValue::as_str).unwrap_or("");
+    let mut out = format!("declaration:{name}{{description:<|\"|>{desc}<|\"|>");
+    if let Some(params) = func.get("parameters").and_then(JsonValue::as_obj) {
+        let mut pfields = Vec::new();
+        if let Some(props) = params.get("properties").and_then(JsonValue::as_obj) {
+            pfields.push(format!("properties:{{{}}}", format_gemma4_params(props)));
+        }
+        if let Some(req) = params.get("required").and_then(JsonValue::as_arr) {
+            let rs: Vec<String> = req
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(|s| format!("<|\"|>{s}<|\"|>"))
+                .collect();
+            if !rs.is_empty() {
+                pfields.push(format!("required:[{}]", rs.join(",")));
+            }
+        }
+        let pty = params.get("type").and_then(JsonValue::as_str).unwrap_or("OBJECT").to_ascii_uppercase();
+        pfields.push(format!("type:<|\"|>{pty}<|\"|>"));
+        out.push_str(&format!(",parameters:{{{}}}", pfields.join(",")));
+    }
+    out.push('}');
+    out
+}
+
+/// Official Gemma 4 chat template (`<bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n`).
+fn format_gemma4(sys_text: &str, conv: &[&NormalizedMessage], tools: &[JsonValue]) -> String {
+    let mut out = String::from("<bos>");
+    if !sys_text.is_empty() || !tools.is_empty() {
+        out.push_str("<|turn>system\n");
+        if !sys_text.is_empty() {
+            out.push_str(sys_text.trim());
+        }
+        for tool in tools {
+            out.push_str("<|tool>");
+            out.push_str(&format_gemma4_declaration(tool));
+            out.push_str("<tool|>");
+        }
+        out.push_str("<turn|>\n");
+    }
+
+    let mut i = 0usize;
+    while i < conv.len() {
+        let m = conv[i];
+        match m.role.as_str() {
+            "assistant" => {
+                out.push_str("<|turn>model\n");
+                for tc in &m.tool_calls {
+                    let args_str = if let Ok(JsonValue::Object(map)) = parse_json(&normalize_args_for_prompt(&tc.arguments)) {
+                        let mut keys: Vec<&String> = map.keys().collect();
+                        keys.sort();
+                        keys.into_iter()
+                            .map(|k| format!("{k}:{}", format_gemma4_arg(&map[k], false)))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else {
+                        String::new()
+                    };
+                    out.push_str(&format!("<|tool_call>call:{}{{{args_str}}}<tool_call|>", tc.name));
+                }
+                // Consume immediately following `tool` responses inside the same model turn (Gemma 4 convention)
+                while i + 1 < conv.len() && conv[i + 1].role == "tool" {
+                    i += 1;
+                    let tr = conv[i];
+                    let tname = tr
+                        .tool_name
+                        .as_deref()
+                        .or_else(|| {
+                            tr.tool_call_id.as_deref().and_then(|id| {
+                                m.tool_calls.iter().find(|tc| tc.id == id).map(|tc| tc.name.as_str())
+                            })
+                        })
+                        .unwrap_or("unknown");
+                    let body = if let Ok(JsonValue::Object(map)) = parse_json(tr.content.trim()) {
+                        let mut keys: Vec<&String> = map.keys().collect();
+                        keys.sort();
+                        keys.into_iter()
+                            .map(|k| format!("{k}:{}", format_gemma4_arg(&map[k], false)))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else {
+                        format!("value:<|\"|>{}<|\"|>", tr.content)
+                    };
+                    out.push_str(&format!("<|tool_response>response:{tname}{{{body}}}<tool_response|>"));
+                }
+                if !m.content.is_empty() {
+                    out.push_str(m.content.trim());
+                }
+                out.push_str("<turn|>\n");
+            }
+            "tool" => {
+                let tname = m.tool_name.as_deref().unwrap_or("unknown");
+                out.push_str(&format!(
+                    "<|turn>user\n<|tool_response>response:{tname}{{value:<|\"|>{}<|\"|>}}<tool_response|><turn|>\n",
+                    m.content
+                ));
+            }
+            role => {
+                let r = if role == "user" { "user" } else { role };
+                out.push_str(&format!("<|turn>{r}\n{}<turn|>\n", m.content.trim()));
+            }
+        }
+        i += 1;
+    }
+    out.push_str("<|turn>model\n");
     out
 }
 
@@ -1059,13 +1366,71 @@ fn extract_bare_json_tool_calls(text: &str, calls: &mut Vec<(String, String)>) -
     cleaned
 }
 
-/// Parse raw assistant output across all 5 dialects, extracting thinking blocks and all tool calls.
+/// Extract Gemma 4 native `<|tool_call>call:name{k:<|"|>v<|"|>}<tool_call|>` blocks.
+fn extract_gemma4_tool_calls(text: &str, calls: &mut Vec<(String, String)>) -> String {
+    const OPEN: &str = "<|tool_call>";
+    const CLOSE: &str = "<tool_call|>";
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        let (body, next_rest) = if let Some(end) = after.find(CLOSE) {
+            (&after[..end], &after[end + CLOSE.len()..])
+        } else {
+            (after, "")
+        };
+        let b = body.trim();
+        let spec = b.strip_prefix("call:").unwrap_or(b);
+        if let Some(brace) = spec.find('{') {
+            let name = spec[..brace].trim();
+            let raw_args = spec[brace..].trim();
+            if !name.is_empty() {
+                // Convert Gemma 4's `<|"|>` string delimiters to standard JSON quotes (escaping inner quotes/newlines).
+                let mut json_like = String::with_capacity(raw_args.len() + 16);
+                let mut r = raw_args;
+                let mut in_gemma_str = false;
+                while let Some(pos) = r.find("<|\"|>") {
+                    let chunk = &r[..pos];
+                    if in_gemma_str {
+                        json_like.push_str(&json_escape(chunk));
+                    } else {
+                        json_like.push_str(chunk);
+                    }
+                    json_like.push('"');
+                    in_gemma_str = !in_gemma_str;
+                    r = &r[pos + 5..];
+                }
+                json_like.push_str(r);
+                let args = parse_json_lenient(&json_like)
+                    .map(|v| json_value_to_string(&v))
+                    .unwrap_or_else(|_| "{}".to_string());
+                calls.push((name.to_string(), args));
+                rest = next_rest;
+                continue;
+            }
+        }
+        cleaned.push_str(OPEN);
+        cleaned.push_str(body);
+        if next_rest.len() < after.len() {
+            cleaned.push_str(CLOSE);
+        }
+        rest = next_rest;
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
+/// Parse raw assistant output across all dialects, extracting thinking blocks and all tool calls.
 pub fn parse_assistant_output(raw: &str) -> ParsedAssistantOutput {
     let mut reasoning_parts: Vec<String> = Vec::new();
     let text = extract_tagged_blocks(raw, "<think>", "</think>", &mut reasoning_parts);
     let text = extract_tagged_blocks(&text, "<|thought|>", "<|/thought|>", &mut reasoning_parts);
+    let text = extract_tagged_blocks(&text, "<|channel>thought\n", "<channel|>", &mut reasoning_parts);
+    let text = extract_tagged_blocks(&text, "<|channel>thought", "<channel|>", &mut reasoning_parts);
 
     let mut raw_calls: Vec<(String, String)> = Vec::new();
+    let text = extract_gemma4_tool_calls(&text, &mut raw_calls);
     let text = extract_xml_tool_calls(&text, "<tool_call>", "</tool_call>", &mut raw_calls);
     let text = extract_xml_tool_calls(&text, "<|tool_call|>", "<|/tool_call|>", &mut raw_calls);
     let text = extract_deepseek_tool_calls(&text, &mut raw_calls);
@@ -1364,10 +1729,52 @@ mod tests {
             ModelDialect::DeepSeek,
             ModelDialect::Llama3,
             ModelDialect::Mistral,
+            ModelDialect::Gemma,
+            ModelDialect::Gemma4,
             ModelDialect::Helium,
         ] {
             assert!(!stop_token_strings(d).is_empty());
         }
+    }
+
+    #[test]
+    fn test_gemma_and_gemma4_dialects_thinking_and_native_tools() {
+        assert_eq!(ModelDialect::from_str("gemma").unwrap(), Some(ModelDialect::Gemma));
+        assert_eq!(ModelDialect::from_str("gemma3").unwrap(), Some(ModelDialect::Gemma));
+        assert_eq!(ModelDialect::from_str("gemma4").unwrap(), Some(ModelDialect::Gemma4));
+        assert_eq!(ModelDialect::from_str("gemma-4").unwrap(), Some(ModelDialect::Gemma4));
+
+        let msgs = vec![
+            NormalizedMessage::text("system", "You are concise."),
+            NormalizedMessage::text("user", "Check Cargo.toml"),
+        ];
+        let tools = sample_tools();
+
+        // Gemma 1-3: merges system + tools into first user turn
+        let p_g = format_prompt(ModelDialect::Gemma, &msgs, &tools, None);
+        assert!(p_g.starts_with("<bos><start_of_turn>user\nYou are concise."));
+        assert!(p_g.contains("<tools>"));
+        assert!(p_g.ends_with("<end_of_turn>\n<start_of_turn>model\n"));
+
+        // Gemma 4: <|turn>system / <|tool> / <|turn>user / <|turn>model + thinking switch
+        let p_g4 = format_prompt(ModelDialect::Gemma4, &msgs, &tools, None);
+        assert!(p_g4.starts_with("<bos><|turn>system\nYou are concise.<|tool>declaration:read_file{"));
+        assert!(p_g4.contains("<turn|>\n<|turn>user\nCheck Cargo.toml<turn|>\n<|turn>model\n"));
+
+        let g4_think = apply_thinking_switch(ModelDialect::Gemma4, p_g4.clone(), Some(true));
+        assert!(g4_think.contains("<|turn>system\n<|think|>\nYou are concise."));
+        let g4_no_think = apply_thinking_switch(ModelDialect::Gemma4, g4_think.clone(), Some(false));
+        assert!(!g4_no_think.contains("<|think|>"));
+        assert!(g4_no_think.ends_with("<|turn>model\n"));
+
+        // Parse Gemma 4 reasoning channel + native <|tool_call>
+        let raw = "<|channel>thought\nNeed to inspect Cargo.toml.<channel|><|tool_call>call:read_file{path:<|\"|>Cargo.toml<|\"|>}<tool_call|>";
+        let parsed = parse_assistant_output(raw);
+        assert_eq!(parsed.reasoning.as_deref(), Some("Need to inspect Cargo.toml."));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "read_file");
+        assert_eq!(parsed.tool_calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
+        assert!(parsed.content.is_empty());
     }
 
     #[test]

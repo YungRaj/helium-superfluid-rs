@@ -556,6 +556,7 @@ mod tests {
             qkv_bias: false,
             act_fn: crate::config::ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         }
     }
 

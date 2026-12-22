@@ -158,6 +158,11 @@ int32_t hsf_mxfp4_moe_down_reduce_decode(
     const float* act, const uint8_t* down_codes, const uint8_t* down_scales,
     const int32_t* topk_idx, const float* topk_w, float* y,
     int32_t hidden, int32_t inter, int32_t top_k, int32_t accumulate);
+/* Single-token fused MXFP4 gate_proj + up_proj + Gemma GeGLU:
+ * out[n] = gelu_pytorch_tanh(x @ gate[n]^T) * (x @ up[n]^T) (k % 32 == 0). */
+int32_t hsf_mxfp4_gate_up_geglu_fwd(
+    const float* x, const uint8_t* gate_codes, const uint8_t* gate_scales,
+    const uint8_t* up_codes, const uint8_t* up_scales, float* out, int32_t n, int32_t k);
 /* GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference. */
 int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out);
 
@@ -170,6 +175,7 @@ int32_t hsf_mxfp4_gemm_fwd(const float*, const uint8_t*, const uint8_t*, float*,
 int32_t hsf_mxfp4_gemm_bwd(const float*, const uint8_t*, const uint8_t*, float*, int32_t, int32_t, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
 int32_t hsf_mxfp4_moe_gate_up_swiglu_decode(const float*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, const int32_t*, float*, int32_t, int32_t, int32_t, float) { return hsf_mxfp4_stub_unsupported(); }
 int32_t hsf_mxfp4_moe_down_reduce_decode(const float*, const uint8_t*, const uint8_t*, const int32_t*, const float*, float*, int32_t, int32_t, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
+int32_t hsf_mxfp4_gate_up_geglu_fwd(const float*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, float*, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }
 int32_t hsf_mxfp4_selftest(uint64_t, float*) { return hsf_mxfp4_stub_unsupported(); }
 #endif
 

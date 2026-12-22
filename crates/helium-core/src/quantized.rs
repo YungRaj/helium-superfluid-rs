@@ -507,6 +507,8 @@ pub struct QuantBlock {
     pub q_norm: Option<Vec<f32>>,
     /// Optional per-head key RMSNorm.
     pub k_norm: Option<Vec<f32>>,
+    /// Optional post-attention RMSNorm weights `[dim]` (Gemma 2/3/4).
+    pub post_attn_norm: Option<Vec<f32>>,
     /// FFN pre-RMSNorm weights.
     pub ffn_norm: Vec<f32>,
     /// Quantized gated MLP gate projection.
@@ -515,6 +517,8 @@ pub struct QuantBlock {
     pub w_up: QuantLinear,
     /// Quantized gated MLP down projection.
     pub w_down: QuantLinear,
+    /// Optional post-FFN RMSNorm weights `[dim]` (Gemma 2/3/4).
+    pub post_ffn_norm: Option<Vec<f32>>,
 }
 
 /// Backwards-compatible alias for [`QuantBlock`].
@@ -557,10 +561,12 @@ impl QuantizedTransformer {
                 bv: l.bv.as_ref().map(|b| b.data.clone()),
                 q_norm: l.q_norm.as_ref().map(|n| n.data.clone()),
                 k_norm: l.k_norm.as_ref().map(|n| n.data.clone()),
+                post_attn_norm: l.post_attn_norm.as_ref().map(|n| n.data.clone()),
                 ffn_norm: l.ffn_norm.data.clone(),
                 w_gate: QuantLinear::from_tensor(&l.w_gate, scheme),
                 w_up: QuantLinear::from_tensor(&l.w_up, scheme),
                 w_down: QuantLinear::from_tensor(&l.w_down, scheme),
+                post_ffn_norm: l.post_ffn_norm.as_ref().map(|n| n.data.clone()),
             })
             .collect();
 
@@ -603,10 +609,12 @@ impl QuantizedTransformer {
                 bv: l.bv.as_ref().map(|b| b.data.clone()),
                 q_norm: l.q_norm.as_ref().map(|n| n.data.clone()),
                 k_norm: l.k_norm.as_ref().map(|n| n.data.clone()),
+                post_attn_norm: l.post_attn_norm.as_ref().map(|n| n.data.clone()),
                 ffn_norm: l.ffn_norm.data.clone(),
                 w_gate: QuantLinear::from_tensor_q4k(&l.w_gate),
                 w_up: QuantLinear::from_tensor_q4k(&l.w_up),
                 w_down: QuantLinear::from_tensor_q4k(&l.w_down),
+                post_ffn_norm: l.post_ffn_norm.as_ref().map(|n| n.data.clone()),
             })
             .collect();
 
@@ -953,6 +961,9 @@ impl QuantizedTransformer {
             return None;
         }
         let cfg = &self.config;
+        if cfg.gemma.is_some() {
+            return None;
+        }
         let (lm_kind, lm_ptr, _lm_owned) = Self::cuda_weight_buf(&self.lm_head)?;
         let mut runner = helium_kernels::CudaDenseRunner::new(
             cfg.n_layers,
@@ -1046,8 +1057,9 @@ impl QuantizedTransformer {
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
         let rope_freqs = cfg.rope_inv_freq_f32();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let mut x = hidden_embeds.to_vec();
 
@@ -1108,17 +1120,43 @@ impl QuantizedTransformer {
                 k.copy_from_slice(&tmp);
             }
 
-            if is_decode {
-                helium_kernels::decode_rope_freqs_f32(&mut q, Some(&mut k), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, rope_freqs.as_deref());
+            let layer_theta = cfg.layer_rope_theta(layer_idx);
+            let layer_freqs = if cfg.gemma_is_sliding(layer_idx) && cfg.gemma.as_ref().and_then(|g| g.rope_local_theta).is_some() {
+                None
             } else {
-                helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, rope_freqs.as_deref());
+                rope_freqs.as_deref()
+            };
+            if is_decode {
+                helium_kernels::decode_rope_freqs_f32(&mut q, Some(&mut k), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, layer_theta, layer_freqs);
+            } else {
+                helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos_offset, layer_theta, layer_freqs);
             }
 
             let cache_off = pos_offset * kv_dim;
             kv_cache.k[layer_idx][cache_off..cache_off + seq_q * kv_dim].copy_from_slice(&k);
             kv_cache.v[layer_idx][cache_off..cache_off + seq_q * kv_dim].copy_from_slice(&v);
 
-            if is_decode {
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                crate::model::gemma_causal_gqa_fwd(
+                    &q,
+                    &kv_cache.k[layer_idx][..seq_kv * kv_dim],
+                    &kv_cache.v[layer_idx][..seq_kv * kv_dim],
+                    &mut attn_out,
+                    None,
+                    None,
+                    1,
+                    seq_q,
+                    seq_kv,
+                    pos_offset,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    scale,
+                    win,
+                    attn_cap,
+                );
+            } else if is_decode {
                 helium_kernels::decode_gqa_attn_f32(
                     &q,
                     &kv_cache.k[layer_idx][..seq_kv * kv_dim],
@@ -1149,7 +1187,16 @@ impl QuantizedTransformer {
             }
 
             l.wo.matmul(&attn_out, seq_q, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pan) = &l.post_attn_norm {
+                if is_decode {
+                    helium_kernels::decode_rmsnorm_f32(&proj_out, pan, &mut norm_buf, 1, dim, cfg.rms_norm_eps);
+                } else {
+                    helium_kernels::rmsnorm_fwd(&proj_out, pan, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                }
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
 
             if is_decode {
                 helium_kernels::decode_rmsnorm_f32(&x, &l.ffn_norm, &mut norm_buf, 1, dim, cfg.rms_norm_eps);
@@ -1164,7 +1211,16 @@ impl QuantizedTransformer {
                 gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
             }
             l.w_down.matmul(&swiglu, seq_q, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pfn) = &l.post_ffn_norm {
+                if is_decode {
+                    helium_kernels::decode_rmsnorm_f32(&proj_out, pfn, &mut norm_buf, 1, dim, cfg.rms_norm_eps);
+                } else {
+                    helium_kernels::rmsnorm_fwd(&proj_out, pfn, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                }
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
         }
 
         kv_cache.len = seq_kv;
@@ -1177,6 +1233,9 @@ impl QuantizedTransformer {
 
         let mut logits = vec![0.0f32; cfg.vocab_size];
         self.lm_head.matmul(&last_norm, 1, &mut logits);
+        if let Some(cap) = cfg.final_logit_softcapping() {
+            crate::model::apply_softcap_inplace(&mut logits, cap);
+        }
         Ok(Some(logits))
     }
 
@@ -1198,8 +1257,9 @@ impl QuantizedTransformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
         let rope_freqs = cfg.rope_inv_freq_f32();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let mut x = self.embed_tokens(&i32_tokens);
@@ -1214,7 +1274,7 @@ impl QuantizedTransformer {
         let mut up = vec![0.0f32; seq_q * cfg.hidden_dim];
         let mut swiglu = vec![0.0f32; seq_q * cfg.hidden_dim];
 
-        for l in &self.layers {
+        for (layer_idx, l) in self.layers.iter().enumerate() {
             helium_kernels::rmsnorm_fwd(&x, &l.attn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
             l.wq.matmul(&norm_buf, seq_q, &mut q);
             l.wk.matmul(&norm_buf, seq_q, &mut k);
@@ -1253,32 +1313,53 @@ impl QuantizedTransformer {
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, rope_freqs.as_deref());
-            helium_kernels::causal_gqa_fwd(
-                &q,
-                &k,
-                &v,
-                &mut attn_out,
-                None,
-                1,
-                seq_q,
-                seq_q,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                0,
-                scale,
-            );
+            let layer_theta = cfg.layer_rope_theta(layer_idx);
+            let layer_freqs = if cfg.gemma_is_sliding(layer_idx) && cfg.gemma.as_ref().and_then(|g| g.rope_local_theta).is_some() {
+                None
+            } else {
+                rope_freqs.as_deref()
+            };
+            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, layer_theta, layer_freqs);
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                crate::model::gemma_causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, None, 1, seq_q, seq_q, 0, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale, win, attn_cap);
+            } else {
+                helium_kernels::causal_gqa_fwd(
+                    &q,
+                    &k,
+                    &v,
+                    &mut attn_out,
+                    None,
+                    1,
+                    seq_q,
+                    seq_q,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    0,
+                    scale,
+                );
+            }
 
             l.wo.matmul(&attn_out, seq_q, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pan) = &l.post_attn_norm {
+                helium_kernels::rmsnorm_fwd(&proj_out, pan, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
 
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
             l.w_gate.matmul(&norm_buf, seq_q, &mut gate);
             l.w_up.matmul(&norm_buf, seq_q, &mut up);
             gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
             l.w_down.matmul(&swiglu, seq_q, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pfn) = &l.post_ffn_norm {
+                helium_kernels::rmsnorm_fwd(&proj_out, pfn, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
         }
 
         // Final RMSNorm over all sequence positions (skipping lm_head)
@@ -1335,6 +1416,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let tf = Transformer::new(cfg.clone(), 123).expect("init transformer");
         let q8 = QuantizedTransformer::from_transformer(&tf);

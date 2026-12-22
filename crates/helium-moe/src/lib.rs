@@ -18,6 +18,8 @@ pub mod deepseek_gpu;
 pub mod deepseek_v4;
 pub mod engram;
 pub mod fixture;
+pub mod gemma;
+pub mod gemma_gpu;
 pub mod gpu;
 pub mod hub;
 pub mod lora;

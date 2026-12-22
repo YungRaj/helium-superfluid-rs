@@ -6,6 +6,7 @@
 use crate::config::Qwen3MoeConfig;
 use crate::deepseek::DeepSeekV3Config;
 use crate::deepseek_v4::{DeepSeekV4Config, HyperConnection};
+use crate::gemma::{GemmaConfig, KvShareMode};
 use crate::lora::LoraConfig;
 use crate::weights::WeightQuantFormat;
 use std::ops::Range;
@@ -927,6 +928,256 @@ pub fn deepseek_format_report(cfg: &DeepSeekV3Config, max_batch: usize, max_seq:
     s
 }
 
+// ------------------------------------------------------------------------------------------------ Gemma 1 / 2 / 3 / 4 planning
+
+/// Frozen weight bytes of one Gemma 1/2/3/4 decoder layer for the given quantization format.
+pub fn gemma_layer_weight_bytes(cfg: &GemmaConfig, li: usize, quant: WeightQuantFormat) -> usize {
+    let qb = |o: usize, i: usize| {
+        let (c, s) = quant_bytes(o, i, quant);
+        c + s
+    };
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.layer_head_dim(li);
+    let nkv = cfg.layer_n_kv_heads(li);
+    let modes = cfg.kv_sharing_modes();
+    let is_reuse = modes[li] == KvShareMode::Reuse;
+    let k_eq_v = cfg.layer_k_eq_v(li);
+    let inter = cfg.layer_intermediate_size(li);
+    let mut b = (if cfg.has_post_norms { 4 } else { 2 }) * h * 4;
+    if cfg.has_qk_norm {
+        b += (if is_reuse { 1 } else { 2 }) * hd * 4;
+    }
+    b += qb(nh * hd, h) + qb(h, nh * hd);
+    if !is_reuse {
+        b += qb(nkv * hd, h);
+        if !k_eq_v {
+            b += qb(nkv * hd, h);
+        }
+    }
+    b += 2 * qb(inter, h) + qb(h, inter);
+    if cfg.enable_moe_block {
+        let ei = cfg.moe_intermediate_size;
+        let ne = cfg.num_experts;
+        b += ne * h * 4 + (h + ne) * 4 + 3 * h * 4;
+        b += ne * (2 * qb(ei, h) + qb(h, ei));
+    }
+    if cfg.hidden_size_per_layer_input > 0 {
+        let pd = cfg.hidden_size_per_layer_input;
+        b += qb(pd, h) + qb(h, pd) + h * 4;
+    }
+    b
+}
+
+/// Total frozen weight bytes of a Gemma 1/2/3/4 model (all layers + embed + PLE embed + optional untied lm_head).
+pub fn gemma_total_weight_bytes(cfg: &GemmaConfig, quant: WeightQuantFormat) -> usize {
+    let layers: usize = (0..cfg.num_hidden_layers).map(|li| gemma_layer_weight_bytes(cfg, li, quant)).sum();
+    let emb = cfg.vocab_size * cfg.hidden_size * 2;
+    let ple_emb = if cfg.hidden_size_per_layer_input > 0 {
+        let vp = cfg.vocab_size_per_layer_input.max(cfg.vocab_size);
+        let d = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+        vp * d * 2 + d * cfg.hidden_size * 2 + cfg.hidden_size_per_layer_input * 4
+    } else {
+        0
+    };
+    let head = if cfg.tie_word_embeddings { 0 } else { cfg.vocab_size * cfg.hidden_size * 2 };
+    layers + emb + ple_emb + head + cfg.hidden_size * 4
+}
+
+/// KV cache bytes per token (bf16 K + V) across all non-shared layers of a Gemma 1/2/3/4 model.
+pub fn gemma_kv_cache_bytes_per_token(cfg: &GemmaConfig) -> usize {
+    let modes = cfg.kv_sharing_modes();
+    (0..cfg.num_hidden_layers)
+        .filter(|&li| modes[li] != KvShareMode::Reuse)
+        .map(|li| 2 * cfg.layer_n_kv_heads(li) * cfg.layer_head_dim(li) * 2)
+        .sum()
+}
+
+/// Per-partition memory estimate for a Gemma 1/2/3/4 model.
+pub fn gemma_estimate(
+    cfg: &GemmaConfig,
+    max_batch: usize,
+    max_seq: usize,
+    devices: &[usize],
+    split: &[usize],
+    quant: WeightQuantFormat,
+) -> Result<Vec<PartEstimate>, String> {
+    if devices.is_empty() || devices.len() != split.len() {
+        return Err("gemma_estimate: devices and split must have the same non-zero length".into());
+    }
+    if split.iter().sum::<usize>() != cfg.num_hidden_layers {
+        return Err(format!(
+            "gemma_estimate: split {:?} does not sum to {} layers",
+            split, cfg.num_hidden_layers
+        ));
+    }
+    let ranges = ranges_from_counts(split);
+    let modes = cfg.kv_sharing_modes();
+    let np = devices.len();
+    let n = max_batch * max_seq;
+    let ple_bytes = if cfg.hidden_size_per_layer_input > 0 {
+        let vp = cfg.vocab_size_per_layer_input.max(cfg.vocab_size);
+        let d = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+        (vp * d * 2 + d * cfg.hidden_size * 2 + cfg.hidden_size_per_layer_input * 4) as u64
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(np);
+    for (p, r) in ranges.iter().enumerate() {
+        let weights: u64 = r.clone().map(|li| gemma_layer_weight_bytes(cfg, li, quant) as u64).sum();
+        let kv_per_tok: usize = r
+            .clone()
+            .filter(|&li| modes[li] != KvShareMode::Reuse)
+            .map(|li| 2 * cfg.layer_n_kv_heads(li) * cfg.layer_head_dim(li) * 2)
+            .sum();
+        let kv_cache_bytes = (kv_per_tok * n) as u64;
+        let embed = if p == 0 {
+            (cfg.vocab_size * cfg.hidden_size * 2) as u64 + ple_bytes
+        } else {
+            0
+        };
+        let lm_shared = cfg.tie_word_embeddings && devices[0] == devices[np - 1];
+        let head = if p + 1 == np {
+            let lm = if lm_shared { 0 } else { (cfg.vocab_size * cfg.hidden_size * 2) as u64 };
+            lm + (cfg.hidden_size * 4) as u64
+        } else {
+            0
+        };
+        out.push(PartEstimate {
+            device: devices[p],
+            layers: r.clone(),
+            weights,
+            lora: 0,
+            layer_inputs: 0,
+            work: kv_cache_bytes,
+            embed,
+            head,
+        });
+    }
+    Ok(out)
+}
+
+/// Choose contiguous layer counts for a Gemma 1/2/3/4 model minimizing max GPU fill ratio.
+pub fn gemma_auto_split(
+    cfg: &GemmaConfig,
+    max_batch: usize,
+    max_seq: usize,
+    capacities: &[u64],
+    quant: WeightQuantFormat,
+) -> Result<Vec<usize>, String> {
+    let np = capacities.len();
+    let l = cfg.num_hidden_layers;
+    if np == 0 || np > l {
+        return Err(format!("gemma_auto_split: need 1..={l} partitions, got {np}"));
+    }
+    let modes = cfg.kv_sharing_modes();
+    let n = max_batch * max_seq;
+    let ple_bytes = if cfg.hidden_size_per_layer_input > 0 {
+        let vp = cfg.vocab_size_per_layer_input.max(cfg.vocab_size);
+        let d = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+        (vp * d * 2 + d * cfg.hidden_size * 2 + cfg.hidden_size_per_layer_input * 4) as u64
+    } else {
+        0
+    };
+    let cost = |p: usize, a: usize, b: usize| -> u64 {
+        let weights: u64 = (a..b).map(|li| gemma_layer_weight_bytes(cfg, li, quant) as u64).sum();
+        let kv_per_tok: usize = (a..b)
+            .filter(|&li| modes[li] != KvShareMode::Reuse)
+            .map(|li| 2 * cfg.layer_n_kv_heads(li) * cfg.layer_head_dim(li) * 2)
+            .sum();
+        let kv = (kv_per_tok * n) as u64;
+        let embed = if p == 0 { (cfg.vocab_size * cfg.hidden_size * 2) as u64 + ple_bytes } else { 0 };
+        let head = if p + 1 == np {
+            let lm = if np == 1 && cfg.tie_word_embeddings { 0 } else { (cfg.vocab_size * cfg.hidden_size * 2) as u64 };
+            lm + (cfg.hidden_size * 4) as u64
+        } else {
+            0
+        };
+        weights + kv + embed + head + RUNTIME_OVERHEAD
+    };
+    let inf = f64::INFINITY;
+    let mut best = vec![vec![inf; l + 1]; np + 1];
+    let mut arg = vec![vec![0usize; l + 1]; np + 1];
+    best[0][0] = 0.0;
+    for p in 0..np {
+        for a in 0..l {
+            if best[p][a] == inf {
+                continue;
+            }
+            let remaining = np - p - 1;
+            for b in a + 1..=l - remaining {
+                let ratio = cost(p, a, b) as f64 / capacities[p].max(1) as f64;
+                let v = best[p][a].max(ratio);
+                if v < best[p + 1][b] {
+                    best[p + 1][b] = v;
+                    arg[p + 1][b] = a;
+                }
+            }
+        }
+    }
+    if best[np][l] > 1.0 {
+        return Err(format!(
+            "gemma_auto_split: model does not fit: best max fill ratio {:.3} over capacities {:?} GiB",
+            best[np][l],
+            capacities.iter().map(|c| c >> 30).collect::<Vec<_>>()
+        ));
+    }
+    let mut counts = vec![0; np];
+    let mut b = l;
+    for p in (1..=np).rev() {
+        let a = arg[p][b];
+        counts[p - 1] = b - a;
+        b = a;
+    }
+    Ok(counts)
+}
+
+/// Human-readable Gemma 1/2/3/4 VRAM planning report.
+pub fn gemma_format_report(
+    cfg: &GemmaConfig,
+    max_batch: usize,
+    max_seq: usize,
+    quant: WeightQuantFormat,
+    parts: &[PartEstimate],
+) -> String {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let kv_b = gemma_kv_cache_bytes_per_token(cfg);
+    let arch_extra = if cfg.enable_moe_block {
+        format!("MoE {}x{} (top-{}) + dense {}", cfg.num_experts, cfg.moe_intermediate_size, cfg.top_k_experts, cfg.intermediate_size)
+    } else if cfg.hidden_size_per_layer_input > 0 {
+        format!("dense {} + PLE {} + {} shared-KV layers", cfg.intermediate_size, cfg.hidden_size_per_layer_input, cfg.num_kv_shared_layers)
+    } else {
+        format!("dense mlp {}", cfg.intermediate_size)
+    };
+    let mut s = format!(
+        "gemma ({}, {}): hidden {} layers {} | {} | KV cache {:.1} KiB/tok | batch {} x seq {}\n",
+        cfg.model_type,
+        quant.name(),
+        cfg.hidden_size,
+        cfg.num_hidden_layers,
+        arch_extra,
+        kv_b as f64 / 1024.0,
+        max_batch,
+        max_seq
+    );
+    for (i, p) in parts.iter().enumerate() {
+        s += &format!(
+            "  part {i} (gpu {}) layers {:?}: weights {:.2} + kv {:.3} + embed {:.2} + head {:.2} = {:.2} GiB\n",
+            p.device,
+            p.layers,
+            gib(p.weights),
+            gib(p.work),
+            gib(p.embed),
+            gib(p.head),
+            gib(p.total())
+        );
+    }
+    for (d, t) in per_device_totals(parts) {
+        s += &format!("  gpu {d}: {:.2} GiB incl. {:.1} GiB runtime overhead\n", gib(t), gib(RUNTIME_OVERHEAD));
+    }
+    s
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dense_preset_json(
     model_type: &str, arch: &str, vocab: usize, hidden: usize, inter: usize, layers: usize, heads: usize, kv_heads: usize, head_dim: usize,
@@ -1094,5 +1345,29 @@ mod tests {
         // DeepSeek-V4 Flash fits on 2x 192 GiB in MXFP4
         let split_fl = deepseek_v4_auto_split(&flash, 1, 4096, &[192 << 30; 2], WeightQuantFormat::MxFp4).unwrap();
         assert_eq!(split_fl.iter().sum::<usize>(), flash.num_hidden_layers);
+    }
+
+    #[test]
+    fn gemma_presets_and_vram_planning_are_sane() {
+        for name in ["gemma-2-9b", "gemma-3-27b", "gemma-4-e2b", "gemma-4-26b-a4b", "gemma-4-31b"] {
+            let cfg = GemmaConfig::preset(name).unwrap_or_else(|| panic!("missing gemma preset {name}"));
+            let w_nf4 = gemma_total_weight_bytes(&cfg, WeightQuantFormat::Nf4);
+            let w_mx = gemma_total_weight_bytes(&cfg, WeightQuantFormat::MxFp4);
+            assert!(w_mx < w_nf4, "{name}: MXFP4 must be smaller than NF4");
+        }
+        let g26 = GemmaConfig::preset("gemma-4-26b-a4b").unwrap();
+        let split = gemma_auto_split(&g26, 1, 4096, &[32 << 30], WeightQuantFormat::MxFp4).unwrap();
+        assert_eq!(split, vec![g26.num_hidden_layers]);
+        let est = gemma_estimate(&g26, 1, 4096, &[0], &split, WeightQuantFormat::MxFp4).unwrap();
+        assert!(per_device_totals(&est)[0].1 <= 32 << 30, "Gemma-4 26B-A4B MXFP4 should fit on 1x 32 GiB GPU");
+        let rep = gemma_format_report(&g26, 1, 4096, WeightQuantFormat::MxFp4, &est);
+        assert!(rep.contains("MoE 128x704 (top-8)"));
+
+        let e2b = GemmaConfig::preset("gemma-4-e2b").unwrap();
+        let split_e = gemma_auto_split(&e2b, 1, 4096, &[16 << 30], WeightQuantFormat::Nf4).unwrap();
+        assert_eq!(split_e, vec![e2b.num_hidden_layers]);
+        let est_e = gemma_estimate(&e2b, 1, 4096, &[0], &split_e, WeightQuantFormat::Nf4).unwrap();
+        let rep_e = gemma_format_report(&e2b, 1, 4096, WeightQuantFormat::Nf4, &est_e);
+        assert!(rep_e.contains("PLE 256") && rep_e.contains("20 shared-KV layers"));
     }
 }

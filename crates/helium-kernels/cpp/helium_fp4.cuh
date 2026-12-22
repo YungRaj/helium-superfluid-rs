@@ -342,6 +342,91 @@ __global__ void __launch_bounds__(256) fp4_gemv_fwd_kernel(
     }
 }
 
+// Single-token fused MXFP4 gate_proj + up_proj + Gemma GeGLU:
+// out[n] = gelu_pytorch_tanh(X @ G[n]^T) * (X @ U[n]^T). Reads X once, eliminates intermediate d_g/d_u HBM traffic.
+__global__ void __launch_bounds__(256) fp4_gate_up_geglu_decode_kernel(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ G_codes,
+    const uint8_t* __restrict__ G_scales,
+    const uint8_t* __restrict__ U_codes,
+    const uint8_t* __restrict__ U_scales,
+    float* __restrict__ Out,
+    int N,
+    int K
+) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int n = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    if (n >= N) return;
+
+    const int num_blocks = K >> 5;
+    const size_t row_code_off = static_cast<size_t>(n) * (K >> 1);
+    const size_t row_sc_off = static_cast<size_t>(n) * num_blocks;
+    const uint4* g_row = reinterpret_cast<const uint4*>(G_codes + row_code_off);
+    const uint8_t* gs_row = G_scales + row_sc_off;
+    const uint4* u_row = reinterpret_cast<const uint4*>(U_codes + row_code_off);
+    const uint8_t* us_row = U_scales + row_sc_off;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int blk = lane; blk < num_blocks; blk += 32) {
+        const uint4 gpack = __ldg(&g_row[blk]);
+        const float gsc = e8m0_to_f32(__ldg(&gs_row[blk]));
+        const uint4 upack = __ldg(&u_row[blk]);
+        const float usc = e8m0_to_f32(__ldg(&us_row[blk]));
+        const uint32_t gw[4] = {gpack.x, gpack.y, gpack.z, gpack.w};
+        const uint32_t uw[4] = {upack.x, upack.y, upack.z, upack.w};
+        const float4* x4 = reinterpret_cast<const float4*>(X) + blk * 8;
+        float dot_g = 0.0f;
+        float dot_u = 0.0f;
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            const float4 xv0 = __ldg(&x4[wi * 2 + 0]);
+            const float4 xv1 = __ldg(&x4[wi * 2 + 1]);
+            const uint32_t gd = gw[wi];
+            const uint32_t ud = uw[wi];
+            dot_g = fmaf(xv0.x, fp4_nib_to_f32_fast((gd >>  0) & 0xFu), dot_g);
+            dot_g = fmaf(xv0.y, fp4_nib_to_f32_fast((gd >>  4) & 0xFu), dot_g);
+            dot_g = fmaf(xv0.z, fp4_nib_to_f32_fast((gd >>  8) & 0xFu), dot_g);
+            dot_g = fmaf(xv0.w, fp4_nib_to_f32_fast((gd >> 12) & 0xFu), dot_g);
+            dot_g = fmaf(xv1.x, fp4_nib_to_f32_fast((gd >> 16) & 0xFu), dot_g);
+            dot_g = fmaf(xv1.y, fp4_nib_to_f32_fast((gd >> 20) & 0xFu), dot_g);
+            dot_g = fmaf(xv1.z, fp4_nib_to_f32_fast((gd >> 24) & 0xFu), dot_g);
+            dot_g = fmaf(xv1.w, fp4_nib_to_f32_fast((gd >> 28) & 0xFu), dot_g);
+
+            dot_u = fmaf(xv0.x, fp4_nib_to_f32_fast((ud >>  0) & 0xFu), dot_u);
+            dot_u = fmaf(xv0.y, fp4_nib_to_f32_fast((ud >>  4) & 0xFu), dot_u);
+            dot_u = fmaf(xv0.z, fp4_nib_to_f32_fast((ud >>  8) & 0xFu), dot_u);
+            dot_u = fmaf(xv0.w, fp4_nib_to_f32_fast((ud >> 12) & 0xFu), dot_u);
+            dot_u = fmaf(xv1.x, fp4_nib_to_f32_fast((ud >> 16) & 0xFu), dot_u);
+            dot_u = fmaf(xv1.y, fp4_nib_to_f32_fast((ud >> 20) & 0xFu), dot_u);
+            dot_u = fmaf(xv1.z, fp4_nib_to_f32_fast((ud >> 24) & 0xFu), dot_u);
+            dot_u = fmaf(xv1.w, fp4_nib_to_f32_fast((ud >> 28) & 0xFu), dot_u);
+        }
+        acc_g = fmaf(dot_g, gsc, acc_g);
+        acc_u = fmaf(dot_u, usc, acc_u);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+        acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+    }
+    if (lane == 0) {
+        const float inner = 0.7978845608028654f * (acc_g + 0.044715f * acc_g * acc_g * acc_g);
+        Out[n] = 0.5f * acc_g * (1.0f + tanhf(inner)) * acc_u;
+    }
+}
+
+inline void fp4_gate_up_geglu_decode_launch(
+    const float* x, const uint8_t* g_codes, const uint8_t* g_scales,
+    const uint8_t* u_codes, const uint8_t* u_scales, float* out, int n, int k
+) {
+    if (n <= 0 || k <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((n + 7) / 8);
+    QL_LAUNCH(fp4_gate_up_geglu_decode_kernel, blocks, 256, 0, x, g_codes, g_scales, u_codes, u_scales, out, n, k);
+}
+
 // Tiled MXFP4 GEMM forward kernel: Y[M, N] (+)= X[M, K] @ W_mxfp4[N, K]^T (K % 32 == 0).
 // Tile: BM = 32, BN = 32, BK = 32 (4 warps = 128 threads/CTA).
 // - Blackwell (`__CUDA_ARCH__ >= 1200`): warp-shuffle register E2M1 LUT (`__shfl_sync`) +

@@ -176,14 +176,12 @@ impl Tokenizer {
             }
         }
 
-        let has_gpt2_space = token_to_id.contains_key("\u{0120}");
-        let has_metaspace = token_to_id.contains_key("\u{2581}")
-            || token_to_id.contains_key("<0x20>")
-            || tokens.iter().any(|k| k.starts_with('\u{2581}'));
-        let is_metaspace = !has_gpt2_space
-            && (model.eq_ignore_ascii_case("llama")
-                || model.eq_ignore_ascii_case("spm")
-                || has_metaspace);
+        let metaspace_count = tokens.iter().filter(|k| k.starts_with('\u{2581}')).count();
+        let gpt2_count = tokens.iter().filter(|k| k.starts_with('\u{0120}')).count();
+        let has_metaspace = metaspace_count > 0 || token_to_id.contains_key("<0x20>");
+        let is_metaspace = model.eq_ignore_ascii_case("llama")
+            || model.eq_ignore_ascii_case("spm")
+            || (has_metaspace && metaspace_count >= gpt2_count);
 
         let mut vocab = Vec::with_capacity(tokens.len());
         for (id, tok) in tokens.iter().enumerate() {
@@ -796,6 +794,53 @@ mod tests {
         let ids = hf.encode(text);
         assert_eq!(ids, vec![3, 12, 16, 5, 4]);
         assert_eq!(hf.decode(&ids), text);
+    }
+
+    #[test]
+    fn test_hf_gemma4_metaspace_with_maltese_g_dot_in_vocab() {
+        // Gemma 3/4 multilingual vocab includes literal U+0120 (`Ġ`) alongside SentencePiece `▁`.
+        let gemma4_json = r#"{
+          "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+          "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"},
+            {"type": "Fuse"}
+          ]},
+          "added_tokens": [
+            {"id": 0, "content": "<pad>"},
+            {"id": 1, "content": "<eos>"},
+            {"id": 2, "content": "<bos>"},
+            {"id": 100, "content": "<|channel>"},
+            {"id": 101, "content": "<channel|>"},
+            {"id": 105, "content": "<|turn>"},
+            {"id": 106, "content": "<turn|>"}
+          ],
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "<pad>": 0, "<eos>": 1, "<bos>": 2,
+              "<0x0A>": 5, "▁": 6, "Ġ": 7, "H": 8, "i": 9, "▁P": 10, "a": 11, "r": 12, "s": 13,
+              "Hi": 14, "▁Paris": 15, "thought": 16,
+              "<|channel>": 100, "<channel|>": 101, "<|turn>": 105, "<turn|>": 106
+            },
+            "merges": [
+              ["H", "i"],
+              ["▁", "P"],
+              ["▁P", "a"],
+              ["▁Pa", "r"],
+              ["▁Par", "i"],
+              ["▁Pari", "s"]
+            ]
+          }
+        }"#;
+        let hf = HfTokenizer::from_json_str(gemma4_json).unwrap();
+        assert!(hf.is_metaspace, "Gemma 4 with literal Ġ in vocab must still be detected as metaspace");
+        assert_eq!(hf.im_start_id, Some(105));
+        assert_eq!(hf.im_end_id, Some(106));
+        let prompt = "<bos><|turn>model\n<|channel>thought\n<channel|>Hi Paris<turn|>";
+        let ids = hf.encode(prompt);
+        assert!(ids.contains(&100) && ids.contains(&101) && ids.contains(&105) && ids.contains(&106));
+        assert_eq!(hf.decode(&[14, 15]), "Hi Paris");
     }
 
     #[test]

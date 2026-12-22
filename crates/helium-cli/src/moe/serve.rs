@@ -6,7 +6,7 @@
 //! (up to `eng.max_batch`, non-speculative), the worker dynamically batches them into a single `generate_batch`
 //! pass and dispatches tokens/finish reasons back to each request's channel cleanly.
 
-use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, ThinkMode, ThinkSplitter};
+use super::chat::{render_tools_system_block, ChatTemplate, MoeTokenizer, Msg, TemplateFamily, ThinkMode, ThinkSplitter};
 use super::data::augment_with_rag_min;
 use super::engine::Engine;
 use helium_core::json::{parse_json, JsonValue};
@@ -15,6 +15,8 @@ use helium_core::{RagIndex, Rng, SamplerConfig};
 use helium_moe::deepseek::DeepSeekV3Model;
 use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner};
 use helium_moe::deepseek_v4::DeepSeekV4Model;
+use helium_moe::gemma::GemmaModel;
+use helium_moe::gemma_gpu::{GemmaBackendRunner, GemmaPipeRunner};
 use helium_moe::gpu::{Backend, HostBackend, Input};
 use helium_moe::{LinearFormat, LoraSet};
 use helium_serve::engine::{
@@ -719,10 +721,24 @@ fn build_chat_prompt(
         }
     }
     if !req.tools.is_empty() {
-        let tools_block = render_tools_system_block(&req.tools);
+        let tools_block = if tmpl.family == TemplateFamily::Gemma4 {
+            let mut decls = String::new();
+            for raw in &req.tools {
+                if let Ok(v) = parse_json(raw) {
+                    decls.push_str(&helium_serve::template::format_gemma4_declaration(&v));
+                }
+            }
+            if decls.is_empty() {
+                render_tools_system_block(&req.tools)
+            } else {
+                decls
+            }
+        } else {
+            render_tools_system_block(&req.tools)
+        };
         if !tools_block.is_empty() {
             if let Some(sys) = msgs.first_mut().filter(|m| m.role == "system") {
-                if !sys.content.is_empty() {
+                if !sys.content.is_empty() && tmpl.family != TemplateFamily::Gemma4 {
                     sys.content.push_str("\n\n");
                 }
                 sys.content.push_str(&tools_block);
@@ -1789,6 +1805,173 @@ impl DsQuantHandle {
         })
     }
 
+    pub fn spawn_gemma_with_backend<B: Backend + 'static>(
+        path: std::path::PathBuf,
+        adapters: Vec<(String, std::path::PathBuf)>,
+        prefix_cache_mb: usize,
+        devices: Vec<usize>,
+        split: Option<Vec<usize>>,
+        fmt: LinearFormat,
+        mut make_backend: impl FnMut() -> Result<B, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        enum GemmaRunner<B: Backend> {
+            Single(GemmaBackendRunner<B>),
+            Pipe(GemmaPipeRunner<B>),
+        }
+        let (rtx, rrx) = channel();
+        let (jtx, jrx) = channel::<DsQuantReq>();
+        let worker = std::thread::spawn(move || {
+            let loaded: Result<GemmaRunner<B>, String> = if devices.len() > 1 {
+                let mut bes = Vec::with_capacity(devices.len());
+                for _ in 0..devices.len() {
+                    match make_backend() {
+                        Ok(b) => bes.push(b),
+                        Err(e) => {
+                            let _ = rtx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                if path.is_dir() {
+                    GemmaPipeRunner::from_hf_dir_sharded_with_devices(&path, fmt, bes, &devices, split.as_deref(), 0, 0.0, false, 42)
+                        .map(GemmaRunner::Pipe)
+                } else {
+                    GemmaPipeRunner::from_hsfq_sharded_with_devices(&path, bes, &devices, split.as_deref(), 0, 0.0, false, 42)
+                        .map(GemmaRunner::Pipe)
+                }
+            } else {
+                let be = match make_backend() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = rtx.send(Err(e));
+                        return;
+                    }
+                };
+                if path.is_dir() {
+                    GemmaBackendRunner::load_hf_dir(be, &path, fmt).map(GemmaRunner::Single)
+                } else {
+                    GemmaBackendRunner::load_hsfq(be, &path).map(GemmaRunner::Single)
+                }
+            };
+            let mut runner = match loaded {
+                Ok(mut r) => {
+                    match &mut r {
+                        GemmaRunner::Single(x) => x.set_prefix_cache_mb(prefix_cache_mb),
+                        GemmaRunner::Pipe(x) => x.set_prefix_cache_mb(prefix_cache_mb),
+                    }
+                    for (name, apath) in &adapters {
+                        let reg = match &mut r {
+                            GemmaRunner::Single(x) => x.register_lora_adapter(name, apath),
+                            GemmaRunner::Pipe(x) => x.register_lora_adapter(name, apath),
+                        };
+                        match reg {
+                            Ok(id) => {
+                                eprintln!(
+                                    "[moe serve] registered Gemma LoRA adapter '{name}' (id={id}) from {}",
+                                    apath.display()
+                                );
+                            }
+                            Err(e) => {
+                                let _ = rtx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    if !adapters.is_empty() {
+                        let sel = match &mut r {
+                            GemmaRunner::Single(x) => x.select_lora_adapter(None),
+                            GemmaRunner::Pipe(x) => x.select_lora_adapter(None),
+                        };
+                        if let Err(e) = sel {
+                            let _ = rtx.send(Err(e));
+                            return;
+                        }
+                    }
+                    let (cfg, registered) = match &r {
+                        GemmaRunner::Single(x) => (&x.cfg, x.registered_adapters()),
+                        GemmaRunner::Pipe(x) => (&x.cfg, x.registered_adapters()),
+                    };
+                    let _ = rtx.send(Ok((
+                        cfg.vocab_size,
+                        cfg.hidden_size,
+                        cfg.model_type.clone(),
+                        1.0,
+                        cfg.max_position_embeddings,
+                        registered,
+                    )));
+                    r
+                }
+                Err(e) => {
+                    let _ = rtx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok(req) = jrx.recv() {
+                let has_adapters = match &runner {
+                    GemmaRunner::Single(x) => !x.registered_adapters().is_empty(),
+                    GemmaRunner::Pipe(x) => !x.registered_adapters().is_empty(),
+                };
+                if has_adapters || req.adapter.is_some() {
+                    let sel = match &mut runner {
+                        GemmaRunner::Single(x) => x.select_lora_adapter(req.adapter.as_deref()),
+                        GemmaRunner::Pipe(x) => x.select_lora_adapter(req.adapter.as_deref()),
+                    };
+                    if let Err(e) = sel {
+                        let _ = req.tx.send(Err(e));
+                        continue;
+                    }
+                }
+                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
+                let vocab = &req.vocab;
+                let mut mask_fn = |logits: &mut [f32]| {
+                    if let Some(ref c) = *constraint_cell.borrow() {
+                        c.mask_logits(vocab, logits);
+                    }
+                };
+                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
+                let mut done_delim = false;
+                let cb = |tok: u32| {
+                    if done_delim {
+                        return;
+                    }
+                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
+                        if let Some(ts) = vocab.get(tok as usize) {
+                            c.advance(ts);
+                        }
+                        if c.is_finished_delimited() {
+                            done_delim = true;
+                        }
+                    }
+                    let _ = req.tx.send(Ok(Some(tok)));
+                };
+                let res = match &mut runner {
+                    GemmaRunner::Single(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                    GemmaRunner::Pipe(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                };
+                match res {
+                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
+                    Err(e) => { let _ = req.tx.send(Err(e)); }
+                }
+            }
+        });
+        let init = rrx.recv().map_err(|_| "gemma worker exited".to_string());
+        let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) = match init {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => { let _ = worker.join(); return Err(e); }
+            Err(e) => { let _ = worker.join(); return Err(e); }
+        };
+        Ok(Self {
+            tx: Mutex::new(Some(jtx)),
+            worker: Mutex::new(Some(worker)),
+            vocab_size,
+            hidden_size,
+            model_type,
+            kv_compression,
+            max_pos,
+            adapters,
+        })
+    }
+
     pub fn registered_adapters(&self) -> Vec<String> {
         self.adapters.clone()
     }
@@ -1838,10 +2021,11 @@ impl DsQuantHandle {
     }
 }
 
-/// DeepSeek model backend for HTTP serving (V2/V3/V4, FP32 HF dir or quantized `.hsfq`).
+/// DeepSeek / Gemma model backend for HTTP serving (V2/V3/V4 & Gemma 1/2/3/4, FP32 HF dir or quantized `.hsfq`).
 pub enum DeepSeekServeModel {
     V3Fp32(DeepSeekV3Model),
     V4Fp32(DeepSeekV4Model),
+    GemmaFp32(GemmaModel),
     Quant(DsQuantHandle),
 }
 
@@ -1850,6 +2034,7 @@ impl DeepSeekServeModel {
         match self {
             Self::V3Fp32(m) => m.cfg.vocab_size,
             Self::V4Fp32(m) => m.cfg.vocab_size,
+            Self::GemmaFp32(m) => m.cfg.vocab_size,
             Self::Quant(q) => q.vocab_size,
         }
     }
@@ -1858,6 +2043,7 @@ impl DeepSeekServeModel {
         match self {
             Self::V3Fp32(m) => m.cfg.hidden_size,
             Self::V4Fp32(m) => m.cfg.hidden_size,
+            Self::GemmaFp32(m) => m.cfg.hidden_size,
             Self::Quant(q) => q.hidden_size,
         }
     }
@@ -1865,7 +2051,7 @@ impl DeepSeekServeModel {
     pub fn registered_adapters(&self) -> Vec<String> {
         match self {
             Self::Quant(q) => q.registered_adapters(),
-            Self::V3Fp32(_) | Self::V4Fp32(_) => Vec::new(),
+            Self::V3Fp32(_) | Self::V4Fp32(_) | Self::GemmaFp32(_) => Vec::new(),
         }
     }
 
@@ -1873,6 +2059,7 @@ impl DeepSeekServeModel {
         match self {
             Self::V3Fp32(m) => m.cfg.model_type.clone(),
             Self::V4Fp32(m) => m.cfg.model_type.clone(),
+            Self::GemmaFp32(m) => m.cfg.model_type.clone(),
             Self::Quant(q) => q.model_type.clone(),
         }
     }
@@ -1881,6 +2068,7 @@ impl DeepSeekServeModel {
         match self {
             Self::V3Fp32(m) => m.cfg.kv_compression_ratio(),
             Self::V4Fp32(m) => m.cfg.kv_compression_ratio(),
+            Self::GemmaFp32(_) => 1.0,
             Self::Quant(q) => q.kv_compression,
         }
     }
@@ -1889,6 +2077,7 @@ impl DeepSeekServeModel {
         match self {
             Self::V3Fp32(m) => m.cfg.max_position_embeddings,
             Self::V4Fp32(m) => m.cfg.max_position_embeddings,
+            Self::GemmaFp32(m) => m.cfg.max_position_embeddings,
             Self::Quant(q) => q.max_pos,
         }
     }
@@ -1923,9 +2112,9 @@ impl DeepSeekServeModel {
     ) -> Result<Vec<u32>, String> {
         match self {
             Self::Quant(q) => q.generate(prompt, max_new, sampler, seed, stops, response_format, vocab, adapter, on_token),
-            Self::V3Fp32(_) | Self::V4Fp32(_) => {
+            Self::V3Fp32(_) | Self::V4Fp32(_) | Self::GemmaFp32(_) => {
                 if let Some(a) = adapter.as_deref().filter(|a| *a != "base") {
-                    return Err(format!("adapter '{a}' requires quantized/runner DeepSeek backend"));
+                    return Err(format!("adapter '{a}' requires quantized/runner backend"));
                 }
                 let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(response_format));
                 let mut mask_fn = |logits: &mut [f32]| {
@@ -1952,6 +2141,7 @@ impl DeepSeekServeModel {
                 match self {
                     Self::V3Fp32(m) => m.generate_with_sampler_constrained(prompt, max_new, sampler, seed, stops, on_logits, &mut cb),
                     Self::V4Fp32(m) => m.generate_with_sampler(prompt, max_new, sampler, seed, stops, on_logits, &mut cb),
+                    Self::GemmaFp32(m) => Ok(m.generate_with_sampler_constrained(prompt, max_new, sampler, seed, stops, None, on_logits, &mut cb)),
                     Self::Quant(_) => unreachable!(),
                 }
             }
@@ -1968,6 +2158,7 @@ pub struct DeepSeekChat {
     pub model_id: String,
     /// Registered named LoRA adapters available for per-request hot-swapping.
     pub adapters: Vec<String>,
+    pub backend: String,
     pub max_ctx: usize,
     pub default_think: bool,
     pub rag: Option<RagIndex>,
@@ -2224,7 +2415,8 @@ impl ChatEngine for DeepSeekChat {
         };
         let vision_json = if self.vision.is_some() { ",\"vision\":true" } else { "" };
         format!(
-            "\"backend\":\"cpu\",\"family\":\"{}\",\"max_context\":{},\"mla_kv_compression\":{:.2}{}{}",
+            "\"backend\":\"{}\",\"family\":\"{}\",\"max_context\":{},\"mla_kv_compression\":{:.2}{}{}",
+            json_escape(&self.backend),
             self.model.model_type(),
             self.max_ctx,
             self.model.kv_compression_ratio(),

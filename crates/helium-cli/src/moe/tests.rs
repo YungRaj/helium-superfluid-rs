@@ -1854,3 +1854,234 @@ fn serve_moe_and_deepseek_responses_api_streaming_and_non_streaming() {
     th2.join().unwrap();
     let _ = std::fs::remove_dir_all(&ds_dir);
 }
+
+#[test]
+fn gemma_cli_full_e2e_convert_plan_eval_generate_serve_sft_dpo_grpo() {
+    let d = tmp("gemma4_cli_e2e");
+    let hf_dir = d.join("g4_moe_hf");
+    let hsfq = d.join("g4_moe.hsfq");
+
+    // 1. fixture --gemma4-moe
+    super::cmd_moe(&[
+        "fixture".into(),
+        "--gemma4-moe".into(),
+        "--out".into(),
+        hf_dir.display().to_string(),
+        "--seed".into(),
+        "17".into(),
+    ])
+    .unwrap();
+    assert!(super::is_gemma_dir(&hf_dir));
+
+    // 2. convert -> MXFP4 .hsfq
+    super::cmd_moe(&[
+        "convert".into(),
+        "--model".into(),
+        hf_dir.display().to_string(),
+        "--out".into(),
+        hsfq.display().to_string(),
+        "--quant".into(),
+        "mxfp4".into(),
+    ])
+    .unwrap();
+    assert!(hsfq.is_file());
+    assert!(super::is_gemma_dir(&hsfq));
+
+    // 3. inspect & plan (both .hsfq and official preset)
+    super::cmd_moe(&["inspect".into(), "--model".into(), hsfq.display().to_string()]).unwrap();
+    super::cmd_moe(&[
+        "plan".into(),
+        "--preset".into(),
+        "gemma-4-26b-a4b".into(),
+        "--quant".into(),
+        "mxfp4".into(),
+        "--gpu-mem-gb".into(),
+        "32".into(),
+        "--seq".into(),
+        "4096".into(),
+    ])
+    .unwrap();
+
+    // 4. eval (--text and --prompt) & generate
+    let txt_path = d.join("eval.txt");
+    std::fs::write(&txt_path, "hello gemma four moe world hello gemma").unwrap();
+    super::cmd_moe(&[
+        "eval".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--text".into(),
+        txt_path.display().to_string(),
+        "--ctx".into(),
+        "32".into(),
+        "--prompt".into(),
+        "hello".into(),
+        "--max-new".into(),
+        "4".into(),
+    ])
+    .unwrap();
+    super::cmd_moe(&[
+        "generate".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--prompt".into(),
+        "hello".into(),
+        "--max-new".into(),
+        "4".into(),
+        "--temperature".into(),
+        "0".into(),
+    ])
+    .unwrap();
+
+    // 5. SFT -> adapter_model.safetensors (single-device + 2-device GPipe)
+    let sft_data = d.join("sft.jsonl");
+    std::fs::write(
+        &sft_data,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"hello world\"}]}\n\
+         {\"messages\":[{\"role\":\"user\",\"content\":\"bye\"},{\"role\":\"assistant\",\"content\":\"goodbye friend\"}]}\n",
+    )
+    .unwrap();
+    let sft_out = d.join("sft_out");
+    super::cmd_moe(&[
+        "sft".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--data".into(),
+        sft_data.display().to_string(),
+        "--out".into(),
+        sft_out.display().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--batch".into(),
+        "1".into(),
+        "--seq".into(),
+        "48".into(),
+        "--lora-r".into(),
+        "4".into(),
+        "--devices".into(),
+        "0,1".into(),
+    ])
+    .unwrap();
+    let adapter_path = sft_out.join("adapter_model.safetensors");
+    assert!(adapter_path.is_file());
+
+    // 6. DPO
+    let dpo_data = d.join("dpo.jsonl");
+    std::fs::write(
+        &dpo_data,
+        "{\"prompt\":\"hi\",\"chosen\":\"hello\",\"rejected\":\"bad\"}\n",
+    )
+    .unwrap();
+    let dpo_out = d.join("dpo_out");
+    super::cmd_moe(&[
+        "dpo".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--data".into(),
+        dpo_data.display().to_string(),
+        "--out".into(),
+        dpo_out.display().to_string(),
+        "--steps".into(),
+        "1".into(),
+        "--pairs".into(),
+        "1".into(),
+        "--seq".into(),
+        "48".into(),
+        "--lora-r".into(),
+        "4".into(),
+    ])
+    .unwrap();
+    assert!(dpo_out.join("adapter_model.safetensors").is_file());
+
+    // 7. GRPO
+    let grpo_prompts = d.join("grpo.jsonl");
+    std::fs::write(&grpo_prompts, "{\"prompt\":\"hi\",\"answer\":\"hello\"}\n").unwrap();
+    let grpo_out = d.join("grpo_out");
+    super::cmd_moe(&[
+        "grpo".into(),
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--prompts".into(),
+        grpo_prompts.display().to_string(),
+        "--out".into(),
+        grpo_out.display().to_string(),
+        "--steps".into(),
+        "1".into(),
+        "--prompts-per-step".into(),
+        "1".into(),
+        "--group".into(),
+        "2".into(),
+        "--max-new".into(),
+        "4".into(),
+        "--lora-r".into(),
+        "4".into(),
+    ])
+    .unwrap();
+    assert!(grpo_out.join("adapter_model.safetensors").is_file());
+
+    // 8. Serve with multi-LoRA adapter hot-swapping & /v1/chat/completions
+    let serve_args = Args(vec![
+        "--backend".into(),
+        "cpu".into(),
+        "--model".into(),
+        hsfq.display().to_string(),
+        "--model-id".into(),
+        "tiny-gemma4".into(),
+        "--adapters".into(),
+        format!("tuned={}", adapter_path.display()),
+        "--max-ctx".into(),
+        "128".into(),
+    ]);
+    let engine = super::start_deepseek_serve_engine(&serve_args).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let th = std::thread::spawn(move || super::serve::serve_deepseek_engine_listener(l, engine, Some(2)).unwrap());
+    let post = |path: &str, body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+    let r_base = post(
+        "/v1/chat/completions",
+        r#"{"model":"tiny-gemma4","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}"#,
+    );
+    assert!(r_base.starts_with("HTTP/1.1 200 OK"), "{r_base}");
+    let r_tuned = post(
+        "/v1/chat/completions",
+        r#"{"model":"tiny-gemma4:tuned","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}"#,
+    );
+    assert!(r_tuned.starts_with("HTTP/1.1 200 OK"), "{r_tuned}");
+    th.join().unwrap();
+
+    // 9. Verify ThinkSplitter handles Gemma 4 <|channel>thought\n...<channel|> streaming chunks
+    let mut sp = super::chat::ThinkSplitter::new(false, true);
+    let mut pieces = sp.feed("<|chan");
+    pieces.extend(sp.feed("nel>thought\nstep 1"));
+    pieces.extend(sp.feed("<chan"));
+    pieces.extend(sp.feed("nel|>\nfinal answer"));
+    pieces.extend(sp.finish());
+    let r_txt: String = pieces.iter().filter(|(r, _)| *r).map(|(_, s)| s.as_str()).collect();
+    let c_txt: String = pieces.iter().filter(|(r, _)| !*r).map(|(_, s)| s.as_str()).collect();
+    assert_eq!(r_txt, "step 1");
+    assert_eq!(c_txt, "final answer");
+
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -2041,6 +2041,198 @@ impl Backend for HostBackend {
         }
         self.wr(y, &yv)
     }
+
+    fn gemma_geglu_fwd(&self, g: DPtr, u: DPtr, out: DPtr, n: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.gemma_geglu_fwd(g, u, out, n)));
+        }
+        if n == 0 { return Ok(()); }
+        let gv = self.rd::<f32>(g, n)?;
+        let uv = self.rd::<f32>(u, n)?;
+        let ov: Vec<f32> = gv.iter().zip(uv.iter()).map(|(&a, &b)| crate::gemma::gelu_tanh(a) * b).collect();
+        self.wr(out, &ov)
+    }
+
+    fn gemma_geglu_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.gemma_geglu_bwd(dact, g, u, dg, du, n)));
+        }
+        if n == 0 { return Ok(()); }
+        let dv = self.rd::<f32>(dact, n)?;
+        let gv = self.rd::<f32>(g, n)?;
+        let uv = self.rd::<f32>(u, n)?;
+        let mut dgv = vec![0.0f32; n];
+        let mut duv = vec![0.0f32; n];
+        for i in 0..n {
+            dgv[i] = dv[i] * uv[i] * crate::gemma::gelu_tanh_grad(gv[i]);
+            duv[i] = dv[i] * crate::gemma::gelu_tanh(gv[i]);
+        }
+        self.wr(dg, &dgv)?;
+        self.wr(du, &duv)
+    }
+
+    fn gemma_softcap_fwd(&self, x: DPtr, n: usize, cap: f32) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.gemma_softcap_fwd(x, n, cap)));
+        }
+        if n == 0 { return Ok(()); }
+        let mut xv = self.rd::<f32>(x, n)?;
+        crate::gemma::apply_softcap_inplace(&mut xv, cap);
+        self.wr(x, &xv)
+    }
+
+    fn gemma_softcap_bwd(&self, pre_cap: DPtr, dy: DPtr, dx: DPtr, n: usize, cap: f32) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.gemma_softcap_bwd(pre_cap, dy, dx, n, cap)));
+        }
+        if n == 0 { return Ok(()); }
+        let pv = self.rd::<f32>(pre_cap, n)?;
+        let dyv = self.rd::<f32>(dy, n)?;
+        let mut dxv = vec![0.0f32; n];
+        crate::gemma::softcap_bwd(&pv, &dyv, cap, &mut dxv);
+        self.wr(dx, &dxv)
+    }
+
+    fn gemma_attn_fwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse_out: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize,
+        scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.gemma_attn_fwd(q, k, v, out, lse_out, n_q, total_kv, start_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+            }));
+        }
+        if n_q == 0 { return Ok(()); }
+        let qv = self.rd::<f32>(q, n_q * n_heads * head_dim)?;
+        let kv = self.rd::<f32>(k, total_kv * n_kv_heads * head_dim)?;
+        let vv = self.rd::<f32>(v, total_kv * n_kv_heads * head_dim)?;
+        let cap = if softcap > 0.0 { Some(softcap) } else { None };
+        let groups = n_heads / n_kv_heads;
+        let mut ov = vec![0.0f32; n_q * n_heads * head_dim];
+        let mut lse = vec![f32::NEG_INFINITY; n_q * n_heads];
+        let mut scores = vec![0.0f32; total_kv];
+        for t in 0..n_q {
+            let qpos = start_pos + t;
+            let kv_end = (qpos + 1).min(total_kv);
+            let kv_start = if sliding_window > 0 && kv_end > sliding_window { kv_end - sliding_window } else { 0 };
+            for head in 0..n_heads {
+                let kvh = head / groups;
+                let qr = &qv[(t * n_heads + head) * head_dim..(t * n_heads + head + 1) * head_dim];
+                let mut mx = f32::NEG_INFINITY;
+                for j in kv_start..kv_end {
+                    let kr = &kv[(j * n_kv_heads + kvh) * head_dim..(j * n_kv_heads + kvh + 1) * head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim { dot += qr[d] * kr[d]; }
+                    let mut s = dot * scale;
+                    if let Some(c) = cap { s = c * (s / c).tanh(); }
+                    scores[j] = s;
+                    if s > mx { mx = s; }
+                }
+                let mut sum = 0.0f32;
+                for j in kv_start..kv_end {
+                    let p = (scores[j] - mx).exp();
+                    scores[j] = p;
+                    sum += p;
+                }
+                lse[t * n_heads + head] = if sum > 0.0 { mx + sum.ln() } else { f32::NEG_INFINITY };
+                let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                let dst = &mut ov[(t * n_heads + head) * head_dim..(t * n_heads + head + 1) * head_dim];
+                for j in kv_start..kv_end {
+                    let p = scores[j] * inv;
+                    let vr = &vv[(j * n_kv_heads + kvh) * head_dim..(j * n_kv_heads + kvh + 1) * head_dim];
+                    for d in 0..head_dim { dst[d] += p * vr[d]; }
+                }
+            }
+        }
+        self.wr(out, &ov)?;
+        if lse_out != 0 {
+            self.wr(lse_out, &lse)?;
+        }
+        Ok(())
+    }
+
+    fn gemma_attn_bwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, _out: DPtr, _lse: DPtr, dout: DPtr,
+        dq: DPtr, dk: DPtr, dv: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize,
+        scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.gemma_attn_bwd(q, k, v, _out, _lse, dout, dq, dk, dv, n_q, total_kv, start_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+            }));
+        }
+        if n_q == 0 { return Ok(()); }
+        let qv = self.rd::<f32>(q, n_q * n_heads * head_dim)?;
+        let kv = self.rd::<f32>(k, total_kv * n_kv_heads * head_dim)?;
+        let vv = self.rd::<f32>(v, total_kv * n_kv_heads * head_dim)?;
+        let dov = self.rd::<f32>(dout, n_q * n_heads * head_dim)?;
+        let mut dkv_acc = self.rd::<f32>(dk, total_kv * n_kv_heads * head_dim)?;
+        let mut dvv_acc = self.rd::<f32>(dv, total_kv * n_kv_heads * head_dim)?;
+        let cap = if softcap > 0.0 { Some(softcap) } else { None };
+        let (dqv, dkv, dvv) = if start_pos == 0 && n_q == total_kv {
+            crate::gemma::gemma_attn_bwd_cpu(&qv, &kv, &vv, &dov, n_q, n_heads, n_kv_heads, head_dim, scale, sliding_window, cap)
+        } else {
+            return Err("gemma_attn_bwd host: requires start_pos == 0 && n_q == total_kv".into());
+        };
+        for (a, &b) in dkv_acc.iter_mut().zip(dkv.iter()) { *a += b; }
+        for (a, &b) in dvv_acc.iter_mut().zip(dvv.iter()) { *a += b; }
+        self.wr(dq, &dqv)?;
+        self.wr(dk, &dkv_acc)?;
+        self.wr(dv, &dvv_acc)
+    }
+
+    fn gemma_rmsnorm_add_fwd(
+        &self, x: DPtr, w: DPtr, residual: DPtr, rows: usize, dim: usize, eps: f32, post_scale: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.gemma_rmsnorm_add_fwd(x, w, residual, rows, dim, eps, post_scale)));
+        }
+        if rows == 0 { return Ok(()); }
+        let xv = self.rd::<f32>(x, rows * dim)?;
+        let wv = if w != 0 { self.rd::<f32>(w, dim)? } else { vec![1.0f32; dim] };
+        let mut rv = self.rd::<f32>(residual, rows * dim)?;
+        let mut norm = vec![0.0f32; rows * dim];
+        let mut inv = vec![0.0f32; rows];
+        rmsnorm_rows(&xv, &wv, rows, dim, eps, &mut norm, &mut inv);
+        for (r, &n) in rv.iter_mut().zip(norm.iter()) {
+            *r = (*r + n) * post_scale;
+        }
+        self.wr(residual, &rv)
+    }
+
+    fn mxfp4_gate_up_geglu_fwd(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        out: DPtr, n: usize, k: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.mxfp4_gate_up_geglu_fwd(x, gate_codes, gate_scales, up_codes, up_scales, out, n, k)
+            }));
+        }
+        if n == 0 { return Ok(()); }
+        let xv = self.rd::<f32>(x, k)?;
+        let gc = self.rd::<u8>(gate_codes, n * (k / 2))?;
+        let gs = self.rd::<u8>(gate_scales, n * (k / crate::mxfp4::MXFP4_BLOCK))?;
+        let uc = self.rd::<u8>(up_codes, n * (k / 2))?;
+        let us = self.rd::<u8>(up_scales, n * (k / crate::mxfp4::MXFP4_BLOCK))?;
+        let gw = crate::mxfp4::MxFp4Tensor { out_dim: n, in_dim: k, codes: gc, scales: gs }.dequantize();
+        let uw = crate::mxfp4::MxFp4Tensor { out_dim: n, in_dim: k, codes: uc, scales: us }.dequantize();
+        let mut ov = vec![0.0f32; n];
+        for row in 0..n {
+            let mut dg = 0.0f32;
+            let mut du = 0.0f32;
+            let base = row * k;
+            for j in 0..k {
+                let xj = xv[j];
+                dg += xj * gw[base + j];
+                du += xj * uw[base + j];
+            }
+            ov[row] = crate::gemma::gelu_tanh(dg) * du;
+        }
+        self.wr(out, &ov)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

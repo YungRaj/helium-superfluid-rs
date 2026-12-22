@@ -330,6 +330,42 @@ pub trait Backend {
         &self, act: DPtr, down_codes: DPtr, down_scales: DPtr,
         topk_idx: DPtr, topk_w: DPtr, y: DPtr, hidden: usize, inter: usize, top_k: usize, acc: bool,
     ) -> BResult;
+    // ---- Gemma 1 / 2 / 3 / 4 GPU ops ----
+    /// GeGLU forward: `out[i] = gelu_pytorch_tanh(g[i]) * u[i]` (`out` may alias `g`).
+    fn gemma_geglu_fwd(&self, g: DPtr, u: DPtr, out: DPtr, n: usize) -> BResult;
+    /// GeGLU backward: `dg`, `du` overwritten.
+    fn gemma_geglu_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize) -> BResult;
+    /// In-place soft-capping: `x[i] = cap * tanh(x[i] / cap)`.
+    fn gemma_softcap_fwd(&self, x: DPtr, n: usize, cap: f32) -> BResult;
+    /// Backward of soft-capping: `dx[i] = dy[i] * (1 - tanh(pre_cap[i] / cap)^2)`.
+    fn gemma_softcap_bwd(&self, pre_cap: DPtr, dy: DPtr, dx: DPtr, n: usize, cap: f32) -> BResult;
+    /// Causal GQA attention supporting sliding window (`0` = full causal), soft-capping (`<= 0.0` = disabled), and `head_dim <= 512`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_attn_fwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse_out: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize,
+        scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult;
+    /// Exact backward pass for `gemma_attn_fwd` (`dq` overwritten; `dk`/`dv` accumulated).
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_attn_bwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr,
+        dq: DPtr, dk: DPtr, dv: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize,
+        scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult;
+    /// Fused RMSNorm + residual add + optional post-scale:
+    /// `residual[r, d] = (residual[r, d] + rmsnorm(x[r], w)[d]) * post_scale` (`w == 0` -> unit weights).
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_rmsnorm_add_fwd(
+        &self, x: DPtr, w: DPtr, residual: DPtr, rows: usize, dim: usize, eps: f32, post_scale: f32,
+    ) -> BResult;
+    /// Single-token fused MXFP4 `gate_proj + up_proj + Gemma GeGLU` decode kernel (`k % 32 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    fn mxfp4_gate_up_geglu_fwd(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        out: DPtr, n: usize, k: usize,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

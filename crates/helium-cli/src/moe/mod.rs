@@ -24,26 +24,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const USAGE: &str = r#"helium moe — Qwen3-MoE, DeepSeek-V2/V3/V4, GLM-4.7/5 & Kimi-K2/K2.5/Moonlight QLoRA / Inference
+pub const USAGE: &str = r#"helium moe — Qwen3-MoE, DeepSeek-V2/V3/V4, GLM-4.7/5, Kimi-K2/K2.5 & Gemma 1/2/3/4 QLoRA / Inference
 
 USAGE: helium moe <command> [flags]
 
 COMMANDS
-  fixture   --out <dir> [--variant 0|1] [--deepseek | --deepseek-v2-lite | --deepseek-v4] [--seed N]   tiny random Qwen3-MoE or DeepSeek + tokenizer
+  fixture   --out <dir> [--variant 0|1] [--deepseek | --deepseek-v2-lite | --deepseek-v4 | --gemma2 | --gemma3 | --gemma4 | --gemma4-moe | --gemma4-ple] [--seed N]
+            tiny random Qwen3-MoE, DeepSeek, or Gemma 2/3/4 checkpoint + tokenizer
   convert   --model <hf_dir> --out <model.hsfq> [--quant nf4|mxfp4] [--format nf4|mxfp4|bf16|f32] [--jobs N]
-            HF safetensors -> Helium quantized (.hsfq) file (auto-detects Qwen3/Dense/DeepSeek/GLM/Kimi)
+            HF safetensors -> Helium quantized (.hsfq) file (auto-detects Qwen3/Dense/DeepSeek/GLM/Kimi/Gemma 1-4)
             --hf-repo <org/repo> [--revision main] --out <model.hsfq> [--quant nf4|mxfp4] [--download-dir d] [--keep 3] [--dl-jobs 3]
             [--jobs N] [--keep-shards] [--plan-only]   stream: download shards with curl, convert as they arrive,
             delete consumed shards (peak disk ~ .hsfq + a few shards; HF_TOKEN honoured)
   inspect   --model <model.hsfq>   display .hsfq metadata, quant format (nf4/mxfp4/bf16/f32), architecture and size
-  plan      [--model | --preset] <hf_dir|config.json|model.hsfq|30b|235b|deepseek-v3|deepseek-v4-flash|glm-4.7-flash|glm-5|glm-5.3|moonlight-16b|kimi-k2|kimi-k2.5|...>
+  plan      [--model | --preset] <hf_dir|config.json|model.hsfq|30b|235b|deepseek-v3|deepseek-v4-flash|glm-4.7-flash|glm-5|moonlight-16b|kimi-k2.5|gemma-2-9b|gemma-3-27b|gemma-4-e2b|gemma-4-26b-a4b|gemma-4-31b|...>
             [--quant nf4|mxfp4] [--batch 1] [--seq 2048] [--devices 0,1] [--split a,b] [--gpu-mem-gb 80[,80]]  per-device memory estimate (no GPU needed)
   eval      [--text <file> --ctx 1024 --max-windows 0 --batch 4] [--data <chat.jsonl>] [--prompt <text> --max-new 64]
   generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
-            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs and runs MLA KV-cached generation)
+            (auto-detects DeepSeek/GLM/Kimi and Gemma 1/2/3/4 HF dirs & .hsfq)
   chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
-            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 dirs)
+            (auto-detects DeepSeek/GLM/Kimi and Gemma 1/2/3/4 HF dirs & .hsfq)
   sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
             [--batch 4] [--grad-accum 4] [--seq 2048] [--pack [--no-doc-mask]] [--train-on all|last] [--eval-every 50] [--save-every 100]
             [--group-by-length] [--max-batch-tokens N]   (similar-length rows per batch; cap rows x len per batch)
@@ -56,12 +57,12 @@ COMMANDS
             [--max-turns 1] [--tool-cmd <program args>] [--tool-timeout 30]
             (--reward-regex <pat> / --reward-cmd <cmd> are aliases)
   serve     [--host 127.0.0.1] [--port 8080] [--model-id <name>] [--max-ctx 8192] [--stream-chunk 16]
-            [--chat-template auto|qwen|deepseek|llama3|mistral|helium]
+            [--chat-template auto|qwen|deepseek|llama3|mistral|gemma|gemma4|helium]
             [--prefix-cache-mb 256] [--no-prefix-cache]
             [--adapters name=path[,name2=path2]] (repeatable; multi-LoRA hot-swapping via OpenAI "model" field)
             [--vision-weights <vision.safetensors>] (optional ViT/SigLIP weights for OpenAI multimodal image_url)
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
-            (auto-detects HuggingFace deepseek_v2 / deepseek_v3 / deepseek_v4 dirs & .hsfq)
+            (auto-detects DeepSeek/GLM/Kimi and Gemma 1/2/3/4 HF dirs & .hsfq)
 
 MODEL FLAGS (all commands except fixture/convert/plan)
   --model <hf_dir|model.hsfq>     --tokenizer <tokenizer.json|dir> (default: next to the model)   --quant nf4|mxfp4
@@ -259,6 +260,36 @@ pub fn is_deepseek_dir(path: &Path) -> bool {
     detect_deepseek_kind(path).is_some()
 }
 
+/// Return the Gemma `model_type` if `path` is a Gemma 1/2/3/4 HF directory, `config.json`, or `.hsfq` file.
+pub fn detect_gemma_kind(path: &Path) -> Option<String> {
+    if path.is_dir() {
+        let cfg = helium_moe::gemma::GemmaConfig::from_file(&path.join("config.json")).ok()?;
+        Some(cfg.model_type)
+    } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        let cfg = helium_moe::gemma::GemmaConfig::from_file(path).ok()?;
+        Some(cfg.model_type)
+    } else if helium_moe::gemma_gpu::detect_gemma_hsfq(path) {
+        let cfg = helium_moe::gemma_gpu::inspect_gemma_hsfq_config(path).ok()?;
+        Some(cfg.model_type)
+    } else {
+        None
+    }
+}
+
+/// Return `true` if `path` is a Gemma 1/2/3/4 HF directory or `.hsfq` file.
+pub fn is_gemma_dir(path: &Path) -> bool {
+    detect_gemma_kind(path).is_some()
+}
+
+/// Write a tiny randomly initialized Gemma 2 / 3 / 4 / 4-MoE / 4-PLE HF directory + tiny tokenizer.
+pub fn write_gemma_fixture(dir: &Path, variant: &str, seed: u64) -> Result<(), String> {
+    use helium_moe::gemma::{GemmaConfig, GemmaModel};
+    let cfg = GemmaConfig::tiny_fixture(variant)?;
+    let model = GemmaModel::random_tiny(cfg, seed);
+    model.save_hf_dir(dir, false)?;
+    chat::write_tiny_tokenizer(dir)
+}
+
 /// Write a tiny randomly initialized DeepSeek-V4 HF directory (`config.json` + `model.safetensors` + tiny tokenizer).
 pub fn write_deepseek_v4_fixture(dir: &Path, seed: u64) -> Result<(), String> {
     use helium_moe::deepseek_v4::{DeepSeekV4Config, DeepSeekV4Model};
@@ -334,6 +365,19 @@ pub fn write_fixture(dir: &Path, variant: u32, seed: u64) -> Result<(), String> 
 fn cmd_fixture(a: &Args) -> Result<(), String> {
     let dir = a.path("--out")?;
     let seed = a.num("--seed", 7)?;
+    for (flag, variant, label) in [
+        ("--gemma4-moe", "gemma4-moe", "Gemma 4 MoE"),
+        ("--gemma4-ple", "gemma4-ple", "Gemma 4 PLE + Shared-KV"),
+        ("--gemma4", "gemma4", "Gemma 4"),
+        ("--gemma3", "gemma3", "Gemma 3"),
+        ("--gemma2", "gemma2", "Gemma 2"),
+    ] {
+        if a.has(flag) {
+            write_gemma_fixture(&dir, variant, seed)?;
+            println!("wrote tiny {label} fixture (model + tokenizer + chat template) to {}", dir.display());
+            return Ok(());
+        }
+    }
     if a.has("--deepseek-v4") {
         write_deepseek_v4_fixture(&dir, seed)?;
         println!("wrote tiny DeepSeek-V4 fixture (model + tokenizer + chat template) to {}", dir.display());
@@ -362,7 +406,9 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
         None => LinearFormat::parse(&a.get("--format").unwrap_or_else(|| "nf4".into()))?,
     };
     let t = Instant::now();
-    let n = if let Some(ds_kind) = detect_deepseek_kind(&src) {
+    let n = if is_gemma_dir(&src) {
+        helium_moe::gemma_gpu::convert_gemma_hf_to_hsfq(&src, &out, fmt)?
+    } else if let Some(ds_kind) = detect_deepseek_kind(&src) {
         if matches!(ds_kind.as_str(), "deepseek_v4" | "deepseek_v41") {
             helium_moe::deepseek_gpu::convert_deepseek_v4_to_hsfq(&src, &out, fmt)?
         } else {
@@ -425,6 +471,56 @@ fn cmd_convert_stream(a: &Args) -> Result<(), String> {
             Err(_) => {}
         }
     }
+    if let Ok(gcfg) = helium_moe::gemma::GemmaConfig::from_file(&od.join("config.json")) {
+        let ip = dl.join("model.safetensors.index.json");
+        let weight_map: std::collections::BTreeMap<String, String> = match hub.fetch("model.safetensors.index.json", &ip) {
+            Ok(()) => {
+                let txt = std::fs::read_to_string(&ip).map_err(|e| e.to_string())?;
+                parse_index(&txt)?
+            }
+            Err(_) => {
+                let sp = dl.join("model.safetensors");
+                hub.fetch("model.safetensors", &sp)?;
+                let sf = helium_moe::st::StFile::open(&sp)?;
+                let mut m = std::collections::BTreeMap::new();
+                for name in sf.tensors.keys() {
+                    m.insert(name.clone(), "model.safetensors".to_string());
+                }
+                m
+            }
+        };
+        if a.has("--plan-only") {
+            let mut all_shards: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            let mut text_shards: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for (k, sh) in &weight_map {
+                all_shards.insert(sh.as_str());
+                if !k.contains("vision_tower") && !k.contains("audio_tower") && !k.contains("embed_vision") && !k.contains("embed_audio") && !k.contains("multi_modal_projector") {
+                    text_shards.insert(sh.as_str());
+                }
+            }
+            println!(
+                "[moe convert] Gemma ({}) plan: {}/{} text shards ({} vision/audio-only shards skipped)",
+                gcfg.model_type,
+                text_shards.len(),
+                all_shards.len(),
+                all_shards.len().saturating_sub(text_shards.len())
+            );
+            return Ok(());
+        }
+        let t = Instant::now();
+        let rep = helium_moe::gemma_gpu::convert_gemma_from_fetcher(&gcfg, &weight_map, &hub, &dl, &out, &o)?;
+        println!(
+            "[moe convert] wrote Gemma ({}) {} ({:.2} GB, {}) in {:.1}s ({:.0}s waiting for downloads); {} shards",
+            gcfg.model_type,
+            out.display(),
+            rep.bytes_written as f64 / 1e9,
+            fmt.name(),
+            t.elapsed().as_secs_f64(),
+            rep.wait_secs,
+            rep.shards,
+        );
+        return Ok(());
+    }
     if a.has("--plan-only") {
         let cfg = helium_moe::Qwen3MoeConfig::from_file(&od.join("config.json"))?;
         let ip = dl.join("model.safetensors.index.json");
@@ -476,6 +572,32 @@ fn cmd_inspect(a: &Args) -> Result<(), String> {
             _ => return Err("missing --model <model.hsfq>".into()),
         },
     };
+    if helium_moe::gemma_gpu::detect_gemma_hsfq(&path) {
+        let (cfg, fmt, n_tensors, file_bytes) = helium_moe::gemma_gpu::inspect_gemma_hsfq_info(&path)?;
+        let bpw = WeightQuantFormat::from_linear_format(fmt)
+            .map(|q| format!("{:.2} bpw", q.bits_per_weight()))
+            .unwrap_or_else(|| match fmt {
+                LinearFormat::Bf16 => "16.00 bpw".into(),
+                LinearFormat::F32 => "32.00 bpw".into(),
+                _ => String::new(),
+            });
+        let extra = if cfg.enable_moe_block {
+            format!("MoE {}x{} (top-{}) + dense {}", cfg.num_experts, cfg.moe_intermediate_size, cfg.top_k_experts, cfg.intermediate_size)
+        } else if cfg.hidden_size_per_layer_input > 0 {
+            format!("dense {} + PLE {} + {} shared-KV", cfg.intermediate_size, cfg.hidden_size_per_layer_input, cfg.num_kv_shared_layers)
+        } else {
+            format!("dense mlp {}", cfg.intermediate_size)
+        };
+        println!("file: {}", path.display());
+        println!("format: {} (v1)", helium_moe::gemma_gpu::HSFQ_GEMMA_FORMAT);
+        println!("quant: {} ({bpw})", fmt.name());
+        println!(
+            "model: {} ({:?}) | hidden {} | layers {} | {} | vocab {}",
+            cfg.model_type, cfg.version, cfg.hidden_size, cfg.num_hidden_layers, extra, cfg.vocab_size
+        );
+        println!("tensors: {} | size: {:.2} MB ({} bytes)", n_tensors, file_bytes as f64 / 1e6, file_bytes);
+        return Ok(());
+    }
     if let Ok(dinfo) = helium_moe::deepseek_gpu::inspect_deepseek_hsfq(&path) {
         let bpw = WeightQuantFormat::from_linear_format(dinfo.linear_format)
             .map(|q| format!("{:.2} bpw", q.bits_per_weight()))
@@ -546,12 +668,61 @@ fn cmd_plan(a: &Args) -> Result<(), String> {
                             .ok()
                             .and_then(|i| WeightQuantFormat::from_linear_format(i.linear_format))
                     })
+                    .or_else(|| {
+                        helium_moe::gemma_gpu::inspect_gemma_hsfq_info(p)
+                            .ok()
+                            .and_then(|(_, fmt, _, _)| WeightQuantFormat::from_linear_format(fmt))
+                    })
                     .unwrap_or_default()
             } else {
                 WeightQuantFormat::Nf4
             }
         }
     };
+
+    // Gemma 1 / 2 / 3 / 4 preset or checkpoint planning path
+    let gemma_cfg = helium_moe::gemma::GemmaConfig::preset(&model_arg).or_else(|| {
+        let p = Path::new(&model_arg);
+        if p.is_dir() {
+            helium_moe::gemma::GemmaConfig::from_file(&p.join("config.json")).ok()
+        } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+            helium_moe::gemma::GemmaConfig::from_file(p).ok()
+        } else if p.is_file() && helium_moe::gemma_gpu::detect_gemma_hsfq(p) {
+            helium_moe::gemma_gpu::inspect_gemma_hsfq_config(p).ok()
+        } else {
+            None
+        }
+    });
+    if let Some(cfg) = gemma_cfg {
+        let batch: usize = a.num("--batch", 1)?;
+        let seq: usize = a.num("--seq", 2048)?;
+        let devices = a.list("--devices")?.unwrap_or_else(|| vec![0]);
+        let mems: Vec<f64> = a
+            .get("--gpu-mem-gb")
+            .unwrap_or_else(|| "80".into())
+            .split(',')
+            .map(|s| s.trim().parse::<f64>().map_err(|_| format!("--gpu-mem-gb: bad value '{s}'")))
+            .collect::<Result<_, _>>()?;
+        let caps: Vec<u64> = (0..devices.len())
+            .map(|i| (mems[i.min(mems.len() - 1)] * (1u64 << 30) as f64) as u64)
+            .collect();
+        let split = match a.list("--split")? {
+            Some(s) => s,
+            None => match plan::gemma_auto_split(&cfg, batch, seq, &caps, quant) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("auto split failed: {e}");
+                    let l = cfg.num_hidden_layers;
+                    let n = devices.len();
+                    (0..n).map(|i| l / n + usize::from(i < l % n)).collect()
+                }
+            },
+        };
+        let est = plan::gemma_estimate(&cfg, batch, seq, &devices, &split, quant)?;
+        println!("quant: {} ({:.2} bpw)", quant.name(), quant.bits_per_weight());
+        print!("{}", plan::gemma_format_report(&cfg, batch, seq, quant, &est));
+        return Ok(());
+    }
 
     // DeepSeek-V4 preset or checkpoint planning path
     let v4_cfg = plan::deepseek_v4_preset_config(&model_arg).or_else(|| {
@@ -857,10 +1028,18 @@ fn load_deepseek_bundle_with_options(
     let mut tmpl = chat::ChatTemplate::from_dir(&tdir)
         .or_else(|_| chat::ChatTemplate::from_dir(&aux))
         .unwrap_or_default();
-    let kind = detect_deepseek_kind(&o.model).ok_or_else(|| format!("{} is not a DeepSeek/GLM/Kimi MLA checkpoint", o.model.display()))?;
-    let is_v4 = matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
+    let gemma_kind = detect_gemma_kind(&o.model);
+    let ds_kind = if gemma_kind.is_none() { detect_deepseek_kind(&o.model) } else { None };
+    let kind = gemma_kind
+        .clone()
+        .or(ds_kind)
+        .ok_or_else(|| format!("{} is not a DeepSeek/GLM/Kimi or Gemma checkpoint", o.model.display()))?;
+    let is_gemma = gemma_kind.is_some();
+    let is_v4 = !is_gemma && matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
     if tmpl.source == "builtin qwen3" {
         match kind.as_str() {
+            "gemma4" | "gemma4_text" => tmpl = chat::ChatTemplate::gemma4(true),
+            "gemma" | "gemma2" | "gemma3" | "gemma3_text" => tmpl = chat::ChatTemplate::gemma(),
             "deepseek_v4" | "deepseek_v41" => tmpl = chat::ChatTemplate::deepseek_v4(),
             "glm4_moe_lite" | "glm_moe_dsa" => tmpl = chat::ChatTemplate::glm(),
             "kimi_k2" => tmpl = chat::ChatTemplate::kimi(false),
@@ -870,11 +1049,30 @@ fn load_deepseek_bundle_with_options(
     }
     let use_runner = !o.model.is_dir() || !adapters.is_empty() || o.backend == "cuda" || o.devices.len() > 1;
     let model = if !use_runner {
-        if is_v4 {
+        if is_gemma {
+            serve::DeepSeekServeModel::GemmaFp32(helium_moe::gemma::GemmaModel::load_hf_dir(&o.model)?)
+        } else if is_v4 {
             serve::DeepSeekServeModel::V4Fp32(helium_moe::deepseek_v4::DeepSeekV4Model::load_hf_dir(&o.model)?)
         } else {
             serve::DeepSeekServeModel::V3Fp32(helium_moe::deepseek::DeepSeekV3Model::load_hf_dir(&o.model)?)
         }
+    } else if is_gemma {
+        let handle = match o.backend.as_str() {
+            "cuda" => spawn_gemma_cuda(o, adapters, prefix_cache_mb)?,
+            _ => {
+                let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
+                serve::DsQuantHandle::spawn_gemma_with_backend(
+                    o.model.clone(),
+                    adapters,
+                    prefix_cache_mb,
+                    o.devices.clone(),
+                    o.split.clone(),
+                    o.quant,
+                    move || Ok(HostBackend::new(nd)),
+                )?
+            }
+        };
+        serve::DeepSeekServeModel::Quant(handle)
     } else if is_v4 {
         let handle = match o.backend.as_str() {
             "cuda" => spawn_v4_cuda(o, adapters, prefix_cache_mb)?,
@@ -922,7 +1120,7 @@ fn load_deepseek_bundle_with_options(
     if tdir != aux {
         stops.extend(chat::stop_ids(&tok, Some(&tdir), &[]));
     }
-    for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
+    for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>", "<end_of_turn>", "<turn|>", "<eos>"] {
         if let Some(id) = tok.token_id(s) {
             if !stops.contains(&id) {
                 stops.push(id);
@@ -931,8 +1129,9 @@ fn load_deepseek_bundle_with_options(
     }
     stops.sort_unstable();
     stops.dedup();
+    let family_label = if model.model_type().starts_with("gemma") { "Gemma" } else { "DeepSeek" };
     eprintln!(
-        "[moe] loaded DeepSeek ({}) {} (vocab {}, KV compression {:.1}x) in {:.2}s | template: {:?} ({}) | stops {:?}",
+        "[moe] loaded {family_label} ({}) {} (vocab {}, KV compression {:.1}x) in {:.2}s | template: {:?} ({}) | stops {:?}",
         model.model_type(),
         o.model.display(),
         model.vocab_size(),
@@ -978,8 +1177,9 @@ fn cmd_generate_deepseek(a: &Args, o: &ModelOpts) -> Result<(), String> {
         };
         println!("{content}");
     }
+    let tag_label = if model.model_type().starts_with("gemma") { "gemma" } else { "deepseek" };
     eprintln!(
-        "[moe deepseek] ({}) prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | KV compression {:.1}x",
+        "[moe {tag_label}] ({}) prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | KV compression {:.1}x",
         model.model_type(),
         ids.len(),
         total as f64 / el.max(1e-9),
@@ -1176,13 +1376,16 @@ impl WithEngine for ChatCmd {
 
 fn cmd_eval(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
+    if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
+        return dispatch_deepseek_trainer(&o, DeepSeekEvalCmd { a: a.clone() });
+    }
     let ctx: usize = a.num("--ctx", 1024)?;
     dispatch(&o, a.num("--max-batch", a.num("--batch", 4)?)?, a.num("--max-seq", ctx)?, EvalCmd { a: a.clone() })
 }
 
 fn cmd_generate(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
-    if is_deepseek_dir(&o.model) {
+    if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
         return cmd_generate_deepseek(a, &o);
     }
     dispatch(&o, a.num("--max-batch", 1)?, a.num("--max-seq", 1024)?, GenerateCmd { a: a.clone() })
@@ -1190,7 +1393,7 @@ fn cmd_generate(a: &Args) -> Result<(), String> {
 
 fn cmd_chat(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
-    if is_deepseek_dir(&o.model) {
+    if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
         return cmd_chat_deepseek(a, &o);
     }
     dispatch(&o, a.num("--max-batch", 1)?, a.num("--max-seq", 1024)?, ChatCmd { a: a.clone() })
@@ -1263,7 +1466,7 @@ impl WithEngine for SftCmd {
 
 fn cmd_sft(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
-    let r = if is_deepseek_dir(&o.model) {
+    let r = if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
         dispatch_deepseek_trainer(&o, DeepSeekSftCmd { a: a.clone(), o: o.clone() })?
     } else {
         dispatch(&o, a.num("--max-batch", a.num("--batch", 4)?)?, a.num("--max-seq", a.num("--seq", 2048)?)?, SftCmd { a: a.clone() })?
@@ -1305,7 +1508,7 @@ impl WithEngine for DpoCmd {
 
 fn cmd_dpo(a: &Args) -> Result<(), String> {
     let o = ModelOpts::parse(a)?;
-    let r = if is_deepseek_dir(&o.model) {
+    let r = if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
         dispatch_deepseek_trainer(&o, DeepSeekDpoCmd { a: a.clone(), o: o.clone() })?
     } else {
         let pairs: usize = a.num("--pairs", 2)?;
@@ -1400,7 +1603,7 @@ fn cmd_grpo(a: &Args) -> Result<(), String> {
     let max_turns: usize = a.num("--max-turns", 1)?.max(1);
     let micro: usize = a.num("--micro", 8)?;
     let max_seq = a.num("--max-seq", a.num("--max-prompt", 1024)? + max_new * max_turns)?;
-    let r = if is_deepseek_dir(&o.model) {
+    let r = if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
         dispatch_deepseek_trainer(&o, DeepSeekGrpoCmd { a: a.clone(), o: o.clone(), max_seq })?
     } else {
         dispatch(&o, a.num("--max-batch", micro)?, max_seq, GrpoCmd { a: a.clone() })?
@@ -1427,8 +1630,10 @@ fn load_deepseek_tok_tmpl_stops(
         .or_else(|_| chat::ChatTemplate::from_dir(&aux))
         .unwrap_or_default();
     if tmpl.source == "builtin qwen3" {
-        if let Some(kind) = detect_deepseek_kind(&o.model) {
+        if let Some(kind) = detect_gemma_kind(&o.model).or_else(|| detect_deepseek_kind(&o.model)) {
             match kind.as_str() {
+                "gemma4" | "gemma4_text" => tmpl = chat::ChatTemplate::gemma4(true),
+                "gemma" | "gemma2" | "gemma3" | "gemma3_text" => tmpl = chat::ChatTemplate::gemma(),
                 "deepseek_v4" | "deepseek_v41" => tmpl = chat::ChatTemplate::deepseek_v4(),
                 "glm4_moe_lite" | "glm_moe_dsa" => tmpl = chat::ChatTemplate::glm(),
                 "kimi_k2" => tmpl = chat::ChatTemplate::kimi(false),
@@ -1441,7 +1646,7 @@ fn load_deepseek_tok_tmpl_stops(
     if tdir != aux {
         stops.extend(chat::stop_ids(&tok, Some(&tdir), &[]));
     }
-    for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>"] {
+    for s in ["<｜end▁of▁sentence｜>", "</s>", "<|EOT|>", "<end_of_turn>", "<turn|>", "<eos>"] {
         if let Some(id) = tok.token_id(s) {
             if !stops.contains(&id) {
                 stops.push(id);
@@ -1460,10 +1665,16 @@ fn load_deepseek_trainer<B: Backend>(
     use helium_moe::deepseek_gpu::{
         DeepSeekV3BackendRunner, DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner,
     };
+    use helium_moe::gemma_gpu::{GemmaBackendRunner, GemmaPipeRunner};
     let (tok, tmpl, stops) = load_deepseek_tok_tmpl_stops(o)?;
-    let kind = detect_deepseek_kind(&o.model)
-        .ok_or_else(|| format!("{} is not a DeepSeek checkpoint", o.model.display()))?;
-    let is_v4 = matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
+    let is_gemma = is_gemma_dir(&o.model);
+    let kind = if is_gemma {
+        detect_gemma_kind(&o.model).unwrap()
+    } else {
+        detect_deepseek_kind(&o.model)
+            .ok_or_else(|| format!("{} is not a DeepSeek or Gemma checkpoint", o.model.display()))?
+    };
+    let is_v4 = !is_gemma && matches!(kind.as_str(), "deepseek_v4" | "deepseek_v41");
     let multi = o.devices.len() > 1;
     let r = o.lora.r.max(1);
     let alpha = o.lora.alpha;
@@ -1473,7 +1684,34 @@ fn load_deepseek_trainer<B: Backend>(
         for _ in 0..o.devices.len() {
             backends.push(make_backend()?);
         }
-        if is_v4 {
+        if is_gemma {
+            let include_mlp = o.lora.targets.dense_mlp;
+            let pipe = if o.model.is_dir() {
+                GemmaPipeRunner::from_hf_dir_sharded_with_devices(
+                    &o.model,
+                    o.quant,
+                    backends,
+                    &o.devices,
+                    o.split.as_deref(),
+                    r,
+                    alpha,
+                    include_mlp,
+                    o.seed,
+                )?
+            } else {
+                GemmaPipeRunner::from_hsfq_sharded_with_devices(
+                    &o.model,
+                    backends,
+                    &o.devices,
+                    o.split.as_deref(),
+                    r,
+                    alpha,
+                    include_mlp,
+                    o.seed,
+                )?
+            };
+            train::DeepSeekTrainer::GemmaPipe(pipe)
+        } else if is_v4 {
             let pipe = if o.model.is_dir() {
                 DeepSeekV4PipeRunner::from_hf_dir_sharded_with_devices(
                     &o.model,
@@ -1524,7 +1762,15 @@ fn load_deepseek_trainer<B: Backend>(
         }
     } else {
         let be = make_backend()?;
-        if is_v4 {
+        if is_gemma {
+            let mut runner = if o.model.is_dir() {
+                GemmaBackendRunner::load_hf_dir(be, &o.model, o.quant)?
+            } else {
+                GemmaBackendRunner::load_hsfq(be, &o.model)?
+            };
+            runner.init_lora(r, alpha, o.lora.targets.dense_mlp, o.seed);
+            train::DeepSeekTrainer::GemmaSingle(runner)
+        } else if is_v4 {
             let mut runner = if o.model.is_dir() {
                 DeepSeekV4BackendRunner::load_hf_dir(be, &o.model, o.quant)?
             } else {
@@ -1644,6 +1890,32 @@ fn spawn_v4_cuda(
 }
 
 #[cfg(feature = "cuda")]
+fn spawn_gemma_cuda(
+    o: &ModelOpts,
+    adapters: Vec<(String, PathBuf)>,
+    prefix_cache_mb: usize,
+) -> Result<serve::DsQuantHandle, String> {
+    serve::DsQuantHandle::spawn_gemma_with_backend(
+        o.model.clone(),
+        adapters,
+        prefix_cache_mb,
+        o.devices.clone(),
+        o.split.clone(),
+        o.quant,
+        helium_moe::gpu::cuda::CudaBackend::new,
+    )
+}
+
+#[cfg(not(feature = "cuda"))]
+fn spawn_gemma_cuda(
+    _: &ModelOpts,
+    _: Vec<(String, PathBuf)>,
+    _: usize,
+) -> Result<serve::DsQuantHandle, String> {
+    Err("this helium binary was built without CUDA; rebuild with `cargo build --release --features cuda` or use --backend cpu".into())
+}
+
+#[cfg(feature = "cuda")]
 fn dispatch_deepseek_trainer_cuda<C: WithDeepSeekTrainer>(o: &ModelOpts, c: C) -> Result<C::Out, String> {
     let (trainer, tok, tmpl, stops) = load_deepseek_trainer(o, helium_moe::gpu::cuda::CudaBackend::new)?;
     c.run(trainer, tok, tmpl, stops)
@@ -1674,6 +1946,94 @@ fn format_opts_raw<'a>(
         rag_prob: a.num("--rag-prob", 1.0f64).unwrap_or(1.0).clamp(0.0, 1.0),
         rag_seed: eng_seed(a),
         system,
+    }
+}
+
+struct DeepSeekEvalCmd {
+    a: Args,
+}
+
+impl WithDeepSeekTrainer for DeepSeekEvalCmd {
+    type Out = ();
+    fn run<B: Backend>(
+        self,
+        mut trainer: train::DeepSeekTrainer<B>,
+        tok: chat::MoeTokenizer,
+        tmpl: chat::ChatTemplate,
+        stops: Vec<i32>,
+    ) -> Result<(), String> {
+        let a = &self.a;
+        let ctx: usize = a.num("--ctx", 1024)?;
+        if let Some(t) = a.get("--text") {
+            let text = std::fs::read_to_string(&t).map_err(|e| format!("{t}: {e}"))?;
+            let ids = tok.encode(&text);
+            let max_w: usize = a.num("--max-windows", 0)?;
+            let mut nll = 0.0f64;
+            let mut n_tok = 0usize;
+            let mut w = 0usize;
+            let t1 = Instant::now();
+            let mut pos = 0usize;
+            while pos + 1 < ids.len() {
+                if max_w > 0 && w >= max_w {
+                    break;
+                }
+                let end = (pos + ctx + 1).min(ids.len());
+                let inp: Vec<u32> = ids[pos..end - 1].iter().map(|&x| x as u32).collect();
+                let tgt: Vec<i32> = ids[pos + 1..end].to_vec();
+                let lp = trainer.forward_logprobs(&inp, &tgt)?;
+                for &l in &lp {
+                    nll -= l as f64;
+                    n_tok += 1;
+                }
+                w += 1;
+                pos = end - 1;
+            }
+            let el = t1.elapsed().as_secs_f64();
+            println!(
+                "[eval] perplexity {:.4} (nll/token {:.4}) over {n_tok} tokens in {w} windows of {ctx} | {:.1}s, {:.0} tok/s",
+                algo::perplexity(nll, n_tok),
+                nll / n_tok.max(1) as f64,
+                el,
+                n_tok as f64 / el.max(1e-9)
+            );
+        }
+        if let Some(d) = a.get("--data") {
+            let rag = load_rag(a)?;
+            let fo = format_opts_raw(a, &tok, &tmpl, rag.as_ref(), None);
+            let (exs, skipped) = data::load_sft(Path::new(&d), &fo, ctx)?;
+            let rows = train::rows_of(&exs, ctx, false);
+            let mut nll = 0.0f64;
+            let mut n_tok = 0usize;
+            for (inp, tgt) in &rows {
+                let lp = trainer.forward_logprobs(inp, tgt)?;
+                for (&l, &t) in lp.iter().zip(tgt.iter()) {
+                    if t != -100 && t >= 0 {
+                        nll -= l as f64;
+                        n_tok += 1;
+                    }
+                }
+            }
+            let l = if n_tok > 0 { nll / n_tok as f64 } else { f64::NAN };
+            println!("[eval] {d}: {} examples ({skipped} skipped), assistant-token loss {l:.4}, ppl {:.3}", exs.len(), l.exp());
+        }
+        if let Some(p) = a.get("--prompt") {
+            let sampler = sampler_from(a, 0.0)?;
+            let rag = load_rag(a)?;
+            let ids = render_prompt_ids(a, &tok, &tmpl, &p, None, rag.as_ref())?;
+            let prompt_u32: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
+            let stops_u32: Vec<u32> = stops.iter().filter_map(|&t| u32::try_from(t).ok()).collect();
+            let t0 = Instant::now();
+            let out_u32 = trainer.generate_with_sampler(&prompt_u32, a.num("--max-new", 64)?, &sampler, eng_seed(a), &stops_u32)?;
+            let out_i32: Vec<i32> = out_u32.into_iter().map(|t| t as i32).collect();
+            let el = t0.elapsed().as_secs_f64();
+            println!(
+                "[eval] prompt: {p:?}\n[eval] completion ({} tokens, {:.1} tok/s): {}",
+                out_i32.len(),
+                out_i32.len() as f64 / el.max(1e-9),
+                decode_completion_tokens(&tok, &stops, &out_i32)
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1945,6 +2305,7 @@ pub fn start_deepseek_serve_engine(a: &Args) -> Result<Arc<serve::DeepSeekChat>,
         stops,
         model_id: a.get("--model-id").unwrap_or_else(|| o.base_model_name()),
         adapters: registered_adapters,
+        backend: o.backend.clone(),
         max_ctx,
         default_think: !a.has("--no-think"),
         rag: load_rag(a)?,
@@ -1969,7 +2330,7 @@ fn cmd_serve(a: &Args) -> Result<(), String> {
         println!("[moe serve] chat_template={}", d.as_str());
     }
     let addr = format!("{}:{}", a.get("--host").unwrap_or_else(|| "127.0.0.1".into()), a.num("--port", 8080u16)?);
-    if is_deepseek_dir(&o.model) {
+    if is_deepseek_dir(&o.model) || is_gemma_dir(&o.model) {
         let engine = start_deepseek_serve_engine(a)?;
         return serve::serve_deepseek_engine(&addr, engine);
     }

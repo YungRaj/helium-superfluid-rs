@@ -2,7 +2,7 @@
 //! Maps Llama / Qwen2 / Qwen2.5 / Qwen3 / Gemma / Gemma2 / SmolLM2 into `helium_core::Transformer`,
 //! supporting both single-file `model.safetensors` and sharded `model.safetensors.index.json` directories.
 
-use crate::config::{ActFn, ModelConfig, RopeScaling};
+use crate::config::{ActFn, GemmaExtraConfig, ModelConfig, RopeScaling};
 use crate::json::{parse_json, JsonValue};
 use crate::model::Transformer;
 use std::collections::HashMap;
@@ -132,16 +132,30 @@ fn read_tensor_f32(
     }
 }
 
-/// Parse a HuggingFace `config.json` (Qwen2/2.5/3, Gemma/2, Llama) into `ModelConfig`.
+/// Parse a HuggingFace `config.json` (Qwen2/2.5/3, Gemma 1/2/3/4, Llama) into `ModelConfig`.
 pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
     let text = fs::read_to_string(config_json_path).map_err(|e| e.to_string())?;
-    let root = parse_json(&text)?;
-    let model_type = root
+    let top_root = parse_json(&text)?;
+    let top_mt = top_root
         .get("model_type")
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_lowercase();
+    let root = if let Some(tc) = top_root.get("text_config").filter(|v| v.as_obj().is_some()) {
+        tc
+    } else {
+        &top_root
+    };
+    let model_type = root
+        .get("model_type")
+        .and_then(JsonValue::as_str)
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(top_mt);
     let is_gemma = model_type.starts_with("gemma");
+    let is_gemma2 = model_type == "gemma2";
+    let is_gemma3 = model_type == "gemma3" || model_type == "gemma3_text";
+    let is_gemma4 = model_type == "gemma4" || model_type == "gemma4_text";
 
     let vocab_size = root.get("vocab_size").and_then(JsonValue::as_usize).ok_or("Missing vocab_size")?;
     let dim = root.get("hidden_size").and_then(JsonValue::as_usize).ok_or("Missing hidden_size")?;
@@ -266,6 +280,52 @@ pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
         .map(ActFn::from_str_name)
         .unwrap_or(if is_gemma { ActFn::GeluTanh } else { ActFn::Silu });
 
+    let gemma = if is_gemma2 || is_gemma3 || is_gemma4 {
+        let query_pre_attn_scalar = root
+            .get("query_pre_attn_scalar")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32);
+        let attn_scale = if is_gemma4 {
+            Some(1.0f32)
+        } else {
+            query_pre_attn_scalar.map(|s| 1.0 / s.sqrt())
+        };
+        let attn_logit_softcapping = root
+            .get("attn_logit_softcapping")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .filter(|&v| v > 0.0);
+        let final_logit_softcapping = root
+            .get("final_logit_softcapping")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .filter(|&v| v > 0.0);
+        let sliding_window = root
+            .get("sliding_window")
+            .and_then(JsonValue::as_usize)
+            .filter(|&w| w > 0);
+        let sliding_window_pattern = root
+            .get("sliding_window_pattern")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(if is_gemma2 { 2 } else if is_gemma3 { 6 } else { 0 });
+        let rope_local_theta = root
+            .get("rope_local_base_freq")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32);
+        Some(GemmaExtraConfig {
+            post_norms: true,
+            attn_scale,
+            attn_logit_softcapping,
+            final_logit_softcapping,
+            sliding_window,
+            sliding_window_pattern,
+            rope_local_theta,
+            norm_add_one: !is_gemma4,
+        })
+    } else {
+        None
+    };
+
     Ok(ModelConfig {
         vocab_size,
         dim,
@@ -278,13 +338,14 @@ pub fn load_hf_config(config_json_path: &Path) -> Result<ModelConfig, String> {
         rope_theta,
         rope_scaling,
         rms_norm_eps,
-        qk_norm: model_type == "qwen3",
+        qk_norm: model_type == "qwen3" || is_gemma3 || is_gemma4,
         tie_word_embeddings,
         n_experts: 1,
         n_experts_per_tok: 1,
         qkv_bias,
         act_fn,
         embed_scale: is_gemma,
+        gemma,
     })
 }
 
@@ -313,19 +374,40 @@ pub fn load_safetensors_shards(
     }
 
     let has_key = |k: &str| shards.iter().any(|(_, _, m)| m.contains_key(k));
+    let pfx = if has_key("model.language_model.embed_tokens.weight") {
+        "model.language_model."
+    } else if has_key("language_model.model.embed_tokens.weight") {
+        "language_model.model."
+    } else {
+        "model."
+    };
 
-    // Auto-detect QK-Norm, QKV-bias, and tied embeddings from tensor presence
-    if has_key("model.layers.0.self_attn.q_norm.weight") {
+    // Auto-detect QK-Norm, QKV-bias, post-norms, and tied embeddings from tensor presence
+    if has_key(&format!("{pfx}layers.0.self_attn.q_norm.weight")) {
         config.qk_norm = true;
     }
-    if has_key("model.layers.0.self_attn.q_proj.bias") {
+    if has_key(&format!("{pfx}layers.0.self_attn.q_proj.bias")) {
         config.qkv_bias = true;
     }
-    if !has_key("lm_head.weight") {
+    if has_key(&format!("{pfx}layers.0.pre_feedforward_layernorm.weight"))
+        && has_key(&format!("{pfx}layers.0.post_feedforward_layernorm.weight"))
+    {
+        if let Some(ref mut g) = config.gemma {
+            g.post_norms = true;
+        } else {
+            config.gemma = Some(GemmaExtraConfig {
+                post_norms: true,
+                norm_add_one: config.embed_scale,
+                ..Default::default()
+            });
+        }
+    }
+    if !has_key("lm_head.weight") && !has_key("language_model.lm_head.weight") {
         config.tie_word_embeddings = true;
     }
 
-    let is_gemma = config.embed_scale;
+    let add_one = config.gemma_norm_add_one();
+    let has_post = config.gemma_post_norms();
     let mut model = Transformer::new(config.clone(), 42)?;
 
     let mut fetch = |name: &str| -> Result<Option<(Vec<usize>, Vec<f32>)>, String> {
@@ -338,23 +420,23 @@ pub fn load_safetensors_shards(
         Ok(None)
     };
 
-    if let Some((_, data)) = fetch("model.embed_tokens.weight")? {
+    if let Some((_, data)) = fetch(&format!("{pfx}embed_tokens.weight"))? {
         model.tok_embeddings.data = data;
     }
-    if let Some((_, mut data)) = fetch("model.norm.weight")? {
-        adjust_gemma_norm(&mut data, is_gemma);
+    if let Some((_, mut data)) = fetch(&format!("{pfx}norm.weight"))? {
+        adjust_gemma_norm(&mut data, add_one);
         model.norm.data = data;
     }
     if let Some(head) = &mut model.lm_head {
-        if let Some((_, data)) = fetch("lm_head.weight")? {
+        if let Some((_, data)) = fetch("lm_head.weight")?.or(fetch("language_model.lm_head.weight")?) {
             head.data = data;
         }
     }
 
     for (i, l) in model.layers.iter_mut().enumerate() {
-        let p = format!("model.layers.{i}");
+        let p = format!("{pfx}layers.{i}");
         if let Some((_, mut data)) = fetch(&format!("{p}.input_layernorm.weight"))? {
-            adjust_gemma_norm(&mut data, is_gemma);
+            adjust_gemma_norm(&mut data, add_one);
             l.attn_norm.data = data;
         }
         if let Some((_, data)) = fetch(&format!("{p}.self_attn.q_proj.weight"))? {
@@ -380,21 +462,38 @@ pub fn load_safetensors_shards(
         }
         if let Some(qn) = &mut l.q_norm {
             if let Some((_, mut data)) = fetch(&format!("{p}.self_attn.q_norm.weight"))? {
-                adjust_gemma_norm(&mut data, is_gemma);
+                adjust_gemma_norm(&mut data, add_one);
                 qn.data = data;
             }
         }
         if let Some(kn) = &mut l.k_norm {
             if let Some((_, mut data)) = fetch(&format!("{p}.self_attn.k_norm.weight"))? {
-                adjust_gemma_norm(&mut data, is_gemma);
+                adjust_gemma_norm(&mut data, add_one);
                 kn.data = data;
             }
         }
-        if let Some((_, mut data)) = fetch(&format!("{p}.post_attention_layernorm.weight"))? {
-            adjust_gemma_norm(&mut data, is_gemma);
+        if has_post {
+            if let Some(pan) = &mut l.post_attn_norm {
+                if let Some((_, mut data)) = fetch(&format!("{p}.post_attention_layernorm.weight"))? {
+                    adjust_gemma_norm(&mut data, add_one);
+                    pan.data = data;
+                }
+            }
+            if let Some((_, mut data)) = fetch(&format!("{p}.pre_feedforward_layernorm.weight"))? {
+                adjust_gemma_norm(&mut data, add_one);
+                l.ffn_norm.data = data;
+            }
+            if let Some(pfn) = &mut l.post_ffn_norm {
+                if let Some((_, mut data)) = fetch(&format!("{p}.post_feedforward_layernorm.weight"))? {
+                    adjust_gemma_norm(&mut data, add_one);
+                    pfn.data = data;
+                }
+            }
+        } else if let Some((_, mut data)) = fetch(&format!("{p}.post_attention_layernorm.weight"))? {
+            adjust_gemma_norm(&mut data, add_one);
             l.ffn_norm.data = data;
         } else if let Some((_, mut data)) = fetch(&format!("{p}.pre_feedforward_layernorm.weight"))? {
-            adjust_gemma_norm(&mut data, is_gemma);
+            adjust_gemma_norm(&mut data, add_one);
             l.ffn_norm.data = data;
         }
         if let Some((_, data)) = fetch(&format!("{p}.mlp.gate_proj.weight"))? {
@@ -498,7 +597,16 @@ pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<()
     fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let cfg = &model.config;
     let is_gemma = cfg.embed_scale;
-    let (arch, model_type, hidden_act) = if is_gemma {
+    let add_one = cfg.gemma_norm_add_one();
+    let (arch, model_type, hidden_act) = if let Some(ref g) = cfg.gemma {
+        if cfg.qk_norm && !g.norm_add_one {
+            ("Gemma4ForCausalLM", "gemma4_text", "gelu_pytorch_tanh")
+        } else if cfg.qk_norm {
+            ("Gemma3ForCausalLM", "gemma3_text", "gelu_pytorch_tanh")
+        } else {
+            ("Gemma2ForCausalLM", "gemma2", "gelu_pytorch_tanh")
+        }
+    } else if is_gemma {
         ("GemmaForCausalLM", "gemma", "gelu_pytorch_tanh")
     } else if cfg.qkv_bias {
         ("Qwen2ForCausalLM", "qwen2", "silu")
@@ -507,6 +615,31 @@ pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<()
     } else {
         ("LlamaForCausalLM", "llama", "silu")
     };
+
+    let mut gemma_fields = String::new();
+    if let Some(ref g) = cfg.gemma {
+        if let Some(sc) = g.attn_scale {
+            if sc > 0.0 && model_type != "gemma4_text" {
+                let qpas = 1.0 / (sc * sc);
+                gemma_fields.push_str(&format!("  \"query_pre_attn_scalar\": {qpas},\n"));
+            }
+        }
+        if let Some(cap) = g.attn_logit_softcapping {
+            gemma_fields.push_str(&format!("  \"attn_logit_softcapping\": {cap},\n"));
+        }
+        if let Some(cap) = g.final_logit_softcapping {
+            gemma_fields.push_str(&format!("  \"final_logit_softcapping\": {cap},\n"));
+        }
+        if let Some(w) = g.sliding_window {
+            gemma_fields.push_str(&format!("  \"sliding_window\": {w},\n"));
+        }
+        if g.sliding_window_pattern > 0 {
+            gemma_fields.push_str(&format!("  \"sliding_window_pattern\": {},\n", g.sliding_window_pattern));
+        }
+        if let Some(lt) = g.rope_local_theta {
+            gemma_fields.push_str(&format!("  \"rope_local_base_freq\": {lt},\n"));
+        }
+    }
 
     let rope_scaling_json = match &cfg.rope_scaling {
         RopeScaling::Default | RopeScaling::Custom { .. } => String::new(),
@@ -533,7 +666,7 @@ pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<()
     };
 
     let cfg_json = format!(
-        "{{\n  \"architectures\": [\"{arch}\"],\n  \"model_type\": \"{model_type}\",\n  \"vocab_size\": {},\n  \"hidden_size\": {},\n  \"intermediate_size\": {},\n  \"num_hidden_layers\": {},\n  \"num_attention_heads\": {},\n  \"num_key_value_heads\": {},\n  \"head_dim\": {},\n  \"max_position_embeddings\": {},\n  \"rope_theta\": {},\n{rope_scaling_json}  \"rms_norm_eps\": {},\n  \"tie_word_embeddings\": {},\n  \"attention_bias\": {},\n  \"hidden_act\": \"{hidden_act}\",\n  \"torch_dtype\": \"{}\"\n}}\n",
+        "{{\n  \"architectures\": [\"{arch}\"],\n  \"model_type\": \"{model_type}\",\n  \"vocab_size\": {},\n  \"hidden_size\": {},\n  \"intermediate_size\": {},\n  \"num_hidden_layers\": {},\n  \"num_attention_heads\": {},\n  \"num_key_value_heads\": {},\n  \"head_dim\": {},\n  \"max_position_embeddings\": {},\n  \"rope_theta\": {},\n{rope_scaling_json}{gemma_fields}  \"rms_norm_eps\": {},\n  \"tie_word_embeddings\": {},\n  \"attention_bias\": {},\n  \"hidden_act\": \"{hidden_act}\",\n  \"torch_dtype\": \"{}\"\n}}\n",
         cfg.vocab_size,
         cfg.dim,
         cfg.hidden_dim,
@@ -553,7 +686,7 @@ pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<()
     // Collect named tensors in deterministic order (is_norm_for_gemma flag)
     let mut entries: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     let norm_export = |data: &[f32]| -> Vec<f32> {
-        if is_gemma {
+        if add_one {
             data.iter().map(|&w| w - 1.0).collect()
         } else {
             data.to_vec()
@@ -587,10 +720,18 @@ pub fn save_hf_dir(dir: &Path, model: &Transformer, use_bf16: bool) -> Result<()
         if let Some(kn) = &l.k_norm {
             entries.push((format!("{p}.self_attn.k_norm.weight"), kn.shape.clone(), norm_export(&kn.data)));
         }
-        entries.push((format!("{p}.post_attention_layernorm.weight"), l.ffn_norm.shape.clone(), norm_export(&l.ffn_norm.data)));
+        if let Some(pan) = &l.post_attn_norm {
+            entries.push((format!("{p}.post_attention_layernorm.weight"), pan.shape.clone(), norm_export(&pan.data)));
+            entries.push((format!("{p}.pre_feedforward_layernorm.weight"), l.ffn_norm.shape.clone(), norm_export(&l.ffn_norm.data)));
+        } else {
+            entries.push((format!("{p}.post_attention_layernorm.weight"), l.ffn_norm.shape.clone(), norm_export(&l.ffn_norm.data)));
+        }
         entries.push((format!("{p}.mlp.gate_proj.weight"), l.w_gate.shape.clone(), l.w_gate.data.clone()));
         entries.push((format!("{p}.mlp.up_proj.weight"), l.w_up.shape.clone(), l.w_up.data.clone()));
         entries.push((format!("{p}.mlp.down_proj.weight"), l.w_down.shape.clone(), l.w_down.data.clone()));
+        if let Some(pfn) = &l.post_ffn_norm {
+            entries.push((format!("{p}.post_feedforward_layernorm.weight"), pfn.shape.clone(), norm_export(&pfn.data)));
+        }
     }
     entries.push(("model.norm.weight".into(), model.norm.shape.clone(), norm_export(&model.norm.data)));
     if let Some(head) = &model.lm_head {

@@ -136,6 +136,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg.clone(), 123).unwrap();
         let tokens = [1, 5, 12, 7, 3, 9];
@@ -207,6 +208,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 99).unwrap();
         let prompt = [2, 8, 15, 4];
@@ -251,6 +253,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 77).unwrap();
         assert!(model.layers[0].moe.is_some());
@@ -321,6 +324,7 @@ mod tests {
             qkv_bias: true,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut qwen = Transformer::new(qwen_cfg.clone(), 314).unwrap();
         qwen.layers[0].bq.as_mut().unwrap().data[0] = 0.15;
@@ -362,6 +366,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::GeluTanh,
             embed_scale: true,
+            gemma: None,
         };
         let mut gemma = Transformer::new(gemma_cfg.clone(), 271).unwrap();
         let mut g_grads = gemma.alloc_grads();
@@ -405,6 +410,144 @@ mod tests {
         let lb = reloaded.forward_infer(&[1, 4, 9], &mut kv_b).unwrap();
         for (a, b) in la.iter().zip(lb.iter()) {
             assert!((a - b).abs() < 1e-4, "HF roundtrip mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn test_gemma2_and_gemma3_dense_grads_hf_and_gguf_roundtrip() {
+        use config::GemmaExtraConfig;
+        let g2_cfg = ModelConfig {
+            vocab_size: 48,
+            dim: 32,
+            hidden_dim: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rope_scaling: RopeScaling::Default,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::GeluTanh,
+            embed_scale: true,
+            gemma: Some(GemmaExtraConfig {
+                post_norms: true,
+                attn_scale: Some(1.0 / (16.0f32).sqrt()),
+                attn_logit_softcapping: Some(50.0),
+                final_logit_softcapping: Some(30.0),
+                sliding_window: Some(3),
+                sliding_window_pattern: 2,
+                rope_local_theta: None,
+                norm_add_one: true,
+            }),
+        };
+        let mut g2 = Transformer::new(g2_cfg.clone(), 91).unwrap();
+        // Perturb post-norms slightly so grads are nontrivial
+        for l in &mut g2.layers {
+            for (i, w) in l.post_attn_norm.as_mut().unwrap().data.iter_mut().enumerate() {
+                *w = 1.0 + 0.05 * ((i % 5) as f32 - 2.0);
+            }
+            for (i, w) in l.post_ffn_norm.as_mut().unwrap().data.iter_mut().enumerate() {
+                *w = 1.0 - 0.04 * ((i % 7) as f32 - 3.0);
+            }
+        }
+        let tokens = vec![1i32, 5, 9, 13, 21];
+        let targets = vec![5i32, 9, 13, 21, 3];
+        let mut grads = g2.alloc_grads();
+        let (loss_a, _) = g2.forward_backward(&tokens, &targets, 1, 5, -100, &mut grads);
+        let mut grads_ckpt = g2.alloc_grads();
+        let (loss_b, _) = g2.forward_backward_checkpointed(&tokens, &targets, 1, 5, -100, &mut grads_ckpt);
+        assert!((loss_a - loss_b).abs() < 1e-5);
+        for (ga, gb) in grads.iter().zip(grads_ckpt.iter()) {
+            for (&a, &b) in ga.data.iter().zip(gb.data.iter()) {
+                assert!((a - b).abs() < 1e-4, "checkpointed grad mismatch: {a} vs {b}");
+            }
+        }
+        // Finite-diff check on post_attn_norm, post_ffn_norm, and wq
+        let p0 = layer_param_indices(&g2_cfg, 0);
+        let eps = 1e-3f32;
+        for &(pidx, label) in &[
+            (p0.post_attn_norm.unwrap(), "post_attn_norm"),
+            (p0.post_ffn_norm.unwrap(), "post_ffn_norm"),
+            (p0.wq, "wq"),
+        ] {
+            let orig = g2.params()[pidx].data[0];
+            g2.params_mut()[pidx].data[0] = orig + eps;
+            let (lp, _) = g2.forward_loss(&tokens, &targets, 1, 5, -100);
+            g2.params_mut()[pidx].data[0] = orig - eps;
+            let (lm, _) = g2.forward_loss(&tokens, &targets, 1, 5, -100);
+            g2.params_mut()[pidx].data[0] = orig;
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = grads[pidx].data[0];
+            assert!((num - ana).abs() < 5e-2, "gemma2 {label} num={num} vs ana={ana}");
+        }
+
+        // HF safetensors + GGUF (F32 & Q8_0 quantized) roundtrip parity for Gemma 2
+        let hf_dir = std::env::temp_dir().join("helium_test_gemma2_hf");
+        let gguf_path = std::env::temp_dir().join("helium_test_gemma2.gguf");
+        let _ = std::fs::remove_dir_all(&hf_dir);
+        let _ = std::fs::remove_file(&gguf_path);
+        safetensors::save_hf_dir(&hf_dir, &g2, false).unwrap();
+        let g2_hf = safetensors::load_hf_dir(&hf_dir).unwrap();
+        gguf::export_gguf(&gguf_path, &g2, None, gguf::GgufQuant::F32, Some("gemma2-test")).unwrap();
+        let (g2_gguf, _) = gguf::load_gguf(&gguf_path).unwrap();
+        let (g2_qgguf, _) = gguf::load_gguf_quantized(&gguf_path).unwrap();
+        let _ = std::fs::remove_dir_all(&hf_dir);
+        let _ = std::fs::remove_file(&gguf_path);
+
+        let mut kv_ref = KvCache::new(&g2.config);
+        let mut kv_hf = KvCache::new(&g2_hf.config);
+        let mut kv_gg = KvCache::new(&g2_gguf.config);
+        let mut kv_qg = KvCache::new(&g2_qgguf.config);
+        let l_ref = g2.forward_infer(&tokens, &mut kv_ref).unwrap();
+        let l_hf = g2_hf.forward_infer(&tokens, &mut kv_hf).unwrap();
+        let l_gg = g2_gguf.forward_infer(&tokens, &mut kv_gg).unwrap();
+        let l_qg = g2_qgguf.forward_infer(&tokens, &mut kv_qg).unwrap();
+        for i in 0..l_ref.len() {
+            assert!((l_ref[i] - l_hf[i]).abs() < 1e-4, "gemma2 HF mismatch at {i}");
+            assert!((l_ref[i] - l_gg[i]).abs() < 1e-4, "gemma2 GGUF mismatch at {i}");
+            assert!((l_ref[i] - l_qg[i]).abs() < 1e-4, "gemma2 QGGUF mismatch at {i}");
+        }
+
+        // Gemma 3 (QK-norm + dual local/global RoPE + 4 norms/layer) GGUF & HF roundtrip
+        let mut g3_cfg = ModelConfig::gemma3_small(48);
+        g3_cfg.dim = 32;
+        g3_cfg.hidden_dim = 64;
+        g3_cfg.n_layers = 2;
+        g3_cfg.n_heads = 4;
+        g3_cfg.n_kv_heads = 2;
+        g3_cfg.head_dim = 8;
+        g3_cfg.max_seq_len = 64;
+        if let Some(ref mut g) = g3_cfg.gemma {
+            g.sliding_window = Some(3);
+            g.sliding_window_pattern = 2;
+        }
+        let g3 = Transformer::new(g3_cfg, 103).unwrap();
+        let hf3 = std::env::temp_dir().join("helium_test_gemma3_hf");
+        let gg3 = std::env::temp_dir().join("helium_test_gemma3.gguf");
+        let _ = std::fs::remove_dir_all(&hf3);
+        let _ = std::fs::remove_file(&gg3);
+        safetensors::save_hf_dir(&hf3, &g3, false).unwrap();
+        let g3_hf = safetensors::load_hf_dir(&hf3).unwrap();
+        gguf::export_gguf(&gg3, &g3, None, gguf::GgufQuant::F32, Some("gemma3-test")).unwrap();
+        let (g3_qg, _) = gguf::load_gguf_quantized(&gg3).unwrap();
+        let _ = std::fs::remove_dir_all(&hf3);
+        let _ = std::fs::remove_file(&gg3);
+
+        let mut kv3a = KvCache::new(&g3.config);
+        let mut kv3b = KvCache::new(&g3_hf.config);
+        let mut kv3c = KvCache::new(&g3_qg.config);
+        let l3a = g3.forward_infer(&tokens, &mut kv3a).unwrap();
+        let l3b = g3_hf.forward_infer(&tokens, &mut kv3b).unwrap();
+        let l3c = g3_qg.forward_infer(&tokens, &mut kv3c).unwrap();
+        for i in 0..l3a.len() {
+            assert!((l3a[i] - l3b[i]).abs() < 1e-4, "gemma3 HF mismatch at {i}");
+            assert!((l3a[i] - l3c[i]).abs() < 1e-4, "gemma3 QGGUF mismatch at {i}");
         }
     }
 
@@ -482,6 +625,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 2026).unwrap();
         let q8 = QuantizedTransformer::from_transformer(&model);
@@ -660,6 +804,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg, 42).unwrap();
 
@@ -794,6 +939,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg, 88).unwrap();
         let opt_cfg = AdamWConfig {
@@ -958,6 +1104,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg.clone(), 314).unwrap();
         let tokens = [1, 5, 12, 7, 3, 9, 14, 2];
@@ -1032,6 +1179,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut model = Transformer::new(cfg.clone(), 777).unwrap();
 
@@ -1144,6 +1292,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let model = Transformer::new(cfg.clone(), 42).unwrap();
         let q8 = QuantizedTransformer::from_transformer(&model);

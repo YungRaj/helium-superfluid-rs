@@ -832,6 +832,96 @@ impl Backend for CudaBackend {
             "hsf_mxfp4_moe_down_reduce_decode",
         ))
     }
+    fn gemma_geglu_fwd(&self, g: DPtr, u: DPtr, out: DPtr, n: usize) -> BResult {
+        if n == 0 { return Ok(()); }
+        self.t("hsf_gemma_geglu_fwd", || rc(
+            unsafe { hk::hsf_gemma_geglu_fwd(p(g), p(u), p(out), n as i64) },
+            "hsf_gemma_geglu_fwd",
+        ))
+    }
+    fn gemma_geglu_bwd(&self, dact: DPtr, g: DPtr, u: DPtr, dg: DPtr, du: DPtr, n: usize) -> BResult {
+        if n == 0 { return Ok(()); }
+        self.t("hsf_gemma_geglu_bwd", || rc(
+            unsafe { hk::hsf_gemma_geglu_bwd(p(dact), p(g), p(u), p(dg), p(du), n as i64) },
+            "hsf_gemma_geglu_bwd",
+        ))
+    }
+    fn gemma_softcap_fwd(&self, x: DPtr, n: usize, cap: f32) -> BResult {
+        if n == 0 { return Ok(()); }
+        self.t("hsf_gemma_softcap_fwd", || rc(
+            unsafe { hk::hsf_gemma_softcap_fwd(p(x), n as i64, cap) },
+            "hsf_gemma_softcap_fwd",
+        ))
+    }
+    fn gemma_softcap_bwd(&self, pre_cap: DPtr, dy: DPtr, dx: DPtr, n: usize, cap: f32) -> BResult {
+        if n == 0 { return Ok(()); }
+        self.t("hsf_gemma_softcap_bwd", || rc(
+            unsafe { hk::hsf_gemma_softcap_bwd(p(pre_cap), p(dy), p(dx), n as i64, cap) },
+            "hsf_gemma_softcap_bwd",
+        ))
+    }
+    fn gemma_attn_fwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse_out: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize,
+        scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        if n_q == 0 { return Ok(()); }
+        self.t("hsf_gemma_attn_fwd", || rc(
+            unsafe {
+                hk::hsf_gemma_attn_fwd(
+                    p(q), p(k), p(v), p(out), p(lse_out),
+                    i(n_q, "n_q")?, i(total_kv, "total_kv")?, i(start_pos, "start_pos")?,
+                    i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?, i(head_dim, "head_dim")?,
+                    scale, i(sliding_window, "sliding_window")?, softcap,
+                )
+            },
+            "hsf_gemma_attn_fwd",
+        ))
+    }
+    fn gemma_attn_bwd(
+        &self, q: DPtr, k: DPtr, v: DPtr, out: DPtr, lse: DPtr, dout: DPtr,
+        dq: DPtr, dk: DPtr, dv: DPtr,
+        n_q: usize, total_kv: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize,
+        scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        if n_q == 0 { return Ok(()); }
+        self.t("hsf_gemma_attn_bwd", || rc(
+            unsafe {
+                hk::hsf_gemma_attn_bwd(
+                    p(q), p(k), p(v), p(out), p(lse), p(dout), p(dq), p(dk), p(dv),
+                    i(n_q, "n_q")?, i(total_kv, "total_kv")?, i(start_pos, "start_pos")?,
+                    i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?, i(head_dim, "head_dim")?,
+                    scale, i(sliding_window, "sliding_window")?, softcap,
+                )
+            },
+            "hsf_gemma_attn_bwd",
+        ))
+    }
+    fn gemma_rmsnorm_add_fwd(
+        &self, x: DPtr, w: DPtr, residual: DPtr, rows: usize, dim: usize, eps: f32, post_scale: f32,
+    ) -> BResult {
+        if rows == 0 { return Ok(()); }
+        self.t("hsf_gemma_rmsnorm_add", || rc(
+            unsafe {
+                hk::hsf_gemma_rmsnorm_add_fwd(p(x), p(w), p(residual), i(rows, "rows")?, i(dim, "dim")?, eps, post_scale)
+            },
+            "hsf_gemma_rmsnorm_add_fwd",
+        ))
+    }
+    fn mxfp4_gate_up_geglu_fwd(
+        &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
+        out: DPtr, n: usize, k: usize,
+    ) -> BResult {
+        if n == 0 { return Ok(()); }
+        self.t("mxfp4_gate_up_geglu", || rc(
+            unsafe {
+                hk::hsf_mxfp4_gate_up_geglu_fwd(
+                    p(x), p(gate_codes), p(gate_scales), p(up_codes), p(up_scales), p(out), i(n, "n")?, i(k, "k")?,
+                )
+            },
+            "hsf_mxfp4_gate_up_geglu_fwd",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

@@ -57,7 +57,28 @@ pub enum RopeScaling {
     },
 }
 
-/// Decoder-only Transformer architecture configuration (supports Helium, Llama, Qwen2/2.5/3, Gemma/2).
+/// Optional Gemma 2 / Gemma 3 / Gemma 4 dense architectural extensions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GemmaExtraConfig {
+    /// Post-attention & post-FFN RMSNorms (`post_attention_layernorm` + `pre/post_feedforward_layernorm`).
+    pub post_norms: bool,
+    /// Explicit attention scale override (`query_pre_attn_scalar^(-0.5)` for Gemma 2/3, `1.0` for Gemma 4).
+    pub attn_scale: Option<f32>,
+    /// Attention logit softcapping (`50.0` for Gemma 2).
+    pub attn_logit_softcapping: Option<f32>,
+    /// Final logit softcapping (`30.0` for Gemma 2 / Gemma 4).
+    pub final_logit_softcapping: Option<f32>,
+    /// Sliding window size on local attention layers (Gemma 2 / Gemma 3 / Gemma 4).
+    pub sliding_window: Option<usize>,
+    /// Interleaving pattern: layer `i` is full/global iff `(i + 1) % pattern == 0` (Gemma 2: `2`, Gemma 3: `6`; `0` = all full).
+    pub sliding_window_pattern: usize,
+    /// Local RoPE base theta on sliding layers (Gemma 3: `10_000.0` vs global `1_000_000.0`).
+    pub rope_local_theta: Option<f32>,
+    /// Whether HF safetensors norm weights are stored as deltas from `1.0` (`true` for Gemma 1/2/3, `false` for Gemma 4).
+    pub norm_add_one: bool,
+}
+
+/// Decoder-only Transformer architecture configuration (supports Helium, Llama, Qwen2/2.5/3, Gemma 1/2/3/4).
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     /// Token vocabulary size.
@@ -96,6 +117,8 @@ pub struct ModelConfig {
     pub act_fn: ActFn,
     /// Scale input token embeddings by `sqrt(dim)` (enabled in Gemma family).
     pub embed_scale: bool,
+    /// Optional Gemma 2 / 3 / 4 architectural extensions (post-norms, softcapping, sliding window, local RoPE).
+    pub gemma: Option<GemmaExtraConfig>,
 }
 
 impl Default for ModelConfig {
@@ -127,6 +150,7 @@ impl ModelConfig {
             act_fn: ActFn::Silu,
             embed_scale: false,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
         }
     }
 
@@ -152,6 +176,7 @@ impl ModelConfig {
             act_fn: ActFn::Silu,
             embed_scale: false,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
         }
     }
 
@@ -177,6 +202,7 @@ impl ModelConfig {
             act_fn: ActFn::Silu,
             embed_scale: false,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
         }
     }
 
@@ -202,6 +228,7 @@ impl ModelConfig {
             act_fn: ActFn::Silu,
             embed_scale: false,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
         }
     }
 
@@ -227,6 +254,7 @@ impl ModelConfig {
             act_fn: ActFn::Silu,
             embed_scale: false,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
         }
     }
 
@@ -252,6 +280,75 @@ impl ModelConfig {
             act_fn: ActFn::GeluTanh,
             embed_scale: true,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
+        }
+    }
+
+    /// Gemma-2-style small preset (4 norms/layer, alternating sliding window, attn + final softcap).
+    pub fn gemma2_small(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            dim: 512,
+            hidden_dim: 2048,
+            n_layers: 8,
+            n_heads: 8,
+            n_kv_heads: 4,
+            head_dim: 64,
+            max_seq_len: 4096,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: false,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::GeluTanh,
+            embed_scale: true,
+            rope_scaling: RopeScaling::Default,
+            gemma: Some(GemmaExtraConfig {
+                post_norms: true,
+                attn_scale: Some(1.0 / (64.0f32).sqrt()),
+                attn_logit_softcapping: Some(50.0),
+                final_logit_softcapping: Some(30.0),
+                sliding_window: Some(1024),
+                sliding_window_pattern: 2,
+                rope_local_theta: None,
+                norm_add_one: true,
+            }),
+        }
+    }
+
+    /// Gemma-3-style small preset (4 norms/layer, QK-Norm, 5:1 sliding/global attention, dual local/global RoPE).
+    pub fn gemma3_small(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            dim: 512,
+            hidden_dim: 2048,
+            n_layers: 12,
+            n_heads: 8,
+            n_kv_heads: 4,
+            head_dim: 64,
+            max_seq_len: 8192,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            qk_norm: true,
+            tie_word_embeddings: true,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::GeluTanh,
+            embed_scale: true,
+            rope_scaling: RopeScaling::Default,
+            gemma: Some(GemmaExtraConfig {
+                post_norms: true,
+                attn_scale: Some(1.0 / (64.0f32).sqrt()),
+                attn_logit_softcapping: None,
+                final_logit_softcapping: None,
+                sliding_window: Some(512),
+                sliding_window_pattern: 6,
+                rope_local_theta: Some(10_000.0),
+                norm_add_one: true,
+            }),
         }
     }
 
@@ -277,6 +374,7 @@ impl ModelConfig {
             act_fn: ActFn::Silu,
             embed_scale: false,
             rope_scaling: RopeScaling::Default,
+            gemma: None,
         }
     }
 
@@ -286,8 +384,66 @@ impl ModelConfig {
         self.n_experts <= 1
             && self.act_fn == ActFn::Silu
             && !self.embed_scale
+            && self.gemma.is_none()
             && self.head_dim <= 256
             && self.rope_scaling == RopeScaling::Default
+    }
+
+    /// Whether layers include post-attention and post-FFN RMSNorms (Gemma 2/3/4).
+    pub fn gemma_post_norms(&self) -> bool {
+        self.gemma.as_ref().is_some_and(|g| g.post_norms)
+    }
+
+    /// Whether HF safetensors RMSNorm weights use the Gemma 1/2/3 `+1.0` offset convention.
+    pub fn gemma_norm_add_one(&self) -> bool {
+        match &self.gemma {
+            Some(g) => g.norm_add_one,
+            None => self.embed_scale,
+        }
+    }
+
+    /// Whether `layer_idx` uses sliding-window local attention.
+    pub fn gemma_is_sliding(&self, layer_idx: usize) -> bool {
+        let Some(g) = &self.gemma else { return false };
+        let Some(w) = g.sliding_window else { return false };
+        if w == 0 || g.sliding_window_pattern == 0 {
+            return false;
+        }
+        (layer_idx + 1) % g.sliding_window_pattern != 0
+    }
+
+    /// Sliding window size (`0` = full causal attention) for `layer_idx`.
+    pub fn layer_sliding_window(&self, layer_idx: usize) -> usize {
+        if self.gemma_is_sliding(layer_idx) {
+            self.gemma.as_ref().and_then(|g| g.sliding_window).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// RoPE base theta for `layer_idx` (local theta on sliding layers if configured).
+    pub fn layer_rope_theta(&self, layer_idx: usize) -> f32 {
+        if self.gemma_is_sliding(layer_idx) {
+            if let Some(lt) = self.gemma.as_ref().and_then(|g| g.rope_local_theta) {
+                return lt;
+            }
+        }
+        self.rope_theta
+    }
+
+    /// Effective attention logit scale (`query_pre_attn_scalar^(-0.5)` when configured, else [`Self::attn_scale`]).
+    pub fn layer_attn_scale(&self) -> f32 {
+        self.gemma.as_ref().and_then(|g| g.attn_scale).unwrap_or_else(|| self.attn_scale())
+    }
+
+    /// Optional attention logit softcap (`50.0` for Gemma 2).
+    pub fn attn_logit_softcapping(&self) -> Option<f32> {
+        self.gemma.as_ref().and_then(|g| g.attn_logit_softcapping).filter(|&v| v > 0.0)
+    }
+
+    /// Optional final LM-head logit softcap (`30.0` for Gemma 2 / Gemma 4).
+    pub fn final_logit_softcapping(&self) -> Option<f32> {
+        self.gemma.as_ref().and_then(|g| g.final_logit_softcapping).filter(|&v| v > 0.0)
     }
 
     /// RoPE inverse frequencies in `f64` (exact HF `transformers` semantics for default, linear, llama3, yarn).
@@ -377,6 +533,9 @@ impl ModelConfig {
         if self.qk_norm {
             count += 2; // q_norm, k_norm
         }
+        if self.gemma_post_norms() {
+            count += 2; // post_attn_norm, post_ffn_norm
+        }
         if self.n_experts > 1 {
             count += 1 + 3 * self.n_experts;
         }
@@ -404,8 +563,10 @@ impl ModelConfig {
             "coder-1b" | "1b" => Ok(Self::coder_1b(vocab_size)),
             "qwen2.5-0.5b" | "qwen-0.5b" => Ok(Self::qwen25_0_5b(vocab_size)),
             "gemma-small" | "gemma" => Ok(Self::gemma_small(vocab_size)),
+            "gemma2-small" | "gemma2" => Ok(Self::gemma2_small(vocab_size)),
+            "gemma3-small" | "gemma3" => Ok(Self::gemma3_small(vocab_size)),
             _ => Err(format!(
-                "Unknown preset '{name}'. Available: nano, small, moe-small, medium, coder-1b, qwen-0.5b, gemma-small"
+                "Unknown preset '{name}'. Available: nano, small, moe-small, medium, coder-1b, qwen-0.5b, gemma-small, gemma2-small, gemma3-small"
             )),
         }
     }
@@ -462,8 +623,32 @@ impl ModelConfig {
                 ",\"rope_scaling_type\":\"yarn\",\"rope_scaling_factor\":{factor},\"rope_scaling_orig_max_pos\":{original_max_position_embeddings},\"rope_scaling_beta_fast\":{beta_fast},\"rope_scaling_beta_slow\":{beta_slow},\"rope_scaling_attn_factor\":{attention_factor}"
             ),
         };
+        let gemma_extra = if let Some(g) = &self.gemma {
+            let mut s = format!(
+                ",\"gemma_post_norms\":{},\"gemma_sliding_pattern\":{},\"gemma_norm_add_one\":{}",
+                g.post_norms, g.sliding_window_pattern, g.norm_add_one
+            );
+            if let Some(v) = g.attn_scale {
+                s.push_str(&format!(",\"gemma_attn_scale\":{v}"));
+            }
+            if let Some(v) = g.attn_logit_softcapping {
+                s.push_str(&format!(",\"gemma_attn_softcap\":{v}"));
+            }
+            if let Some(v) = g.final_logit_softcapping {
+                s.push_str(&format!(",\"gemma_final_softcap\":{v}"));
+            }
+            if let Some(v) = g.sliding_window {
+                s.push_str(&format!(",\"gemma_sliding_window\":{v}"));
+            }
+            if let Some(v) = g.rope_local_theta {
+                s.push_str(&format!(",\"gemma_rope_local_theta\":{v}"));
+            }
+            s
+        } else {
+            String::new()
+        };
         format!(
-            "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{},\"qkv_bias\":{},\"act_fn\":\"{}\",\"embed_scale\":{}{}}}",
+            "{{\"vocab_size\":{},\"dim\":{},\"hidden_dim\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"max_seq_len\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\"qk_norm\":{},\"tie_word_embeddings\":{},\"n_experts\":{},\"n_experts_per_tok\":{},\"qkv_bias\":{},\"act_fn\":\"{}\",\"embed_scale\":{}{}{}}}",
             self.vocab_size,
             self.dim,
             self.hidden_dim,
@@ -482,6 +667,7 @@ impl ModelConfig {
             self.act_fn.as_str(),
             self.embed_scale,
             rs_extra,
+            gemma_extra,
         )
     }
 
@@ -534,6 +720,24 @@ impl ModelConfig {
                 .map(|v| ActFn::from_str_name(&v))
                 .unwrap_or(ActFn::Silu),
             embed_scale: extract(s, "embed_scale").ok().and_then(|v| v.parse().ok()).unwrap_or(false),
+            gemma: if extract(s, "gemma_post_norms").is_ok()
+                || extract(s, "gemma_attn_softcap").is_ok()
+                || extract(s, "gemma_final_softcap").is_ok()
+                || extract(s, "gemma_sliding_window").is_ok()
+            {
+                Some(GemmaExtraConfig {
+                    post_norms: extract(s, "gemma_post_norms").ok().and_then(|v| v.parse().ok()).unwrap_or(false),
+                    attn_scale: extract(s, "gemma_attn_scale").ok().and_then(|v| v.parse().ok()),
+                    attn_logit_softcapping: extract(s, "gemma_attn_softcap").ok().and_then(|v| v.parse().ok()),
+                    final_logit_softcapping: extract(s, "gemma_final_softcap").ok().and_then(|v| v.parse().ok()),
+                    sliding_window: extract(s, "gemma_sliding_window").ok().and_then(|v| v.parse().ok()),
+                    sliding_window_pattern: extract(s, "gemma_sliding_pattern").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                    rope_local_theta: extract(s, "gemma_rope_local_theta").ok().and_then(|v| v.parse().ok()),
+                    norm_add_one: extract(s, "gemma_norm_add_one").ok().and_then(|v| v.parse().ok()).unwrap_or(true),
+                })
+            } else {
+                None
+            },
         })
     }
 }

@@ -1,0 +1,4201 @@
+//! Quantized GPU-resident single-device & multi-GPU GPipe runtime + `.hsfq` converter for Gemma 1 / 2 / 3 / 4.
+//!
+//! Supports NF4, Blackwell MXFP4, BF16, and F32 frozen weights with QLoRA SFT, DPO, GRPO, O(1) GPU KV cache,
+//! LRU prefix KV-cache reuse, multi-LoRA hot-swapping, and streaming HF -> `.hsfq` conversion.
+
+use crate::convert::{Fetcher, StreamOpts, StreamReport};
+use crate::deepseek_gpu::{
+    dlogits_from_dlogp, dpo_pair_loss, logprobs_from_logits, mean_pool_l2_normalize, ranges_from_split,
+    read_hsfq_linear, DeepSeekDpoStats, DeepSeekGrpoSample, DeepSeekGrpoStats, DeepSeekPrefixCacheStats,
+    DevLinear, DevScratch,
+};
+use crate::gemma::{
+    apply_softcap_inplace, detect_gemma_tensor_prefix, gemma4_route_bwd_cpu, gemma4_route_with_probs_cpu,
+    gemma_adam_update_layers, gemma_lora_layers_numel, gemma_lora_layers_zeros_like, load_gemma_lora_file,
+    save_gemma_lora_file, softcap_bwd, GemmaAdamState, GemmaConfig, GemmaKvCache, GemmaLayer, GemmaLoraLayer,
+    GemmaLoraSet, GemmaModel, KvShareMode,
+};
+use crate::gpu::backend::{download, upload, BResult, Backend, DPtr};
+use crate::model::cross_entropy;
+use crate::mxfp4::{MxFp4Tensor, MXFP4_BLOCK};
+use crate::nf4::{Nf4Tensor, NF4_BLOCK};
+use crate::st::{bf16_to_f32, f32_to_bf16, Dtype, StCollection, StFile, StWriter};
+use crate::weights::LinearFormat;
+use helium_core::{Rng, SamplerConfig};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
+use std::path::Path;
+use std::time::Instant;
+
+/// Safetensors metadata format string for Gemma 1/2/3/4 `.hsfq` checkpoints.
+pub const HSFQ_GEMMA_FORMAT: &str = "helium-gemma-hsfq";
+
+const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 32;
+const DEFAULT_PREFIX_CACHE_MB: usize = 256;
+
+/// Fast header-only check: returns `true` if `path` is a Gemma `.hsfq` file.
+pub fn detect_gemma_hsfq(path: &Path) -> bool {
+    let Ok(f) = StFile::open(path) else {
+        return false;
+    };
+    f.metadata.get("format").map(|s| s.as_str()) == Some(HSFQ_GEMMA_FORMAT)
+}
+
+/// Fast header-only check returning `(model_type, GemmaConfig)` if `path` is a Gemma `.hsfq` file.
+pub fn inspect_gemma_hsfq_config(path: &Path) -> Result<GemmaConfig, String> {
+    let f = StFile::open(path)?;
+    if f.metadata.get("format").map(|s| s.as_str()) != Some(HSFQ_GEMMA_FORMAT) {
+        return Err(format!("{}: not a Gemma hsfq file", path.display()));
+    }
+    let json = f.metadata.get("config_json").ok_or("gemma hsfq: missing config_json")?;
+    GemmaConfig::from_json_str(json)
+}
+
+/// Inspect a Gemma `.hsfq` checkpoint: `(config, linear_format, num_tensors, file_bytes)`.
+pub fn inspect_gemma_hsfq_info(path: &Path) -> Result<(GemmaConfig, LinearFormat, usize, u64), String> {
+    let f = StFile::open(path)?;
+    if f.metadata.get("format").map(String::as_str) != Some(HSFQ_GEMMA_FORMAT) {
+        return Err(format!("{}: not a Gemma .hsfq file", path.display()));
+    }
+    let json = f.metadata.get("config_json").ok_or("gemma hsfq: missing config_json")?;
+    let cfg = GemmaConfig::from_json_str(json)?;
+    let fmt = f
+        .metadata
+        .get("linear_format")
+        .and_then(|s| LinearFormat::parse(s).ok())
+        .unwrap_or(LinearFormat::Nf4);
+    let n_tensors = f.tensors.len();
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok((cfg, fmt, n_tensors, file_bytes))
+}
+
+// ================================================================================================
+// .hsfq Conversion (local HF dir & streaming remote Fetcher)
+// ================================================================================================
+
+enum EncodedTensor {
+    F32(Vec<f32>),
+    Bf16(Vec<u16>),
+    Nf4(Vec<u8>, Vec<f32>),
+    MxFp4(Vec<u8>, Vec<u8>),
+}
+
+fn encode_linear(w: &[f32], out: usize, inp: usize, fmt: LinearFormat) -> Result<EncodedTensor, String> {
+    match fmt {
+        LinearFormat::Nf4 if inp > 0 && inp % NF4_BLOCK == 0 && out % NF4_BLOCK == 0 => {
+            let q = Nf4Tensor::quantize(w, out, inp)?;
+            Ok(EncodedTensor::Nf4(q.codes, q.absmax))
+        }
+        LinearFormat::MxFp4 if inp > 0 && inp % MXFP4_BLOCK == 0 && out % MXFP4_BLOCK == 0 => {
+            let q = MxFp4Tensor::quantize(w, out, inp)?;
+            Ok(EncodedTensor::MxFp4(q.codes, q.scales))
+        }
+        LinearFormat::Nf4 | LinearFormat::MxFp4 | LinearFormat::Bf16 => {
+            Ok(EncodedTensor::Bf16(w.iter().map(|&x| f32_to_bf16(x)).collect()))
+        }
+        LinearFormat::F32 => Ok(EncodedTensor::F32(w.to_vec())),
+    }
+}
+
+fn push_linear_plan(plan: &mut Vec<(String, Dtype, Vec<usize>)>, name: &str, out: usize, inp: usize, fmt: LinearFormat) {
+    match fmt {
+        LinearFormat::Nf4 if inp > 0 && inp % NF4_BLOCK == 0 && out % NF4_BLOCK == 0 => {
+            plan.push((format!("{name}.nf4"), Dtype::U8, vec![out, inp / 2]));
+            plan.push((format!("{name}.absmax"), Dtype::F32, vec![out, inp / NF4_BLOCK]));
+        }
+        LinearFormat::MxFp4 if inp > 0 && inp % MXFP4_BLOCK == 0 && out % MXFP4_BLOCK == 0 => {
+            plan.push((format!("{name}.mxfp4"), Dtype::U8, vec![out, inp / 2]));
+            plan.push((format!("{name}.e8m0"), Dtype::U8, vec![out, inp / MXFP4_BLOCK]));
+        }
+        LinearFormat::Nf4 | LinearFormat::MxFp4 | LinearFormat::Bf16 => {
+            plan.push((name.to_string(), Dtype::BF16, vec![out, inp]));
+        }
+        LinearFormat::F32 => {
+            plan.push((name.to_string(), Dtype::F32, vec![out, inp]));
+        }
+    }
+}
+
+fn write_encoded(w: &mut StWriter, name: &str, enc: EncodedTensor) -> Result<(), String> {
+    match enc {
+        EncodedTensor::F32(v) => w.write_f32(name, &v),
+        EncodedTensor::Bf16(v) => w.write_u16(name, &v),
+        EncodedTensor::Nf4(codes, absmax) => {
+            w.write(&format!("{name}.nf4"), &codes)?;
+            w.write_f32(&format!("{name}.absmax"), &absmax)
+        }
+        EncodedTensor::MxFp4(codes, scales) => {
+            w.write(&format!("{name}.mxfp4"), &codes)?;
+            w.write(&format!("{name}.e8m0"), &scales)
+        }
+    }
+}
+
+fn gemma_hsfq_plan(cfg: &GemmaConfig, fmt: LinearFormat, has_separate_lm_head: bool) -> Vec<(String, Dtype, Vec<usize>)> {
+    let mut plan = Vec::new();
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let modes = cfg.kv_sharing_modes();
+    let emb_dt = if fmt == LinearFormat::F32 { Dtype::F32 } else { Dtype::BF16 };
+    plan.push(("model.embed_tokens.weight".into(), emb_dt, vec![cfg.vocab_size, h]));
+    if cfg.hidden_size_per_layer_input > 0 {
+        let pd = cfg.hidden_size_per_layer_input;
+        let lpd = cfg.num_hidden_layers * pd;
+        plan.push(("model.embed_tokens_per_layer.weight".into(), emb_dt, vec![cfg.vocab_size_per_layer_input, lpd]));
+        push_linear_plan(&mut plan, "model.per_layer_model_projection.weight", lpd, h, fmt);
+        plan.push(("model.per_layer_projection_norm.weight".into(), Dtype::F32, vec![pd]));
+    }
+    for li in 0..cfg.num_hidden_layers {
+        let lp = format!("model.layers.{li}");
+        let hd = cfg.layer_head_dim(li);
+        let nkv = cfg.layer_n_kv_heads(li);
+        let is_reuse = modes[li] == KvShareMode::Reuse;
+        let k_eq_v = cfg.layer_k_eq_v(li);
+        let inter = cfg.layer_intermediate_size(li);
+        plan.push((format!("{lp}.input_layernorm.weight"), Dtype::F32, vec![h]));
+        plan.push((format!("{lp}.post_attention_layernorm.weight"), Dtype::F32, vec![h]));
+        if cfg.has_post_norms {
+            plan.push((format!("{lp}.pre_feedforward_layernorm.weight"), Dtype::F32, vec![h]));
+            plan.push((format!("{lp}.post_feedforward_layernorm.weight"), Dtype::F32, vec![h]));
+        }
+        push_linear_plan(&mut plan, &format!("{lp}.self_attn.q_proj.weight"), nh * hd, h, fmt);
+        if !is_reuse {
+            push_linear_plan(&mut plan, &format!("{lp}.self_attn.k_proj.weight"), nkv * hd, h, fmt);
+            if !k_eq_v {
+                push_linear_plan(&mut plan, &format!("{lp}.self_attn.v_proj.weight"), nkv * hd, h, fmt);
+            }
+        }
+        push_linear_plan(&mut plan, &format!("{lp}.self_attn.o_proj.weight"), h, nh * hd, fmt);
+        if cfg.has_qk_norm {
+            plan.push((format!("{lp}.self_attn.q_norm.weight"), Dtype::F32, vec![hd]));
+            if !is_reuse {
+                plan.push((format!("{lp}.self_attn.k_norm.weight"), Dtype::F32, vec![hd]));
+            }
+        }
+        push_linear_plan(&mut plan, &format!("{lp}.mlp.gate_proj.weight"), inter, h, fmt);
+        push_linear_plan(&mut plan, &format!("{lp}.mlp.up_proj.weight"), inter, h, fmt);
+        push_linear_plan(&mut plan, &format!("{lp}.mlp.down_proj.weight"), h, inter, fmt);
+        if cfg.enable_moe_block {
+            let ne = cfg.num_experts;
+            let ei = cfg.moe_intermediate_size;
+            plan.push((format!("{lp}.router.proj.weight"), Dtype::F32, vec![ne, h]));
+            plan.push((format!("{lp}.router.scale"), Dtype::F32, vec![h]));
+            plan.push((format!("{lp}.router.per_expert_scale"), Dtype::F32, vec![ne]));
+            plan.push((format!("{lp}.pre_feedforward_layernorm_2.weight"), Dtype::F32, vec![h]));
+            plan.push((format!("{lp}.post_feedforward_layernorm_1.weight"), Dtype::F32, vec![h]));
+            plan.push((format!("{lp}.post_feedforward_layernorm_2.weight"), Dtype::F32, vec![h]));
+            for e in 0..ne {
+                push_linear_plan(&mut plan, &format!("{lp}.experts.{e}.gate_proj.weight"), ei, h, fmt);
+                push_linear_plan(&mut plan, &format!("{lp}.experts.{e}.up_proj.weight"), ei, h, fmt);
+                push_linear_plan(&mut plan, &format!("{lp}.experts.{e}.down_proj.weight"), h, ei, fmt);
+            }
+        }
+        if cfg.hidden_size_per_layer_input > 0 {
+            let pd = cfg.hidden_size_per_layer_input;
+            push_linear_plan(&mut plan, &format!("{lp}.per_layer_input_gate.weight"), pd, h, fmt);
+            push_linear_plan(&mut plan, &format!("{lp}.per_layer_projection.weight"), h, pd, fmt);
+            plan.push((format!("{lp}.post_per_layer_input_norm.weight"), Dtype::F32, vec![h]));
+        }
+        if cfg.has_layer_scalar {
+            plan.push((format!("{lp}.layer_scalar"), Dtype::F32, vec![1]));
+        }
+    }
+    plan.push(("model.norm.weight".into(), Dtype::F32, vec![h]));
+    if has_separate_lm_head {
+        plan.push(("lm_head.weight".into(), emb_dt, vec![cfg.vocab_size, h]));
+    }
+    plan
+}
+
+/// Convert a local Gemma 1/2/3/4 HuggingFace directory to a single `.hsfq` file (NF4, MXFP4, BF16, or F32).
+pub fn convert_gemma_hf_to_hsfq(model_dir: &Path, out_path: &Path, fmt: LinearFormat) -> Result<u64, String> {
+    let cfg = GemmaConfig::from_file(&model_dir.join("config.json"))?;
+    let col = StCollection::open_dir(model_dir)?;
+    let pfx = detect_gemma_tensor_prefix(|name| col.has(name));
+    let lm_head_src = ["lm_head.weight", "language_model.lm_head.weight"]
+        .iter()
+        .copied()
+        .find(|&n| col.has(n));
+    let has_lm = lm_head_src.is_some() && !cfg.tie_word_embeddings;
+
+    let plan = gemma_hsfq_plan(&cfg, fmt, has_lm);
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), HSFQ_GEMMA_FORMAT.into());
+    meta.insert("version".into(), "1".into());
+    meta.insert("model_type".into(), cfg.model_type.clone());
+    meta.insert("linear_format".into(), fmt.name().into());
+    meta.insert("config_json".into(), cfg.raw_json.clone());
+
+    if let Some(p) = out_path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
+    }
+    let mut w = StWriter::create(out_path, plan, &meta)?;
+
+    let read_f32 = |name: &str| -> Result<Vec<f32>, String> { col.file_of(name)?.read_f32(name) };
+    let write_emb = |w: &mut StWriter, dst: &str, data: &[f32]| -> Result<(), String> {
+        if fmt == LinearFormat::F32 {
+            w.write_f32(dst, data)
+        } else {
+            let u16s: Vec<u16> = data.iter().map(|&x| f32_to_bf16(x)).collect();
+            w.write_u16(dst, &u16s)
+        }
+    };
+    let write_lin = |w: &mut StWriter, src: &str, dst: &str, out: usize, inp: usize| -> Result<(), String> {
+        let data = col.read_f32_linear(src, out, inp)?;
+        write_encoded(w, dst, encode_linear(&data, out, inp, fmt)?)
+    };
+
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let modes = cfg.kv_sharing_modes();
+
+    write_emb(&mut w, "model.embed_tokens.weight", &read_f32(&format!("{pfx}embed_tokens.weight"))?)?;
+    if cfg.hidden_size_per_layer_input > 0 {
+        let pd = cfg.hidden_size_per_layer_input;
+        let lpd = cfg.num_hidden_layers * pd;
+        write_emb(&mut w, "model.embed_tokens_per_layer.weight", &read_f32(&format!("{pfx}embed_tokens_per_layer.weight"))?)?;
+        write_lin(&mut w, &format!("{pfx}per_layer_model_projection.weight"), "model.per_layer_model_projection.weight", lpd, h)?;
+        w.write_f32("model.per_layer_projection_norm.weight", &read_f32(&format!("{pfx}per_layer_projection_norm.weight"))?)?;
+    }
+
+    for li in 0..cfg.num_hidden_layers {
+        let sp = format!("{pfx}layers.{li}");
+        let dp = format!("model.layers.{li}");
+        let hd = cfg.layer_head_dim(li);
+        let nkv = cfg.layer_n_kv_heads(li);
+        let is_reuse = modes[li] == KvShareMode::Reuse;
+        let k_eq_v = cfg.layer_k_eq_v(li);
+        let inter = cfg.layer_intermediate_size(li);
+
+        w.write_f32(&format!("{dp}.input_layernorm.weight"), &read_f32(&format!("{sp}.input_layernorm.weight"))?)?;
+        w.write_f32(&format!("{dp}.post_attention_layernorm.weight"), &read_f32(&format!("{sp}.post_attention_layernorm.weight"))?)?;
+        if cfg.has_post_norms {
+            w.write_f32(&format!("{dp}.pre_feedforward_layernorm.weight"), &read_f32(&format!("{sp}.pre_feedforward_layernorm.weight"))?)?;
+            w.write_f32(&format!("{dp}.post_feedforward_layernorm.weight"), &read_f32(&format!("{sp}.post_feedforward_layernorm.weight"))?)?;
+        }
+        write_lin(&mut w, &format!("{sp}.self_attn.q_proj.weight"), &format!("{dp}.self_attn.q_proj.weight"), nh * hd, h)?;
+        if !is_reuse {
+            write_lin(&mut w, &format!("{sp}.self_attn.k_proj.weight"), &format!("{dp}.self_attn.k_proj.weight"), nkv * hd, h)?;
+            if !k_eq_v {
+                write_lin(&mut w, &format!("{sp}.self_attn.v_proj.weight"), &format!("{dp}.self_attn.v_proj.weight"), nkv * hd, h)?;
+            }
+        }
+        write_lin(&mut w, &format!("{sp}.self_attn.o_proj.weight"), &format!("{dp}.self_attn.o_proj.weight"), h, nh * hd)?;
+        if cfg.has_qk_norm {
+            w.write_f32(&format!("{dp}.self_attn.q_norm.weight"), &read_f32(&format!("{sp}.self_attn.q_norm.weight"))?)?;
+            if !is_reuse {
+                w.write_f32(&format!("{dp}.self_attn.k_norm.weight"), &read_f32(&format!("{sp}.self_attn.k_norm.weight"))?)?;
+            }
+        }
+        write_lin(&mut w, &format!("{sp}.mlp.gate_proj.weight"), &format!("{dp}.mlp.gate_proj.weight"), inter, h)?;
+        write_lin(&mut w, &format!("{sp}.mlp.up_proj.weight"), &format!("{dp}.mlp.up_proj.weight"), inter, h)?;
+        write_lin(&mut w, &format!("{sp}.mlp.down_proj.weight"), &format!("{dp}.mlp.down_proj.weight"), h, inter)?;
+
+        if cfg.enable_moe_block {
+            let ne = cfg.num_experts;
+            let ei = cfg.moe_intermediate_size;
+            w.write_f32(&format!("{dp}.router.proj.weight"), &read_f32(&format!("{sp}.router.proj.weight"))?)?;
+            w.write_f32(&format!("{dp}.router.scale"), &read_f32(&format!("{sp}.router.scale"))?)?;
+            w.write_f32(&format!("{dp}.router.per_expert_scale"), &read_f32(&format!("{sp}.router.per_expert_scale"))?)?;
+            w.write_f32(&format!("{dp}.pre_feedforward_layernorm_2.weight"), &read_f32(&format!("{sp}.pre_feedforward_layernorm_2.weight"))?)?;
+            w.write_f32(&format!("{dp}.post_feedforward_layernorm_1.weight"), &read_f32(&format!("{sp}.post_feedforward_layernorm_1.weight"))?)?;
+            w.write_f32(&format!("{dp}.post_feedforward_layernorm_2.weight"), &read_f32(&format!("{sp}.post_feedforward_layernorm_2.weight"))?)?;
+            let fused_gu = format!("{sp}.experts.gate_up_proj");
+            let fused_dn = format!("{sp}.experts.down_proj");
+            if col.has(&fused_gu) && col.has(&fused_dn) {
+                let gu_all = read_f32(&fused_gu)?;
+                let dn_all = read_f32(&fused_dn)?;
+                for e in 0..ne {
+                    let gu_b = e * 2 * ei * h;
+                    let g_slice = &gu_all[gu_b..gu_b + ei * h];
+                    let u_slice = &gu_all[gu_b + ei * h..gu_b + 2 * ei * h];
+                    let dn_b = e * h * ei;
+                    let d_slice = &dn_all[dn_b..dn_b + h * ei];
+                    write_encoded(&mut w, &format!("{dp}.experts.{e}.gate_proj.weight"), encode_linear(g_slice, ei, h, fmt)?)?;
+                    write_encoded(&mut w, &format!("{dp}.experts.{e}.up_proj.weight"), encode_linear(u_slice, ei, h, fmt)?)?;
+                    write_encoded(&mut w, &format!("{dp}.experts.{e}.down_proj.weight"), encode_linear(d_slice, h, ei, fmt)?)?;
+                }
+            } else {
+                for e in 0..ne {
+                    write_lin(&mut w, &format!("{sp}.experts.{e}.gate_proj.weight"), &format!("{dp}.experts.{e}.gate_proj.weight"), ei, h)?;
+                    write_lin(&mut w, &format!("{sp}.experts.{e}.up_proj.weight"), &format!("{dp}.experts.{e}.up_proj.weight"), ei, h)?;
+                    write_lin(&mut w, &format!("{sp}.experts.{e}.down_proj.weight"), &format!("{dp}.experts.{e}.down_proj.weight"), h, ei)?;
+                }
+            }
+        }
+        if cfg.hidden_size_per_layer_input > 0 {
+            let pd = cfg.hidden_size_per_layer_input;
+            write_lin(&mut w, &format!("{sp}.per_layer_input_gate.weight"), &format!("{dp}.per_layer_input_gate.weight"), pd, h)?;
+            write_lin(&mut w, &format!("{sp}.per_layer_projection.weight"), &format!("{dp}.per_layer_projection.weight"), h, pd)?;
+            w.write_f32(&format!("{dp}.post_per_layer_input_norm.weight"), &read_f32(&format!("{sp}.post_per_layer_input_norm.weight"))?)?;
+        }
+        if cfg.has_layer_scalar {
+            let sc = if col.has(&format!("{sp}.layer_scalar")) {
+                read_f32(&format!("{sp}.layer_scalar"))?
+            } else {
+                vec![1.0f32]
+            };
+            w.write_f32(&format!("{dp}.layer_scalar"), &sc[..1])?;
+        }
+    }
+    w.write_f32("model.norm.weight", &read_f32(&format!("{pfx}norm.weight"))?)?;
+    if has_lm {
+        write_emb(&mut w, "lm_head.weight", &read_f32(lm_head_src.unwrap())?)?;
+    }
+    w.finish()?;
+    Ok(std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0))
+}
+
+/// Stream a remote HuggingFace Gemma 1/2/3/4 checkpoint directly to `.hsfq` via `Fetcher`,
+/// downloading only shards needed by the text backbone (skipping vision/audio-only shards!) and deleting
+/// consumed shards when `opts.delete_shards` is true.
+pub fn convert_gemma_from_fetcher(
+    cfg: &GemmaConfig,
+    weight_map: &BTreeMap<String, String>,
+    fetcher: &dyn Fetcher,
+    download_dir: &Path,
+    out_path: &Path,
+    opts: &StreamOpts,
+) -> Result<StreamReport, String> {
+    let t0 = Instant::now();
+    std::fs::create_dir_all(download_dir).map_err(|e| format!("mkdir {}: {e}", download_dir.display()))?;
+    let pfx = detect_gemma_tensor_prefix(|name| weight_map.contains_key(name));
+    // Collect unique shards actually referenced by text backbone tensors (ignore vision/audio towers!).
+    let mut text_shards: Vec<String> = Vec::new();
+    for (k, sh) in weight_map {
+        let is_text = k.starts_with(pfx) || k == "lm_head.weight" || k == "language_model.lm_head.weight";
+        let is_non_text = k.contains("vision_tower") || k.contains("audio_tower") || k.contains("embed_vision") || k.contains("embed_audio") || k.contains("multi_modal_projector");
+        if is_text && !is_non_text && !text_shards.contains(sh) {
+            text_shards.push(sh.clone());
+        }
+    }
+    if text_shards.is_empty() {
+        return Err("gemma streaming convert: no text backbone shards found in weight_map".into());
+    }
+    let mut wait_secs = 0.0f64;
+    let mut peak_bytes = 0u64;
+    let mut cur_bytes = 0u64;
+    for (i, sh) in text_shards.iter().enumerate() {
+        let dest = download_dir.join(sh);
+        if !dest.is_file() {
+            if opts.verbose {
+                eprintln!("[gemma convert] fetching shard {}/{}: {sh}", i + 1, text_shards.len());
+            }
+            let tw = Instant::now();
+            fetcher.fetch(sh, &dest)?;
+            wait_secs += tw.elapsed().as_secs_f64();
+        }
+        if let Ok(md) = std::fs::metadata(&dest) {
+            cur_bytes += md.len();
+            peak_bytes = peak_bytes.max(cur_bytes);
+        }
+    }
+    // Write config.json + minimal filtered index into download_dir so convert_gemma_hf_to_hsfq reads cleanly
+    std::fs::write(download_dir.join("config.json"), &cfg.raw_json)
+        .map_err(|e| format!("write config.json: {e}"))?;
+    let bytes_written = convert_gemma_hf_to_hsfq(download_dir, out_path, opts.fmt)?;
+    if opts.delete_shards {
+        for sh in &text_shards {
+            let _ = std::fs::remove_file(download_dir.join(sh));
+        }
+    }
+    Ok(StreamReport {
+        bytes_written,
+        shards: text_shards.len(),
+        peak_resident_shards: text_shards.len(),
+        peak_resident_bytes: peak_bytes,
+        secs: t0.elapsed().as_secs_f64(),
+        wait_secs,
+    })
+}
+
+// ================================================================================================
+// GPU-resident Gemma layer structs, O(1) GPU KV cache, Prefix Cache, Multi-LoRA Registry
+// ================================================================================================
+
+struct DevGemmaMlp {
+    gate_proj: DevLinear,
+    up_proj: DevLinear,
+    down_proj: DevLinear,
+    inter: usize,
+}
+
+struct DevGemmaMoE {
+    router_proj: Vec<f32>,      // [E, h] (host copy for exact router bwd)
+    router_proj_dev: DevLinear, // [E, h] on device for zero-D2H inference routing
+    router_scale: Vec<f32>,     // [h]
+    d_router_scale_root: DPtr,  // [h] = router_scale * h^{-0.5} on device
+    per_expert_scale: Vec<f32>, // [E]
+    experts: Vec<DevGemmaMlp>,
+    d_pre_ffn_ln_2: DPtr,
+    d_post_ffn_ln_1: DPtr,
+    d_post_ffn_ln_2: DPtr,
+}
+
+struct DevGemmaPleLayer {
+    input_gate: DevLinear,
+    projection: DevLinear,
+    d_post_norm: DPtr,
+}
+
+struct DevGemmaPleModel {
+    /// Stored as compact BF16 on host (`[vocab_ple, L * pd]`) to save VRAM on E2B/E4B.
+    embed_tokens_per_layer_bf16: Vec<u16>,
+    per_layer_model_projection: DevLinear,
+    d_per_layer_projection_norm: DPtr,
+}
+
+struct DevGemmaLayer {
+    d_input_ln: DPtr,
+    d_post_attn_ln: DPtr,
+    d_pre_ffn_ln: DPtr,
+    d_post_ffn_ln: DPtr,
+    q_proj: DevLinear,
+    k_proj: Option<DevLinear>,
+    v_proj: Option<DevLinear>,
+    o_proj: DevLinear,
+    d_q_norm: DPtr,
+    d_k_norm: DPtr,
+    mlp: DevGemmaMlp,
+    moe: Option<DevGemmaMoE>,
+    ple: Option<DevGemmaPleLayer>,
+    layer_scalar: f32,
+}
+
+fn upload_f32_vec<B: Backend>(be: &B, v: &[f32], allocs: &mut Vec<DPtr>) -> BResult<DPtr> {
+    let p = be.alloc(v.len() * 4)?;
+    allocs.push(p);
+    upload(be, p, v)?;
+    Ok(p)
+}
+
+fn adj_norm_vec(mut v: Vec<f32>, add_one: bool) -> Vec<f32> {
+    if add_one {
+        for x in &mut v {
+            *x += 1.0;
+        }
+    }
+    v
+}
+
+fn load_hsfq_dev_lin<B: Backend>(
+    be: &B,
+    f: &StFile,
+    name: &str,
+    out: usize,
+    inp: usize,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevLinear, String> {
+    let lin = read_hsfq_linear(f, name, out, inp)?;
+    DevLinear::upload(be, &lin, allocs)
+}
+
+/// Fast BF16 tensor load directly from `.hsfq` without expanding multi-GB tables to FP32.
+fn read_bf16_u16_fast(f: &StFile, name: &str) -> Result<Vec<u16>, String> {
+    let ti = f.info(name).ok_or_else(|| format!("tensor {name} not found"))?;
+    if ti.dtype == Dtype::BF16 {
+        let raw = f.read_bytes(name)?;
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        for c in raw.chunks_exact(2) {
+            out.push(u16::from_le_bytes([c[0], c[1]]));
+        }
+        Ok(out)
+    } else {
+        Ok(f.read_f32(name)?.iter().map(|&x| f32_to_bf16(x)).collect())
+    }
+}
+
+/// Softmax + top-k + per-expert scaling from precomputed `[n_tok, n_experts]` router logits.
+fn gemma4_topk_from_logits(
+    logits: &[f32],
+    per_expert_scale: &[f32],
+    n_tok: usize,
+    n_experts: usize,
+    top_k: usize,
+) -> (Vec<usize>, Vec<f32>) {
+    let mut topk_idx = vec![0usize; n_tok * top_k];
+    let mut topk_w = vec![0.0f32; n_tok * top_k];
+    let mut probs = vec![0.0f32; n_experts];
+    let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(n_experts);
+    for t in 0..n_tok {
+        let row = &logits[t * n_experts..(t + 1) * n_experts];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for e in 0..n_experts {
+            let p = (row[e] - mx).exp();
+            probs[e] = p;
+            sum += p;
+        }
+        let inv = 1.0 / sum;
+        pairs.clear();
+        for e in 0..n_experts {
+            pairs.push((e, probs[e] * inv));
+        }
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top_sum: f32 = pairs[..top_k].iter().map(|p| p.1).sum::<f32>().max(1e-20);
+        for k in 0..top_k {
+            let (e, p) = pairs[k];
+            topk_idx[t * top_k + k] = e;
+            topk_w[t * top_k + k] = (p / top_sum) * per_expert_scale[e];
+        }
+    }
+    (topk_idx, topk_w)
+}
+
+fn load_dev_gemma_layer_hsfq<B: Backend>(
+    be: &B,
+    f: &StFile,
+    cfg: &GemmaConfig,
+    li: usize,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevGemmaLayer, String> {
+    let lp = format!("model.layers.{li}");
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.layer_head_dim(li);
+    let nkv = cfg.layer_n_kv_heads(li);
+    let modes = cfg.kv_sharing_modes();
+    let is_reuse = modes[li] == KvShareMode::Reuse;
+    let k_eq_v = cfg.layer_k_eq_v(li);
+    let inter = cfg.layer_intermediate_size(li);
+    let add1 = cfg.norm_add_one;
+
+    let d_input_ln = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.input_layernorm.weight"))?, add1), allocs)?;
+    let d_post_attn_ln = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_attention_layernorm.weight"))?, add1), allocs)?;
+    let d_pre_ffn_ln = if cfg.has_post_norms {
+        upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.pre_feedforward_layernorm.weight"))?, add1), allocs)?
+    } else {
+        0
+    };
+    let d_post_ffn_ln = if cfg.has_post_norms {
+        upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_feedforward_layernorm.weight"))?, add1), allocs)?
+    } else {
+        0
+    };
+    let q_proj = load_hsfq_dev_lin(be, f, &format!("{lp}.self_attn.q_proj.weight"), nh * hd, h, allocs)?;
+    let k_proj = if is_reuse { None } else { Some(load_hsfq_dev_lin(be, f, &format!("{lp}.self_attn.k_proj.weight"), nkv * hd, h, allocs)?) };
+    let v_proj = if is_reuse || k_eq_v { None } else { Some(load_hsfq_dev_lin(be, f, &format!("{lp}.self_attn.v_proj.weight"), nkv * hd, h, allocs)?) };
+    let o_proj = load_hsfq_dev_lin(be, f, &format!("{lp}.self_attn.o_proj.weight"), h, nh * hd, allocs)?;
+    let d_q_norm = if cfg.has_qk_norm {
+        upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.self_attn.q_norm.weight"))?, add1), allocs)?
+    } else {
+        0
+    };
+    let d_k_norm = if cfg.has_qk_norm && !is_reuse {
+        upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.self_attn.k_norm.weight"))?, add1), allocs)?
+    } else {
+        0
+    };
+    let mlp = DevGemmaMlp {
+        gate_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.mlp.gate_proj.weight"), inter, h, allocs)?,
+        up_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.mlp.up_proj.weight"), inter, h, allocs)?,
+        down_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.mlp.down_proj.weight"), h, inter, allocs)?,
+        inter,
+    };
+    let moe = if cfg.enable_moe_block {
+        let ei = cfg.moe_intermediate_size;
+        let router_proj = f.read_f32(&format!("{lp}.router.proj.weight"))?;
+        let router_proj_dev = DevLinear::from_f32_dense(be, &router_proj, cfg.num_experts, h, !be.is_exact(), allocs)?;
+        let router_scale = f.read_f32(&format!("{lp}.router.scale"))?;
+        let root_size = (h as f32).powf(-0.5);
+        let router_scale_root: Vec<f32> = router_scale.iter().map(|&x| x * root_size).collect();
+        let d_router_scale_root = upload_f32_vec(be, &router_scale_root, allocs)?;
+        let per_expert_scale = f.read_f32(&format!("{lp}.router.per_expert_scale"))?;
+        let d_pre_ffn_ln_2 = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.pre_feedforward_layernorm_2.weight"))?, add1), allocs)?;
+        let d_post_ffn_ln_1 = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_feedforward_layernorm_1.weight"))?, add1), allocs)?;
+        let d_post_ffn_ln_2 = upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_feedforward_layernorm_2.weight"))?, add1), allocs)?;
+        let mut experts = Vec::with_capacity(cfg.num_experts);
+        for e in 0..cfg.num_experts {
+            experts.push(DevGemmaMlp {
+                gate_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.gate_proj.weight"), ei, h, allocs)?,
+                up_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.up_proj.weight"), ei, h, allocs)?,
+                down_proj: load_hsfq_dev_lin(be, f, &format!("{lp}.experts.{e}.down_proj.weight"), h, ei, allocs)?,
+                inter: ei,
+            });
+        }
+        Some(DevGemmaMoE {
+            router_proj,
+            router_proj_dev,
+            router_scale,
+            d_router_scale_root,
+            per_expert_scale,
+            experts,
+            d_pre_ffn_ln_2,
+            d_post_ffn_ln_1,
+            d_post_ffn_ln_2,
+        })
+    } else {
+        None
+    };
+    let ple = if cfg.hidden_size_per_layer_input > 0 {
+        let pd = cfg.hidden_size_per_layer_input;
+        Some(DevGemmaPleLayer {
+            input_gate: load_hsfq_dev_lin(be, f, &format!("{lp}.per_layer_input_gate.weight"), pd, h, allocs)?,
+            projection: load_hsfq_dev_lin(be, f, &format!("{lp}.per_layer_projection.weight"), h, pd, allocs)?,
+            d_post_norm: upload_f32_vec(be, &adj_norm_vec(f.read_f32(&format!("{lp}.post_per_layer_input_norm.weight"))?, add1), allocs)?,
+        })
+    } else {
+        None
+    };
+    let layer_scalar = if cfg.has_layer_scalar && f.info(&format!("{lp}.layer_scalar")).is_some() {
+        f.read_f32(&format!("{lp}.layer_scalar"))?.first().copied().unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    Ok(DevGemmaLayer {
+        d_input_ln, d_post_attn_ln, d_pre_ffn_ln, d_post_ffn_ln,
+        q_proj, k_proj, v_proj, o_proj, d_q_norm, d_k_norm, mlp, moe, ple, layer_scalar,
+    })
+}
+
+fn load_dev_gemma_layer_model<B: Backend>(
+    be: &B,
+    cfg: &GemmaConfig,
+    layer: &GemmaLayer,
+    li: usize,
+    fmt: LinearFormat,
+    allocs: &mut Vec<DPtr>,
+) -> Result<DevGemmaLayer, String> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.layer_head_dim(li);
+    let nkv = cfg.layer_n_kv_heads(li);
+    let d_input_ln = upload_f32_vec(be, &layer.input_ln, allocs)?;
+    let d_post_attn_ln = upload_f32_vec(be, &layer.post_attn_ln, allocs)?;
+    let d_pre_ffn_ln = match &layer.pre_ffn_ln { Some(v) => upload_f32_vec(be, v, allocs)?, None => 0 };
+    let d_post_ffn_ln = match &layer.post_ffn_ln { Some(v) => upload_f32_vec(be, v, allocs)?, None => 0 };
+    let q_proj = DevLinear::from_f32(be, &layer.q_proj, nh * hd, h, fmt, allocs)?;
+    let k_proj = match &layer.k_proj { Some(w) => Some(DevLinear::from_f32(be, w, nkv * hd, h, fmt, allocs)?), None => None };
+    let v_proj = match &layer.v_proj { Some(w) => Some(DevLinear::from_f32(be, w, nkv * hd, h, fmt, allocs)?), None => None };
+    let o_proj = DevLinear::from_f32(be, &layer.o_proj, h, nh * hd, fmt, allocs)?;
+    let d_q_norm = match &layer.q_norm { Some(v) => upload_f32_vec(be, v, allocs)?, None => 0 };
+    let d_k_norm = match &layer.k_norm { Some(v) => upload_f32_vec(be, v, allocs)?, None => 0 };
+    let mlp = DevGemmaMlp {
+        gate_proj: DevLinear::from_f32(be, &layer.mlp.gate_proj, layer.mlp.inter, h, fmt, allocs)?,
+        up_proj: DevLinear::from_f32(be, &layer.mlp.up_proj, layer.mlp.inter, h, fmt, allocs)?,
+        down_proj: DevLinear::from_f32(be, &layer.mlp.down_proj, h, layer.mlp.inter, fmt, allocs)?,
+        inter: layer.mlp.inter,
+    };
+    let moe = if let Some(m) = &layer.moe {
+        let mut experts = Vec::with_capacity(m.experts.len());
+        for ex in &m.experts {
+            experts.push(DevGemmaMlp {
+                gate_proj: DevLinear::from_f32(be, &ex.gate_proj, ex.inter, h, fmt, allocs)?,
+                up_proj: DevLinear::from_f32(be, &ex.up_proj, ex.inter, h, fmt, allocs)?,
+                down_proj: DevLinear::from_f32(be, &ex.down_proj, h, ex.inter, fmt, allocs)?,
+                inter: ex.inter,
+            });
+        }
+        let root_size = (h as f32).powf(-0.5);
+        let router_scale_root: Vec<f32> = m.router_scale.iter().map(|&x| x * root_size).collect();
+        let router_proj_dev = DevLinear::from_f32_dense(be, &m.router_proj, cfg.num_experts, h, !be.is_exact(), allocs)?;
+        let d_router_scale_root = upload_f32_vec(be, &router_scale_root, allocs)?;
+        Some(DevGemmaMoE {
+            router_proj: m.router_proj.clone(),
+            router_proj_dev,
+            router_scale: m.router_scale.clone(),
+            d_router_scale_root,
+            per_expert_scale: m.per_expert_scale.clone(),
+            experts,
+            d_pre_ffn_ln_2: upload_f32_vec(be, &m.pre_ffn_ln_2, allocs)?,
+            d_post_ffn_ln_1: upload_f32_vec(be, &m.post_ffn_ln_1, allocs)?,
+            d_post_ffn_ln_2: upload_f32_vec(be, &m.post_ffn_ln_2, allocs)?,
+        })
+    } else {
+        None
+    };
+    let ple = if let Some(p) = &layer.ple {
+        let pd = cfg.hidden_size_per_layer_input;
+        Some(DevGemmaPleLayer {
+            input_gate: DevLinear::from_f32(be, &p.input_gate, pd, h, fmt, allocs)?,
+            projection: DevLinear::from_f32(be, &p.projection, h, pd, fmt, allocs)?,
+            d_post_norm: upload_f32_vec(be, &p.post_norm, allocs)?,
+        })
+    } else {
+        None
+    };
+    Ok(DevGemmaLayer {
+        d_input_ln, d_post_attn_ln, d_pre_ffn_ln, d_post_ffn_ln,
+        q_proj, k_proj, v_proj, o_proj, d_q_norm, d_k_norm, mlp, moe, ple, layer_scalar: layer.layer_scalar,
+    })
+}
+
+/// GPU-resident RoPE `(cos, sin)` helper using explicit scratch slots (hoisted outside layer loops).
+#[allow(clippy::too_many_arguments)]
+fn upload_rope_cos_sin_slots<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    inv_freq: &[f32],
+    attn_factor: f32,
+    start_pos: usize,
+    n_tok: usize,
+    cos_slot: usize,
+    sin_slot: usize,
+) -> BResult<(DPtr, DPtr)> {
+    let half = inv_freq.len();
+    let mut cos = vec![0.0f32; n_tok * half];
+    let mut sin = vec![0.0f32; n_tok * half];
+    for t in 0..n_tok {
+        let pos = (start_pos + t) as f32;
+        for i in 0..half {
+            let ang = pos * inv_freq[i];
+            cos[t * half + i] = ang.cos() * attn_factor;
+            sin[t * half + i] = ang.sin() * attn_factor;
+        }
+    }
+    let d_cos = scratch.upload_slot(be, cos_slot, &cos)?;
+    let d_sin = scratch.upload_slot(be, sin_slot, &sin)?;
+    Ok((d_cos, d_sin))
+}
+
+/// Pre-upload sliding (slots 86/87) and full (slots 88/89) RoPE `(cos, sin)` tables once per forward/backward pass.
+fn hoist_gemma_rope_tables<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    layer_offset: usize,
+    n_layers: usize,
+    start_pos: usize,
+    n_tok: usize,
+) -> BResult<[Option<(DPtr, DPtr)>; 2]> {
+    let mut tables: [Option<(DPtr, DPtr)>; 2] = [None, None];
+    for local_i in 0..n_layers {
+        let gi = layer_offset + local_i;
+        let lt_idx = if cfg.is_sliding(gi) { 0 } else { 1 };
+        if tables[lt_idx].is_none() {
+            let inv_freq = cfg.layer_rope_inv_freq(gi);
+            let rope_af = cfg.layer_rope_attn_factor(gi);
+            let (cs, ss) = if lt_idx == 0 { (86, 87) } else { (88, 89) };
+            tables[lt_idx] = Some(upload_rope_cos_sin_slots(be, scratch, &inv_freq, rope_af, start_pos, n_tok, cs, ss)?);
+            if tables[0].is_some() && tables[1].is_some() {
+                break;
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// O(1) GPU-resident KV cache for Gemma 1/2/3/4 (zero per-token D2H, supports heterogeneous `head_dim` & shared KV).
+struct GemmaGpuKvCache {
+    seq_len: usize,
+    layers: Vec<(DPtr, DPtr, usize)>, // (d_k, d_v, cap_tokens) per local layer
+}
+
+impl GemmaGpuKvCache {
+    fn new(n_layers: usize) -> Self {
+        Self { seq_len: 0, layers: vec![(0, 0, 0); n_layers] }
+    }
+
+    fn reset(&mut self) {
+        self.seq_len = 0;
+    }
+
+    fn ensure_layer<B: Backend>(&mut self, be: &B, local_li: usize, need_toks: usize, valid_before: usize, nkv: usize, hd: usize) -> BResult<(DPtr, DPtr)> {
+        let (old_k, old_v, old_cap) = self.layers[local_li];
+        if need_toks <= old_cap && old_k != 0 {
+            return Ok((old_k, old_v));
+        }
+        let new_cap = need_toks.next_power_of_two().max(64);
+        let row_bytes = nkv * hd * 4;
+        let new_k = be.alloc(new_cap * row_bytes)?;
+        let new_v = be.alloc(new_cap * row_bytes)?;
+        if valid_before > 0 && old_k != 0 {
+            be.copy_d2d(new_k, old_k, valid_before * row_bytes)?;
+            be.copy_d2d(new_v, old_v, valid_before * row_bytes)?;
+        }
+        if old_k != 0 { be.free(old_k); }
+        if old_v != 0 { be.free(old_v); }
+        self.layers[local_li] = (new_k, new_v, new_cap);
+        Ok((new_k, new_v))
+    }
+
+    fn free_all<B: Backend>(&mut self, be: &B) {
+        for (k, v, cap) in &mut self.layers {
+            if *k != 0 { be.free(*k); *k = 0; }
+            if *v != 0 { be.free(*v); *v = 0; }
+            *cap = 0;
+        }
+        self.seq_len = 0;
+    }
+}
+
+/// Chunked GPU head returning only target log-probs (supports optional `final_logit_softcapping`).
+#[allow(clippy::too_many_arguments)]
+fn gemma_head_logprobs_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_x_norm: DPtr,
+    d_lm_head: &DevLinear,
+    targets: &[i32],
+    n_tok: usize,
+    h: usize,
+    vocab: usize,
+    softcap: Option<f32>,
+) -> BResult<Vec<f32>> {
+    let m_tg = targets.len().min(n_tok);
+    if m_tg == 0 {
+        return Ok(vec![0.0f32; targets.len()]);
+    }
+    let chunk_rows = (32 * 1024 * 1024 / vocab.max(1)).clamp(1, m_tg);
+    let d_logits = scratch.slot(be, 55, chunk_rows * vocab * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, chunk_rows * h.max(vocab) * 2)?;
+    let d_targets = scratch.upload_slot(be, 95, &targets[..m_tg])?;
+    let d_logp = scratch.slot(be, 97, m_tg * 4)?;
+    for c0 in (0..m_tg).step_by(chunk_rows) {
+        let m = (m_tg - c0).min(chunk_rows);
+        d_lm_head.forward_dev(be, bf16_sc, d_x_norm + (c0 * h * 4) as u64, d_logits, m)?;
+        if let Some(cap) = softcap {
+            be.gemma_softcap_fwd(d_logits, m * vocab, cap)?;
+        }
+        be.ce_rows(d_logits, d_targets + (c0 * 4) as u64, 0, 0, d_logp + (c0 * 4) as u64, m, vocab, false)?;
+    }
+    let mut lp: Vec<f32> = download(be, d_logp, m_tg)?;
+    lp.resize(targets.len(), 0.0);
+    Ok(lp)
+}
+
+/// Chunked GPU head forward + optional softcap + in-place `ce_rows` + optional softcap bwd + `lm_head` bwd.
+#[allow(clippy::too_many_arguments)]
+fn gemma_head_weighted_ce_bwd_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_x_norm: DPtr,
+    d_lm_head: &DevLinear,
+    targets: &[i32],
+    weights: &[f32],
+    n_tok: usize,
+    h: usize,
+    vocab: usize,
+    softcap: Option<f32>,
+    d_dh_final: DPtr,
+) -> BResult<Vec<f32>> {
+    if n_tok == 0 {
+        return Ok(Vec::new());
+    }
+    let chunk_rows = (32 * 1024 * 1024 / vocab.max(1)).clamp(1, n_tok);
+    let d_logits = scratch.slot(be, 55, chunk_rows * vocab * 4)?;
+    let d_pre = if softcap.is_some() { scratch.slot(be, 56, chunk_rows * vocab * 4)? } else { 0 };
+    let bf16_sc = scratch.ensure_bf16(be, chunk_rows * h.max(vocab) * 2)?;
+    let d_targets = scratch.upload_slot(be, 95, &targets[..n_tok])?;
+    let d_weights = scratch.upload_slot(be, 96, &weights[..n_tok])?;
+    let d_logp = scratch.slot(be, 97, n_tok * 4)?;
+    for c0 in (0..n_tok).step_by(chunk_rows) {
+        let m = (n_tok - c0).min(chunk_rows);
+        d_lm_head.forward_dev(be, bf16_sc, d_x_norm + (c0 * h * 4) as u64, d_logits, m)?;
+        if let Some(cap) = softcap {
+            be.copy_d2d(d_pre, d_logits, m * vocab * 4)?;
+            be.gemma_softcap_fwd(d_logits, m * vocab, cap)?;
+        }
+        be.ce_rows(
+            d_logits,
+            d_targets + (c0 * 4) as u64,
+            d_weights + (c0 * 4) as u64,
+            0,
+            d_logp + (c0 * 4) as u64,
+            m,
+            vocab,
+            true,
+        )?;
+        if let Some(cap) = softcap {
+            be.gemma_softcap_bwd(d_pre, d_logits, d_logits, m * vocab, cap)?;
+        }
+        d_lm_head.backward_dx_dev(be, bf16_sc, d_logits, d_dh_final + (c0 * h * 4) as u64, m, false)?;
+    }
+    download(be, d_logp, n_tok)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma_head_forward_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_hidden: DPtr,
+    d_norm: DPtr,
+    d_lm_head: &DevLinear,
+    n_tok: usize,
+    last_only: bool,
+    h: usize,
+    vocab: usize,
+    eps: f32,
+    softcap: Option<f32>,
+) -> BResult<Vec<f32>> {
+    let (d_in, m_out) = if last_only {
+        (d_hidden + ((n_tok - 1) * h * 4) as u64, 1usize)
+    } else {
+        (d_hidden, n_tok)
+    };
+    let d_x_norm = scratch.slot(be, 71, m_out * h * 4)?;
+    be.rmsnorm_fwd(d_in, d_norm, d_x_norm, m_out, h, eps)?;
+    if d_lm_head.is_device() {
+        let d_logits = scratch.slot(be, 55, m_out * vocab * 4)?;
+        let bf16_sc = scratch.ensure_bf16(be, m_out * h.max(vocab) * 2)?;
+        d_lm_head.forward_dev(be, bf16_sc, d_x_norm, d_logits, m_out)?;
+        if let Some(cap) = softcap {
+            be.gemma_softcap_fwd(d_logits, m_out * vocab, cap)?;
+        }
+        download(be, d_logits, m_out * vocab)
+    } else {
+        let x_norm: Vec<f32> = download(be, d_x_norm, m_out * h)?;
+        let mut logits = d_lm_head.forward(be, scratch, &x_norm, m_out)?;
+        if let Some(cap) = softcap {
+            apply_softcap_inplace(&mut logits, cap);
+        }
+        Ok(logits)
+    }
+}
+
+/// GPU-resident Gemma inference across a slice of layers (`d_hidden` in slot `70`).
+///
+/// * `d_ple_stage`: optional device pointer to layer-major PLE `[layers.len(), n_tok, pd]` (typically slot `80`),
+///   zero per-layer H2D/D2H transfers.
+/// * `need_host_shared_kv`: `true` only for non-final multi-GPU GPipe stages whose stored shared KV must be
+///   forwarded across devices; single-GPU and final stages keep shared KV 100% GPU-resident with zero PCIe syncs.
+#[allow(clippy::too_many_arguments)]
+fn gemma_run_layers_infer_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    layers: &[DevGemmaLayer],
+    layer_offset: usize,
+    hidden_in: &[f32],
+    d_ple_stage: Option<DPtr>,
+    n_tok: usize,
+    start_pos: usize,
+    lora: Option<&[GemmaLoraLayer]>,
+    lscale: f32,
+    mut host_cache: Option<&mut GemmaKvCache>,
+    mut gpu_kv: Option<&mut GemmaGpuKvCache>,
+    shared_kv_host: &mut [Option<(Vec<f32>, Vec<f32>)>; 2],
+    need_host_shared_kv: bool,
+) -> BResult<DPtr> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let eps = cfg.rms_norm_eps;
+    let modes = cfg.kv_sharing_modes();
+    let softcap_attn = cfg.attn_logit_softcapping.unwrap_or(0.0);
+
+    let d_hidden = scratch.upload_slot(be, 70, &hidden_in[..n_tok * h])?;
+    let d_x_norm = scratch.slot(be, 71, n_tok * h * 4)?;
+    let d_sub_out = scratch.slot(be, 72, n_tok * h * 4)?;
+    let total_kv = start_pos + n_tok;
+
+    // Hoist RoPE (cos, sin) uploads once per layer type (at most 2 uploads instead of 35-60 per token!).
+    let rope_tables = hoist_gemma_rope_tables(be, scratch, cfg, layer_offset, layers.len(), start_pos, n_tok)?;
+    // Zero-copy GPU-resident Shared-KV pointers for Store -> Reuse layers within this device stage.
+    let mut shared_kv_dev: [Option<(DPtr, DPtr)>; 2] = [None, None];
+
+    for (local_i, layer) in layers.iter().enumerate() {
+        let gi = layer_offset + local_i;
+        let ll = lora.map(|s| &s[local_i]);
+        let hd = cfg.layer_head_dim(gi);
+        let nkv = cfg.layer_n_kv_heads(gi);
+        let lt_idx = if cfg.is_sliding(gi) { 0 } else { 1 };
+        let win = cfg.layer_sliding_window(gi);
+        let (d_cos, d_sin) = rope_tables[lt_idx].unwrap();
+
+        // 1. Pre-attention norm
+        be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, n_tok, h, eps)?;
+
+        // 2. Q proj + optional q_norm + RoPE
+        let d_q_raw = scratch.slot(be, 0, n_tok * nh * hd * 4)?;
+        let d_q = scratch.slot(be, 1, n_tok * nh * hd * 4)?;
+        layer.q_proj.forward_lora_dev(be, scratch, d_x_norm, d_q_raw, n_tok, ll.map(|l| &l.q_proj), lscale)?;
+        be.headnorm_rope_fwd(d_q_raw, layer.d_q_norm, d_cos, d_sin, d_q, n_tok, nh, hd, n_tok, eps)?;
+
+        // 3. K / V (compute or zero-copy GPU reuse of shared_kv)
+        let (d_k_all, d_v_all) = if modes[gi] == KvShareMode::Reuse {
+            if let Some((dk, dv)) = shared_kv_dev[lt_idx] {
+                (dk, dv)
+            } else {
+                // Cross-stage GPipe reuse: upload once per stage into dedicated slots 90/91 or 92/93 and cache on GPU.
+                let (ka, va) = shared_kv_host[lt_idx].as_ref().ok_or("gemma gpu: missing shared KV source")?;
+                let (ks, vs) = if lt_idx == 0 { (90, 91) } else { (92, 93) };
+                let dk = scratch.upload_slot(be, ks, ka)?;
+                let dv = scratch.upload_slot(be, vs, va)?;
+                shared_kv_dev[lt_idx] = Some((dk, dv));
+                (dk, dv)
+            }
+        } else {
+            let d_k_raw = scratch.slot(be, 4, n_tok * nkv * hd * 4)?;
+            layer.k_proj.as_ref().unwrap().forward_lora_dev(
+                be, scratch, d_x_norm, d_k_raw, n_tok, ll.and_then(|l| l.k_proj.as_ref()), lscale,
+            )?;
+
+            let is_gpu_kv_persistent = gpu_kv.is_some();
+            let (dk_use, dv_use) = if let Some(ref mut gkv) = gpu_kv {
+                let valid_before = if start_pos == 0 { 0 } else { gkv.seq_len.min(start_pos) };
+                let (dk_buf, dv_buf) = gkv.ensure_layer(be, local_i, total_kv, valid_before, nkv, hd)?;
+                let row_bytes = nkv * hd * 4;
+                if let Some(ref mut hc) = host_cache {
+                    if valid_before < start_pos && !hc.k[gi].is_empty() {
+                        upload(be, dk_buf, &hc.k[gi][..start_pos * nkv * hd])?;
+                        upload(be, dv_buf, &hc.v[gi][..start_pos * nkv * hd])?;
+                    }
+                }
+                // Direct zero-copy write into persistent GPU KV cache buffers (0 cudaMemcpy D2D during decode!).
+                let dk_dst = dk_buf + (start_pos * row_bytes) as u64;
+                let dv_dst = dv_buf + (start_pos * row_bytes) as u64;
+                be.headnorm_rope_fwd(d_k_raw, layer.d_k_norm, d_cos, d_sin, dk_dst, n_tok, nkv, hd, n_tok, eps)?;
+                if cfg.has_v_norm {
+                    let d_v_raw = if let Some(ref vp) = layer.v_proj {
+                        let p = scratch.slot(be, 6, n_tok * nkv * hd * 4)?;
+                        vp.forward_lora_dev(be, scratch, d_x_norm, p, n_tok, ll.and_then(|l| l.v_proj.as_ref()), lscale)?;
+                        p
+                    } else {
+                        d_k_raw
+                    };
+                    let d_ones = scratch.ones(be, hd)?;
+                    be.rmsnorm_fwd(d_v_raw, d_ones, dv_dst, n_tok * nkv, hd, eps)?;
+                } else if let Some(ref vp) = layer.v_proj {
+                    vp.forward_lora_dev(be, scratch, d_x_norm, dv_dst, n_tok, ll.and_then(|l| l.v_proj.as_ref()), lscale)?;
+                } else {
+                    be.copy_d2d(dv_dst, d_k_raw, n_tok * row_bytes)?;
+                }
+                if let Some(ref mut hc) = host_cache {
+                    let kh: Vec<f32> = download(be, dk_dst, n_tok * nkv * hd)?;
+                    let vh: Vec<f32> = download(be, dv_dst, n_tok * nkv * hd)?;
+                    hc.k[gi].extend_from_slice(&kh);
+                    hc.v[gi].extend_from_slice(&vh);
+                }
+                (dk_buf, dv_buf)
+            } else {
+                let d_k_new = scratch.slot(be, 5, n_tok * nkv * hd * 4)?;
+                let d_v_raw = if let Some(ref vp) = layer.v_proj {
+                    let p = scratch.slot(be, 6, n_tok * nkv * hd * 4)?;
+                    vp.forward_lora_dev(be, scratch, d_x_norm, p, n_tok, ll.and_then(|l| l.v_proj.as_ref()), lscale)?;
+                    p
+                } else {
+                    d_k_raw
+                };
+                be.headnorm_rope_fwd(d_k_raw, layer.d_k_norm, d_cos, d_sin, d_k_new, n_tok, nkv, hd, n_tok, eps)?;
+                let d_v_new = if cfg.has_v_norm {
+                    let p = scratch.slot(be, 7, n_tok * nkv * hd * 4)?;
+                    let d_ones = scratch.ones(be, hd)?;
+                    be.rmsnorm_fwd(d_v_raw, d_ones, p, n_tok * nkv, hd, eps)?;
+                    p
+                } else {
+                    d_v_raw
+                };
+                if let Some(ref mut hc) = host_cache {
+                    let kh: Vec<f32> = download(be, d_k_new, n_tok * nkv * hd)?;
+                    let vh: Vec<f32> = download(be, d_v_new, n_tok * nkv * hd)?;
+                    hc.k[gi].extend_from_slice(&kh);
+                    hc.v[gi].extend_from_slice(&vh);
+                    let dk = scratch.upload_slot(be, 2, &hc.k[gi])?;
+                    let dv = scratch.upload_slot(be, 3, &hc.v[gi])?;
+                    (dk, dv)
+                } else {
+                    (d_k_new, d_v_new)
+                }
+            };
+
+            if modes[gi] == KvShareMode::Store {
+                if is_gpu_kv_persistent {
+                    // Persistent GPU KV buffer: zero-copy pointer reuse across all subsequent Reuse layers!
+                    shared_kv_dev[lt_idx] = Some((dk_use, dv_use));
+                } else {
+                    // Non-cached forward: copy into dedicated scratch slots 90/91 (sliding) or 92/93 (full).
+                    let bytes = total_kv * nkv * hd * 4;
+                    let (ks, vs) = if lt_idx == 0 { (90, 91) } else { (92, 93) };
+                    let d_sk = scratch.slot(be, ks, bytes)?;
+                    let d_sv = scratch.slot(be, vs, bytes)?;
+                    be.copy_d2d(d_sk, dk_use, bytes)?;
+                    be.copy_d2d(d_sv, dv_use, bytes)?;
+                    shared_kv_dev[lt_idx] = Some((d_sk, d_sv));
+                }
+                if need_host_shared_kv {
+                    let ka: Vec<f32> = download(be, dk_use, total_kv * nkv * hd)?;
+                    let va: Vec<f32> = download(be, dv_use, total_kv * nkv * hd)?;
+                    shared_kv_host[lt_idx] = Some((ka, va));
+                }
+            }
+            (dk_use, dv_use)
+        };
+
+        // 4. Causal GQA attention + o_proj + fused post-attn norm & residual add
+        let d_ctx = scratch.slot(be, 8, n_tok * nh * hd * 4)?;
+        be.gemma_attn_fwd(
+            d_q, d_k_all, d_v_all, d_ctx, 0, n_tok, total_kv, start_pos, nh, nkv, hd, cfg.attn_scale, win, softcap_attn,
+        )?;
+        layer.o_proj.forward_lora_dev(be, scratch, d_ctx, d_sub_out, n_tok, ll.map(|l| &l.o_proj), lscale)?;
+        if cfg.has_post_norms {
+            be.gemma_rmsnorm_add_fwd(d_sub_out, layer.d_post_attn_ln, d_hidden, n_tok, h, eps, 1.0)?;
+        } else {
+            be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+        }
+
+        // 5. Dense GeGLU MLP (fused MXFP4 gate+up+GeGLU on single-token decode!) + optional parallel Gemma 4 MoE
+        let pre_ffn_ln = if layer.d_pre_ffn_ln != 0 { layer.d_pre_ffn_ln } else { layer.d_post_attn_ln };
+        be.rmsnorm_fwd(d_hidden, pre_ffn_ln, d_x_norm, n_tok, h, eps)?;
+        let inter = layer.mlp.inter;
+        let d_g = scratch.slot(be, 20, n_tok * inter * 4)?;
+        let no_mlp_lora = lscale == 0.0 || ll.is_none_or(|l| l.gate_proj.is_none() && l.up_proj.is_none());
+        if n_tok == 1 && no_mlp_lora {
+            if let (Some((gc, gs)), Some((uc, us))) = (layer.mlp.gate_proj.mxfp4_ptrs(), layer.mlp.up_proj.mxfp4_ptrs()) {
+                be.mxfp4_gate_up_geglu_fwd(d_x_norm, gc, gs, uc, us, d_g, inter, h)?;
+            } else {
+                let d_u = scratch.slot(be, 21, n_tok * inter * 4)?;
+                layer.mlp.gate_proj.forward_lora_dev(be, scratch, d_x_norm, d_g, n_tok, None, 0.0)?;
+                layer.mlp.up_proj.forward_lora_dev(be, scratch, d_x_norm, d_u, n_tok, None, 0.0)?;
+                be.gemma_geglu_fwd(d_g, d_u, d_g, n_tok * inter)?;
+            }
+        } else {
+            let d_u = scratch.slot(be, 21, n_tok * inter * 4)?;
+            layer.mlp.gate_proj.forward_lora_dev(be, scratch, d_x_norm, d_g, n_tok, ll.and_then(|l| l.gate_proj.as_ref()), lscale)?;
+            layer.mlp.up_proj.forward_lora_dev(be, scratch, d_x_norm, d_u, n_tok, ll.and_then(|l| l.up_proj.as_ref()), lscale)?;
+            be.gemma_geglu_fwd(d_g, d_u, d_g, n_tok * inter)?;
+        }
+        layer.mlp.down_proj.forward_lora_dev(be, scratch, d_g, d_sub_out, n_tok, ll.and_then(|l| l.down_proj.as_ref()), lscale)?;
+
+        if let Some(ref moe) = layer.moe {
+            let d_h1 = scratch.slot(be, 22, n_tok * h * 4)?;
+            be.rmsnorm_fwd(d_sub_out, moe.d_post_ffn_ln_1, d_h1, n_tok, h, eps)?;
+
+            // GPU-resident router: rmsnorm(d_hidden, router_scale * h^{-0.5}) -> router_proj -> download only [n_tok, E]
+            let ne = cfg.num_experts;
+            let d_r_in = scratch.slot(be, 25, n_tok * h * 4)?;
+            let d_r_logits = scratch.slot(be, 26, n_tok * ne * 4)?;
+            be.rmsnorm_fwd(d_hidden, moe.d_router_scale_root, d_r_in, n_tok, h, eps)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(ne) * 2)?;
+            moe.router_proj_dev.forward_dev(be, bf16_sc, d_r_in, d_r_logits, n_tok)?;
+            let r_logits: Vec<f32> = download(be, d_r_logits, n_tok * ne)?;
+            let (topk_idx, topk_w) = gemma4_topk_from_logits(&r_logits, &moe.per_expert_scale, n_tok, ne, cfg.top_k_experts);
+
+            be.rmsnorm_fwd(d_hidden, moe.d_pre_ffn_ln_2, d_x_norm, n_tok, h, eps)?;
+            let d_moe_raw = scratch.zero_slot(be, 23, n_tok * h * 4)?;
+            gemma4_moe_experts_fwd_dev(be, scratch, d_x_norm, &moe.experts, &topk_idx, &topk_w, d_moe_raw, n_tok, h, cfg.top_k_experts)?;
+            be.copy_d2d(d_sub_out, d_h1, n_tok * h * 4)?;
+            be.gemma_rmsnorm_add_fwd(d_moe_raw, moe.d_post_ffn_ln_2, d_sub_out, n_tok, h, eps, 1.0)?;
+        }
+
+        let has_ple = layer.ple.is_some() && d_ple_stage.is_some();
+        let ffn_post_scale = if has_ple { 1.0 } else { layer.layer_scalar };
+        if layer.d_post_ffn_ln != 0 {
+            be.gemma_rmsnorm_add_fwd(d_sub_out, layer.d_post_ffn_ln, d_hidden, n_tok, h, eps, ffn_post_scale)?;
+        } else {
+            be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+            if ffn_post_scale != 1.0 {
+                be.ds_axpy(d_hidden, d_hidden, n_tok * h, ffn_post_scale - 1.0)?;
+            }
+        }
+
+        // 6. Optional Gemma 4 PLE injection + fused post-norm residual add + folded layer_scalar!
+        if let (Some(lple), Some(d_ple_base)) = (&layer.ple, d_ple_stage) {
+            let pd = cfg.hidden_size_per_layer_input;
+            let d_pg = scratch.slot(be, 25, n_tok * pd * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.input_gate.forward_dev(be, bf16_sc, d_hidden, d_pg, n_tok)?;
+            let d_pli = d_ple_base + (local_i * n_tok * pd * 4) as u64;
+            be.gemma_geglu_fwd(d_pg, d_pli, d_pg, n_tok * pd)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.projection.forward_dev(be, bf16_sc, d_pg, d_sub_out, n_tok)?;
+            be.gemma_rmsnorm_add_fwd(d_sub_out, lple.d_post_norm, d_hidden, n_tok, h, eps, layer.layer_scalar)?;
+        }
+    }
+
+    if let Some(gkv) = gpu_kv {
+        gkv.seq_len = total_kv;
+    }
+    Ok(d_hidden)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_moe_experts_fwd_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_x: DPtr,
+    experts: &[DevGemmaMlp],
+    topk_idx: &[usize],
+    topk_w: &[f32],
+    d_out: DPtr,
+    n_tok: usize,
+    h: usize,
+    top_k: usize,
+) -> BResult {
+    // Fast decode path (`n_tok == 1`): fused MXFP4 gate+up+GeGLU, zero bucket allocation, zero H2D uploads, zero gather/scatter!
+    if n_tok == 1 {
+        let max_ei = experts.first().map_or(0, |e| e.inter);
+        let d_eg = scratch.slot(be, 33, max_ei * 4)?;
+        let d_eu = scratch.slot(be, 34, max_ei * 4)?;
+        let d_ey = scratch.slot(be, 35, h * 4)?;
+        let bf16_sc = scratch.ensure_bf16(be, h.max(max_ei) * 2)?;
+        for k in 0..top_k {
+            let e = topk_idx[k];
+            let w = topk_w[k];
+            let ei = experts[e].inter;
+            if let (Some((gc, gs)), Some((uc, us))) = (experts[e].gate_proj.mxfp4_ptrs(), experts[e].up_proj.mxfp4_ptrs()) {
+                be.mxfp4_gate_up_geglu_fwd(d_x, gc, gs, uc, us, d_eg, ei, h)?;
+            } else {
+                experts[e].gate_proj.forward_dev(be, bf16_sc, d_x, d_eg, 1)?;
+                experts[e].up_proj.forward_dev(be, bf16_sc, d_x, d_eu, 1)?;
+                be.gemma_geglu_fwd(d_eg, d_eu, d_eg, ei)?;
+            }
+            experts[e].down_proj.forward_dev(be, bf16_sc, d_eg, d_ey, 1)?;
+            be.ds_axpy(d_ey, d_out, h, w)?;
+        }
+        return Ok(());
+    }
+    let ne = experts.len();
+    let mut buckets: Vec<Vec<(i32, f32)>> = vec![Vec::new(); ne];
+    for t in 0..n_tok {
+        for k in 0..top_k {
+            let e = topk_idx[t * top_k + k];
+            buckets[e].push((t as i32, topk_w[t * top_k + k]));
+        }
+    }
+    for (e, b) in buckets.iter().enumerate() {
+        if b.is_empty() {
+            continue;
+        }
+        let m = b.len();
+        let ei = experts[e].inter;
+        let idxs: Vec<i32> = b.iter().map(|p| p.0).collect();
+        let wts: Vec<f32> = b.iter().map(|p| p.1).collect();
+        let d_idx = scratch.upload_slot(be, 30, &idxs)?;
+        let d_wt = scratch.upload_slot(be, 31, &wts)?;
+        let d_xin = scratch.slot(be, 32, m * h * 4)?;
+        let d_eg = scratch.slot(be, 33, m * ei * 4)?;
+        let d_eu = scratch.slot(be, 34, m * ei * 4)?;
+        let d_ey = scratch.slot(be, 35, m * h * 4)?;
+        be.ds_gather_rows(d_x, d_idx, 0, d_xin, m, h)?;
+        let bf16_sc = scratch.ensure_bf16(be, m * h.max(ei) * 2)?;
+        experts[e].gate_proj.forward_dev(be, bf16_sc, d_xin, d_eg, m)?;
+        experts[e].up_proj.forward_dev(be, bf16_sc, d_xin, d_eu, m)?;
+        be.gemma_geglu_fwd(d_eg, d_eu, d_eg, m * ei)?;
+        experts[e].down_proj.forward_dev(be, bf16_sc, d_eg, d_ey, m)?;
+        be.ds_scatter_add_rows(d_ey, d_idx, d_wt, d_out, m, h)?;
+    }
+    Ok(())
+}
+
+/// Compact saved activations per Gemma layer for GPU-resident QLoRA backward pass.
+struct GemmaLayerSaved {
+    h_in: Vec<f32>,
+    q_rot: Vec<f32>,
+    k_rot: Vec<f32>,
+    v_normed: Vec<f32>,
+    ctx: Vec<f32>,
+    lse: Vec<f32>,
+    attn_out: Vec<f32>,
+    res_ffn: Vec<f32>,
+    mlp_out: Vec<f32>,
+    moe_topk_idx: Vec<usize>,
+    moe_topk_w: Vec<f32>,
+    moe_router_probs: Vec<f32>,
+    moe_router_unorm: Vec<f32>,
+    moe_router_inv: Vec<f32>,
+    moe_raw: Vec<f32>,
+    ffn_comb: Vec<f32>,
+    h_pre_ple: Vec<f32>,
+    ple_proj: Vec<f32>,
+}
+
+/// GPU-resident Gemma training forward across a slice of layers (`d_hidden` returned in slot `70`).
+#[allow(clippy::too_many_arguments)]
+fn gemma_run_layers_train_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    layers: &[DevGemmaLayer],
+    layer_offset: usize,
+    hidden_in: &[f32],
+    ple_all: Option<&[f32]>,
+    n_tok: usize,
+    lora: Option<&[GemmaLoraLayer]>,
+    lscale: f32,
+    shared_kv: &mut [Option<(Vec<f32>, Vec<f32>)>; 2],
+) -> BResult<(DPtr, Vec<GemmaLayerSaved>)> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let eps = cfg.rms_norm_eps;
+    let modes = cfg.kv_sharing_modes();
+    let softcap_attn = cfg.attn_logit_softcapping.unwrap_or(0.0);
+    let ones_h = vec![1.0f32; h];
+
+    let d_hidden = scratch.upload_slot(be, 70, &hidden_in[..n_tok * h])?;
+    let d_x_norm = scratch.slot(be, 71, n_tok * h * 4)?;
+    let d_sub_out = scratch.slot(be, 72, n_tok * h * 4)?;
+    let rope_tables = hoist_gemma_rope_tables(be, scratch, cfg, layer_offset, layers.len(), 0, n_tok)?;
+    let mut saved = Vec::with_capacity(layers.len());
+
+    for (local_i, layer) in layers.iter().enumerate() {
+        let gi = layer_offset + local_i;
+        let ll = lora.map(|s| &s[local_i]);
+        let hd = cfg.layer_head_dim(gi);
+        let nkv = cfg.layer_n_kv_heads(gi);
+        let lt_idx = if cfg.is_sliding(gi) { 0 } else { 1 };
+        let win = cfg.layer_sliding_window(gi);
+        let (d_cos, d_sin) = rope_tables[lt_idx].unwrap();
+
+        let h_in: Vec<f32> = download(be, d_hidden, n_tok * h)?;
+        be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, n_tok, h, eps)?;
+
+        let d_q_raw = scratch.slot(be, 0, n_tok * nh * hd * 4)?;
+        let d_q = scratch.slot(be, 1, n_tok * nh * hd * 4)?;
+        layer.q_proj.forward_lora_dev(be, scratch, d_x_norm, d_q_raw, n_tok, ll.map(|l| &l.q_proj), lscale)?;
+        be.headnorm_rope_fwd(d_q_raw, layer.d_q_norm, d_cos, d_sin, d_q, n_tok, nh, hd, n_tok, eps)?;
+        let q_rot: Vec<f32> = download(be, d_q, n_tok * nh * hd)?;
+
+        let (d_k, d_v, k_rot, v_normed) = if modes[gi] == KvShareMode::Reuse {
+            let (ka, va) = shared_kv[lt_idx].as_ref().ok_or("gemma train: missing shared KV")?;
+            let dk = scratch.upload_slot(be, 2, ka)?;
+            let dv = scratch.upload_slot(be, 3, va)?;
+            (dk, dv, ka.clone(), va.clone())
+        } else {
+            let d_k_raw = scratch.slot(be, 4, n_tok * nkv * hd * 4)?;
+            let d_k_new = scratch.slot(be, 5, n_tok * nkv * hd * 4)?;
+            layer.k_proj.as_ref().unwrap().forward_lora_dev(
+                be, scratch, d_x_norm, d_k_raw, n_tok, ll.and_then(|l| l.k_proj.as_ref()), lscale,
+            )?;
+            let d_v_raw = if let Some(ref vp) = layer.v_proj {
+                let p = scratch.slot(be, 6, n_tok * nkv * hd * 4)?;
+                vp.forward_lora_dev(be, scratch, d_x_norm, p, n_tok, ll.and_then(|l| l.v_proj.as_ref()), lscale)?;
+                p
+            } else {
+                d_k_raw
+            };
+            be.headnorm_rope_fwd(d_k_raw, layer.d_k_norm, d_cos, d_sin, d_k_new, n_tok, nkv, hd, n_tok, eps)?;
+            let d_v_new = if cfg.has_v_norm {
+                let p = scratch.slot(be, 7, n_tok * nkv * hd * 4)?;
+                let d_ones = scratch.ones(be, hd)?;
+                be.rmsnorm_fwd(d_v_raw, d_ones, p, n_tok * nkv, hd, eps)?;
+                p
+            } else {
+                d_v_raw
+            };
+            let kr: Vec<f32> = download(be, d_k_new, n_tok * nkv * hd)?;
+            let vn: Vec<f32> = download(be, d_v_new, n_tok * nkv * hd)?;
+            if modes[gi] == KvShareMode::Store {
+                shared_kv[lt_idx] = Some((kr.clone(), vn.clone()));
+            }
+            (d_k_new, d_v_new, kr, vn)
+        };
+
+        let d_ctx = scratch.slot(be, 8, n_tok * nh * hd * 4)?;
+        let d_lse = scratch.slot(be, 9, n_tok * nh * 4)?;
+        be.gemma_attn_fwd(
+            d_q, d_k, d_v, d_ctx, d_lse, n_tok, n_tok, 0, nh, nkv, hd, cfg.attn_scale, win, softcap_attn,
+        )?;
+        let ctx: Vec<f32> = download(be, d_ctx, n_tok * nh * hd)?;
+        let lse: Vec<f32> = download(be, d_lse, n_tok * nh)?;
+        layer.o_proj.forward_lora_dev(be, scratch, d_ctx, d_sub_out, n_tok, ll.map(|l| &l.o_proj), lscale)?;
+        let attn_out: Vec<f32> = if cfg.has_post_norms { download(be, d_sub_out, n_tok * h)? } else { Vec::new() };
+        if cfg.has_post_norms {
+            be.rmsnorm_fwd(d_sub_out, layer.d_post_attn_ln, d_x_norm, n_tok, h, eps)?;
+            be.ds_axpy(d_x_norm, d_hidden, n_tok * h, 1.0)?;
+        } else {
+            be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+        }
+
+        let res_ffn: Vec<f32> = download(be, d_hidden, n_tok * h)?;
+        let pre_ffn_ln = if layer.d_pre_ffn_ln != 0 { layer.d_pre_ffn_ln } else { layer.d_post_attn_ln };
+        be.rmsnorm_fwd(d_hidden, pre_ffn_ln, d_x_norm, n_tok, h, eps)?;
+        let inter = layer.mlp.inter;
+        let d_g = scratch.slot(be, 20, n_tok * inter * 4)?;
+        let d_u = scratch.slot(be, 21, n_tok * inter * 4)?;
+        layer.mlp.gate_proj.forward_lora_dev(be, scratch, d_x_norm, d_g, n_tok, ll.and_then(|l| l.gate_proj.as_ref()), lscale)?;
+        layer.mlp.up_proj.forward_lora_dev(be, scratch, d_x_norm, d_u, n_tok, ll.and_then(|l| l.up_proj.as_ref()), lscale)?;
+        be.gemma_geglu_fwd(d_g, d_u, d_g, n_tok * inter)?;
+        layer.mlp.down_proj.forward_lora_dev(be, scratch, d_g, d_sub_out, n_tok, ll.and_then(|l| l.down_proj.as_ref()), lscale)?;
+
+        let mut mlp_out = Vec::new();
+        let mut moe_topk_idx = Vec::new();
+        let mut moe_topk_w = Vec::new();
+        let mut moe_router_probs = Vec::new();
+        let mut moe_router_unorm = Vec::new();
+        let mut moe_router_inv = Vec::new();
+        let mut moe_raw = Vec::new();
+
+        if let Some(ref moe) = layer.moe {
+            mlp_out = download(be, d_sub_out, n_tok * h)?;
+            let d_h1 = scratch.slot(be, 22, n_tok * h * 4)?;
+            be.rmsnorm_fwd(d_sub_out, moe.d_post_ffn_ln_1, d_h1, n_tok, h, eps)?;
+            moe_router_unorm = vec![0.0f32; n_tok * h];
+            moe_router_inv = vec![0.0f32; n_tok];
+            crate::model::rmsnorm_rows(&res_ffn, &ones_h, n_tok, h, eps, &mut moe_router_unorm, &mut moe_router_inv);
+            let (idx, wts, probs) = gemma4_route_with_probs_cpu(
+                &moe_router_unorm, &moe.router_scale, &moe.router_proj, &moe.per_expert_scale,
+                n_tok, h, cfg.num_experts, cfg.top_k_experts,
+            );
+            moe_topk_idx = idx;
+            moe_topk_w = wts;
+            moe_router_probs = probs;
+            be.rmsnorm_fwd(d_hidden, moe.d_pre_ffn_ln_2, d_x_norm, n_tok, h, eps)?;
+            let d_mr = scratch.zero_slot(be, 23, n_tok * h * 4)?;
+            gemma4_moe_experts_fwd_dev(be, scratch, d_x_norm, &moe.experts, &moe_topk_idx, &moe_topk_w, d_mr, n_tok, h, cfg.top_k_experts)?;
+            moe_raw = download(be, d_mr, n_tok * h)?;
+            let d_h2 = scratch.slot(be, 24, n_tok * h * 4)?;
+            be.rmsnorm_fwd(d_mr, moe.d_post_ffn_ln_2, d_h2, n_tok, h, eps)?;
+            be.copy_d2d(d_sub_out, d_h1, n_tok * h * 4)?;
+            be.ds_axpy(d_h2, d_sub_out, n_tok * h, 1.0)?;
+        }
+
+        let ffn_comb = if layer.d_post_ffn_ln != 0 { download(be, d_sub_out, n_tok * h)? } else { Vec::new() };
+        if layer.d_post_ffn_ln != 0 {
+            be.rmsnorm_fwd(d_sub_out, layer.d_post_ffn_ln, d_x_norm, n_tok, h, eps)?;
+            be.ds_axpy(d_x_norm, d_hidden, n_tok * h, 1.0)?;
+        } else {
+            be.ds_axpy(d_sub_out, d_hidden, n_tok * h, 1.0)?;
+        }
+
+        let mut h_pre_ple = Vec::new();
+        let mut ple_proj = Vec::new();
+        if let (Some(lple), Some(all_ple)) = (&layer.ple, ple_all) {
+            h_pre_ple = download(be, d_hidden, n_tok * h)?;
+            let pd = cfg.hidden_size_per_layer_input;
+            let l = cfg.num_hidden_layers;
+            let d_pg = scratch.slot(be, 25, n_tok * pd * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.input_gate.forward_dev(be, bf16_sc, d_hidden, d_pg, n_tok)?;
+            let mut pli_slice = vec![0.0f32; n_tok * pd];
+            for t in 0..n_tok {
+                pli_slice[t * pd..(t + 1) * pd].copy_from_slice(&all_ple[(t * l + gi) * pd..(t * l + gi + 1) * pd]);
+            }
+            let d_pli = scratch.upload_slot(be, 26, &pli_slice)?;
+            be.gemma_geglu_fwd(d_pg, d_pli, d_pg, n_tok * pd)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.projection.forward_dev(be, bf16_sc, d_pg, d_sub_out, n_tok)?;
+            ple_proj = download(be, d_sub_out, n_tok * h)?;
+            be.rmsnorm_fwd(d_sub_out, lple.d_post_norm, d_x_norm, n_tok, h, eps)?;
+            be.ds_axpy(d_x_norm, d_hidden, n_tok * h, 1.0)?;
+        }
+
+        if layer.layer_scalar != 1.0 {
+            be.ds_axpy(d_hidden, d_hidden, n_tok * h, layer.layer_scalar - 1.0)?;
+        }
+
+        saved.push(GemmaLayerSaved {
+            h_in, q_rot, k_rot, v_normed, ctx, lse, attn_out, res_ffn, mlp_out,
+            moe_topk_idx, moe_topk_w, moe_router_probs, moe_router_unorm, moe_router_inv, moe_raw,
+            ffn_comb, h_pre_ple, ple_proj,
+        });
+    }
+
+    Ok((d_hidden, saved))
+}
+
+/// GPU-resident Gemma QLoRA backward pass (`d_dh` arrives in slot `70`, returns updated `d_dh` in slot `70`).
+#[allow(clippy::too_many_arguments)]
+fn gemma_run_layers_backward_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    layers: &[DevGemmaLayer],
+    layer_offset: usize,
+    saved: &[GemmaLayerSaved],
+    ple_all: Option<&[f32]>,
+    d_dh: DPtr,
+    n_tok: usize,
+    lora: Option<&[GemmaLoraLayer]>,
+    mut grads: Option<&mut [GemmaLoraLayer]>,
+    lscale: f32,
+    shared_dkv: &mut [Option<(Vec<f32>, Vec<f32>)>; 2],
+) -> BResult<DPtr> {
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let eps = cfg.rms_norm_eps;
+    let modes = cfg.kv_sharing_modes();
+    let softcap_attn = cfg.attn_logit_softcapping.unwrap_or(0.0);
+    let ones_h = vec![1.0f32; h];
+    let rope_tables = hoist_gemma_rope_tables(be, scratch, cfg, layer_offset, layers.len(), 0, n_tok)?;
+
+    for local_i in (0..layers.len()).rev() {
+        let gi = layer_offset + local_i;
+        let layer = &layers[local_i];
+        let s = &saved[local_i];
+        let ll = lora.map(|sl| &sl[local_i]);
+        let mut gl = grads.as_deref_mut().map(|sl| &mut sl[local_i]);
+        let hd = cfg.layer_head_dim(gi);
+        let nkv = cfg.layer_n_kv_heads(gi);
+        let lt_idx = if cfg.is_sliding(gi) { 0 } else { 1 };
+        let win = cfg.layer_sliding_window(gi);
+        let (d_cos, d_sin) = rope_tables[lt_idx].unwrap();
+
+        if layer.layer_scalar != 1.0 {
+            be.ds_axpy(d_dh, d_dh, n_tok * h, layer.layer_scalar - 1.0)?;
+        }
+
+        // 1. Backward PLE
+        if let (Some(lple), Some(all_ple)) = (&layer.ple, ple_all) {
+            let pd = cfg.hidden_size_per_layer_input;
+            let l = cfg.num_hidden_layers;
+            let d_pp = scratch.upload_slot(be, 25, &s.ple_proj)?;
+            let d_dpp = scratch.slot(be, 26, n_tok * h * 4)?;
+            be.rmsnorm_bwd(d_pp, lple.d_post_norm, d_dh, d_dpp, n_tok, h, eps, false)?;
+            let d_dgated = scratch.slot(be, 27, n_tok * pd * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.projection.backward_dx_dev(be, bf16_sc, d_dpp, d_dgated, n_tok, false)?;
+            // Recompute gate_pre = input_gate(h_pre_ple)
+            let d_hpp = scratch.upload_slot(be, 28, &s.h_pre_ple)?;
+            let d_gp = scratch.slot(be, 29, n_tok * pd * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.input_gate.forward_dev(be, bf16_sc, d_hpp, d_gp, n_tok)?;
+            let mut pli_slice = vec![0.0f32; n_tok * pd];
+            for t in 0..n_tok {
+                pli_slice[t * pd..(t + 1) * pd].copy_from_slice(&all_ple[(t * l + gi) * pd..(t * l + gi + 1) * pd]);
+            }
+            let d_pli = scratch.upload_slot(be, 30, &pli_slice)?;
+            let d_dgp = scratch.slot(be, 31, n_tok * pd * 4)?;
+            let d_dpli_unused = scratch.slot(be, 32, n_tok * pd * 4)?;
+            be.gemma_geglu_bwd(d_dgated, d_gp, d_pli, d_dgp, d_dpli_unused, n_tok * pd)?;
+            let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(pd) * 2)?;
+            lple.input_gate.backward_dx_dev(be, bf16_sc, d_dgp, d_dh, n_tok, true)?;
+        }
+
+        // 2. Backward FFN (post_ffn_ln + parallel MoE + dense GeGLU MLP)
+        let d_dffn_comb = scratch.slot(be, 74, n_tok * h * 4)?;
+        if layer.d_post_ffn_ln != 0 {
+            let d_fc = scratch.upload_slot(be, 73, &s.ffn_comb)?;
+            be.rmsnorm_bwd(d_fc, layer.d_post_ffn_ln, d_dh, d_dffn_comb, n_tok, h, eps, false)?;
+        } else {
+            be.copy_d2d(d_dffn_comb, d_dh, n_tok * h * 4)?;
+        }
+
+        let d_res_ffn = scratch.upload_slot(be, 73, &s.res_ffn)?;
+        let d_dmlp_out = if let Some(ref moe) = layer.moe {
+            let d_dm = scratch.slot(be, 75, n_tok * h * 4)?;
+            let d_mo = scratch.upload_slot(be, 22, &s.mlp_out)?;
+            be.rmsnorm_bwd(d_mo, moe.d_post_ffn_ln_1, d_dffn_comb, d_dm, n_tok, h, eps, false)?;
+
+            let d_mr = scratch.upload_slot(be, 23, &s.moe_raw)?;
+            let d_dmr = scratch.slot(be, 24, n_tok * h * 4)?;
+            be.rmsnorm_bwd(d_mr, moe.d_post_ffn_ln_2, d_dffn_comb, d_dmr, n_tok, h, eps, false)?;
+
+            // Recompute moe_in = pre_ffn_ln_2(res_ffn) on GPU
+            let d_moe_in = scratch.slot(be, 71, n_tok * h * 4)?;
+            be.rmsnorm_fwd(d_res_ffn, moe.d_pre_ffn_ln_2, d_moe_in, n_tok, h, eps)?;
+            let d_dmoe_in = scratch.zero_slot(be, 25, n_tok * h * 4)?;
+            let dtopk_w = gemma4_moe_experts_bwd_dev(
+                be, scratch, d_moe_in, d_dmr, &moe.experts, &s.moe_topk_idx, &s.moe_topk_w, d_dmoe_in, n_tok, h, cfg.top_k_experts,
+            )?;
+            be.rmsnorm_bwd(d_res_ffn, moe.d_pre_ffn_ln_2, d_dmoe_in, d_dh, n_tok, h, eps, true)?;
+            let dx_router = gemma4_route_bwd_cpu(
+                &s.res_ffn, &ones_h, &s.moe_router_inv, &s.moe_router_unorm,
+                &moe.router_scale, &moe.router_proj, &moe.per_expert_scale,
+                &s.moe_router_probs, &s.moe_topk_idx, &dtopk_w, n_tok, h, cfg.num_experts, cfg.top_k_experts,
+            );
+            let d_dxr = scratch.upload_slot(be, 26, &dx_router)?;
+            be.ds_axpy(d_dxr, d_dh, n_tok * h, 1.0)?;
+            d_dm
+        } else {
+            d_dffn_comb
+        };
+
+        // Dense GeGLU MLP backward (recompute ffn_in, gate, up, act on GPU)
+        let pre_ffn_ln = if layer.d_pre_ffn_ln != 0 { layer.d_pre_ffn_ln } else { layer.d_post_attn_ln };
+        let d_ffn_in = scratch.slot(be, 71, n_tok * h * 4)?;
+        be.rmsnorm_fwd(d_res_ffn, pre_ffn_ln, d_ffn_in, n_tok, h, eps)?;
+        let inter = layer.mlp.inter;
+        let d_g = scratch.slot(be, 20, n_tok * inter * 4)?;
+        let d_u = scratch.slot(be, 21, n_tok * inter * 4)?;
+        let d_act = scratch.slot(be, 22, n_tok * inter * 4)?;
+        layer.mlp.gate_proj.forward_lora_dev(be, scratch, d_ffn_in, d_g, n_tok, ll.and_then(|l| l.gate_proj.as_ref()), lscale)?;
+        layer.mlp.up_proj.forward_lora_dev(be, scratch, d_ffn_in, d_u, n_tok, ll.and_then(|l| l.up_proj.as_ref()), lscale)?;
+        be.gemma_geglu_fwd(d_g, d_u, d_act, n_tok * inter)?;
+
+        let d_dact = scratch.slot(be, 23, n_tok * inter * 4)?;
+        layer.mlp.down_proj.backward_lora_recompute_dev(
+            be, scratch, d_act, d_dmlp_out, d_dact, n_tok,
+            ll.and_then(|l| l.down_proj.as_ref()),
+            gl.as_deref_mut().and_then(|g| g.down_proj.as_mut()),
+            lscale, false,
+        )?;
+        let d_dg = scratch.slot(be, 24, n_tok * inter * 4)?;
+        let d_du = scratch.slot(be, 25, n_tok * inter * 4)?;
+        be.gemma_geglu_bwd(d_dact, d_g, d_u, d_dg, d_du, n_tok * inter)?;
+        let d_dffn_in = scratch.slot(be, 26, n_tok * h * 4)?;
+        layer.mlp.gate_proj.backward_lora_recompute_dev(
+            be, scratch, d_ffn_in, d_dg, d_dffn_in, n_tok,
+            ll.and_then(|l| l.gate_proj.as_ref()),
+            gl.as_deref_mut().and_then(|g| g.gate_proj.as_mut()),
+            lscale, false,
+        )?;
+        layer.mlp.up_proj.backward_lora_recompute_dev(
+            be, scratch, d_ffn_in, d_du, d_dffn_in, n_tok,
+            ll.and_then(|l| l.up_proj.as_ref()),
+            gl.as_deref_mut().and_then(|g| g.up_proj.as_mut()),
+            lscale, true,
+        )?;
+        be.rmsnorm_bwd(d_res_ffn, pre_ffn_ln, d_dffn_in, d_dh, n_tok, h, eps, true)?;
+
+        // 3. Backward attention
+        let d_dattn_out = scratch.slot(be, 74, n_tok * h * 4)?;
+        if cfg.has_post_norms {
+            let d_ao = scratch.upload_slot(be, 73, &s.attn_out)?;
+            be.rmsnorm_bwd(d_ao, layer.d_post_attn_ln, d_dh, d_dattn_out, n_tok, h, eps, false)?;
+        } else {
+            be.copy_d2d(d_dattn_out, d_dh, n_tok * h * 4)?;
+        }
+        let d_ctx = scratch.upload_slot(be, 8, &s.ctx)?;
+        let d_dctx = scratch.slot(be, 9, n_tok * nh * hd * 4)?;
+        layer.o_proj.backward_lora_recompute_dev(
+            be, scratch, d_ctx, d_dattn_out, d_dctx, n_tok,
+            ll.map(|l| &l.o_proj),
+            gl.as_deref_mut().map(|g| &mut g.o_proj),
+            lscale, false,
+        )?;
+
+        let d_q = scratch.upload_slot(be, 1, &s.q_rot)?;
+        let d_k = scratch.upload_slot(be, 2, &s.k_rot)?;
+        let d_v = scratch.upload_slot(be, 3, &s.v_normed)?;
+        let d_lse = scratch.upload_slot(be, 10, &s.lse)?;
+        let d_dq = scratch.slot(be, 11, n_tok * nh * hd * 4)?;
+        let d_dk = scratch.zero_slot(be, 12, n_tok * nkv * hd * 4)?;
+        let d_dv = scratch.zero_slot(be, 13, n_tok * nkv * hd * 4)?;
+        be.gemma_attn_bwd(
+            d_q, d_k, d_v, d_ctx, d_lse, d_dctx, d_dq, d_dk, d_dv,
+            n_tok, n_tok, 0, nh, nkv, hd, cfg.attn_scale, win, softcap_attn,
+        )?;
+
+        // Recompute x_norm = input_ln(h_in) and q_raw / k_raw / v_raw on GPU
+        let d_h_in = scratch.upload_slot(be, 73, &s.h_in)?;
+        let d_x_norm = scratch.slot(be, 71, n_tok * h * 4)?;
+        be.rmsnorm_fwd(d_h_in, layer.d_input_ln, d_x_norm, n_tok, h, eps)?;
+
+        let d_q_raw = scratch.slot(be, 0, n_tok * nh * hd * 4)?;
+        layer.q_proj.forward_lora_dev(be, scratch, d_x_norm, d_q_raw, n_tok, ll.map(|l| &l.q_proj), lscale)?;
+        let d_dq_raw = scratch.slot(be, 14, n_tok * nh * hd * 4)?;
+        be.headnorm_rope_bwd(d_q_raw, layer.d_q_norm, d_cos, d_sin, d_dq, d_dq_raw, n_tok, nh, hd, n_tok, eps)?;
+        let d_dx_norm = scratch.slot(be, 15, n_tok * h * 4)?;
+        layer.q_proj.backward_lora_recompute_dev(
+            be, scratch, d_x_norm, d_dq_raw, d_dx_norm, n_tok,
+            ll.map(|l| &l.q_proj),
+            gl.as_deref_mut().map(|g| &mut g.q_proj),
+            lscale, false,
+        )?;
+
+        if modes[gi] == KvShareMode::Reuse {
+            let dkh: Vec<f32> = download(be, d_dk, n_tok * nkv * hd)?;
+            let dvh: Vec<f32> = download(be, d_dv, n_tok * nkv * hd)?;
+            match &mut shared_dkv[lt_idx] {
+                Some((ak, av)) => {
+                    for (a, &b) in ak.iter_mut().zip(dkh.iter()) { *a += b; }
+                    for (a, &b) in av.iter_mut().zip(dvh.iter()) { *a += b; }
+                }
+                None => shared_dkv[lt_idx] = Some((dkh, dvh)),
+            }
+        } else {
+            if modes[gi] == KvShareMode::Store {
+                if let Some((ak, av)) = shared_dkv[lt_idx].take() {
+                    let d_ak = scratch.upload_slot(be, 16, &ak)?;
+                    let d_av = scratch.upload_slot(be, 17, &av)?;
+                    be.ds_axpy(d_ak, d_dk, n_tok * nkv * hd, 1.0)?;
+                    be.ds_axpy(d_av, d_dv, n_tok * nkv * hd, 1.0)?;
+                }
+            }
+            let d_k_raw = scratch.slot(be, 4, n_tok * nkv * hd * 4)?;
+            layer.k_proj.as_ref().unwrap().forward_lora_dev(
+                be, scratch, d_x_norm, d_k_raw, n_tok, ll.and_then(|l| l.k_proj.as_ref()), lscale,
+            )?;
+            let d_dk_raw = scratch.slot(be, 16, n_tok * nkv * hd * 4)?;
+            be.headnorm_rope_bwd(d_k_raw, layer.d_k_norm, d_cos, d_sin, d_dk, d_dk_raw, n_tok, nkv, hd, n_tok, eps)?;
+
+            let d_v_raw = if let Some(ref vp) = layer.v_proj {
+                let p = scratch.slot(be, 6, n_tok * nkv * hd * 4)?;
+                vp.forward_lora_dev(be, scratch, d_x_norm, p, n_tok, ll.and_then(|l| l.v_proj.as_ref()), lscale)?;
+                p
+            } else {
+                d_k_raw
+            };
+            let d_dv_raw = if cfg.has_v_norm {
+                let p = scratch.slot(be, 17, n_tok * nkv * hd * 4)?;
+                let d_ones = scratch.ones(be, hd)?;
+                be.rmsnorm_bwd(d_v_raw, d_ones, d_dv, p, n_tok * nkv, hd, eps, false)?;
+                p
+            } else {
+                d_dv
+            };
+
+            if let Some(ref vp) = layer.v_proj {
+                vp.backward_lora_recompute_dev(
+                    be, scratch, d_x_norm, d_dv_raw, d_dx_norm, n_tok,
+                    ll.and_then(|l| l.v_proj.as_ref()),
+                    gl.as_deref_mut().and_then(|g| g.v_proj.as_mut()),
+                    lscale, true,
+                )?;
+            } else {
+                // attention_k_eq_v
+                be.ds_axpy(d_dv_raw, d_dk_raw, n_tok * nkv * hd, 1.0)?;
+            }
+            layer.k_proj.as_ref().unwrap().backward_lora_recompute_dev(
+                be, scratch, d_x_norm, d_dk_raw, d_dx_norm, n_tok,
+                ll.and_then(|l| l.k_proj.as_ref()),
+                gl.as_deref_mut().and_then(|g| g.k_proj.as_mut()),
+                lscale, true,
+            )?;
+        }
+
+        be.rmsnorm_bwd(d_h_in, layer.d_input_ln, d_dx_norm, d_dh, n_tok, h, eps, true)?;
+    }
+    Ok(d_dh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_moe_experts_bwd_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    d_x: DPtr,
+    d_dout: DPtr,
+    experts: &[DevGemmaMlp],
+    topk_idx: &[usize],
+    topk_w: &[f32],
+    d_dx: DPtr,
+    n_tok: usize,
+    h: usize,
+    top_k: usize,
+) -> BResult<Vec<f32>> {
+    let ne = experts.len();
+    let mut buckets: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); ne];
+    for t in 0..n_tok {
+        for k in 0..top_k {
+            buckets[topk_idx[t * top_k + k]].push((t, k, topk_w[t * top_k + k]));
+        }
+    }
+    let mut dtopk_w = vec![0.0f32; n_tok * top_k];
+    for (e, b) in buckets.iter().enumerate() {
+        if b.is_empty() {
+            continue;
+        }
+        let m = b.len();
+        let ei = experts[e].inter;
+        let idxs: Vec<i32> = b.iter().map(|p| p.0 as i32).collect();
+        let wts: Vec<f32> = b.iter().map(|p| p.2).collect();
+        let d_idx = scratch.upload_slot(be, 30, &idxs)?;
+        let d_wt = scratch.upload_slot(be, 31, &wts)?;
+        let d_xin = scratch.slot(be, 32, m * h * 4)?;
+        let d_eg = scratch.slot(be, 33, m * ei * 4)?;
+        let d_eu = scratch.slot(be, 34, m * ei * 4)?;
+        let d_eact = scratch.slot(be, 35, m * ei * 4)?;
+        let d_ey = scratch.slot(be, 36, m * h * 4)?;
+        be.ds_gather_rows(d_x, d_idx, 0, d_xin, m, h)?;
+        let bf16_sc = scratch.ensure_bf16(be, m * h.max(ei) * 2)?;
+        experts[e].gate_proj.forward_dev(be, bf16_sc, d_xin, d_eg, m)?;
+        experts[e].up_proj.forward_dev(be, bf16_sc, d_xin, d_eu, m)?;
+        be.gemma_geglu_fwd(d_eg, d_eu, d_eact, m * ei)?;
+        experts[e].down_proj.forward_dev(be, bf16_sc, d_eact, d_ey, m)?;
+
+        let d_dot = scratch.slot(be, 37, m * 4)?;
+        be.ds_row_dot_gather(d_dout, d_idx, d_ey, d_dot, m, h)?;
+        let dots: Vec<f32> = download(be, d_dot, m)?;
+        for (i, &(t, k, _)) in b.iter().enumerate() {
+            dtopk_w[t * top_k + k] = dots[i];
+        }
+
+        let d_dy_sc = scratch.slot(be, 38, m * h * 4)?;
+        be.ds_gather_rows(d_dout, d_idx, d_wt, d_dy_sc, m, h)?;
+        let d_dact = scratch.slot(be, 39, m * ei * 4)?;
+        experts[e].down_proj.backward_dx_dev(be, bf16_sc, d_dy_sc, d_dact, m, false)?;
+        let d_dg = scratch.slot(be, 40, m * ei * 4)?;
+        let d_du = scratch.slot(be, 41, m * ei * 4)?;
+        be.gemma_geglu_bwd(d_dact, d_eg, d_eu, d_dg, d_du, m * ei)?;
+        let d_dx_e = scratch.slot(be, 42, m * h * 4)?;
+        experts[e].gate_proj.backward_dx_dev(be, bf16_sc, d_dg, d_dx_e, m, false)?;
+        experts[e].up_proj.backward_dx_dev(be, bf16_sc, d_du, d_dx_e, m, true)?;
+        be.ds_scatter_add_rows(d_dx_e, d_idx, 0, d_dx, m, h)?;
+    }
+    Ok(dtopk_w)
+}
+
+// ================================================================================================
+// Prefix KV Cache & Multi-LoRA Registry for Gemma
+// ================================================================================================
+
+struct GemmaPrefixEntry {
+    adapter_id: u64,
+    tokens: Vec<u32>,
+    kv: GemmaKvCache,
+    last_logits: Vec<f32>,
+    bytes: usize,
+}
+
+struct GemmaPrefixCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: VecDeque<GemmaPrefixEntry>,
+    stats: DeepSeekPrefixCacheStats,
+}
+
+impl GemmaPrefixCache {
+    fn with_budget_mb(max_entries: usize, max_mb: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes: max_mb.saturating_mul(1024 * 1024),
+            total_bytes: 0,
+            entries: VecDeque::new(),
+            stats: DeepSeekPrefixCacheStats::default(),
+        }
+    }
+
+    fn set_budget_mb(&mut self, max_mb: usize) {
+        self.max_bytes = max_mb.saturating_mul(1024 * 1024);
+        if self.max_bytes == 0 {
+            self.clear();
+        } else {
+            self.evict_if_needed();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn stats(&self) -> DeepSeekPrefixCacheStats {
+        let mut s = self.stats;
+        s.entries = self.entries.len();
+        s.bytes = self.total_bytes;
+        s
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn longest_prefix_match(&mut self, adapter_id: u64, prompt: &[u32]) -> Option<(usize, GemmaKvCache, Option<Vec<f32>>)> {
+        if self.max_bytes == 0 || prompt.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.adapter_id == adapter_id && e.tokens.len() <= prompt.len() && prompt.starts_with(&e.tokens) {
+                if best.is_none_or(|(_, bl)| e.tokens.len() > bl) {
+                    best = Some((idx, e.tokens.len()));
+                }
+            }
+        }
+        if let Some((idx, mlen)) = best {
+            let entry = self.entries.remove(idx).unwrap();
+            let kv = entry.kv.clone();
+            let exact = if mlen == prompt.len() { Some(entry.last_logits.clone()) } else { None };
+            self.entries.push_back(entry);
+            self.stats.hits += 1;
+            self.stats.saved_prefill_tokens += mlen as u64;
+            Some((mlen, kv, exact))
+        } else {
+            self.stats.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, adapter_id: u64, tokens: Vec<u32>, kv: GemmaKvCache, last_logits: Vec<f32>) {
+        if self.max_bytes == 0 || tokens.is_empty() {
+            return;
+        }
+        let bytes = kv.memory_bytes() + last_logits.len() * 4 + tokens.len() * 4;
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.adapter_id == adapter_id && e.tokens == tokens) {
+            if let Some(old) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.entries.push_back(GemmaPrefixEntry { adapter_id, tokens, kv, last_logits, bytes });
+        self.evict_if_needed();
+    }
+}
+
+struct GemmaLoraRegistry {
+    next_id: u64,
+    active_id: u64,
+    active_name: Option<String>,
+    adapters: HashMap<String, (u64, GemmaLoraSet)>,
+}
+
+impl GemmaLoraRegistry {
+    fn new() -> Self {
+        Self { next_id: 1, active_id: 0, active_name: None, adapters: HashMap::new() }
+    }
+    fn allocate_ephemeral_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+    fn register(&mut self, name: &str, set: GemmaLoraSet) -> Result<u64, String> {
+        let key = name.trim();
+        if key.is_empty() || key == "base" {
+            return Err("adapter name cannot be empty or 'base'".into());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.adapters.insert(key.to_string(), (id, set));
+        Ok(id)
+    }
+    fn get(&self, name: &str) -> Option<(u64, &GemmaLoraSet)> {
+        self.adapters.get(name).map(|(id, a)| (*id, a))
+    }
+    fn set_active(&mut self, id: u64, name: Option<String>) {
+        self.active_id = id;
+        self.active_name = name;
+    }
+    fn registered_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.adapters.keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
+/// Compute GPU-resident layer-major PLE `[L, n_tok, pd]` directly into scratch slot `80` (0 D2H, 0 per-layer H2D!).
+fn compute_ple_layer_major_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    ple: &DevGemmaPleModel,
+    tokens: &[u32],
+    inputs_embeds: &[f32],
+) -> BResult<DPtr> {
+    let n_tok = tokens.len();
+    let h = cfg.hidden_size;
+    let l = cfg.num_hidden_layers;
+    let pd = cfg.hidden_size_per_layer_input;
+    let lpd = l * pd;
+    let ple_emb_scale = (pd as f32).sqrt();
+    let mut tok_ple = vec![0.0f32; n_tok * lpd];
+    for (t, &tok) in tokens.iter().enumerate() {
+        let tid = (tok as usize).min(cfg.vocab_size_per_layer_input - 1);
+        let src = &ple.embed_tokens_per_layer_bf16[tid * lpd..(tid + 1) * lpd];
+        let dst = &mut tok_ple[t * lpd..(t + 1) * lpd];
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = bf16_to_f32(s) * ple_emb_scale;
+        }
+    }
+    let scale = (h as f32).powf(-0.5);
+    let scaled_emb: Vec<f32> = inputs_embeds.iter().map(|&x| x * scale).collect();
+    let d_in = scratch.upload_slot(be, 60, &scaled_emb)?;
+    let d_proj = scratch.slot(be, 61, n_tok * lpd * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(lpd) * 2)?;
+    ple.per_layer_model_projection.forward_dev(be, bf16_sc, d_in, d_proj, n_tok)?;
+    let d_tok_ple = scratch.upload_slot(be, 64, &tok_ple)?;
+    let d_ple_lm = scratch.slot(be, 80, n_tok * lpd * 4)?;
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    if n_tok == 1 {
+        // For decode (n_tok == 1), [1, L, pd] == [L, 1, pd]: compute directly into slot 80 with zero transpose!
+        be.rmsnorm_fwd(d_proj, ple.d_per_layer_projection_norm, d_ple_lm, l, pd, cfg.rms_norm_eps)?;
+        be.ds_axpy(d_tok_ple, d_ple_lm, lpd, 1.0)?;
+        be.ds_axpy(d_ple_lm, d_ple_lm, lpd, inv_sqrt2 - 1.0)?;
+    } else {
+        let d_norm = scratch.slot(be, 62, n_tok * lpd * 4)?;
+        be.rmsnorm_fwd(d_proj, ple.d_per_layer_projection_norm, d_norm, n_tok * l, pd, cfg.rms_norm_eps)?;
+        be.ds_axpy(d_tok_ple, d_norm, n_tok * lpd, 1.0)?;
+        be.ds_axpy(d_norm, d_norm, n_tok * lpd, inv_sqrt2 - 1.0)?;
+        for gi in 0..l {
+            be.ds_copy_2d(
+                d_norm + (gi * pd * 4) as u64,
+                d_ple_lm + (gi * n_tok * pd * 4) as u64,
+                n_tok,
+                pd,
+                lpd,
+                pd,
+            )?;
+        }
+    }
+    Ok(d_ple_lm)
+}
+
+/// Compute token-major PLE `[n_tok, L, pd]` on host (used by training backward & multi-GPU GPipe).
+fn compute_ple_on_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    ple: &DevGemmaPleModel,
+    tokens: &[u32],
+    inputs_embeds: &[f32],
+) -> BResult<Vec<f32>> {
+    let n_tok = tokens.len();
+    let h = cfg.hidden_size;
+    let l = cfg.num_hidden_layers;
+    let pd = cfg.hidden_size_per_layer_input;
+    let lpd = l * pd;
+    let ple_emb_scale = (pd as f32).sqrt();
+    let mut tok_ple = vec![0.0f32; n_tok * lpd];
+    for (t, &tok) in tokens.iter().enumerate() {
+        let tid = (tok as usize).min(cfg.vocab_size_per_layer_input - 1);
+        let src = &ple.embed_tokens_per_layer_bf16[tid * lpd..(tid + 1) * lpd];
+        let dst = &mut tok_ple[t * lpd..(t + 1) * lpd];
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = bf16_to_f32(s) * ple_emb_scale;
+        }
+    }
+    let scale = (h as f32).powf(-0.5);
+    let scaled_emb: Vec<f32> = inputs_embeds.iter().map(|&x| x * scale).collect();
+    let d_in = scratch.upload_slot(be, 60, &scaled_emb)?;
+    let d_proj = scratch.slot(be, 61, n_tok * lpd * 4)?;
+    let bf16_sc = scratch.ensure_bf16(be, n_tok * h.max(lpd) * 2)?;
+    ple.per_layer_model_projection.forward_dev(be, bf16_sc, d_in, d_proj, n_tok)?;
+    let d_norm = scratch.slot(be, 62, n_tok * lpd * 4)?;
+    be.rmsnorm_fwd(d_proj, ple.d_per_layer_projection_norm, d_norm, n_tok * l, pd, cfg.rms_norm_eps)?;
+    let mut proj_norm: Vec<f32> = download(be, d_norm, n_tok * lpd)?;
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    for (p, &tk) in proj_norm.iter_mut().zip(tok_ple.iter()) {
+        *p = (*p + tk) * inv_sqrt2;
+    }
+    Ok(proj_norm)
+}
+
+// ================================================================================================
+// Single-Device GemmaBackendRunner<B>
+// ================================================================================================
+
+/// Quantized single-device Gemma 1/2/3/4 runner generic over `Backend` (`HostBackend` or `CudaBackend`).
+pub struct GemmaBackendRunner<B: Backend> {
+    pub be: B,
+    pub cfg: GemmaConfig,
+    pub linear_format: LinearFormat,
+    embed_tokens_bf16: Vec<u16>,
+    layers: Vec<DevGemmaLayer>,
+    d_norm: DPtr,
+    d_lm_head: DevLinear,
+    ple: Option<DevGemmaPleModel>,
+    allocs: Vec<DPtr>,
+    scratch: DevScratch,
+    gpu_kv: GemmaGpuKvCache,
+    pub lora: Option<GemmaLoraSet>,
+    lora_enabled: bool,
+    lora_registry: GemmaLoraRegistry,
+    adam: Option<GemmaAdamState>,
+    prefix_cache: GemmaPrefixCache,
+}
+
+impl<B: Backend> Drop for GemmaBackendRunner<B> {
+    fn drop(&mut self) {
+        self.gpu_kv.free_all(&self.be);
+        self.scratch.free_all(&self.be);
+        for &p in &self.allocs {
+            self.be.free(p);
+        }
+    }
+}
+
+impl<B: Backend> GemmaBackendRunner<B> {
+    /// Load a Gemma `.hsfq` checkpoint onto device 0 of `be`.
+    pub fn load_hsfq(be: B, path: &Path) -> Result<Self, String> {
+        be.set_device(0)?;
+        let f = StFile::open(path)?;
+        if f.metadata.get("format").map(|s| s.as_str()) != Some(HSFQ_GEMMA_FORMAT) {
+            return Err(format!("{}: not a Gemma hsfq file", path.display()));
+        }
+        let cfg = GemmaConfig::from_json_str(f.metadata.get("config_json").ok_or("gemma hsfq: missing config_json")?)?;
+        let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("nf4"))?;
+        let add1 = cfg.norm_add_one;
+
+        let embed_tokens_bf16 = read_bf16_u16_fast(&f, "model.embed_tokens.weight")?;
+        let mut allocs = Vec::new();
+        let d_norm = upload_f32_vec(&be, &adj_norm_vec(f.read_f32("model.norm.weight")?, add1), &mut allocs)?;
+        let prefer_bf16 = !be.is_exact() && linear_format != LinearFormat::F32;
+        let d_lm_head = if f.info("lm_head.weight").is_some() {
+            if prefer_bf16 {
+                let lm_bf16 = read_bf16_u16_fast(&f, "lm_head.weight")?;
+                DevLinear::from_bf16_slice(&be, &lm_bf16, cfg.vocab_size, cfg.hidden_size, &mut allocs)?
+            } else {
+                let lm_f32 = f.read_f32("lm_head.weight")?;
+                DevLinear::from_f32_dense(&be, &lm_f32, cfg.vocab_size, cfg.hidden_size, false, &mut allocs)?
+            }
+        } else if prefer_bf16 {
+            DevLinear::from_bf16_slice(&be, &embed_tokens_bf16, cfg.vocab_size, cfg.hidden_size, &mut allocs)?
+        } else {
+            let emb_f32 = f.read_f32("model.embed_tokens.weight")?;
+            DevLinear::from_f32_dense(&be, &emb_f32, cfg.vocab_size, cfg.hidden_size, false, &mut allocs)?
+        };
+        let ple = if cfg.hidden_size_per_layer_input > 0 {
+            let pd = cfg.hidden_size_per_layer_input;
+            let lpd = cfg.num_hidden_layers * pd;
+            let ple_emb_bf16 = read_bf16_u16_fast(&f, "model.embed_tokens_per_layer.weight")?;
+            let proj_lin = read_hsfq_linear(&f, "model.per_layer_model_projection.weight", lpd, cfg.hidden_size)?;
+            let per_layer_model_projection = DevLinear::upload(&be, &proj_lin, &mut allocs)?;
+            let d_per_layer_projection_norm = upload_f32_vec(
+                &be,
+                &adj_norm_vec(f.read_f32("model.per_layer_projection_norm.weight")?, add1),
+                &mut allocs,
+            )?;
+            Some(DevGemmaPleModel {
+                embed_tokens_per_layer_bf16: ple_emb_bf16,
+                per_layer_model_projection,
+                d_per_layer_projection_norm,
+            })
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for li in 0..cfg.num_hidden_layers {
+            layers.push(load_dev_gemma_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
+        }
+        let n_layers = layers.len();
+        Ok(Self {
+            be,
+            cfg,
+            linear_format,
+            embed_tokens_bf16,
+            layers,
+            d_norm,
+            d_lm_head,
+            ple,
+            allocs,
+            scratch: DevScratch::new(),
+            gpu_kv: GemmaGpuKvCache::new(n_layers),
+            lora: None,
+            lora_enabled: true,
+            lora_registry: GemmaLoraRegistry::new(),
+            adam: None,
+            prefix_cache: GemmaPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
+        })
+    }
+
+    /// Load a Gemma HF directory directly onto `be`, quantizing linears on the fly.
+    pub fn load_hf_dir(be: B, dir: &Path, fmt: LinearFormat) -> Result<Self, String> {
+        be.set_device(0)?;
+        let model = GemmaModel::load_hf_dir(dir)?;
+        let cfg = model.cfg.clone();
+        let embed_tokens_bf16: Vec<u16> = model.embed_tokens.iter().map(|&x| f32_to_bf16(x)).collect();
+        let mut allocs = Vec::new();
+        let d_norm = upload_f32_vec(&be, &model.norm, &mut allocs)?;
+        let prefer_bf16 = !be.is_exact() && fmt != LinearFormat::F32;
+        let d_lm_head = DevLinear::from_f32_dense(&be, &model.lm_head, cfg.vocab_size, cfg.hidden_size, prefer_bf16, &mut allocs)?;
+        let ple = if let Some(p) = &model.ple {
+            let pd = cfg.hidden_size_per_layer_input;
+            let lpd = cfg.num_hidden_layers * pd;
+            let ple_emb_bf16: Vec<u16> = p.embed_tokens_per_layer.iter().map(|&x| f32_to_bf16(x)).collect();
+            let proj = DevLinear::from_f32(&be, &p.per_layer_model_projection, lpd, cfg.hidden_size, fmt, &mut allocs)?;
+            let pn = upload_f32_vec(&be, &p.per_layer_projection_norm, &mut allocs)?;
+            Some(DevGemmaPleModel {
+                embed_tokens_per_layer_bf16: ple_emb_bf16,
+                per_layer_model_projection: proj,
+                d_per_layer_projection_norm: pn,
+            })
+        } else {
+            None
+        };
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for (li, layer) in model.layers.iter().enumerate() {
+            layers.push(load_dev_gemma_layer_model(&be, &cfg, layer, li, fmt, &mut allocs)?);
+        }
+        let n_layers = layers.len();
+        Ok(Self {
+            be,
+            cfg,
+            linear_format: fmt,
+            embed_tokens_bf16,
+            layers,
+            d_norm,
+            d_lm_head,
+            ple,
+            allocs,
+            scratch: DevScratch::new(),
+            gpu_kv: GemmaGpuKvCache::new(n_layers),
+            lora: None,
+            lora_enabled: true,
+            lora_registry: GemmaLoraRegistry::new(),
+            adam: None,
+            prefix_cache: GemmaPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
+        })
+    }
+
+    pub fn init_lora(&mut self, r: usize, alpha: f32, include_mlp: bool, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let set = GemmaLoraSet::init(&self.cfg, r, alpha, include_mlp, &mut rng);
+        let total = gemma_lora_layers_numel(&set.layers);
+        self.lora = Some(set);
+        self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
+        self.adam = Some(GemmaAdamState::new(total));
+        self.prefix_cache.clear();
+        self.gpu_kv.reset();
+    }
+
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        if self.lora_enabled != enabled {
+            self.lora_enabled = enabled;
+            self.gpu_kv.reset();
+        }
+    }
+
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> Result<u64, String> {
+        let set = load_gemma_lora_file(path, &self.cfg)?;
+        self.lora_registry.register(name, set)
+    }
+
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("base") => {
+                self.lora_enabled = false;
+                self.lora_registry.set_active(0, None);
+                self.gpu_kv.reset();
+                Ok(0)
+            }
+            Some(n) => {
+                let (id, adapter) = self.lora_registry.get(n).ok_or_else(|| format!("unknown Gemma LoRA adapter '{n}'"))?;
+                if self.lora_registry.active_id == id && self.lora_enabled && self.lora.is_some() {
+                    return Ok(id);
+                }
+                self.lora = Some(adapter.clone());
+                self.lora_enabled = true;
+                self.lora_registry.set_active(id, Some(n.to_string()));
+                self.gpu_kv.reset();
+                Ok(id)
+            }
+        }
+    }
+
+    pub fn registered_adapters(&self) -> Vec<String> { self.lora_registry.registered_names() }
+    pub fn active_adapter_id(&self) -> u64 { if self.lora_enabled && self.lora.is_some() { self.lora_registry.active_id } else { 0 } }
+    pub fn active_adapter_name(&self) -> Option<&str> { if self.lora_enabled && self.lora.is_some() { self.lora_registry.active_name.as_deref() } else { None } }
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) { self.prefix_cache.set_budget_mb(max_mb); }
+    pub fn prefix_cache_stats(&self) -> DeepSeekPrefixCacheStats { self.prefix_cache.stats() }
+    pub fn clear_prefix_cache(&mut self) { self.prefix_cache.clear(); }
+
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        let lora = self.lora.as_ref().ok_or("gemma save_lora: LoRA not initialized")?;
+        save_gemma_lora_file(path, &self.cfg, lora.r, lora.alpha, &lora.layers)
+    }
+
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        let set = load_gemma_lora_file(path, &self.cfg)?;
+        let total = gemma_lora_layers_numel(&set.layers);
+        self.lora = Some(set);
+        self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
+        self.adam = Some(GemmaAdamState::new(total));
+        self.prefix_cache.clear();
+        self.gpu_kv.reset();
+        Ok(())
+    }
+
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let h = self.cfg.hidden_size;
+        let sc = self.cfg.embed_scale();
+        let mut out = vec![0.0f32; tokens.len() * h];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let tid = (tok as usize).min(self.cfg.vocab_size - 1);
+            let src = &self.embed_tokens_bf16[tid * h..(tid + 1) * h];
+            let dst = &mut out[t * h..(t + 1) * h];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = bf16_to_f32(s) * sc;
+            }
+        }
+        out
+    }
+
+    fn lscale(&self) -> f32 {
+        if self.lora_enabled { self.lora.as_ref().map_or(0.0, GemmaLoraSet::scale) } else { 0.0 }
+    }
+
+    pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let hidden = self.embed(tokens);
+        let d_ple_lm = match &self.ple {
+            Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, tokens, &hidden)?),
+            None => None,
+        };
+        let lscale = self.lscale();
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        let d_h = gemma_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+            n_tok, 0, lora_sl, lscale, None, None, &mut shared_kv, false,
+        )?;
+        gemma_head_forward_dev(
+            &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+            n_tok, false, h, self.cfg.vocab_size, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+        )
+    }
+
+    pub fn forward_hidden_pooled(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() { return Err("gemma forward_hidden_pooled: empty tokens".into()); }
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let hidden = self.embed(tokens);
+        let lscale = self.lscale();
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let mut scratch = DevScratch::new();
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        let res: BResult<Vec<f32>> = (|| {
+            let d_ple_lm = match &self.ple {
+                Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut scratch, &self.cfg, p, tokens, &hidden)?),
+                None => None,
+            };
+            let d_h = gemma_run_layers_infer_dev(
+                &self.be, &mut scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+                n_tok, 0, lora_sl, lscale, None, None, &mut shared_kv, false,
+            )?;
+            let d_xn = scratch.slot(&self.be, 71, n_tok * h * 4)?;
+            self.be.rmsnorm_fwd(d_h, self.d_norm, d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+            download(&self.be, d_xn, n_tok * h)
+        })();
+        scratch.free_all(&self.be);
+        Ok(mean_pool_l2_normalize(&res?, n_tok, h))
+    }
+
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward(tokens)?;
+        let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
+        Ok((logits, lp))
+    }
+
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<Vec<f32>> {
+        if !self.d_lm_head.is_device() {
+            return Ok(self.forward_logits_and_logprobs(tokens, targets)?.1);
+        }
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let hidden = self.embed(tokens);
+        let d_ple_lm = match &self.ple {
+            Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, tokens, &hidden)?),
+            None => None,
+        };
+        let lscale = self.lscale();
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        let d_h = gemma_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+            n_tok, 0, lora_sl, lscale, None, None, &mut shared_kv, false,
+        )?;
+        let d_xn = self.scratch.slot(&self.be, 71, n_tok * h * 4)?;
+        self.be.rmsnorm_fwd(d_h, self.d_norm, d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+        gemma_head_logprobs_dev(
+            &self.be, &mut self.scratch, d_xn, &self.d_lm_head, targets, n_tok, h, self.cfg.vocab_size, self.cfg.final_logit_softcapping,
+        )
+    }
+
+    pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut GemmaKvCache) -> BResult<Vec<f32>> {
+        self.forward_with_cache_inner(tokens, Some(cache), 0, false)
+    }
+
+    fn seed_gpu_kv_from_host(&mut self, cache: &GemmaKvCache) -> BResult {
+        if self.gpu_kv.seq_len >= cache.seq_len || cache.seq_len == 0 {
+            return Ok(());
+        }
+        self.be.set_device(0)?;
+        let modes = self.cfg.kv_sharing_modes();
+        let seq = cache.seq_len;
+        for gi in 0..self.layers.len() {
+            if modes[gi] == KvShareMode::Reuse || cache.k[gi].is_empty() {
+                continue;
+            }
+            let hd = self.cfg.layer_head_dim(gi);
+            let nkv = self.cfg.layer_n_kv_heads(gi);
+            let (dk_buf, dv_buf) = self.gpu_kv.ensure_layer(&self.be, gi, seq, 0, nkv, hd)?;
+            upload(&self.be, dk_buf, &cache.k[gi][..seq * nkv * hd])?;
+            upload(&self.be, dv_buf, &cache.v[gi][..seq * nkv * hd])?;
+        }
+        self.gpu_kv.seq_len = seq;
+        Ok(())
+    }
+
+    fn forward_with_cache_inner(
+        &mut self,
+        tokens: &[u32],
+        mut cache: Option<&mut GemmaKvCache>,
+        gpu_only_start: usize,
+        last_only: bool,
+    ) -> BResult<Vec<f32>> {
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let start_pos = cache.as_ref().map_or(gpu_only_start, |c| c.seq_len);
+        let hidden = self.embed(tokens);
+        let d_ple_lm = match &self.ple {
+            Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, tokens, &hidden)?),
+            None => None,
+        };
+        let lscale = self.lscale();
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        let d_h = gemma_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+            n_tok, start_pos, lora_sl, lscale, cache.as_deref_mut(), Some(&mut self.gpu_kv), &mut shared_kv, false,
+        )?;
+        if let Some(c) = cache {
+            c.seq_len += n_tok;
+        }
+        gemma_head_forward_dev(
+            &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+            n_tok, last_only, h, self.cfg.vocab_size, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+        )
+    }
+
+    fn step_greedy_gpu_only(&mut self, tokens: &[u32], start_pos: usize) -> BResult<u32> {
+        self.be.set_device(0)?;
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let hidden = self.embed(tokens);
+        let d_ple_lm = match &self.ple {
+            Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, tokens, &hidden)?),
+            None => None,
+        };
+        let lscale = self.lscale();
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        let d_h = gemma_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+            n_tok, start_pos, lora_sl, lscale, None, Some(&mut self.gpu_kv), &mut shared_kv, false,
+        )?;
+        let d_last = d_h + ((n_tok - 1) * h * 4) as u64;
+        let d_xn = self.scratch.slot(&self.be, 71, h * 4)?;
+        self.be.rmsnorm_fwd(d_last, self.d_norm, d_xn, 1, h, self.cfg.rms_norm_eps)?;
+        let d_logits = self.scratch.slot(&self.be, 55, v * 4)?;
+        let bf16_sc = self.scratch.ensure_bf16(&self.be, h.max(v) * 2)?;
+        self.d_lm_head.forward_dev(&self.be, bf16_sc, d_xn, d_logits, 1)?;
+        // Note: tanh is strictly monotonic, so argmax(cap * tanh(x/cap)) == argmax(x)!
+        let d_idx = self.scratch.slot(&self.be, 85, 4)?;
+        self.be.ds_argmax(d_logits, d_idx, v)?;
+        let idx: Vec<i32> = download(&self.be, d_idx, 1)?;
+        Ok(idx[0] as u32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() { return Err("gemma runner: empty prompt".into()); }
+        if max_new == 0 { return Ok(Vec::new()); }
+        let fast_greedy = self.d_lm_head.is_device()
+            && on_logits.is_none()
+            && sampler.temperature <= 0.0
+            && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+        self.gpu_kv.reset();
+        if fast_greedy {
+            let mut generated = Vec::with_capacity(max_new);
+            let mut next = self.step_greedy_gpu_only(prompt, 0)?;
+            let mut pos = prompt.len();
+            for step in 0..max_new {
+                generated.push(next);
+                on_token(next);
+                if stop_tokens.contains(&next) { break; }
+                if step + 1 < max_new {
+                    next = self.step_greedy_gpu_only(&[next], pos)?;
+                    pos += 1;
+                }
+            }
+            return Ok(generated);
+        }
+        let v = self.cfg.vocab_size;
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut logits = self.forward_with_cache_inner(prompt, None, 0, true)?;
+        let mut pos = prompt.len();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let off = logits.len() - v;
+            let last = &mut logits[off..];
+            if let Some(ref mut proc_fn) = on_logits { proc_fn(last); }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) { break; }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
+            }
+        }
+        Ok(generated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() { return Err("gemma runner: empty prompt".into()); }
+        if max_new == 0 { return Ok(Vec::new()); }
+        let v = self.cfg.vocab_size;
+        let adapter_id = self.active_adapter_id();
+        self.gpu_kv.reset();
+        let (cache, mut logits) = match self.prefix_cache.longest_prefix_match(adapter_id, prompt) {
+            Some((mlen, mut cached, exact)) => {
+                if mlen == prompt.len() {
+                    if let Some(l) = exact { (cached, l) } else {
+                        let l = self.forward_with_cache_inner(&prompt[mlen - 1..], Some(&mut cached), 0, true)?;
+                        (cached, l)
+                    }
+                } else {
+                    let l = self.forward_with_cache_inner(&prompt[mlen..], Some(&mut cached), 0, true)?;
+                    (cached, l)
+                }
+            }
+            None => {
+                let mut fresh = GemmaKvCache::new(&self.cfg);
+                let l = self.forward_with_cache_inner(prompt, Some(&mut fresh), 0, true)?;
+                (fresh, l)
+            }
+        };
+        let prompt_last_logits = logits[logits.len() - v..].to_vec();
+        self.prefix_cache.insert(adapter_id, prompt.to_vec(), cache.clone(), prompt_last_logits);
+        // Ensure GPU KV holds the cached prompt (only uploads on an exact prefix-cache hit) so decode is 100% GPU-only!
+        self.seed_gpu_kv_from_host(&cache)?;
+
+        let fast_greedy = self.d_lm_head.is_device()
+            && on_logits.is_none()
+            && sampler.temperature <= 0.0
+            && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut pos = prompt.len();
+        let mut generated = Vec::with_capacity(max_new);
+        if fast_greedy {
+            let off = logits.len() - v;
+            let mut next = helium_core::sample_token(&logits[off..], &history, sampler, &mut rng) as u32;
+            for step in 0..max_new {
+                generated.push(next);
+                on_token(next);
+                if stop_tokens.contains(&next) { break; }
+                if step + 1 < max_new {
+                    next = self.step_greedy_gpu_only(&[next], pos)?;
+                    pos += 1;
+                }
+            }
+            return Ok(generated);
+        }
+        for step in 0..max_new {
+            let off = logits.len() - v;
+            let last = &mut logits[off..];
+            if let Some(ref mut proc_fn) = on_logits { proc_fn(last); }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) { break; }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
+            }
+        }
+        Ok(generated)
+    }
+
+    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+        self.sft_step_batch(&[(tokens, targets)], lr, weight_decay)
+    }
+
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> BResult<f32> {
+        if self.lora.is_none() { return Err("gemma sft: call init_lora first".into()); }
+        if batch.is_empty() { return Err("gemma sft: empty batch".into()); }
+        self.be.set_device(0)?;
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().unwrap().scale();
+        let mut grads = gemma_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let scale = 1.0 / batch.len() as f32;
+        let mut loss_sum = 0.0f32;
+        let gpu_ce = self.d_lm_head.is_device();
+
+        for &(tokens, targets) in batch {
+            let n_tok = tokens.len();
+            let n_valid = targets.iter().filter(|&&t| t != -100 && t >= 0 && (t as usize) < v).count();
+            if n_valid == 0 { continue; }
+            let hidden = self.embed(tokens);
+            let ple_all = match &self.ple {
+                Some(p) => Some(compute_ple_on_dev(&self.be, &mut self.scratch, &self.cfg, p, tokens, &hidden)?),
+                None => None,
+            };
+            let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+            let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+            let (d_hidden, saved) = gemma_run_layers_train_dev(
+                &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, ple_all.as_deref(),
+                n_tok, lora_sl, lscale, &mut shared_kv,
+            )?;
+
+            let d_dh = if gpu_ce && targets.len() == n_tok {
+                let d_h_copy = self.scratch.slot(&self.be, 73, n_tok * h * 4)?;
+                self.be.copy_d2d(d_h_copy, d_hidden, n_tok * h * 4)?;
+                let d_xn = self.scratch.slot(&self.be, 71, n_tok * h * 4)?;
+                self.be.rmsnorm_fwd(d_hidden, self.d_norm, d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+                let d_dhf = self.scratch.slot(&self.be, 72, n_tok * h * 4)?;
+                let weights = vec![-scale / (n_valid as f32); n_tok];
+                let logp = gemma_head_weighted_ce_bwd_dev(
+                    &self.be, &mut self.scratch, d_xn, &self.d_lm_head,
+                    targets, &weights, n_tok, h, v, self.cfg.final_logit_softcapping, d_dhf,
+                )?;
+                let loss = -logp.iter().map(|&x| x as f64).sum::<f64>() as f32 / (n_valid as f32);
+                loss_sum += loss * scale;
+                let d_dh = self.scratch.slot(&self.be, 70, n_tok * h * 4)?;
+                self.be.rmsnorm_bwd(d_h_copy, self.d_norm, d_dhf, d_dh, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                d_dh
+            } else {
+                let hid_h: Vec<f32> = download(&self.be, d_hidden, n_tok * h)?;
+                let d_xn = self.scratch.slot(&self.be, 71, n_tok * h * 4)?;
+                self.be.rmsnorm_fwd(d_hidden, self.d_norm, d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+                let xn_h: Vec<f32> = download(&self.be, d_xn, n_tok * h)?;
+                let logits_pre = self.d_lm_head.forward(&self.be, &mut self.scratch, &xn_h, n_tok)?;
+                let mut logits = logits_pre.clone();
+                if let Some(cap) = self.cfg.final_logit_softcapping { apply_softcap_inplace(&mut logits, cap); }
+                let (loss, mut dlogits) = cross_entropy(&logits, targets, v, -100);
+                if batch.len() > 1 { for g in &mut dlogits { *g *= scale; } }
+                if let Some(cap) = self.cfg.final_logit_softcapping {
+                    let mut dp = vec![0.0f32; dlogits.len()];
+                    softcap_bwd(&logits_pre, &dlogits, cap, &mut dp);
+                    dlogits = dp;
+                }
+                loss_sum += loss * scale;
+                let mut dhf = vec![0.0f32; n_tok * h];
+                self.d_lm_head.backward_dx(&self.be, &mut self.scratch, &dlogits, n_tok, &mut dhf)?;
+                let d_h_in = self.scratch.upload_slot(&self.be, 73, &hid_h)?;
+                let d_dhf = self.scratch.upload_slot(&self.be, 72, &dhf)?;
+                let d_dh = self.scratch.slot(&self.be, 70, n_tok * h * 4)?;
+                self.be.rmsnorm_bwd(d_h_in, self.d_norm, d_dhf, d_dh, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                d_dh
+            };
+
+            let mut shared_dkv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+            gemma_run_layers_backward_dev(
+                &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &saved, ple_all.as_deref(),
+                d_dh, n_tok, lora_sl, Some(&mut grads), lscale, &mut shared_dkv,
+            )?;
+        }
+
+        gemma_adam_update_layers(
+            &mut self.lora.as_mut().unwrap().layers,
+            &grads,
+            self.adam.as_mut().unwrap(),
+            lr,
+            weight_decay,
+        );
+        self.gpu_kv.reset();
+        Ok(loss_sum)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        if self.lora.is_none() { return Err("gemma dpo: call init_lora first".into()); }
+        if pairs.is_empty() { return Err("gemma dpo: empty pairs".into()); }
+        self.be.set_device(0)?;
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora.as_ref().unwrap().scale();
+        let mut grads = gemma_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let n_pairs = pairs.len() as f64;
+        let mut st = DeepSeekDpoStats::default();
+        let gpu_ce = self.d_lm_head.is_device();
+
+        for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
+            let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+
+            // Chosen forward
+            let nc = c_toks.len();
+            let emb_c = self.embed(c_toks);
+            let ple_c = match &self.ple { Some(p) => Some(compute_ple_on_dev(&self.be, &mut self.scratch, &self.cfg, p, c_toks, &emb_c)?), None => None };
+            let mut skv_c = [None, None];
+            let (d_hc, sv_c) = gemma_run_layers_train_dev(&self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &emb_c, ple_c.as_deref(), nc, lora_sl, lscale, &mut skv_c)?;
+            let hid_c: Vec<f32> = download(&self.be, d_hc, nc * h)?;
+            let lp_c = if gpu_ce {
+                let d_xn = self.scratch.slot(&self.be, 71, nc * h * 4)?;
+                self.be.rmsnorm_fwd(d_hc, self.d_norm, d_xn, nc, h, self.cfg.rms_norm_eps)?;
+                gemma_head_logprobs_dev(&self.be, &mut self.scratch, d_xn, &self.d_lm_head, c_tgs, nc, h, v, self.cfg.final_logit_softcapping)?
+            } else {
+                let l = gemma_head_forward_dev(&self.be, &mut self.scratch, d_hc, self.d_norm, &self.d_lm_head, nc, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping)?;
+                logprobs_from_logits(&l, c_tgs, v)
+            };
+            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+            // Rejected forward
+            let nr = r_toks.len();
+            let emb_r = self.embed(r_toks);
+            let ple_r = match &self.ple { Some(p) => Some(compute_ple_on_dev(&self.be, &mut self.scratch, &self.cfg, p, r_toks, &emb_r)?), None => None };
+            let mut skv_r = [None, None];
+            let (d_hr, sv_r) = gemma_run_layers_train_dev(&self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &emb_r, ple_r.as_deref(), nr, lora_sl, lscale, &mut skv_r)?;
+            let hid_r: Vec<f32> = download(&self.be, d_hr, nr * h)?;
+            let lp_r = if gpu_ce {
+                let d_xn = self.scratch.slot(&self.be, 71, nr * h * 4)?;
+                self.be.rmsnorm_fwd(d_hr, self.d_norm, d_xn, nr, h, self.cfg.rms_norm_eps)?;
+                gemma_head_logprobs_dev(&self.be, &mut self.scratch, d_xn, &self.d_lm_head, r_tgs, nr, h, v, self.cfg.final_logit_softcapping)?
+            } else {
+                let l = gemma_head_forward_dev(&self.be, &mut self.scratch, d_hr, self.d_norm, &self.d_lm_head, nr, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping)?;
+                logprobs_from_logits(&l, r_tgs, v)
+            };
+            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+            let gc_s = (gc / n_pairs) as f32;
+            let gr_s = (gr / n_pairs) as f32;
+            let w_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+            let w_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+            for (hid, sv, ple_s, tgs, wts, nt) in [
+                (&hid_c, &sv_c, ple_c.as_deref(), c_tgs, &w_c, nc),
+                (&hid_r, &sv_r, ple_r.as_deref(), r_tgs, &w_r, nr),
+            ] {
+                let d_h_in = self.scratch.upload_slot(&self.be, 73, hid)?;
+                let d_xn = self.scratch.slot(&self.be, 71, nt * h * 4)?;
+                self.be.rmsnorm_fwd(d_h_in, self.d_norm, d_xn, nt, h, self.cfg.rms_norm_eps)?;
+                let d_dh = if gpu_ce {
+                    let d_dhf = self.scratch.slot(&self.be, 72, nt * h * 4)?;
+                    gemma_head_weighted_ce_bwd_dev(&self.be, &mut self.scratch, d_xn, &self.d_lm_head, tgs, wts, nt, h, v, self.cfg.final_logit_softcapping, d_dhf)?;
+                    let d_out = self.scratch.slot(&self.be, 70, nt * h * 4)?;
+                    self.be.rmsnorm_bwd(d_h_in, self.d_norm, d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                    d_out
+                } else {
+                    let xn_h: Vec<f32> = download(&self.be, d_xn, nt * h)?;
+                    let lpre = self.d_lm_head.forward(&self.be, &mut self.scratch, &xn_h, nt)?;
+                    let mut l = lpre.clone();
+                    if let Some(cap) = self.cfg.final_logit_softcapping { apply_softcap_inplace(&mut l, cap); }
+                    let mut dl = dlogits_from_dlogp(&l, tgs, wts, v);
+                    if let Some(cap) = self.cfg.final_logit_softcapping {
+                        let mut dp = vec![0.0f32; dl.len()];
+                        softcap_bwd(&lpre, &dl, cap, &mut dp);
+                        dl = dp;
+                    }
+                    let mut dhf = vec![0.0f32; nt * h];
+                    self.d_lm_head.backward_dx(&self.be, &mut self.scratch, &dl, nt, &mut dhf)?;
+                    let d_dhf = self.scratch.upload_slot(&self.be, 72, &dhf)?;
+                    let d_out = self.scratch.slot(&self.be, 70, nt * h * 4)?;
+                    self.be.rmsnorm_bwd(d_h_in, self.d_norm, d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                    d_out
+                };
+                let mut sdkv = [None, None];
+                gemma_run_layers_backward_dev(&self.be, &mut self.scratch, &self.cfg, &self.layers, 0, sv, ple_s, d_dh, nt, lora_sl, Some(&mut grads), lscale, &mut sdkv)?;
+            }
+
+            let cr = beta * (pi_c - ref_c);
+            let rjr = beta * (pi_r - ref_r);
+            st.loss += loss / n_pairs;
+            st.margin += (cr - rjr) / n_pairs;
+            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+            st.chosen_reward += cr / n_pairs;
+            st.rejected_reward += rjr / n_pairs;
+        }
+        gemma_adam_update_layers(&mut self.lora.as_mut().unwrap().layers, &grads, self.adam.as_mut().unwrap(), lr, weight_decay);
+        self.gpu_kv.reset();
+        Ok(st)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekGrpoStats> {
+        if self.lora.is_none() { return Err("gemma grpo: call init_lora first".into()); }
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let denom = if token_norm {
+            samples.iter().map(|s| s.targets.iter().filter(|&&t| t != -100 && t >= 0).count() as f64).sum::<f64>()
+        } else {
+            samples.iter().filter(|s| s.targets.iter().any(|&t| t != -100 && t >= 0)).count() as f64
+        };
+        if denom == 0.0 { return Ok(DeepSeekGrpoStats::default()); }
+        self.be.set_device(0)?;
+        let lscale = self.lora.as_ref().unwrap().scale();
+        let mut grads = gemma_lora_layers_zeros_like(&self.lora.as_ref().unwrap().layers);
+        let mut st = DeepSeekGrpoStats::default();
+        let gpu_ce = self.d_lm_head.is_device();
+
+        for smp in samples {
+            let n_valid = smp.targets.iter().filter(|&&t| t != -100 && t >= 0).count();
+            if n_valid == 0 { continue; }
+            let nt = smp.tokens.len();
+            let lora_sl = self.lora.as_ref().map(|l| l.layers.as_slice());
+            let emb = self.embed(smp.tokens);
+            let ple_s = match &self.ple { Some(p) => Some(compute_ple_on_dev(&self.be, &mut self.scratch, &self.cfg, p, smp.tokens, &emb)?), None => None };
+            let mut skv = [None, None];
+            let (d_hid, sv) = gemma_run_layers_train_dev(&self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &emb, ple_s.as_deref(), nt, lora_sl, lscale, &mut skv)?;
+            let hid_h: Vec<f32> = download(&self.be, d_hid, nt * h)?;
+            let d_xn = self.scratch.slot(&self.be, 71, nt * h * 4)?;
+            self.be.rmsnorm_fwd(d_hid, self.d_norm, d_xn, nt, h, self.cfg.rms_norm_eps)?;
+            let lp = if gpu_ce {
+                gemma_head_logprobs_dev(&self.be, &mut self.scratch, d_xn, &self.d_lm_head, smp.targets, nt, h, v, self.cfg.final_logit_softcapping)?
+            } else {
+                let l = gemma_head_forward_dev(&self.be, &mut self.scratch, d_hid, self.d_norm, &self.d_lm_head, nt, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping)?;
+                logprobs_from_logits(&l, smp.targets, v)
+            };
+
+            let w_scale = if token_norm { 1.0 / denom } else { 1.0 / (denom * n_valid as f64) };
+            let mut wts = vec![0.0f32; nt];
+            for t in 0..nt {
+                if smp.targets[t] == -100 || smp.targets[t] < 0 { continue; }
+                let logp = lp[t] as f64;
+                let old_lp = smp.old_logprobs.map_or(logp, |o| o[t] as f64);
+                let ratio = (logp - old_lp).clamp(-20.0, 20.0).exp();
+                let adv = smp.advantage as f64;
+                let unclipped = ratio * adv;
+                let clipped = ratio.clamp(1.0 - eps_lo, 1.0 + eps_hi) * adv;
+                let use_clip = clipped < unclipped;
+                let pg_loss = -unclipped.min(clipped);
+                let d_pg_dlogp = if use_clip { 0.0 } else { -ratio * adv };
+                let (kl, d_kl_dlogp) = if beta != 0.0 {
+                    if let Some(rlp) = smp.ref_logprobs {
+                        let d = (rlp[t] as f64 - logp).clamp(-20.0, 20.0);
+                        let ed = d.exp();
+                        (ed - d - 1.0, 1.0 - ed)
+                    } else { (0.0, 0.0) }
+                } else { (0.0, 0.0) };
+                st.loss += w_scale * (pg_loss + beta * kl);
+                st.kl_mean += kl;
+                st.tokens += 1;
+                if use_clip { st.clipped += 1; }
+                wts[t] = (w_scale * (d_pg_dlogp + beta * d_kl_dlogp)) as f32;
+            }
+            if wts.iter().all(|&w| w == 0.0) { continue; }
+            let d_h_in = self.scratch.upload_slot(&self.be, 73, &hid_h)?;
+            let d_dh = if gpu_ce {
+                let d_dhf = self.scratch.slot(&self.be, 72, nt * h * 4)?;
+                gemma_head_weighted_ce_bwd_dev(&self.be, &mut self.scratch, d_xn, &self.d_lm_head, smp.targets, &wts, nt, h, v, self.cfg.final_logit_softcapping, d_dhf)?;
+                let d_out = self.scratch.slot(&self.be, 70, nt * h * 4)?;
+                self.be.rmsnorm_bwd(d_h_in, self.d_norm, d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                d_out
+            } else {
+                let xn_h: Vec<f32> = download(&self.be, d_xn, nt * h)?;
+                let lpre = self.d_lm_head.forward(&self.be, &mut self.scratch, &xn_h, nt)?;
+                let mut l = lpre.clone();
+                if let Some(cap) = self.cfg.final_logit_softcapping { apply_softcap_inplace(&mut l, cap); }
+                let mut dl = dlogits_from_dlogp(&l, smp.targets, &wts, v);
+                if let Some(cap) = self.cfg.final_logit_softcapping {
+                    let mut dp = vec![0.0f32; dl.len()];
+                    softcap_bwd(&lpre, &dl, cap, &mut dp);
+                    dl = dp;
+                }
+                let mut dhf = vec![0.0f32; nt * h];
+                self.d_lm_head.backward_dx(&self.be, &mut self.scratch, &dl, nt, &mut dhf)?;
+                let d_dhf = self.scratch.upload_slot(&self.be, 72, &dhf)?;
+                let d_out = self.scratch.slot(&self.be, 70, nt * h * 4)?;
+                self.be.rmsnorm_bwd(d_h_in, self.d_norm, d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                d_out
+            };
+            let mut sdkv = [None, None];
+            gemma_run_layers_backward_dev(&self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &sv, ple_s.as_deref(), d_dh, nt, lora_sl, Some(&mut grads), lscale, &mut sdkv)?;
+        }
+        if st.tokens > 0 { st.kl_mean /= st.tokens as f64; }
+        gemma_adam_update_layers(&mut self.lora.as_mut().unwrap().layers, &grads, self.adam.as_mut().unwrap(), lr, weight_decay);
+        self.gpu_kv.reset();
+        Ok(st)
+    }
+}
+
+// ================================================================================================
+// Multi-GPU GPipe GemmaPipeRunner<B>
+// ================================================================================================
+
+struct GemmaStage<B: Backend> {
+    be: B,
+    device_id: usize,
+    range: Range<usize>,
+    layers: Vec<DevGemmaLayer>,
+    d_norm: Option<DPtr>,
+    d_lm_head: Option<DevLinear>,
+    allocs: Vec<DPtr>,
+    scratch: DevScratch,
+    gpu_kv: GemmaGpuKvCache,
+    lora: Option<Vec<GemmaLoraLayer>>,
+    adam: Option<GemmaAdamState>,
+}
+
+impl<B: Backend> Drop for GemmaStage<B> {
+    fn drop(&mut self) {
+        let _ = self.be.set_device(self.device_id);
+        self.gpu_kv.free_all(&self.be);
+        self.scratch.free_all(&self.be);
+        for &p in &self.allocs {
+            self.be.free(p);
+        }
+    }
+}
+
+/// Multi-GPU GPipe layer-sharded Gemma 1/2/3/4 runner (supports inference, prefix cache, multi-LoRA, SFT, DPO, GRPO).
+pub struct GemmaPipeRunner<B: Backend> {
+    pub cfg: GemmaConfig,
+    pub linear_format: LinearFormat,
+    embed_tokens_bf16: Vec<u16>,
+    ple: Option<DevGemmaPleModel>,
+    ple_allocs: Vec<DPtr>,
+    stages: Vec<GemmaStage<B>>,
+    lora_r: usize,
+    lora_alpha: f32,
+    lora_enabled: bool,
+    lora_registry: GemmaLoraRegistry,
+    prefix_cache: GemmaPrefixCache,
+}
+
+impl<B: Backend> Drop for GemmaPipeRunner<B> {
+    fn drop(&mut self) {
+        if let Some(st0) = self.stages.first() {
+            let _ = st0.be.set_device(st0.device_id);
+            for &p in &self.ple_allocs {
+                st0.be.free(p);
+            }
+        }
+    }
+}
+
+impl<B: Backend> GemmaPipeRunner<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hsfq_sharded_with_devices(
+        path: &Path,
+        backends: Vec<B>,
+        devices: &[usize],
+        split: Option<&[usize]>,
+        lora_r: usize,
+        lora_alpha: f32,
+        include_mlp: bool,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if backends.is_empty() || backends.len() != devices.len() {
+            return Err("gpipe gemma: backends and devices must be non-empty and equal length".into());
+        }
+        let f = StFile::open(path)?;
+        if f.metadata.get("format").map(|s| s.as_str()) != Some(HSFQ_GEMMA_FORMAT) {
+            return Err(format!("{}: not a Gemma hsfq file", path.display()));
+        }
+        let cfg = GemmaConfig::from_json_str(f.metadata.get("config_json").ok_or("gemma hsfq: missing config_json")?)?;
+        let linear_format = LinearFormat::parse(f.metadata.get("linear_format").map(|s| s.as_str()).unwrap_or("nf4"))?;
+        let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
+        let add1 = cfg.norm_add_one;
+
+        let embed_tokens_bf16 = read_bf16_u16_fast(&f, "model.embed_tokens.weight")?;
+
+        let n_stages = backends.len();
+        let mut stages = Vec::with_capacity(n_stages);
+        let mut ple_allocs = Vec::new();
+        let mut ple_opt = None;
+
+        for (si, ((be, &dev), range)) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()).enumerate() {
+            be.set_device(dev)?;
+            if si == 0 && cfg.hidden_size_per_layer_input > 0 {
+                let pd = cfg.hidden_size_per_layer_input;
+                let lpd = cfg.num_hidden_layers * pd;
+                let ple_emb_bf16 = read_bf16_u16_fast(&f, "model.embed_tokens_per_layer.weight")?;
+                let proj_lin = read_hsfq_linear(&f, "model.per_layer_model_projection.weight", lpd, cfg.hidden_size)?;
+                let proj = DevLinear::upload(&be, &proj_lin, &mut ple_allocs)?;
+                let pn = upload_f32_vec(&be, &adj_norm_vec(f.read_f32("model.per_layer_projection_norm.weight")?, add1), &mut ple_allocs)?;
+                ple_opt = Some(DevGemmaPleModel {
+                    embed_tokens_per_layer_bf16: ple_emb_bf16,
+                    per_layer_model_projection: proj,
+                    d_per_layer_projection_norm: pn,
+                });
+            }
+            let mut allocs = Vec::new();
+            let mut layers = Vec::with_capacity(range.len());
+            for li in range.clone() {
+                layers.push(load_dev_gemma_layer_hsfq(&be, &f, &cfg, li, &mut allocs)?);
+            }
+            let (d_norm, d_lm_head) = if si + 1 == n_stages {
+                let dn = upload_f32_vec(&be, &adj_norm_vec(f.read_f32("model.norm.weight")?, add1), &mut allocs)?;
+                let prefer_bf16 = !be.is_exact() && linear_format != LinearFormat::F32;
+                let lm = if f.info("lm_head.weight").is_some() {
+                    if prefer_bf16 {
+                        let lm_bf16 = read_bf16_u16_fast(&f, "lm_head.weight")?;
+                        DevLinear::from_bf16_slice(&be, &lm_bf16, cfg.vocab_size, cfg.hidden_size, &mut allocs)?
+                    } else {
+                        let lm_f32 = f.read_f32("lm_head.weight")?;
+                        DevLinear::from_f32_dense(&be, &lm_f32, cfg.vocab_size, cfg.hidden_size, false, &mut allocs)?
+                    }
+                } else if prefer_bf16 {
+                    DevLinear::from_bf16_slice(&be, &embed_tokens_bf16, cfg.vocab_size, cfg.hidden_size, &mut allocs)?
+                } else {
+                    let emb_f32 = f.read_f32("model.embed_tokens.weight")?;
+                    DevLinear::from_f32_dense(&be, &emb_f32, cfg.vocab_size, cfg.hidden_size, false, &mut allocs)?
+                };
+                (Some(dn), Some(lm))
+            } else {
+                (None, None)
+            };
+            let nl = layers.len();
+            stages.push(GemmaStage {
+                be, device_id: dev, range, layers, d_norm, d_lm_head, allocs,
+                scratch: DevScratch::new(), gpu_kv: GemmaGpuKvCache::new(nl), lora: None, adam: None,
+            });
+        }
+
+        let mut runner = Self {
+            cfg, linear_format, embed_tokens_bf16, ple: ple_opt, ple_allocs, stages,
+            lora_r: 0, lora_alpha: 0.0, lora_enabled: true,
+            lora_registry: GemmaLoraRegistry::new(),
+            prefix_cache: GemmaPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
+        };
+        if lora_r > 0 {
+            runner.init_lora(lora_r, lora_alpha, include_mlp, seed);
+        }
+        Ok(runner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hf_dir_sharded_with_devices(
+        dir: &Path,
+        fmt: LinearFormat,
+        backends: Vec<B>,
+        devices: &[usize],
+        split: Option<&[usize]>,
+        lora_r: usize,
+        lora_alpha: f32,
+        include_mlp: bool,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if backends.is_empty() || backends.len() != devices.len() {
+            return Err("gpipe gemma: backends and devices must be non-empty and equal length".into());
+        }
+        let model = GemmaModel::load_hf_dir(dir)?;
+        let cfg = model.cfg.clone();
+        let ranges = ranges_from_split(cfg.num_hidden_layers, backends.len(), split)?;
+        let embed_tokens_bf16: Vec<u16> = model.embed_tokens.iter().map(|&x| f32_to_bf16(x)).collect();
+        let n_stages = backends.len();
+        let mut stages = Vec::with_capacity(n_stages);
+        let mut ple_allocs = Vec::new();
+        let mut ple_opt = None;
+
+        for (si, ((be, &dev), range)) in backends.into_iter().zip(devices.iter()).zip(ranges.into_iter()).enumerate() {
+            be.set_device(dev)?;
+            if si == 0 {
+                if let Some(p) = &model.ple {
+                    let pd = cfg.hidden_size_per_layer_input;
+                    let lpd = cfg.num_hidden_layers * pd;
+                    let pe: Vec<u16> = p.embed_tokens_per_layer.iter().map(|&x| f32_to_bf16(x)).collect();
+                    let proj = DevLinear::from_f32(&be, &p.per_layer_model_projection, lpd, cfg.hidden_size, fmt, &mut ple_allocs)?;
+                    let pn = upload_f32_vec(&be, &p.per_layer_projection_norm, &mut ple_allocs)?;
+                    ple_opt = Some(DevGemmaPleModel { embed_tokens_per_layer_bf16: pe, per_layer_model_projection: proj, d_per_layer_projection_norm: pn });
+                }
+            }
+            let mut allocs = Vec::new();
+            let mut layers = Vec::with_capacity(range.len());
+            for li in range.clone() {
+                layers.push(load_dev_gemma_layer_model(&be, &cfg, &model.layers[li], li, fmt, &mut allocs)?);
+            }
+            let (d_norm, d_lm_head) = if si + 1 == n_stages {
+                let dn = upload_f32_vec(&be, &model.norm, &mut allocs)?;
+                let prefer_bf16 = !be.is_exact() && fmt != LinearFormat::F32;
+                let lm = DevLinear::from_f32_dense(&be, &model.lm_head, cfg.vocab_size, cfg.hidden_size, prefer_bf16, &mut allocs)?;
+                (Some(dn), Some(lm))
+            } else { (None, None) };
+            let nl = layers.len();
+            stages.push(GemmaStage {
+                be, device_id: dev, range, layers, d_norm, d_lm_head, allocs,
+                scratch: DevScratch::new(), gpu_kv: GemmaGpuKvCache::new(nl), lora: None, adam: None,
+            });
+        }
+        let mut runner = Self {
+            cfg, linear_format: fmt, embed_tokens_bf16, ple: ple_opt, ple_allocs, stages,
+            lora_r: 0, lora_alpha: 0.0, lora_enabled: true,
+            lora_registry: GemmaLoraRegistry::new(),
+            prefix_cache: GemmaPrefixCache::with_budget_mb(DEFAULT_PREFIX_CACHE_ENTRIES, DEFAULT_PREFIX_CACHE_MB),
+        };
+        if lora_r > 0 { runner.init_lora(lora_r, lora_alpha, include_mlp, seed); }
+        Ok(runner)
+    }
+
+    pub fn stage_ranges(&self) -> Vec<Range<usize>> { self.stages.iter().map(|s| s.range.clone()).collect() }
+    pub fn set_prefix_cache_mb(&mut self, max_mb: usize) { self.prefix_cache.set_budget_mb(max_mb); }
+    pub fn prefix_cache_stats(&self) -> DeepSeekPrefixCacheStats { self.prefix_cache.stats() }
+    pub fn clear_prefix_cache(&mut self) { self.prefix_cache.clear(); }
+
+    pub fn init_lora(&mut self, r: usize, alpha: f32, include_mlp: bool, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let full = GemmaLoraSet::init(&self.cfg, r, alpha, include_mlp, &mut rng);
+        self.lora_r = r;
+        self.lora_alpha = alpha;
+        self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
+        for st in &mut self.stages {
+            let sl = full.layers[st.range.clone()].to_vec();
+            let total = gemma_lora_layers_numel(&sl);
+            st.lora = Some(sl);
+            st.adam = Some(GemmaAdamState::new(total));
+            st.gpu_kv.reset();
+        }
+        self.prefix_cache.clear();
+    }
+
+    pub fn set_lora_enabled(&mut self, enabled: bool) {
+        if self.lora_enabled != enabled {
+            self.lora_enabled = enabled;
+            for st in &mut self.stages { st.gpu_kv.reset(); }
+        }
+    }
+
+    pub fn register_lora_adapter(&mut self, name: &str, path: &Path) -> Result<u64, String> {
+        let set = load_gemma_lora_file(path, &self.cfg)?;
+        self.lora_registry.register(name, set)
+    }
+
+    pub fn select_lora_adapter(&mut self, name: Option<&str>) -> Result<u64, String> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("base") => {
+                self.lora_enabled = false;
+                self.lora_registry.set_active(0, None);
+                for st in &mut self.stages { st.gpu_kv.reset(); }
+                Ok(0)
+            }
+            Some(n) => {
+                let (id, adapter) = self.lora_registry.get(n).ok_or_else(|| format!("unknown Gemma pipe adapter '{n}'"))?;
+                if self.lora_registry.active_id == id && self.lora_enabled && self.lora_r > 0 { return Ok(id); }
+                let (r, alpha) = (adapter.r, adapter.alpha);
+                let slices: Vec<Vec<GemmaLoraLayer>> = self.stages.iter().map(|s| adapter.layers[s.range.clone()].to_vec()).collect();
+                self.lora_r = r;
+                self.lora_alpha = alpha;
+                self.lora_enabled = true;
+                for (st, sl) in self.stages.iter_mut().zip(slices.into_iter()) {
+                    st.lora = Some(sl);
+                    st.gpu_kv.reset();
+                }
+                self.lora_registry.set_active(id, Some(n.to_string()));
+                Ok(id)
+            }
+        }
+    }
+
+    pub fn registered_adapters(&self) -> Vec<String> { self.lora_registry.registered_names() }
+    pub fn active_adapter_id(&self) -> u64 { if self.lora_enabled && self.lora_r > 0 { self.lora_registry.active_id } else { 0 } }
+    pub fn active_adapter_name(&self) -> Option<&str> { if self.lora_enabled && self.lora_r > 0 { self.lora_registry.active_name.as_deref() } else { None } }
+
+    pub fn lora_snapshot(&self) -> Option<GemmaLoraSet> {
+        if self.lora_r == 0 || self.stages.iter().any(|s| s.lora.is_none()) { return None; }
+        let mut layers = Vec::with_capacity(self.cfg.num_hidden_layers);
+        for st in &self.stages { layers.extend_from_slice(st.lora.as_ref().unwrap()); }
+        Some(GemmaLoraSet { r: self.lora_r, alpha: self.lora_alpha, layers })
+    }
+
+    pub fn set_lora_snapshot(&mut self, set: &GemmaLoraSet) -> Result<(), String> {
+        if set.layers.len() != self.cfg.num_hidden_layers { return Err("gpipe gemma: lora layer mismatch".into()); }
+        self.lora_r = set.r;
+        self.lora_alpha = set.alpha;
+        for st in &mut self.stages {
+            let sl = set.layers[st.range.clone()].to_vec();
+            let total = gemma_lora_layers_numel(&sl);
+            if st.adam.as_ref().map_or(true, |a| a.m.len() != total) { st.adam = Some(GemmaAdamState::new(total)); }
+            st.lora = Some(sl);
+            st.gpu_kv.reset();
+        }
+        Ok(())
+    }
+
+    pub fn save_lora(&self, path: &Path) -> Result<(), String> {
+        let snap = self.lora_snapshot().ok_or("gpipe gemma save_lora: LoRA not initialized")?;
+        save_gemma_lora_file(path, &self.cfg, snap.r, snap.alpha, &snap.layers)
+    }
+
+    pub fn load_lora(&mut self, path: &Path) -> Result<(), String> {
+        let set = load_gemma_lora_file(path, &self.cfg)?;
+        self.lora_r = set.r;
+        self.lora_alpha = set.alpha;
+        self.lora_enabled = true;
+        let id = self.lora_registry.allocate_ephemeral_id();
+        self.lora_registry.set_active(id, None);
+        for st in &mut self.stages {
+            let sl = set.layers[st.range.clone()].to_vec();
+            let total = gemma_lora_layers_numel(&sl);
+            st.lora = Some(sl);
+            st.adam = Some(GemmaAdamState::new(total));
+            st.gpu_kv.reset();
+        }
+        self.prefix_cache.clear();
+        Ok(())
+    }
+
+    fn lscale(&self) -> f32 { if self.lora_enabled && self.lora_r > 0 { self.lora_alpha / self.lora_r as f32 } else { 0.0 } }
+
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let h = self.cfg.hidden_size;
+        let sc = self.cfg.embed_scale();
+        let mut out = vec![0.0f32; tokens.len() * h];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let tid = (tok as usize).min(self.cfg.vocab_size - 1);
+            let src = &self.embed_tokens_bf16[tid * h..(tid + 1) * h];
+            let dst = &mut out[t * h..(t + 1) * h];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) { *d = bf16_to_f32(s) * sc; }
+        }
+        out
+    }
+
+    fn compute_ple(&mut self, tokens: &[u32], hidden: &[f32]) -> BResult<Option<Vec<f32>>> {
+        let Some(ref p) = self.ple else { return Ok(None); };
+        let st0 = &mut self.stages[0];
+        st0.be.set_device(st0.device_id)?;
+        Ok(Some(compute_ple_on_dev(&st0.be, &mut st0.scratch, &self.cfg, p, tokens, hidden)?))
+    }
+
+    /// Compute layer-major PLE (`[L, n_tok, pd]`): kept directly in stage 0 slot 80, and only downloaded
+    /// to host when there are multiple pipeline stages.
+    fn compute_ple_lm(&mut self, tokens: &[u32], hidden: &[f32]) -> BResult<(Option<DPtr>, Option<Vec<f32>>)> {
+        let Some(ref p) = self.ple else { return Ok((None, None)); };
+        let n_stages = self.stages.len();
+        let st0 = &mut self.stages[0];
+        st0.be.set_device(st0.device_id)?;
+        let d_ple = compute_ple_layer_major_dev(&st0.be, &mut st0.scratch, &self.cfg, p, tokens, hidden)?;
+        if n_stages == 1 {
+            Ok((Some(d_ple), None))
+        } else {
+            let n_elem = self.cfg.num_hidden_layers * tokens.len() * self.cfg.hidden_size_per_layer_input;
+            let host_lm: Vec<f32> = download(&st0.be, d_ple, n_elem)?;
+            Ok((Some(d_ple), Some(host_lm)))
+        }
+    }
+
+    fn seed_gpu_kv_from_host(&mut self, cache: &GemmaKvCache) -> BResult {
+        if cache.seq_len == 0 {
+            return Ok(());
+        }
+        let modes = self.cfg.kv_sharing_modes();
+        let seq = cache.seq_len;
+        for st in &mut self.stages {
+            if st.gpu_kv.seq_len >= seq {
+                continue;
+            }
+            st.be.set_device(st.device_id)?;
+            for (local_i, gi) in st.range.clone().enumerate() {
+                if modes[gi] == KvShareMode::Reuse || cache.k[gi].is_empty() {
+                    continue;
+                }
+                let hd = self.cfg.layer_head_dim(gi);
+                let nkv = self.cfg.layer_n_kv_heads(gi);
+                let (dk_buf, dv_buf) = st.gpu_kv.ensure_layer(&st.be, local_i, seq, 0, nkv, hd)?;
+                upload(&st.be, dk_buf, &cache.k[gi][..seq * nkv * hd])?;
+                upload(&st.be, dv_buf, &cache.v[gi][..seq * nkv * hd])?;
+            }
+            st.gpu_kv.seq_len = seq;
+        }
+        Ok(())
+    }
+
+    pub fn forward(&mut self, tokens: &[u32]) -> BResult<Vec<f32>> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let pd = self.cfg.hidden_size_per_layer_input;
+        let mut hidden = self.embed(tokens);
+        let (d_ple_s0, ple_lm_host) = self.compute_ple_lm(tokens, &hidden)?;
+        let lscale = self.lscale();
+        let n_stages = self.stages.len();
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        for (si, st) in self.stages.iter_mut().enumerate() {
+            st.be.set_device(st.device_id)?;
+            let d_ple_stage = if si == 0 {
+                d_ple_s0
+            } else if let Some(ref lm) = ple_lm_host {
+                let s0 = st.range.start * n_tok * pd;
+                let s1 = st.range.end * n_tok * pd;
+                Some(st.scratch.upload_slot(&st.be, 80, &lm[s0..s1])?)
+            } else {
+                None
+            };
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let d_h = gemma_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &hidden, d_ple_stage,
+                n_tok, 0, lora_sl, lscale, None, None, &mut shared_kv, si + 1 < n_stages,
+            )?;
+            if si + 1 == n_stages {
+                return gemma_head_forward_dev(
+                    &st.be, &mut st.scratch, d_h, st.d_norm.unwrap(), st.d_lm_head.as_ref().unwrap(),
+                    n_tok, false, h, self.cfg.vocab_size, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+                );
+            }
+            hidden = download(&st.be, d_h, n_tok * h)?;
+        }
+        Err("gpipe gemma: no stages".into())
+    }
+
+    pub fn forward_logits_and_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward(tokens)?;
+        let lp = logprobs_from_logits(&logits, targets, self.cfg.vocab_size);
+        Ok((logits, lp))
+    }
+
+    pub fn forward_logprobs(&mut self, tokens: &[u32], targets: &[i32]) -> BResult<Vec<f32>> {
+        let gpu_head = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+        if !gpu_head { return Ok(self.forward_logits_and_logprobs(tokens, targets)?.1); }
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let pd = self.cfg.hidden_size_per_layer_input;
+        let mut hidden = self.embed(tokens);
+        let (d_ple_s0, ple_lm_host) = self.compute_ple_lm(tokens, &hidden)?;
+        let lscale = self.lscale();
+        let n_stages = self.stages.len();
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        for (si, st) in self.stages.iter_mut().enumerate() {
+            st.be.set_device(st.device_id)?;
+            let d_ple_stage = if si == 0 {
+                d_ple_s0
+            } else if let Some(ref lm) = ple_lm_host {
+                let s0 = st.range.start * n_tok * pd;
+                let s1 = st.range.end * n_tok * pd;
+                Some(st.scratch.upload_slot(&st.be, 80, &lm[s0..s1])?)
+            } else {
+                None
+            };
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let d_h = gemma_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &hidden, d_ple_stage,
+                n_tok, 0, lora_sl, lscale, None, None, &mut shared_kv, si + 1 < n_stages,
+            )?;
+            if si + 1 == n_stages {
+                let d_xn = st.scratch.slot(&st.be, 71, n_tok * h * 4)?;
+                st.be.rmsnorm_fwd(d_h, st.d_norm.unwrap(), d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+                return gemma_head_logprobs_dev(
+                    &st.be, &mut st.scratch, d_xn, st.d_lm_head.as_ref().unwrap(), targets, n_tok, h,
+                    self.cfg.vocab_size, self.cfg.final_logit_softcapping,
+                );
+            }
+            hidden = download(&st.be, d_h, n_tok * h)?;
+        }
+        Err("gpipe gemma: no stages".into())
+    }
+
+    pub fn forward_with_cache(&mut self, tokens: &[u32], cache: &mut GemmaKvCache) -> BResult<Vec<f32>> {
+        self.forward_with_cache_inner(tokens, Some(cache), 0, false)
+    }
+
+    fn forward_with_cache_inner(
+        &mut self,
+        tokens: &[u32],
+        mut cache: Option<&mut GemmaKvCache>,
+        gpu_only_start: usize,
+        last_only: bool,
+    ) -> BResult<Vec<f32>> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let pd = self.cfg.hidden_size_per_layer_input;
+        let start_pos = cache.as_ref().map_or(gpu_only_start, |c| c.seq_len);
+        let mut hidden = self.embed(tokens);
+        let (d_ple_s0, ple_lm_host) = self.compute_ple_lm(tokens, &hidden)?;
+        let lscale = self.lscale();
+        let n_stages = self.stages.len();
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        for (si, st) in self.stages.iter_mut().enumerate() {
+            st.be.set_device(st.device_id)?;
+            let d_ple_stage = if si == 0 {
+                d_ple_s0
+            } else if let Some(ref lm) = ple_lm_host {
+                let s0 = st.range.start * n_tok * pd;
+                let s1 = st.range.end * n_tok * pd;
+                Some(st.scratch.upload_slot(&st.be, 80, &lm[s0..s1])?)
+            } else {
+                None
+            };
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let d_h = gemma_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &hidden, d_ple_stage,
+                n_tok, start_pos, lora_sl, lscale, cache.as_deref_mut(), Some(&mut st.gpu_kv), &mut shared_kv, si + 1 < n_stages,
+            )?;
+            if si + 1 == n_stages {
+                if let Some(c) = cache { c.seq_len += n_tok; }
+                return gemma_head_forward_dev(
+                    &st.be, &mut st.scratch, d_h, st.d_norm.unwrap(), st.d_lm_head.as_ref().unwrap(),
+                    n_tok, last_only, h, self.cfg.vocab_size, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+                );
+            }
+            hidden = download(&st.be, d_h, n_tok * h)?;
+        }
+        Err("gpipe gemma: no stages".into())
+    }
+
+    fn step_greedy_gpu_only(&mut self, tokens: &[u32], start_pos: usize) -> BResult<u32> {
+        let n_tok = tokens.len();
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let pd = self.cfg.hidden_size_per_layer_input;
+        let mut hidden = self.embed(tokens);
+        let (d_ple_s0, ple_lm_host) = self.compute_ple_lm(tokens, &hidden)?;
+        let lscale = self.lscale();
+        let n_stages = self.stages.len();
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        for (si, st) in self.stages.iter_mut().enumerate() {
+            st.be.set_device(st.device_id)?;
+            let d_ple_stage = if si == 0 {
+                d_ple_s0
+            } else if let Some(ref lm) = ple_lm_host {
+                let s0 = st.range.start * n_tok * pd;
+                let s1 = st.range.end * n_tok * pd;
+                Some(st.scratch.upload_slot(&st.be, 80, &lm[s0..s1])?)
+            } else {
+                None
+            };
+            let lora_sl = if self.lora_enabled { st.lora.as_deref() } else { None };
+            let d_h = gemma_run_layers_infer_dev(
+                &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &hidden, d_ple_stage,
+                n_tok, start_pos, lora_sl, lscale, None, Some(&mut st.gpu_kv), &mut shared_kv, si + 1 < n_stages,
+            )?;
+            if si + 1 == n_stages {
+                let d_last = d_h + ((n_tok - 1) * h * 4) as u64;
+                let d_xn = st.scratch.slot(&st.be, 71, h * 4)?;
+                st.be.rmsnorm_fwd(d_last, st.d_norm.unwrap(), d_xn, 1, h, self.cfg.rms_norm_eps)?;
+                let d_logits = st.scratch.slot(&st.be, 55, v * 4)?;
+                let bf16_sc = st.scratch.ensure_bf16(&st.be, h.max(v) * 2)?;
+                st.d_lm_head.as_ref().unwrap().forward_dev(&st.be, bf16_sc, d_xn, d_logits, 1)?;
+                let d_idx = st.scratch.slot(&st.be, 85, 4)?;
+                st.be.ds_argmax(d_logits, d_idx, v)?;
+                let idx: Vec<i32> = download(&st.be, d_idx, 1)?;
+                return Ok(idx[0] as u32);
+            }
+            hidden = download(&st.be, d_h, n_tok * h)?;
+        }
+        Err("gpipe gemma: no stages".into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() { return Err("gpipe gemma: empty prompt".into()); }
+        if max_new == 0 { return Ok(Vec::new()); }
+        let gpu_head = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+        let fast_greedy = gpu_head
+            && on_logits.is_none()
+            && sampler.temperature <= 0.0
+            && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+        for st in &mut self.stages { st.gpu_kv.reset(); }
+        if fast_greedy {
+            let mut generated = Vec::with_capacity(max_new);
+            let mut next = self.step_greedy_gpu_only(prompt, 0)?;
+            let mut pos = prompt.len();
+            for step in 0..max_new {
+                generated.push(next);
+                on_token(next);
+                if stop_tokens.contains(&next) { break; }
+                if step + 1 < max_new {
+                    next = self.step_greedy_gpu_only(&[next], pos)?;
+                    pos += 1;
+                }
+            }
+            return Ok(generated);
+        }
+        let v = self.cfg.vocab_size;
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut logits = self.forward_with_cache_inner(prompt, None, 0, true)?;
+        let mut pos = prompt.len();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let off = logits.len() - v;
+            let last = &mut logits[off..];
+            if let Some(ref mut proc_fn) = on_logits { proc_fn(last); }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) { break; }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
+            }
+        }
+        Ok(generated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() { return Err("gpipe gemma: empty prompt".into()); }
+        if max_new == 0 { return Ok(Vec::new()); }
+        let v = self.cfg.vocab_size;
+        let adapter_id = self.active_adapter_id();
+        for st in &mut self.stages { st.gpu_kv.reset(); }
+        let (cache, mut logits) = match self.prefix_cache.longest_prefix_match(adapter_id, prompt) {
+            Some((mlen, mut cached, exact)) => {
+                if mlen == prompt.len() {
+                    if let Some(l) = exact { (cached, l) } else {
+                        let l = self.forward_with_cache_inner(&prompt[mlen - 1..], Some(&mut cached), 0, true)?;
+                        (cached, l)
+                    }
+                } else {
+                    let l = self.forward_with_cache_inner(&prompt[mlen..], Some(&mut cached), 0, true)?;
+                    (cached, l)
+                }
+            }
+            None => {
+                let mut fresh = GemmaKvCache::new(&self.cfg);
+                let l = self.forward_with_cache_inner(prompt, Some(&mut fresh), 0, true)?;
+                (fresh, l)
+            }
+        };
+        let prompt_last_logits = logits[logits.len() - v..].to_vec();
+        self.prefix_cache.insert(adapter_id, prompt.to_vec(), cache.clone(), prompt_last_logits);
+        self.seed_gpu_kv_from_host(&cache)?;
+
+        let gpu_head = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+        let fast_greedy = gpu_head
+            && on_logits.is_none()
+            && sampler.temperature <= 0.0
+            && (sampler.repetition_penalty - 1.0).abs() < 1e-6;
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut pos = prompt.len();
+        let mut generated = Vec::with_capacity(max_new);
+        if fast_greedy {
+            let off = logits.len() - v;
+            let mut next = helium_core::sample_token(&logits[off..], &history, sampler, &mut rng) as u32;
+            for step in 0..max_new {
+                generated.push(next);
+                on_token(next);
+                if stop_tokens.contains(&next) { break; }
+                if step + 1 < max_new {
+                    next = self.step_greedy_gpu_only(&[next], pos)?;
+                    pos += 1;
+                }
+            }
+            return Ok(generated);
+        }
+        for step in 0..max_new {
+            let off = logits.len() - v;
+            let last = &mut logits[off..];
+            if let Some(ref mut proc_fn) = on_logits { proc_fn(last); }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) { break; }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
+            }
+        }
+        Ok(generated)
+    }
+
+    fn zero_stage_grads(&self) -> Result<Vec<Vec<GemmaLoraLayer>>, String> {
+        let mut out = Vec::with_capacity(self.stages.len());
+        for st in &self.stages {
+            let l = st.lora.as_ref().ok_or("gpipe gemma: call init_lora first")?;
+            out.push(gemma_lora_layers_zeros_like(l));
+        }
+        Ok(out)
+    }
+
+    fn apply_stage_adam(&mut self, stage_grads: &[Vec<GemmaLoraLayer>], lr: f32, weight_decay: f32) {
+        for (st, g) in self.stages.iter_mut().zip(stage_grads.iter()) {
+            gemma_adam_update_layers(st.lora.as_mut().unwrap(), g, st.adam.as_mut().unwrap(), lr, weight_decay);
+            st.gpu_kv.reset();
+        }
+    }
+
+    pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
+        self.sft_step_batch(&[(tokens, targets)], lr, weight_decay)
+    }
+
+    pub fn sft_step_batch(&mut self, batch: &[(&[u32], &[i32])], lr: f32, weight_decay: f32) -> BResult<f32> {
+        if batch.is_empty() { return Err("gpipe gemma sft: empty batch".into()); }
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let scale = 1.0 / batch.len() as f32;
+        let mut loss_sum = 0.0f32;
+        let n_stages = self.stages.len();
+        let gpu_ce = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+
+        for &(tokens, targets) in batch {
+            let n_tok = tokens.len();
+            let n_valid = targets.iter().filter(|&&t| t != -100 && t >= 0 && (t as usize) < v).count();
+            if n_valid == 0 { continue; }
+            let mut hidden = self.embed(tokens);
+            let ple_all = self.compute_ple(tokens, &hidden)?;
+            let mut stage_saved = Vec::with_capacity(n_stages);
+            let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+            let mut dh_host: Vec<f32> = Vec::new();
+            let mut shared_dkv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+
+            for (si, st) in self.stages.iter_mut().enumerate() {
+                st.be.set_device(st.device_id)?;
+                let (d_h, sv) = gemma_run_layers_train_dev(
+                    &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &hidden, ple_all.as_deref(),
+                    n_tok, st.lora.as_deref(), lscale, &mut shared_kv,
+                )?;
+                if si + 1 == n_stages {
+                    let d_dh = if gpu_ce && targets.len() == n_tok {
+                        let d_hc = st.scratch.slot(&st.be, 73, n_tok * h * 4)?;
+                        st.be.copy_d2d(d_hc, d_h, n_tok * h * 4)?;
+                        let d_xn = st.scratch.slot(&st.be, 71, n_tok * h * 4)?;
+                        st.be.rmsnorm_fwd(d_h, st.d_norm.unwrap(), d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+                        let d_dhf = st.scratch.slot(&st.be, 72, n_tok * h * 4)?;
+                        let weights = vec![-scale / (n_valid as f32); n_tok];
+                        let logp = gemma_head_weighted_ce_bwd_dev(
+                            &st.be, &mut st.scratch, d_xn, st.d_lm_head.as_ref().unwrap(),
+                            targets, &weights, n_tok, h, v, self.cfg.final_logit_softcapping, d_dhf,
+                        )?;
+                        let loss = -logp.iter().map(|&x| x as f64).sum::<f64>() as f32 / (n_valid as f32);
+                        loss_sum += loss * scale;
+                        let d_out = st.scratch.slot(&st.be, 70, n_tok * h * 4)?;
+                        st.be.rmsnorm_bwd(d_hc, st.d_norm.unwrap(), d_dhf, d_out, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                        d_out
+                    } else {
+                        let hid_h: Vec<f32> = download(&st.be, d_h, n_tok * h)?;
+                        let d_xn = st.scratch.slot(&st.be, 71, n_tok * h * 4)?;
+                        st.be.rmsnorm_fwd(d_h, st.d_norm.unwrap(), d_xn, n_tok, h, self.cfg.rms_norm_eps)?;
+                        let xn_h: Vec<f32> = download(&st.be, d_xn, n_tok * h)?;
+                        let lm = st.d_lm_head.as_ref().unwrap();
+                        let lpre = lm.forward(&st.be, &mut st.scratch, &xn_h, n_tok)?;
+                        let mut l = lpre.clone();
+                        if let Some(cap) = self.cfg.final_logit_softcapping { apply_softcap_inplace(&mut l, cap); }
+                        let (loss, mut dl) = cross_entropy(&l, targets, v, -100);
+                        if batch.len() > 1 { for g in &mut dl { *g *= scale; } }
+                        if let Some(cap) = self.cfg.final_logit_softcapping {
+                            let mut dp = vec![0.0f32; dl.len()];
+                            softcap_bwd(&lpre, &dl, cap, &mut dp);
+                            dl = dp;
+                        }
+                        loss_sum += loss * scale;
+                        let mut dhf = vec![0.0f32; n_tok * h];
+                        lm.backward_dx(&st.be, &mut st.scratch, &dl, n_tok, &mut dhf)?;
+                        let d_hi = st.scratch.upload_slot(&st.be, 73, &hid_h)?;
+                        let d_dhf = st.scratch.upload_slot(&st.be, 72, &dhf)?;
+                        let d_out = st.scratch.slot(&st.be, 70, n_tok * h * 4)?;
+                        st.be.rmsnorm_bwd(d_hi, st.d_norm.unwrap(), d_dhf, d_out, n_tok, h, self.cfg.rms_norm_eps, false)?;
+                        d_out
+                    };
+                    let d_dh_out = gemma_run_layers_backward_dev(
+                        &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &sv, ple_all.as_deref(),
+                        d_dh, n_tok, st.lora.as_deref(), Some(&mut stage_grads[si]), lscale, &mut shared_dkv,
+                    )?;
+                    if si > 0 { dh_host = download(&st.be, d_dh_out, n_tok * h)?; }
+                } else {
+                    hidden = download(&st.be, d_h, n_tok * h)?;
+                    stage_saved.push(sv);
+                }
+            }
+            for si in (0..n_stages.saturating_sub(1)).rev() {
+                let st = &mut self.stages[si];
+                st.be.set_device(st.device_id)?;
+                let d_dh = st.scratch.upload_slot(&st.be, 70, &dh_host)?;
+                let d_dh_out = gemma_run_layers_backward_dev(
+                    &st.be, &mut st.scratch, &self.cfg, &st.layers, st.range.start, &stage_saved[si], ple_all.as_deref(),
+                    d_dh, n_tok, st.lora.as_deref(), Some(&mut stage_grads[si]), lscale, &mut shared_dkv,
+                )?;
+                if si > 0 { dh_host = download(&st.be, d_dh_out, n_tok * h)?; }
+            }
+        }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(loss_sum)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn dpo_step_batch(
+        &mut self,
+        pairs: &[(&[u32], &[i32], &[u32], &[i32], f64, f64)],
+        beta: f64,
+        label_smoothing: f64,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekDpoStats> {
+        if pairs.is_empty() { return Err("gpipe gemma dpo: empty pairs".into()); }
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let n_pairs = pairs.len() as f64;
+        let mut st = DeepSeekDpoStats::default();
+        let n_stages = self.stages.len();
+        let gpu_ce = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+
+        for &(c_toks, c_tgs, r_toks, r_tgs, ref_c, ref_r) in pairs {
+            // Chosen forward
+            let nc = c_toks.len();
+            let mut hid_c = self.embed(c_toks);
+            let ple_c = self.compute_ple(c_toks, &hid_c)?;
+            let mut sv_c = Vec::with_capacity(n_stages);
+            let mut skv_c = [None, None];
+            let mut lp_c = Vec::new();
+            for (si, stg) in self.stages.iter_mut().enumerate() {
+                stg.be.set_device(stg.device_id)?;
+                let (d_h, sv) = gemma_run_layers_train_dev(&stg.be, &mut stg.scratch, &self.cfg, &stg.layers, stg.range.start, &hid_c, ple_c.as_deref(), nc, stg.lora.as_deref(), lscale, &mut skv_c)?;
+                hid_c = download(&stg.be, d_h, nc * h)?;
+                sv_c.push(sv);
+                if si + 1 == n_stages {
+                    lp_c = if gpu_ce {
+                        let d_xn = stg.scratch.slot(&stg.be, 71, nc * h * 4)?;
+                        stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nc, h, self.cfg.rms_norm_eps)?;
+                        gemma_head_logprobs_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), c_tgs, nc, h, v, self.cfg.final_logit_softcapping)?
+                    } else {
+                        let l = gemma_head_forward_dev(&stg.be, &mut stg.scratch, d_h, stg.d_norm.unwrap(), stg.d_lm_head.as_ref().unwrap(), nc, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping)?;
+                        logprobs_from_logits(&l, c_tgs, v)
+                    };
+                }
+            }
+            let pi_c: f64 = lp_c.iter().map(|&x| x as f64).sum();
+
+            // Rejected forward
+            let nr = r_toks.len();
+            let mut hid_r = self.embed(r_toks);
+            let ple_r = self.compute_ple(r_toks, &hid_r)?;
+            let mut sv_r = Vec::with_capacity(n_stages);
+            let mut skv_r = [None, None];
+            let mut lp_r = Vec::new();
+            for (si, stg) in self.stages.iter_mut().enumerate() {
+                stg.be.set_device(stg.device_id)?;
+                let (d_h, sv) = gemma_run_layers_train_dev(&stg.be, &mut stg.scratch, &self.cfg, &stg.layers, stg.range.start, &hid_r, ple_r.as_deref(), nr, stg.lora.as_deref(), lscale, &mut skv_r)?;
+                hid_r = download(&stg.be, d_h, nr * h)?;
+                sv_r.push(sv);
+                if si + 1 == n_stages {
+                    lp_r = if gpu_ce {
+                        let d_xn = stg.scratch.slot(&stg.be, 71, nr * h * 4)?;
+                        stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nr, h, self.cfg.rms_norm_eps)?;
+                        gemma_head_logprobs_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), r_tgs, nr, h, v, self.cfg.final_logit_softcapping)?
+                    } else {
+                        let l = gemma_head_forward_dev(&stg.be, &mut stg.scratch, d_h, stg.d_norm.unwrap(), stg.d_lm_head.as_ref().unwrap(), nr, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping)?;
+                        logprobs_from_logits(&l, r_tgs, v)
+                    };
+                }
+            }
+            let pi_r: f64 = lp_r.iter().map(|&x| x as f64).sum();
+
+            let (loss, gc, gr) = dpo_pair_loss(pi_c, pi_r, ref_c, ref_r, beta, label_smoothing);
+            let gc_s = (gc / n_pairs) as f32;
+            let gr_s = (gr / n_pairs) as f32;
+            let w_c: Vec<f32> = c_tgs.iter().map(|&t| if t != -100 && t >= 0 { gc_s } else { 0.0 }).collect();
+            let w_r: Vec<f32> = r_tgs.iter().map(|&t| if t != -100 && t >= 0 { gr_s } else { 0.0 }).collect();
+
+            for (hid, sv_all, ple_s, tgs, wts, nt) in [
+                (&hid_c, &sv_c, ple_c.as_deref(), c_tgs, &w_c, nc),
+                (&hid_r, &sv_r, ple_r.as_deref(), r_tgs, &w_r, nr),
+            ] {
+                let mut dh_host: Vec<f32> = Vec::new();
+                let mut sdkv = [None, None];
+                for si in (0..n_stages).rev() {
+                    let stg = &mut self.stages[si];
+                    stg.be.set_device(stg.device_id)?;
+                    let d_dh = if si + 1 == n_stages {
+                        let d_h = stg.scratch.upload_slot(&stg.be, 73, &hid[..nt * h])?;
+                        let d_xn = stg.scratch.slot(&stg.be, 71, nt * h * 4)?;
+                        stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nt, h, self.cfg.rms_norm_eps)?;
+                        if gpu_ce {
+                            let d_dhf = stg.scratch.slot(&stg.be, 72, nt * h * 4)?;
+                            gemma_head_weighted_ce_bwd_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), tgs, wts, nt, h, v, self.cfg.final_logit_softcapping, d_dhf)?;
+                            let d_out = stg.scratch.slot(&stg.be, 70, nt * h * 4)?;
+                            stg.be.rmsnorm_bwd(d_h, stg.d_norm.unwrap(), d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                            d_out
+                        } else {
+                            let xn_h: Vec<f32> = download(&stg.be, d_xn, nt * h)?;
+                            let lm = stg.d_lm_head.as_ref().unwrap();
+                            let lpre = lm.forward(&stg.be, &mut stg.scratch, &xn_h, nt)?;
+                            let mut l = lpre.clone();
+                            if let Some(cap) = self.cfg.final_logit_softcapping { apply_softcap_inplace(&mut l, cap); }
+                            let mut dl = dlogits_from_dlogp(&l, tgs, wts, v);
+                            if let Some(cap) = self.cfg.final_logit_softcapping {
+                                let mut dp = vec![0.0f32; dl.len()];
+                                softcap_bwd(&lpre, &dl, cap, &mut dp);
+                                dl = dp;
+                            }
+                            let mut dhf = vec![0.0f32; nt * h];
+                            lm.backward_dx(&stg.be, &mut stg.scratch, &dl, nt, &mut dhf)?;
+                            let d_dhf = stg.scratch.upload_slot(&stg.be, 72, &dhf)?;
+                            let d_out = stg.scratch.slot(&stg.be, 70, nt * h * 4)?;
+                            stg.be.rmsnorm_bwd(d_h, stg.d_norm.unwrap(), d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                            d_out
+                        }
+                    } else {
+                        stg.scratch.upload_slot(&stg.be, 70, &dh_host)?
+                    };
+                    let d_dh_out = gemma_run_layers_backward_dev(&stg.be, &mut stg.scratch, &self.cfg, &stg.layers, stg.range.start, &sv_all[si], ple_s, d_dh, nt, stg.lora.as_deref(), Some(&mut stage_grads[si]), lscale, &mut sdkv)?;
+                    if si > 0 { dh_host = download(&stg.be, d_dh_out, nt * h)?; }
+                }
+            }
+            let cr = beta * (pi_c - ref_c);
+            let rjr = beta * (pi_r - ref_r);
+            st.loss += loss / n_pairs;
+            st.margin += (cr - rjr) / n_pairs;
+            st.accuracy += if cr > rjr { 1.0 / n_pairs } else { 0.0 };
+            st.chosen_reward += cr / n_pairs;
+            st.rejected_reward += rjr / n_pairs;
+        }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(st)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_step(
+        &mut self,
+        samples: &[DeepSeekGrpoSample<'_>],
+        eps_lo: f64,
+        eps_hi: f64,
+        beta: f64,
+        token_norm: bool,
+        lr: f32,
+        weight_decay: f32,
+    ) -> BResult<DeepSeekGrpoStats> {
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let denom = if token_norm {
+            samples.iter().map(|s| s.targets.iter().filter(|&&t| t != -100 && t >= 0).count() as f64).sum::<f64>()
+        } else {
+            samples.iter().filter(|s| s.targets.iter().any(|&t| t != -100 && t >= 0)).count() as f64
+        };
+        if denom == 0.0 { return Ok(DeepSeekGrpoStats::default()); }
+        let lscale = self.lora_alpha / self.lora_r as f32;
+        let mut stage_grads = self.zero_stage_grads()?;
+        let mut st = DeepSeekGrpoStats::default();
+        let n_stages = self.stages.len();
+        let gpu_ce = self.stages.last().and_then(|s| s.d_lm_head.as_ref()).is_some_and(|l| l.is_device());
+
+        for smp in samples {
+            let n_valid = smp.targets.iter().filter(|&&t| t != -100 && t >= 0).count();
+            if n_valid == 0 { continue; }
+            let nt = smp.tokens.len();
+            let mut hid = self.embed(smp.tokens);
+            let ple_s = self.compute_ple(smp.tokens, &hid)?;
+            let mut sv_all = Vec::with_capacity(n_stages);
+            let mut skv = [None, None];
+            let mut lp = Vec::new();
+            for (si, stg) in self.stages.iter_mut().enumerate() {
+                stg.be.set_device(stg.device_id)?;
+                let (d_h, sv) = gemma_run_layers_train_dev(&stg.be, &mut stg.scratch, &self.cfg, &stg.layers, stg.range.start, &hid, ple_s.as_deref(), nt, stg.lora.as_deref(), lscale, &mut skv)?;
+                hid = download(&stg.be, d_h, nt * h)?;
+                sv_all.push(sv);
+                if si + 1 == n_stages {
+                    lp = if gpu_ce {
+                        let d_xn = stg.scratch.slot(&stg.be, 71, nt * h * 4)?;
+                        stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nt, h, self.cfg.rms_norm_eps)?;
+                        gemma_head_logprobs_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), smp.targets, nt, h, v, self.cfg.final_logit_softcapping)?
+                    } else {
+                        let l = gemma_head_forward_dev(&stg.be, &mut stg.scratch, d_h, stg.d_norm.unwrap(), stg.d_lm_head.as_ref().unwrap(), nt, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping)?;
+                        logprobs_from_logits(&l, smp.targets, v)
+                    };
+                }
+            }
+            let w_scale = if token_norm { 1.0 / denom } else { 1.0 / (denom * n_valid as f64) };
+            let mut wts = vec![0.0f32; nt];
+            for t in 0..nt {
+                if smp.targets[t] == -100 || smp.targets[t] < 0 { continue; }
+                let logp = lp[t] as f64;
+                let old_lp = smp.old_logprobs.map_or(logp, |o| o[t] as f64);
+                let ratio = (logp - old_lp).clamp(-20.0, 20.0).exp();
+                let adv = smp.advantage as f64;
+                let unclipped = ratio * adv;
+                let clipped = ratio.clamp(1.0 - eps_lo, 1.0 + eps_hi) * adv;
+                let use_clip = clipped < unclipped;
+                let pg_loss = -unclipped.min(clipped);
+                let d_pg_dlogp = if use_clip { 0.0 } else { -ratio * adv };
+                let (kl, d_kl_dlogp) = if beta != 0.0 {
+                    if let Some(rlp) = smp.ref_logprobs {
+                        let d = (rlp[t] as f64 - logp).clamp(-20.0, 20.0);
+                        let ed = d.exp();
+                        (ed - d - 1.0, 1.0 - ed)
+                    } else { (0.0, 0.0) }
+                } else { (0.0, 0.0) };
+                st.loss += w_scale * (pg_loss + beta * kl);
+                st.kl_mean += kl;
+                st.tokens += 1;
+                if use_clip { st.clipped += 1; }
+                wts[t] = (w_scale * (d_pg_dlogp + beta * d_kl_dlogp)) as f32;
+            }
+            if wts.iter().all(|&w| w == 0.0) { continue; }
+            let mut dh_host: Vec<f32> = Vec::new();
+            let mut sdkv = [None, None];
+            for si in (0..n_stages).rev() {
+                let stg = &mut self.stages[si];
+                stg.be.set_device(stg.device_id)?;
+                let d_dh = if si + 1 == n_stages {
+                    let d_h = stg.scratch.upload_slot(&stg.be, 73, &hid[..nt * h])?;
+                    let d_xn = stg.scratch.slot(&stg.be, 71, nt * h * 4)?;
+                    stg.be.rmsnorm_fwd(d_h, stg.d_norm.unwrap(), d_xn, nt, h, self.cfg.rms_norm_eps)?;
+                    if gpu_ce {
+                        let d_dhf = stg.scratch.slot(&stg.be, 72, nt * h * 4)?;
+                        gemma_head_weighted_ce_bwd_dev(&stg.be, &mut stg.scratch, d_xn, stg.d_lm_head.as_ref().unwrap(), smp.targets, &wts, nt, h, v, self.cfg.final_logit_softcapping, d_dhf)?;
+                        let d_out = stg.scratch.slot(&stg.be, 70, nt * h * 4)?;
+                        stg.be.rmsnorm_bwd(d_h, stg.d_norm.unwrap(), d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                        d_out
+                    } else {
+                        let xn_h: Vec<f32> = download(&stg.be, d_xn, nt * h)?;
+                        let lm = stg.d_lm_head.as_ref().unwrap();
+                        let lpre = lm.forward(&stg.be, &mut stg.scratch, &xn_h, nt)?;
+                        let mut l = lpre.clone();
+                        if let Some(cap) = self.cfg.final_logit_softcapping { apply_softcap_inplace(&mut l, cap); }
+                        let mut dl = dlogits_from_dlogp(&l, smp.targets, &wts, v);
+                        if let Some(cap) = self.cfg.final_logit_softcapping {
+                            let mut dp = vec![0.0f32; dl.len()];
+                            softcap_bwd(&lpre, &dl, cap, &mut dp);
+                            dl = dp;
+                        }
+                        let mut dhf = vec![0.0f32; nt * h];
+                        lm.backward_dx(&stg.be, &mut stg.scratch, &dl, nt, &mut dhf)?;
+                        let d_dhf = stg.scratch.upload_slot(&stg.be, 72, &dhf)?;
+                        let d_out = stg.scratch.slot(&stg.be, 70, nt * h * 4)?;
+                        stg.be.rmsnorm_bwd(d_h, stg.d_norm.unwrap(), d_dhf, d_out, nt, h, self.cfg.rms_norm_eps, false)?;
+                        d_out
+                    }
+                } else {
+                    stg.scratch.upload_slot(&stg.be, 70, &dh_host)?
+                };
+                let d_dh_out = gemma_run_layers_backward_dev(&stg.be, &mut stg.scratch, &self.cfg, &stg.layers, stg.range.start, &sv_all[si], ple_s.as_deref(), d_dh, nt, stg.lora.as_deref(), Some(&mut stage_grads[si]), lscale, &mut sdkv)?;
+                if si > 0 { dh_host = download(&stg.be, d_dh_out, nt * h)?; }
+            }
+        }
+        if st.tokens > 0 { st.kl_mean /= st.tokens as f64; }
+        self.apply_stage_adam(&stage_grads, lr, weight_decay);
+        Ok(st)
+    }
+}
+
+// ================================================================================================
+// Tests (HostBackend + live CudaBackend parity for Gemma kernels, .hsfq, single-GPU, GPipe, SFT/DPO/GRPO)
+// ================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::HostBackend;
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    }
+
+    fn verify_gemma_ops<B: Backend>(be: &B) {
+        be.set_device(0).unwrap();
+        let mut sc = DevScratch::new();
+        // 1. GeGLU fwd + bwd
+        let n = 64usize;
+        let g: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin() * 2.0).collect();
+        let u: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.23).cos() * 1.5).collect();
+        let dact: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let ref_act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| crate::gemma::gelu_tanh(a) * b).collect();
+        let ref_dg: Vec<f32> = (0..n).map(|i| dact[i] * u[i] * crate::gemma::gelu_tanh_grad(g[i])).collect();
+        let ref_du: Vec<f32> = (0..n).map(|i| dact[i] * crate::gemma::gelu_tanh(g[i])).collect();
+        let dg_in = sc.upload_slot(be, 0, &g).unwrap();
+        let du_in = sc.upload_slot(be, 1, &u).unwrap();
+        let d_out = sc.slot(be, 2, n * 4).unwrap();
+        be.gemma_geglu_fwd(dg_in, du_in, d_out, n).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_out, n).unwrap(), &ref_act) < 1e-4);
+        let d_da = sc.upload_slot(be, 3, &dact).unwrap();
+        let d_dg = sc.slot(be, 4, n * 4).unwrap();
+        let d_du = sc.slot(be, 5, n * 4).unwrap();
+        be.gemma_geglu_bwd(d_da, dg_in, du_in, d_dg, d_du, n).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_dg, n).unwrap(), &ref_dg) < 1e-4);
+        assert!(max_diff(&download::<B, f32>(be, d_du, n).unwrap(), &ref_du) < 1e-4);
+
+        // 2. Softcap fwd + bwd
+        let mut ref_sc = g.clone();
+        apply_softcap_inplace(&mut ref_sc, 30.0);
+        let mut ref_dsc = vec![0.0f32; n];
+        softcap_bwd(&g, &dact, 30.0, &mut ref_dsc);
+        let d_x = sc.upload_slot(be, 6, &g).unwrap();
+        be.gemma_softcap_fwd(d_x, n, 30.0).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_x, n).unwrap(), &ref_sc) < 1e-4);
+        let d_dx = sc.slot(be, 7, n * 4).unwrap();
+        be.gemma_softcap_bwd(dg_in, d_da, d_dx, n, 30.0).unwrap();
+        assert!(max_diff(&download::<B, f32>(be, d_dx, n).unwrap(), &ref_dsc) < 1e-4);
+
+        // 3. Sliding-window + softcap GQA attention fwd + bwd (testing head_dim=256 and 512!)
+        for hd in [64usize, 256usize, 512usize] {
+            let (nt, nh, nkv) = (5usize, 4usize, 2usize);
+            let q: Vec<f32> = (0..nt * nh * hd).map(|i| ((i as f32) * 0.03).sin() * 0.4).collect();
+            let k: Vec<f32> = (0..nt * nkv * hd).map(|i| ((i as f32) * 0.05).cos() * 0.4).collect();
+            let v: Vec<f32> = (0..nt * nkv * hd).map(|i| ((i as f32) * 0.07).sin() * 0.4).collect();
+            let dout: Vec<f32> = (0..nt * nh * hd).map(|i| ((i as f32) * 0.09).cos() * 0.3).collect();
+            let scale = 1.0 / (hd as f32).sqrt();
+            let ref_o = crate::gemma::gemma_attn_fwd_cpu(&q, &k, &v, nt, nt, 0, nh, nkv, hd, scale, 3, Some(50.0));
+            let (ref_dq, ref_dk, ref_dv) = crate::gemma::gemma_attn_bwd_cpu(&q, &k, &v, &dout, nt, nh, nkv, hd, scale, 3, Some(50.0));
+            let dq_d = sc.upload_slot(be, 10, &q).unwrap();
+            let dk_d = sc.upload_slot(be, 11, &k).unwrap();
+            let dv_d = sc.upload_slot(be, 12, &v).unwrap();
+            let do_d = sc.slot(be, 13, ref_o.len() * 4).unwrap();
+            let dlse = sc.slot(be, 14, nt * nh * 4).unwrap();
+            be.gemma_attn_fwd(dq_d, dk_d, dv_d, do_d, dlse, nt, nt, 0, nh, nkv, hd, scale, 3, 50.0).unwrap();
+            assert!(max_diff(&download::<B, f32>(be, do_d, ref_o.len()).unwrap(), &ref_o) < 1e-4, "attn fwd hd={hd}");
+            let ddo = sc.upload_slot(be, 15, &dout).unwrap();
+            let ddq = sc.slot(be, 16, ref_dq.len() * 4).unwrap();
+            let ddk = sc.zero_slot(be, 17, ref_dk.len() * 4).unwrap();
+            let ddv = sc.zero_slot(be, 18, ref_dv.len() * 4).unwrap();
+            be.gemma_attn_bwd(dq_d, dk_d, dv_d, do_d, dlse, ddo, ddq, ddk, ddv, nt, nt, 0, nh, nkv, hd, scale, 3, 50.0).unwrap();
+            assert!(max_diff(&download::<B, f32>(be, ddq, ref_dq.len()).unwrap(), &ref_dq) < 1e-3, "attn dq hd={hd}");
+            assert!(max_diff(&download::<B, f32>(be, ddk, ref_dk.len()).unwrap(), &ref_dk) < 1e-3, "attn dk hd={hd}");
+            assert!(max_diff(&download::<B, f32>(be, ddv, ref_dv.len()).unwrap(), &ref_dv) < 1e-3, "attn dv hd={hd}");
+        }
+        // 4. Multi-warp FlashDecoding single-token decode path (`n_q == 1, lse == 0, kv >= 32`)
+        for (hd, win, cap) in [(256usize, 48usize, 50.0f32), (512usize, 0usize, 0.0f32)] {
+            let (kv_len, nh, nkv) = (96usize, 8usize, 2usize);
+            let q: Vec<f32> = (0..nh * hd).map(|i| ((i as f32) * 0.021).sin() * 0.5).collect();
+            let k: Vec<f32> = (0..kv_len * nkv * hd).map(|i| ((i as f32) * 0.013).cos() * 0.5).collect();
+            let v: Vec<f32> = (0..kv_len * nkv * hd).map(|i| ((i as f32) * 0.019).sin() * 0.5).collect();
+            let scale = 1.0 / (hd as f32).sqrt();
+            let softcap = if cap > 0.0 { Some(cap) } else { None };
+            let ref_o = crate::gemma::gemma_attn_fwd_cpu(&q, &k, &v, 1, kv_len, kv_len - 1, nh, nkv, hd, scale, win, softcap);
+            let dq_d = sc.upload_slot(be, 10, &q).unwrap();
+            let dk_d = sc.upload_slot(be, 11, &k).unwrap();
+            let dv_d = sc.upload_slot(be, 12, &v).unwrap();
+            let do_d = sc.slot(be, 13, ref_o.len() * 4).unwrap();
+            be.gemma_attn_fwd(dq_d, dk_d, dv_d, do_d, 0, 1, kv_len, kv_len - 1, nh, nkv, hd, scale, win, cap).unwrap();
+            let got = download::<B, f32>(be, do_d, ref_o.len()).unwrap();
+            assert!(max_diff(&got, &ref_o) < 1e-4, "decode attn fwd hd={hd} win={win} diff={}", max_diff(&got, &ref_o));
+        }
+        // 5. Fused RMSNorm + residual add + post_scale
+        {
+            let (rows, dim, eps, pscale) = (3usize, 128usize, 1e-6f32, 0.85f32);
+            let x: Vec<f32> = (0..rows * dim).map(|i| ((i as f32) * 0.07).sin() * 1.2).collect();
+            let w: Vec<f32> = (0..dim).map(|i| 0.8 + 0.4 * ((i as f32) * 0.11).cos()).collect();
+            let res0: Vec<f32> = (0..rows * dim).map(|i| ((i as f32) * 0.05).cos() * 0.7).collect();
+            let mut norm = vec![0.0f32; rows * dim];
+            let mut inv = vec![0.0f32; rows];
+            crate::model::rmsnorm_rows(&x, &w, rows, dim, eps, &mut norm, &mut inv);
+            let ref_r: Vec<f32> = res0.iter().zip(norm.iter()).map(|(&r, &n)| (r + n) * pscale).collect();
+            let dx = sc.upload_slot(be, 20, &x).unwrap();
+            let dw = sc.upload_slot(be, 21, &w).unwrap();
+            let dr = sc.upload_slot(be, 22, &res0).unwrap();
+            be.gemma_rmsnorm_add_fwd(dx, dw, dr, rows, dim, eps, pscale).unwrap();
+            let got = download::<B, f32>(be, dr, rows * dim).unwrap();
+            assert!(max_diff(&got, &ref_r) < 1e-4, "rmsnorm_add diff={}", max_diff(&got, &ref_r));
+        }
+        // 6. Fused single-token MXFP4 gate+up+GeGLU
+        {
+            let (n_out, k_in) = (64usize, 128usize);
+            let x: Vec<f32> = (0..k_in).map(|i| ((i as f32) * 0.13).sin() * 0.9).collect();
+            let gw: Vec<f32> = (0..n_out * k_in).map(|i| ((i as f32) * 0.03).cos() * 0.5).collect();
+            let uw: Vec<f32> = (0..n_out * k_in).map(|i| ((i as f32) * 0.04).sin() * 0.5).collect();
+            let gq = MxFp4Tensor::quantize(&gw, n_out, k_in).unwrap();
+            let uq = MxFp4Tensor::quantize(&uw, n_out, k_in).unwrap();
+            let gd = gq.dequantize();
+            let ud = uq.dequantize();
+            let mut ref_y = vec![0.0f32; n_out];
+            for r in 0..n_out {
+                let dg: f32 = (0..k_in).map(|j| x[j] * gd[r * k_in + j]).sum();
+                let du: f32 = (0..k_in).map(|j| x[j] * ud[r * k_in + j]).sum();
+                ref_y[r] = crate::gemma::gelu_tanh(dg) * du;
+            }
+            let dx = sc.upload_slot(be, 23, &x).unwrap();
+            let dgc = sc.upload_slot(be, 24, &gq.codes).unwrap();
+            let dgs = sc.upload_slot(be, 25, &gq.scales).unwrap();
+            let duc = sc.upload_slot(be, 26, &uq.codes).unwrap();
+            let dus = sc.upload_slot(be, 27, &uq.scales).unwrap();
+            let dout = sc.slot(be, 28, n_out * 4).unwrap();
+            be.mxfp4_gate_up_geglu_fwd(dx, dgc, dgs, duc, dus, dout, n_out, k_in).unwrap();
+            let got = download::<B, f32>(be, dout, n_out).unwrap();
+            assert!(max_diff(&got, &ref_y) < 1e-3, "mxfp4_gate_up_geglu diff={}", max_diff(&got, &ref_y));
+        }
+        sc.free_all(be);
+    }
+
+    #[test]
+    fn gemma_gpu_ops_match_cpu_ref() {
+        verify_gemma_ops(&HostBackend::new(1));
+        #[cfg(feature = "cuda")]
+        if let Ok(be) = crate::gpu::cuda::CudaBackend::new() {
+            verify_gemma_ops(&be);
+        }
+    }
+
+    #[test]
+    fn gemma4_moe_and_ple_hsfq_gpipe_sft_dpo_grpo_and_prefix_cache() {
+        let cfgs = [
+            (
+                "g4_moe",
+                r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"num_global_key_value_heads":1,"head_dim":32,"global_head_dim":64,"attention_k_eq_v":true,"enable_moe_block":true,"num_experts":4,"top_k_experts":2,"moe_intermediate_size":64,"final_logit_softcapping":30.0,"sliding_window":4,"layer_types":["sliding_attention","full_attention"],"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"tie_word_embeddings":true}}"#,
+            ),
+            (
+                "g4_ple",
+                r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"global_head_dim":64,"attention_k_eq_v":false,"enable_moe_block":false,"num_kv_shared_layers":2,"use_double_wide_mlp":true,"hidden_size_per_layer_input":32,"vocab_size_per_layer_input":64,"final_logit_softcapping":30.0,"sliding_window":4,"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"tie_word_embeddings":true}}"#,
+            ),
+        ];
+
+        for (tag, cfg_json) in cfgs {
+            let cfg = GemmaConfig::from_json_str(cfg_json).unwrap();
+            let model = GemmaModel::random_tiny(cfg, 321);
+            let tmp = std::env::temp_dir().join(format!("helium_gemma_gpu_{tag}"));
+            let _ = std::fs::remove_dir_all(&tmp);
+            model.save_hf_dir(&tmp, false).unwrap();
+
+            // Convert to MXFP4 .hsfq and verify detect_gemma_hsfq
+            let hsfq = tmp.join("model.hsfq");
+            convert_gemma_hf_to_hsfq(&tmp, &hsfq, LinearFormat::MxFp4).unwrap();
+            assert!(detect_gemma_hsfq(&hsfq));
+
+            let tokens = vec![1u32, 4, 9, 15, 22, 3];
+            let targets = vec![-100i32, 9, 15, 22, 3, 7];
+
+            // Single-GPU vs 2-stage GPipe parity on MXFP4 .hsfq
+            let mut single = GemmaBackendRunner::load_hsfq(HostBackend::new(1), &hsfq).unwrap();
+            let mut pipe = GemmaPipeRunner::from_hsfq_sharded_with_devices(
+                &hsfq,
+                vec![HostBackend::new(1), HostBackend::new(1)],
+                &[0, 0],
+                None,
+                0,
+                0.0,
+                true,
+                42,
+            ).unwrap();
+            let l_s = single.forward(&tokens).unwrap();
+            let l_p = pipe.forward(&tokens).unwrap();
+            assert!(max_diff(&l_s, &l_p) < 1e-4, "{tag}: pipe vs single fwd diff={}", max_diff(&l_s, &l_p));
+
+            // Prefix cache parity
+            let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+            let g1 = single.generate_with_sampler(&tokens[..4], 4, &greedy, 1, &[], None, |_| {}).unwrap();
+            let g2 = single.generate_with_prefix_cache(&tokens[..4], 4, &greedy, 1, &[], None, |_| {}).unwrap();
+            assert_eq!(g1, g2, "{tag}: prefix cache mismatch");
+
+            // QLoRA SFT (single vs 2-stage GPipe exact loss parity + loss decreases!)
+            single.init_lora(4, 8.0, true, 77);
+            pipe.init_lora(4, 8.0, true, 77);
+            let loss_s0 = single.sft_step(&tokens, &targets, 1e-2, 0.0).unwrap();
+            let loss_p0 = pipe.sft_step(&tokens, &targets, 1e-2, 0.0).unwrap();
+            assert!((loss_s0 - loss_p0).abs() < 1e-4, "{tag}: sft loss_s={loss_s0} loss_p={loss_p0}");
+            let mut last_loss = loss_s0;
+            for _ in 0..4 {
+                last_loss = single.sft_step(&tokens, &targets, 1e-2, 0.0).unwrap();
+            }
+            assert!(last_loss < loss_s0, "{tag}: sft loss did not decrease ({loss_s0} -> {last_loss})");
+
+            // DPO + GRPO smoke + LoRA save/reload
+            let ref_lp_c: f64 = single.forward_logprobs(&tokens, &targets).unwrap().iter().map(|&x| x as f64).sum();
+            let r_tgs = vec![-100i32, 2, 5, 8, 1, 0];
+            let ref_lp_r: f64 = single.forward_logprobs(&tokens, &r_tgs).unwrap().iter().map(|&x| x as f64).sum();
+            let dpo_st = single.dpo_step_batch(&[(&tokens, &targets, &tokens, &r_tgs, ref_lp_c, ref_lp_r)], 0.1, 0.0, 1e-3, 0.0).unwrap();
+            assert!(dpo_st.loss.is_finite());
+
+            let grpo_smp = DeepSeekGrpoSample {
+                tokens: &tokens,
+                targets: &targets,
+                advantage: 1.0,
+                old_logprobs: None,
+                ref_logprobs: None,
+            };
+            let grpo_st = single.grpo_step(&[grpo_smp], 0.2, 0.2, 0.0, true, 1e-3, 0.0).unwrap();
+            assert!(grpo_st.loss.is_finite() && grpo_st.tokens > 0);
+
+            let ad_path = tmp.join("lora/adapter_model.safetensors");
+            single.save_lora(&ad_path).unwrap();
+            let mut single2 = GemmaBackendRunner::load_hsfq(HostBackend::new(1), &hsfq).unwrap();
+            single2.load_lora(&ad_path).unwrap();
+            let l_a = single.forward(&tokens).unwrap();
+            let l_b = single2.forward(&tokens).unwrap();
+            assert!(max_diff(&l_a, &l_b) < 1e-5, "{tag}: lora save/reload mismatch");
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+}

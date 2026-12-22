@@ -42,6 +42,197 @@ pub fn compute_doc_ids_batch(tokens: &[i32], batch: usize, seq_len: usize, eos_i
     out
 }
 
+/// Pure-Rust causal GQA forward with optional document-boundary masking, sliding window, and tanh logit softcapping.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemma_causal_gqa_fwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    mut lse: Option<&mut [f32]>,
+    doc_ids: Option<&[u32]>,
+    batch: usize,
+    seq_q: usize,
+    seq_kv: usize,
+    pos_offset: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    window: usize,
+    softcap: Option<f32>,
+) {
+    let gqa_group = n_heads / n_kv_heads;
+    let q_stride = n_heads * head_dim;
+    let kv_stride = n_kv_heads * head_dim;
+    let mut scores = vec![0.0f32; seq_kv];
+
+    for b in 0..batch {
+        let doc_row = doc_ids.map(|d| &d[b * seq_q..(b + 1) * seq_q]);
+        for h in 0..n_heads {
+            let kvh = h / gqa_group;
+            for t in 0..seq_q {
+                let abs_t = pos_offset + t;
+                let s_start = if window > 0 { abs_t.saturating_sub(window - 1) } else { 0 };
+                let s_end = abs_t.min(seq_kv - 1);
+                let q_doc = doc_row.map(|r| r[t]);
+                let q_off = (b * seq_q + t) * q_stride + h * head_dim;
+                let q_vec = &q[q_off..q_off + head_dim];
+
+                let mut max_score = f32::NEG_INFINITY;
+                for s in s_start..=s_end {
+                    if let (Some(qd), Some(dr)) = (q_doc, doc_row) {
+                        if dr[s] != qd {
+                            continue;
+                        }
+                    }
+                    let k_off = (b * seq_kv + s) * kv_stride + kvh * head_dim;
+                    let k_vec = &k[k_off..k_off + head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_vec[d] * k_vec[d];
+                    }
+                    let mut sc = dot * scale;
+                    if let Some(cap) = softcap {
+                        sc = cap * (sc / cap).tanh();
+                    }
+                    scores[s] = sc;
+                    if sc > max_score {
+                        max_score = sc;
+                    }
+                }
+
+                let mut sum_exp = 0.0f32;
+                let out_slice = &mut out[q_off..q_off + head_dim];
+                out_slice.fill(0.0);
+
+                for s in s_start..=s_end {
+                    if let (Some(qd), Some(dr)) = (q_doc, doc_row) {
+                        if dr[s] != qd {
+                            continue;
+                        }
+                    }
+                    let e = (scores[s] - max_score).exp();
+                    sum_exp += e;
+                    let v_off = (b * seq_kv + s) * kv_stride + kvh * head_dim;
+                    let v_vec = &v[v_off..v_off + head_dim];
+                    for d in 0..head_dim {
+                        out_slice[d] += e * v_vec[d];
+                    }
+                }
+
+                let inv_sum = 1.0 / sum_exp.max(1e-30);
+                for d in 0..head_dim {
+                    out_slice[d] *= inv_sum;
+                }
+                if let Some(ref mut lse_buf) = lse {
+                    lse_buf[(b * n_heads + h) * seq_q + t] = max_score + sum_exp.max(1e-30).ln();
+                }
+            }
+        }
+    }
+}
+
+/// Pure-Rust causal GQA backward with optional document-boundary masking, sliding window, and tanh logit softcapping.
+#[allow(clippy::too_many_arguments)]
+fn gemma_causal_gqa_bwd(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &[f32],
+    lse: &[f32],
+    dout: &[f32],
+    dq: &mut [f32],
+    dk: &mut [f32],
+    dv: &mut [f32],
+    doc_ids: Option<&[u32]>,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    window: usize,
+    softcap: Option<f32>,
+) {
+    let gqa_group = n_heads / n_kv_heads;
+    let q_stride = n_heads * head_dim;
+    let kv_stride = n_kv_heads * head_dim;
+
+    for b in 0..batch {
+        let doc_row = doc_ids.map(|d| &d[b * seq_len..(b + 1) * seq_len]);
+        for h in 0..n_heads {
+            let kvh = h / gqa_group;
+            for t in 0..seq_len {
+                let s_start = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
+                let q_doc = doc_row.map(|r| r[t]);
+                let q_off = (b * seq_len + t) * q_stride + h * head_dim;
+                let q_vec = &q[q_off..q_off + head_dim];
+                let o_vec = &out[q_off..q_off + head_dim];
+                let do_vec = &dout[q_off..q_off + head_dim];
+                let lse_val = lse[(b * n_heads + h) * seq_len + t];
+
+                let mut d_val = 0.0f32;
+                for d in 0..head_dim {
+                    d_val += do_vec[d] * o_vec[d];
+                }
+
+                for s in s_start..=t {
+                    if let (Some(qd), Some(dr)) = (q_doc, doc_row) {
+                        if dr[s] != qd {
+                            continue;
+                        }
+                    }
+                    let kv_off = (b * seq_len + s) * kv_stride + kvh * head_dim;
+                    let k_vec = &k[kv_off..kv_off + head_dim];
+                    let v_vec = &v[kv_off..kv_off + head_dim];
+
+                    let mut dot = 0.0f32;
+                    let mut dp = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_vec[d] * k_vec[d];
+                        dp += do_vec[d] * v_vec[d];
+                    }
+                    let raw = dot * scale;
+                    let (sc, cap_deriv) = if let Some(cap) = softcap {
+                        let th = (raw / cap).tanh();
+                        (cap * th, 1.0 - th * th)
+                    } else {
+                        (raw, 1.0)
+                    };
+                    let p = (sc - lse_val).exp();
+                    let ds_sc = p * (dp - d_val) * cap_deriv * scale;
+
+                    for d in 0..head_dim {
+                        dv[kv_off + d] += p * do_vec[d];
+                        dq[q_off + d] += ds_sc * k_vec[d];
+                        dk[kv_off + d] += ds_sc * q_vec[d];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Apply `cap * tanh(x / cap)` in-place.
+#[inline]
+pub(crate) fn apply_softcap_inplace(x: &mut [f32], cap: f32) {
+    let inv = 1.0 / cap;
+    for v in x.iter_mut() {
+        *v = cap * (*v * inv).tanh();
+    }
+}
+
+/// Backward of `y = cap * tanh(x / cap)` in-place on `dy` given `pre_cap`.
+#[inline]
+fn apply_softcap_bwd_inplace(pre_cap: &[f32], dy: &mut [f32], cap: f32) {
+    let inv = 1.0 / cap;
+    for (&x, g) in pre_cap.iter().zip(dy.iter_mut()) {
+        let th = (x * inv).tanh();
+        *g *= 1.0 - th * th;
+    }
+}
+
 /// Pure-Rust causal GQA forward with document-boundary masking (`k <= q` AND `doc_ids[q] == doc_ids[k]`).
 #[allow(clippy::too_many_arguments)]
 fn masked_causal_gqa_fwd(
@@ -213,6 +404,8 @@ pub struct LayerParamIndices {
     pub q_norm: Option<usize>,
     /// Optional index of per-head key RMSNorm weight `k_norm`.
     pub k_norm: Option<usize>,
+    /// Optional index of post-attention RMSNorm weight `post_attn_norm` (Gemma 2/3/4).
+    pub post_attn_norm: Option<usize>,
     /// Index of pre-FFN RMSNorm weight.
     pub ffn_norm: usize,
     /// Index of SwiGLU/GeGLU gate projection weight `w_gate`.
@@ -221,6 +414,8 @@ pub struct LayerParamIndices {
     pub w_up: usize,
     /// Index of down projection weight `w_down`.
     pub w_down: usize,
+    /// Optional index of post-FFN RMSNorm weight `post_ffn_norm` (Gemma 2/3/4).
+    pub post_ffn_norm: Option<usize>,
 }
 
 /// Computes the flat parameter indices for `layer_idx` given `cfg`.
@@ -241,6 +436,22 @@ pub fn layer_param_indices(cfg: &ModelConfig, layer_idx: usize) -> LayerParamInd
     } else {
         (None, None)
     };
+    let post_attn_norm = if cfg.gemma_post_norms() {
+        let idx = Some(cur);
+        cur += 1;
+        idx
+    } else {
+        None
+    };
+    let ffn_norm = cur;
+    let w_gate = cur + 1;
+    let w_up = cur + 2;
+    let w_down = cur + 3;
+    let post_ffn_norm = if cfg.gemma_post_norms() {
+        Some(cur + 4)
+    } else {
+        None
+    };
     LayerParamIndices {
         attn_norm: base,
         wq: base + 1,
@@ -252,10 +463,12 @@ pub fn layer_param_indices(cfg: &ModelConfig, layer_idx: usize) -> LayerParamInd
         bv,
         q_norm,
         k_norm,
-        ffn_norm: cur,
-        w_gate: cur + 1,
-        w_up: cur + 2,
-        w_down: cur + 3,
+        post_attn_norm,
+        ffn_norm,
+        w_gate,
+        w_up,
+        w_down,
+        post_ffn_norm,
     }
 }
 
@@ -413,6 +626,8 @@ pub struct BlockWeights {
     pub q_norm: Option<Tensor>,   // [head_dim]
     /// Optional per-head key RMSNorm `[head_dim]`.
     pub k_norm: Option<Tensor>,   // [head_dim]
+    /// Optional post-attention RMSNorm `[dim]` (Gemma 2/3/4).
+    pub post_attn_norm: Option<Tensor>,
     /// Pre-FFN RMSNorm scale `[dim]`.
     pub ffn_norm: Tensor,         // [dim]
     /// Gated FFN gate projection `[hidden_dim, dim]`.
@@ -421,6 +636,8 @@ pub struct BlockWeights {
     pub w_up: Tensor,             // [hidden_dim, dim]
     /// Gated FFN down projection `[dim, hidden_dim]`.
     pub w_down: Tensor,           // [dim, hidden_dim]
+    /// Optional post-FFN RMSNorm `[dim]` (Gemma 2/3/4).
+    pub post_ffn_norm: Option<Tensor>,
     /// Optional sparse Mixture-of-Experts layer replacing dense FFN.
     pub moe: Option<MoeLayer>,    // Optional Sparse MoE experts
 }
@@ -535,12 +752,16 @@ struct BlockActivations {
     v: Vec<f32>,
     attn_out: Vec<f32>,
     lse: Vec<f32>,
+    attn_proj_pre_norm: Vec<f32>,
+    post_attn_inv_rms: Vec<f32>,
     x_mid: Vec<f32>,
     ffn_norm_out: Vec<f32>,
     ffn_inv_rms: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
     swiglu_out: Vec<f32>,
+    ffn_proj_pre_norm: Vec<f32>,
+    post_ffn_inv_rms: Vec<f32>,
 }
 
 impl Transformer {
@@ -588,10 +809,20 @@ impl Transformer {
                 } else {
                     None
                 },
+                post_attn_norm: if config.gemma_post_norms() {
+                    Some(Tensor::ones(&[config.dim]))
+                } else {
+                    None
+                },
                 ffn_norm: Tensor::ones(&[config.dim]),
                 w_gate: Tensor::randn(&[config.hidden_dim, config.dim], std_base, &mut rng),
                 w_up: Tensor::randn(&[config.hidden_dim, config.dim], std_base, &mut rng),
                 w_down: Tensor::randn(&[config.dim, config.hidden_dim], std_base * resid_scale, &mut rng),
+                post_ffn_norm: if config.gemma_post_norms() {
+                    Some(Tensor::ones(&[config.dim]))
+                } else {
+                    None
+                },
                 moe: if config.n_experts > 1 {
                     Some(MoeLayer::new(
                         config.dim,
@@ -647,10 +878,16 @@ impl Transformer {
             if let Some(kn) = &mut l.k_norm {
                 out.push(kn);
             }
+            if let Some(pan) = &mut l.post_attn_norm {
+                out.push(pan);
+            }
             out.push(&mut l.ffn_norm);
             out.push(&mut l.w_gate);
             out.push(&mut l.w_up);
             out.push(&mut l.w_down);
+            if let Some(pfn) = &mut l.post_ffn_norm {
+                out.push(pfn);
+            }
             if let Some(moe) = &mut l.moe {
                 out.push(&mut moe.router);
                 for exp in &mut moe.experts {
@@ -692,10 +929,16 @@ impl Transformer {
             if let Some(kn) = &l.k_norm {
                 out.push(kn);
             }
+            if let Some(pan) = &l.post_attn_norm {
+                out.push(pan);
+            }
             out.push(&l.ffn_norm);
             out.push(&l.w_gate);
             out.push(&l.w_up);
             out.push(&l.w_down);
+            if let Some(pfn) = &l.post_ffn_norm {
+                out.push(pfn);
+            }
             if let Some(moe) = &l.moe {
                 out.push(&moe.router);
                 for exp in &moe.experts {
@@ -798,8 +1041,9 @@ impl Transformer {
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
         let rope_freqs = cfg.rope_inv_freq_f32();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let mut x = hidden_embeds.to_vec();
 
@@ -854,6 +1098,12 @@ impl Transformer {
                 k.copy_from_slice(&kn_out);
             }
 
+            let layer_theta = cfg.layer_rope_theta(layer_idx);
+            let layer_freqs = if cfg.gemma_is_sliding(layer_idx) && cfg.gemma.as_ref().and_then(|g| g.rope_local_theta).is_some() {
+                None
+            } else {
+                rope_freqs.as_deref()
+            };
             helium_kernels::rope_fwd_freqs(
                 &mut q,
                 Some(&mut k),
@@ -863,8 +1113,8 @@ impl Transformer {
                 cfg.n_kv_heads,
                 cfg.head_dim,
                 pos_offset,
-                cfg.rope_theta,
-                rope_freqs.as_deref(),
+                layer_theta,
+                layer_freqs,
             );
 
             // Write K, V into cache
@@ -872,27 +1122,54 @@ impl Transformer {
             kv_cache.k[layer_idx][cache_off..cache_off + seq_q * kv_dim].copy_from_slice(&k);
             kv_cache.v[layer_idx][cache_off..cache_off + seq_q * kv_dim].copy_from_slice(&v);
 
-            helium_kernels::causal_gqa_fwd(
-                &q,
-                &kv_cache.k[layer_idx][..seq_kv * kv_dim],
-                &kv_cache.v[layer_idx][..seq_kv * kv_dim],
-                &mut attn_out,
-                None,
-                1,
-                seq_q,
-                seq_kv,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                pos_offset,
-                scale,
-            );
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                gemma_causal_gqa_fwd(
+                    &q,
+                    &kv_cache.k[layer_idx][..seq_kv * kv_dim],
+                    &kv_cache.v[layer_idx][..seq_kv * kv_dim],
+                    &mut attn_out,
+                    None,
+                    None,
+                    1,
+                    seq_q,
+                    seq_kv,
+                    pos_offset,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    scale,
+                    win,
+                    attn_cap,
+                );
+            } else {
+                helium_kernels::causal_gqa_fwd(
+                    &q,
+                    &kv_cache.k[layer_idx][..seq_kv * kv_dim],
+                    &kv_cache.v[layer_idx][..seq_kv * kv_dim],
+                    &mut attn_out,
+                    None,
+                    1,
+                    seq_q,
+                    seq_kv,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    pos_offset,
+                    scale,
+                );
+            }
 
-            // Wo + residual
+            // Wo + optional post_attn_norm + residual
             helium_kernels::sgemm(false, true, seq_q, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pan) = &l.post_attn_norm {
+                helium_kernels::rmsnorm_fwd(&proj_out, &pan.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
 
-            // FFN (Dense SwiGLU or Sparse MoE)
+            // FFN (Dense SwiGLU/GeGLU or Sparse MoE)
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
             if let Some(moe) = &l.moe {
                 let (moe_out, _) = moe.forward(&norm_buf, seq_q, dim, cfg.hidden_dim);
@@ -902,7 +1179,12 @@ impl Transformer {
                 helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
                 gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
                 helium_kernels::sgemm(false, true, seq_q, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
-                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+                if let Some(pfn) = &l.post_ffn_norm {
+                    helium_kernels::rmsnorm_fwd(&proj_out, &pfn.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                    helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+                } else {
+                    helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+                }
             }
         }
 
@@ -916,6 +1198,9 @@ impl Transformer {
         let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_embeddings);
         let mut logits = vec![0.0f32; cfg.vocab_size];
         helium_kernels::sgemm(false, true, 1, cfg.vocab_size, dim, 1.0, &last_norm, &head_w.data, 0.0, &mut logits);
+        if let Some(cap) = cfg.final_logit_softcapping() {
+            apply_softcap_inplace(&mut logits, cap);
+        }
         Ok(logits)
     }
 
@@ -937,8 +1222,9 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
         let rope_freqs = cfg.rope_inv_freq_f32();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let mut x = self.embed_tokens(&i32_tokens);
@@ -953,7 +1239,7 @@ impl Transformer {
         let mut up = vec![0.0f32; seq_q * cfg.hidden_dim];
         let mut swiglu = vec![0.0f32; seq_q * cfg.hidden_dim];
 
-        for l in &self.layers {
+        for (layer_idx, l) in self.layers.iter().enumerate() {
             helium_kernels::rmsnorm_fwd(&x, &l.attn_norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
 
             helium_kernels::sgemm(false, true, seq_q, q_dim, dim, 1.0, &norm_buf, &l.wq.data, 0.0, &mut q);
@@ -975,11 +1261,27 @@ impl Transformer {
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, rope_freqs.as_deref());
-            helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, 1, seq_q, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+            let layer_theta = cfg.layer_rope_theta(layer_idx);
+            let layer_freqs = if cfg.gemma_is_sliding(layer_idx) && cfg.gemma.as_ref().and_then(|g| g.rope_local_theta).is_some() {
+                None
+            } else {
+                rope_freqs.as_deref()
+            };
+            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), 1, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, layer_theta, layer_freqs);
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                gemma_causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, None, 1, seq_q, seq_q, 0, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale, win, attn_cap);
+            } else {
+                helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, 1, seq_q, seq_q, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
+            }
 
             helium_kernels::sgemm(false, true, seq_q, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pan) = &l.post_attn_norm {
+                helium_kernels::rmsnorm_fwd(&proj_out, &pan.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
 
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
             if let Some(moe) = &l.moe {
@@ -990,7 +1292,12 @@ impl Transformer {
                 helium_kernels::sgemm(false, true, seq_q, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
                 gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
                 helium_kernels::sgemm(false, true, seq_q, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
-                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+                if let Some(pfn) = &l.post_ffn_norm {
+                    helium_kernels::rmsnorm_fwd(&proj_out, &pfn.data, &mut norm_buf, None, seq_q, dim, cfg.rms_norm_eps);
+                    helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+                } else {
+                    helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+                }
             }
         }
 
@@ -1035,8 +1342,9 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
         let rope_freqs = cfg.rope_inv_freq_f32();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let mut x = vec![0.0f32; rows * dim];
         embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
@@ -1051,7 +1359,7 @@ impl Transformer {
         let mut up = vec![0.0f32; rows * cfg.hidden_dim];
         let mut swiglu = vec![0.0f32; rows * cfg.hidden_dim];
 
-        for l in &self.layers {
+        for (layer_idx, l) in self.layers.iter().enumerate() {
             helium_kernels::rmsnorm_fwd(&x, &l.attn_norm.data, &mut norm_buf, None, rows, dim, cfg.rms_norm_eps);
             helium_kernels::sgemm(false, true, rows, q_dim, dim, 1.0, &norm_buf, &l.wq.data, 0.0, &mut q);
             helium_kernels::sgemm(false, true, rows, kv_dim, dim, 1.0, &norm_buf, &l.wk.data, 0.0, &mut k);
@@ -1071,14 +1379,28 @@ impl Transformer {
                 k.copy_from_slice(&tmp);
             }
 
-            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, rope_freqs.as_deref());
-            if let Some(ids) = doc_ids {
+            let layer_theta = cfg.layer_rope_theta(layer_idx);
+            let layer_freqs = if cfg.gemma_is_sliding(layer_idx) && cfg.gemma.as_ref().and_then(|g| g.rope_local_theta).is_some() {
+                None
+            } else {
+                rope_freqs.as_deref()
+            };
+            helium_kernels::rope_fwd_freqs(&mut q, Some(&mut k), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, layer_theta, layer_freqs);
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                gemma_causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, doc_ids, batch, seq_len, seq_len, 0, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale, win, attn_cap);
+            } else if let Some(ids) = doc_ids {
                 masked_causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, ids, batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale);
             } else {
                 helium_kernels::causal_gqa_fwd(&q, &k, &v, &mut attn_out, None, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
             }
             helium_kernels::sgemm(false, true, rows, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
-            helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            if let Some(pan) = &l.post_attn_norm {
+                helium_kernels::rmsnorm_fwd(&proj_out, &pan.data, &mut norm_buf, None, rows, dim, cfg.rms_norm_eps);
+                helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+            } else {
+                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+            }
 
             helium_kernels::rmsnorm_fwd(&x, &l.ffn_norm.data, &mut norm_buf, None, rows, dim, cfg.rms_norm_eps);
             if let Some(moe) = &l.moe {
@@ -1089,7 +1411,12 @@ impl Transformer {
                 helium_kernels::sgemm(false, true, rows, cfg.hidden_dim, dim, 1.0, &norm_buf, &l.w_up.data, 0.0, &mut up);
                 gated_act_fwd(cfg.act_fn, &gate, &up, &mut swiglu);
                 helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu, &l.w_down.data, 0.0, &mut proj_out);
-                helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+                if let Some(pfn) = &l.post_ffn_norm {
+                    helium_kernels::rmsnorm_fwd(&proj_out, &pfn.data, &mut norm_buf, None, rows, dim, cfg.rms_norm_eps);
+                    helium_kernels::vec_axpy(1.0, &norm_buf, &mut x);
+                } else {
+                    helium_kernels::vec_axpy(1.0, &proj_out, &mut x);
+                }
             }
         }
 
@@ -1097,6 +1424,9 @@ impl Transformer {
         let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_embeddings);
         let mut logits = vec![0.0f32; rows * cfg.vocab_size];
         helium_kernels::sgemm(false, true, rows, cfg.vocab_size, dim, 1.0, &norm_buf, &head_w.data, 0.0, &mut logits);
+        if let Some(cap) = cfg.final_logit_softcapping() {
+            apply_softcap_inplace(&mut logits, cap);
+        }
         logits
     }
 
@@ -1160,20 +1490,21 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let mut x = vec![0.0f32; rows * dim];
         embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
 
         let mut acts = Vec::with_capacity(cfg.n_layers);
 
-        for l in &self.layers {
-            let (next_x, act) = self.forward_single_layer(l, x, batch, seq_len, doc_ids);
+        for (layer_idx, l) in self.layers.iter().enumerate() {
+            let (next_x, act) = self.forward_single_layer(l, layer_idx, x, batch, seq_len, doc_ids);
             x = next_x;
             acts.push(act);
         }
 
-        // Final norm + logits + cross-entropy
+        // Final norm + logits + optional softcap + cross-entropy
         let mut final_norm_out = vec![0.0f32; rows * dim];
         let mut final_inv_rms = vec![0.0f32; rows];
         helium_kernels::rmsnorm_fwd(
@@ -1189,6 +1520,13 @@ impl Transformer {
         let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_embeddings);
         let mut logits = vec![0.0f32; rows * cfg.vocab_size];
         helium_kernels::sgemm(false, true, rows, cfg.vocab_size, dim, 1.0, &final_norm_out, &head_w.data, 0.0, &mut logits);
+        let logits_pre_cap = if let Some(cap) = cfg.final_logit_softcapping() {
+            let pre = logits.clone();
+            apply_softcap_inplace(&mut logits, cap);
+            Some(pre)
+        } else {
+            None
+        };
 
         let mut dlogits = vec![0.0f32; rows * cfg.vocab_size];
         let (loss, valid_count) = helium_kernels::cross_entropy_fwd_bwd(
@@ -1201,6 +1539,9 @@ impl Transformer {
         );
         if valid_count == 0 {
             return (0.0, 0);
+        }
+        if let (Some(cap), Some(pre)) = (cfg.final_logit_softcapping(), logits_pre_cap.as_deref()) {
+            apply_softcap_bwd_inplace(pre, &mut dlogits, cap);
         }
 
         // Compute parameter index offsets
@@ -1244,9 +1585,25 @@ impl Transformer {
             let a = &acts[layer_idx];
             let p_idx = layer_param_indices(cfg, layer_idx);
 
-            // FFN backward: dx is gradient wrt x_out (= x_mid + ffn_proj)
-            helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, &dx, &l.w_down.data, 0.0, &mut d_swiglu);
-            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, &dx, &a.swiglu_out, 1.0, &mut grads[p_idx.w_down].data);
+            // FFN backward: dx is gradient wrt x_out (= x_mid + post_ffn_norm(ffn_proj))
+            let mut d_ffn_proj = vec![0.0f32; rows * dim];
+            let d_ffn_ref: &[f32] = if let (Some(pfn), Some(ipfn)) = (&l.post_ffn_norm, p_idx.post_ffn_norm) {
+                helium_kernels::rmsnorm_bwd(
+                    &dx,
+                    &a.ffn_proj_pre_norm,
+                    &pfn.data,
+                    &a.post_ffn_inv_rms,
+                    &mut d_ffn_proj,
+                    &mut grads[ipfn].data,
+                    rows,
+                    dim,
+                );
+                &d_ffn_proj
+            } else {
+                &dx
+            };
+            helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, d_ffn_ref, &l.w_down.data, 0.0, &mut d_swiglu);
+            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, d_ffn_ref, &a.swiglu_out, 1.0, &mut grads[p_idx.w_down].data);
 
             gated_act_bwd(cfg.act_fn, &d_swiglu, &a.gate, &a.up, &mut d_gate, &mut d_up);
 
@@ -1269,14 +1626,52 @@ impl Transformer {
                 dim,
             );
 
-            // Attention backward
-            helium_kernels::sgemm(false, false, rows, q_dim, dim, 1.0, &dx_mid, &l.wo.data, 0.0, &mut d_attn_out);
-            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, &dx_mid, &a.attn_out, 1.0, &mut grads[p_idx.wo].data);
+            // Attention backward (with optional post_attn_norm)
+            let mut d_attn_proj = vec![0.0f32; rows * dim];
+            let d_attn_ref: &[f32] = if let (Some(pan), Some(ipan)) = (&l.post_attn_norm, p_idx.post_attn_norm) {
+                helium_kernels::rmsnorm_bwd(
+                    &dx_mid,
+                    &a.attn_proj_pre_norm,
+                    &pan.data,
+                    &a.post_attn_inv_rms,
+                    &mut d_attn_proj,
+                    &mut grads[ipan].data,
+                    rows,
+                    dim,
+                );
+                &d_attn_proj
+            } else {
+                &dx_mid
+            };
+            helium_kernels::sgemm(false, false, rows, q_dim, dim, 1.0, d_attn_ref, &l.wo.data, 0.0, &mut d_attn_out);
+            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, d_attn_ref, &a.attn_out, 1.0, &mut grads[p_idx.wo].data);
 
             dq_rope.fill(0.0);
             dk_rope.fill(0.0);
             dv.fill(0.0);
-            if let Some(ids) = doc_ids {
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                gemma_causal_gqa_bwd(
+                    &a.q_rope,
+                    &a.k_rope,
+                    &a.v,
+                    &a.attn_out,
+                    &a.lse,
+                    &d_attn_out,
+                    &mut dq_rope,
+                    &mut dk_rope,
+                    &mut dv,
+                    doc_ids,
+                    batch,
+                    seq_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    scale,
+                    win,
+                    attn_cap,
+                );
+            } else if let Some(ids) = doc_ids {
                 masked_causal_gqa_bwd(
                     &a.q_rope,
                     &a.k_rope,
@@ -1326,7 +1721,7 @@ impl Transformer {
                 cfg.n_kv_heads,
                 cfg.head_dim,
                 0,
-                cfg.rope_theta,
+                cfg.layer_rope_theta(layer_idx),
             );
 
             if let (Some(qn), Some(iqn)) = (&l.q_norm, p_idx.q_norm) {
@@ -1403,6 +1798,7 @@ impl Transformer {
     fn forward_single_layer(
         &self,
         l: &BlockWeights,
+        layer_idx: usize,
         x_in: Vec<f32>,
         batch: usize,
         seq_len: usize,
@@ -1413,8 +1809,9 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
         let rope_freqs = cfg.rope_inv_freq_f32();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let mut attn_norm_out = vec![0.0f32; rows * dim];
         let mut attn_inv_rms = vec![0.0f32; rows];
@@ -1473,6 +1870,12 @@ impl Transformer {
             k_rope.copy_from_slice(&k_raw);
         }
 
+        let layer_theta = cfg.layer_rope_theta(layer_idx);
+        let layer_freqs = if cfg.gemma_is_sliding(layer_idx) && cfg.gemma.as_ref().and_then(|g| g.rope_local_theta).is_some() {
+            None
+        } else {
+            rope_freqs.as_deref()
+        };
         helium_kernels::rope_fwd_freqs(
             &mut q_rope,
             Some(&mut k_rope),
@@ -1482,13 +1885,33 @@ impl Transformer {
             cfg.n_kv_heads,
             cfg.head_dim,
             0,
-            cfg.rope_theta,
-            rope_freqs.as_deref(),
+            layer_theta,
+            layer_freqs,
         );
 
         let mut attn_out = vec![0.0f32; rows * q_dim];
         let mut lse = vec![0.0f32; batch * cfg.n_heads * seq_len];
-        if let Some(ids) = doc_ids {
+        let win = cfg.layer_sliding_window(layer_idx);
+        if win > 0 || attn_cap.is_some() {
+            gemma_causal_gqa_fwd(
+                &q_rope,
+                &k_rope,
+                &v,
+                &mut attn_out,
+                Some(&mut lse),
+                doc_ids,
+                batch,
+                seq_len,
+                seq_len,
+                0,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                scale,
+                win,
+                attn_cap,
+            );
+        } else if let Some(ids) = doc_ids {
             masked_causal_gqa_fwd(
                 &q_rope,
                 &k_rope,
@@ -1523,7 +1946,22 @@ impl Transformer {
 
         let mut proj_out = vec![0.0f32; rows * dim];
         helium_kernels::sgemm(false, true, rows, dim, q_dim, 1.0, &attn_out, &l.wo.data, 0.0, &mut proj_out);
+        let mut attn_proj_pre_norm = Vec::new();
+        let mut post_attn_inv_rms = Vec::new();
         let mut x_mid = x_in.clone();
+        if let Some(pan) = &l.post_attn_norm {
+            attn_proj_pre_norm = proj_out.clone();
+            post_attn_inv_rms.resize(rows, 0.0);
+            helium_kernels::rmsnorm_fwd(
+                &attn_proj_pre_norm,
+                &pan.data,
+                &mut proj_out,
+                Some(&mut post_attn_inv_rms),
+                rows,
+                dim,
+                cfg.rms_norm_eps,
+            );
+        }
         helium_kernels::vec_axpy(1.0, &proj_out, &mut x_mid);
 
         let mut ffn_norm_out = vec![0.0f32; rows * dim];
@@ -1548,7 +1986,22 @@ impl Transformer {
 
         let mut ffn_proj = vec![0.0f32; rows * dim];
         helium_kernels::sgemm(false, true, rows, dim, cfg.hidden_dim, 1.0, &swiglu_out, &l.w_down.data, 0.0, &mut ffn_proj);
+        let mut ffn_proj_pre_norm = Vec::new();
+        let mut post_ffn_inv_rms = Vec::new();
         let mut x_out = x_mid.clone();
+        if let Some(pfn) = &l.post_ffn_norm {
+            ffn_proj_pre_norm = ffn_proj.clone();
+            post_ffn_inv_rms.resize(rows, 0.0);
+            helium_kernels::rmsnorm_fwd(
+                &ffn_proj_pre_norm,
+                &pfn.data,
+                &mut ffn_proj,
+                Some(&mut post_ffn_inv_rms),
+                rows,
+                dim,
+                cfg.rms_norm_eps,
+            );
+        }
         helium_kernels::vec_axpy(1.0, &ffn_proj, &mut x_out);
 
         let act = BlockActivations {
@@ -1564,12 +2017,16 @@ impl Transformer {
             v,
             attn_out,
             lse,
+            attn_proj_pre_norm,
+            post_attn_inv_rms,
             x_mid,
             ffn_norm_out,
             ffn_inv_rms,
             gate,
             up,
             swiglu_out,
+            ffn_proj_pre_norm,
+            post_ffn_inv_rms,
         };
         (x_out, act)
     }
@@ -1606,15 +2063,16 @@ impl Transformer {
         let dim = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let scale = cfg.attn_scale();
+        let scale = cfg.layer_attn_scale();
+        let attn_cap = cfg.attn_logit_softcapping();
 
         let mut x = vec![0.0f32; rows * dim];
         embed_lookup(tokens, &self.tok_embeddings.data, &mut x, cfg.vocab_size, dim, cfg.embed_scale);
 
         let mut layer_inputs = Vec::with_capacity(cfg.n_layers);
-        for l in &self.layers {
+        for (layer_idx, l) in self.layers.iter().enumerate() {
             layer_inputs.push(x.clone());
-            let (next_x, _) = self.forward_single_layer(l, x, batch, seq_len, doc_ids);
+            let (next_x, _) = self.forward_single_layer(l, layer_idx, x, batch, seq_len, doc_ids);
             x = next_x;
         }
 
@@ -1633,6 +2091,13 @@ impl Transformer {
         let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_embeddings);
         let mut logits = vec![0.0f32; rows * cfg.vocab_size];
         helium_kernels::sgemm(false, true, rows, cfg.vocab_size, dim, 1.0, &final_norm_out, &head_w.data, 0.0, &mut logits);
+        let logits_pre_cap = if let Some(cap) = cfg.final_logit_softcapping() {
+            let pre = logits.clone();
+            apply_softcap_inplace(&mut logits, cap);
+            Some(pre)
+        } else {
+            None
+        };
 
         let mut dlogits = vec![0.0f32; rows * cfg.vocab_size];
         let (loss, valid_count) = helium_kernels::cross_entropy_fwd_bwd(
@@ -1645,6 +2110,9 @@ impl Transformer {
         );
         if valid_count == 0 {
             return (0.0, 0);
+        }
+        if let (Some(cap), Some(pre)) = (cfg.final_logit_softcapping(), logits_pre_cap.as_deref()) {
+            apply_softcap_bwd_inplace(pre, &mut dlogits, cap);
         }
 
         let per_layer_params = cfg.per_layer_params();
@@ -1683,11 +2151,18 @@ impl Transformer {
             let l = &self.layers[layer_idx];
             // Recompute this layer's activations from its checkpointed input
             let x_in = std::mem::take(&mut layer_inputs[layer_idx]);
-            let (_, a) = self.forward_single_layer(l, x_in, batch, seq_len, doc_ids);
+            let (_, a) = self.forward_single_layer(l, layer_idx, x_in, batch, seq_len, doc_ids);
             let p_idx = layer_param_indices(cfg, layer_idx);
 
-            helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, &dx, &l.w_down.data, 0.0, &mut d_swiglu);
-            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, &dx, &a.swiglu_out, 1.0, &mut grads[p_idx.w_down].data);
+            let mut d_ffn_proj = vec![0.0f32; rows * dim];
+            let d_ffn_ref: &[f32] = if let (Some(pfn), Some(ipfn)) = (&l.post_ffn_norm, p_idx.post_ffn_norm) {
+                helium_kernels::rmsnorm_bwd(&dx, &a.ffn_proj_pre_norm, &pfn.data, &a.post_ffn_inv_rms, &mut d_ffn_proj, &mut grads[ipfn].data, rows, dim);
+                &d_ffn_proj
+            } else {
+                &dx
+            };
+            helium_kernels::sgemm(false, false, rows, cfg.hidden_dim, dim, 1.0, d_ffn_ref, &l.w_down.data, 0.0, &mut d_swiglu);
+            helium_kernels::sgemm(true, false, dim, cfg.hidden_dim, rows, 1.0, d_ffn_ref, &a.swiglu_out, 1.0, &mut grads[p_idx.w_down].data);
             gated_act_bwd(cfg.act_fn, &d_swiglu, &a.gate, &a.up, &mut d_gate, &mut d_up);
 
             helium_kernels::sgemm(false, false, rows, dim, cfg.hidden_dim, 1.0, &d_gate, &l.w_gate.data, 0.0, &mut d_ffn_norm_out);
@@ -1698,18 +2173,28 @@ impl Transformer {
             let mut dx_mid = dx.clone();
             helium_kernels::rmsnorm_bwd(&d_ffn_norm_out, &a.x_mid, &l.ffn_norm.data, &a.ffn_inv_rms, &mut dx_mid, &mut grads[p_idx.ffn_norm].data, rows, dim);
 
-            helium_kernels::sgemm(false, false, rows, q_dim, dim, 1.0, &dx_mid, &l.wo.data, 0.0, &mut d_attn_out);
-            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, &dx_mid, &a.attn_out, 1.0, &mut grads[p_idx.wo].data);
+            let mut d_attn_proj = vec![0.0f32; rows * dim];
+            let d_attn_ref: &[f32] = if let (Some(pan), Some(ipan)) = (&l.post_attn_norm, p_idx.post_attn_norm) {
+                helium_kernels::rmsnorm_bwd(&dx_mid, &a.attn_proj_pre_norm, &pan.data, &a.post_attn_inv_rms, &mut d_attn_proj, &mut grads[ipan].data, rows, dim);
+                &d_attn_proj
+            } else {
+                &dx_mid
+            };
+            helium_kernels::sgemm(false, false, rows, q_dim, dim, 1.0, d_attn_ref, &l.wo.data, 0.0, &mut d_attn_out);
+            helium_kernels::sgemm(true, false, dim, q_dim, rows, 1.0, d_attn_ref, &a.attn_out, 1.0, &mut grads[p_idx.wo].data);
 
             dq_rope.fill(0.0);
             dk_rope.fill(0.0);
             dv.fill(0.0);
-            if let Some(ids) = doc_ids {
+            let win = cfg.layer_sliding_window(layer_idx);
+            if win > 0 || attn_cap.is_some() {
+                gemma_causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, doc_ids, batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale, win, attn_cap);
+            } else if let Some(ids) = doc_ids {
                 masked_causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, ids, batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, scale);
             } else {
                 helium_kernels::causal_gqa_bwd(&a.q_rope, &a.k_rope, &a.v, &a.attn_out, &a.lse, &d_attn_out, &mut dq_rope, &mut dk_rope, &mut dv, batch, seq_len, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, scale);
             }
-            helium_kernels::rope_bwd(&mut dq_rope, Some(&mut dk_rope), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            helium_kernels::rope_bwd(&mut dq_rope, Some(&mut dk_rope), batch, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 0, cfg.layer_rope_theta(layer_idx));
 
             if let (Some(qn), Some(iqn)) = (&l.q_norm, p_idx.q_norm) {
                 dq_raw.fill(0.0);
@@ -1778,6 +2263,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let tf = Transformer::new(cfg.clone(), 77).expect("init transformer");
         let q8 = QuantizedTransformer::from_transformer(&tf);
@@ -1837,6 +2323,7 @@ mod tests {
             qkv_bias: false,
             act_fn: ActFn::Silu,
             embed_scale: false,
+            gemma: None,
         };
         let mut kv = KvCache::new(&cfg);
         let full_bytes =

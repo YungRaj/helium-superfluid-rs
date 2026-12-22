@@ -35,6 +35,8 @@ pub struct FormatOpts<'a> {
     pub train_all_assistant: bool,
     /// Treat `prompt`/`completion` text as raw (no chat template), e.g. for base models.
     pub raw: bool,
+    /// Render hybrid thinking templates with `enable_thinking` (`--no-think` sets `false`).
+    pub enable_thinking: bool,
     pub rag: Option<&'a RagIndex>,
     pub rag_top_k: usize,
     pub rag_max_chars: usize,
@@ -98,7 +100,7 @@ fn encode_chat_with_rag_hit(o: &FormatOpts, msgs: &[Msg]) -> (Example, bool) {
     let _ = augment_with_rag_min(&mut m, o.rag, o.rag_top_k, o.rag_max_chars, o.rag_min_score);
     let injected = o.rag.is_some() && m.first().map(|x| (x.role.clone(), x.content.len())) != before;
     let mut ex = Example::default();
-    for (s, t) in o.tmpl.render(&m, false, true, o.train_all_assistant) {
+    for (s, t) in o.tmpl.render(&m, false, o.enable_thinking, o.train_all_assistant) {
         ex.push(&o.tok.encode(&s), t);
     }
     (ex, injected)
@@ -468,7 +470,7 @@ mod tests {
     fn sft_targets_only_assistant() {
         let t = tok();
         let tm = ChatTemplate::default();
-        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None };
+        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, enable_thinking: true, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None };
         let ex = encode_sft_record(&o, r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}"#).unwrap();
         let trained: Vec<i32> = ex.tokens.iter().zip(&ex.train).filter(|(_, t)| **t).map(|(x, _)| *x).collect();
         assert_eq!(t.decode(&trained), "yo<|im_end|>");
@@ -490,7 +492,7 @@ mod tests {
     fn dpo_and_grpo_records() {
         let t = tok();
         let tm = ChatTemplate::default();
-        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None };
+        let o = FormatOpts { tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, enable_thinking: true, rag: None, rag_top_k: 3, rag_max_chars: 1000, rag_min_score: 0.0, rag_prob: 1.0, rag_seed: 0, system: None };
         let p = encode_dpo_record(&o, r#"{"prompt":"q","chosen":"good","rejected":[{"role":"user","content":"q"},{"role":"assistant","content":"bad"}]}"#).unwrap();
         let tr = |e: &Example| t.decode(&e.tokens.iter().zip(&e.train).filter(|(_, x)| **x).map(|(a, _)| *a).collect::<Vec<_>>());
         assert_eq!(tr(&p.chosen), "good<|im_end|>");
@@ -588,7 +590,7 @@ mod tests {
         }
         std::fs::write(&p, lines).unwrap();
         let base = FormatOpts {
-            tok: &t, tmpl: &tm, train_all_assistant: true, raw: false,
+            tok: &t, tmpl: &tm, train_all_assistant: true, raw: false, enable_thinking: true,
             rag: Some(&idx), rag_top_k: 2, rag_max_chars: 1500,
             rag_min_score: 0.40, rag_prob: 1.0, rag_seed: 42, system: None,
         };

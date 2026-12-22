@@ -80,6 +80,16 @@ impl Tokenizer {
             return Err(format!("No tokenizer.json found inside {}", path.display()));
         }
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let is_hsftok = std::fs::File::open(path)
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let mut buf = [0u8; 7];
+                    f.read_exact(&mut buf).map(|_| &buf == b"HSFTOK1")
+                })
+                .unwrap_or(false);
+            if is_hsftok {
+                return Ok(Self::Helium(BpeTokenizer::load(path)?));
+            }
             Ok(Self::Hf(HfTokenizer::from_file(path)?))
         } else {
             Ok(Self::Helium(BpeTokenizer::load(path)?))

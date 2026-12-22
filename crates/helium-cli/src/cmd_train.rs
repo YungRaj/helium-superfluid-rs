@@ -63,7 +63,8 @@ pub fn cmd_train(args: &[String]) -> Result<(), String> {
             let weights = parse_mix_weights(get_arg(args, "--mix-weights").as_deref())?;
             let ds = ShardedMmapDataset::open_dir_weighted(&p, &weights)?;
             println!("Backend: {} | Sharded mmap dataset: {} shards", backend_name(), ds.shards.len());
-            ds.describe(train_cfg.steps * train_cfg.batch_size * train_cfg.seq_len * train_cfg.grad_accum_steps);
+            let n_dev = train_cfg.devices.len().max(1);
+            ds.describe(train_cfg.steps * train_cfg.batch_size * train_cfg.seq_len * train_cfg.grad_accum_steps * n_dev);
             train_pretrain(model_cfg, train_cfg.clone(), &ds)?
         } else {
             let ds = MmapTokenDataset::open(&p)?;

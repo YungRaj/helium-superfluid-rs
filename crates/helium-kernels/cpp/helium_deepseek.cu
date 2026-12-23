@@ -319,6 +319,18 @@ int32_t hsf_gemma_route_fwd(
     (void)tokens; (void)n_experts; (void)top_k;
     return 0;
 }
+int32_t hsf_gemma_kv_scatter_pos(
+    const float* k_src, const float* v_src, float* k_cache, float* v_cache, const int32_t* d_pos, int32_t row_elems) {
+    (void)k_src; (void)v_src; (void)k_cache; (void)v_cache; (void)d_pos; (void)row_elems;
+    return 0;
+}
+int32_t hsf_gemma_attn_decode_pos(
+    const float* q, const float* k_cache, const float* v_cache, float* out, const int32_t* d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap) {
+    (void)q; (void)k_cache; (void)v_cache; (void)out; (void)d_pos;
+    (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)scale; (void)sliding_window; (void)softcap;
+    return 0;
+}
 
 }  // extern "C"
 
@@ -1614,6 +1626,225 @@ __global__ void __launch_bounds__(32) gemma_route_fwd_kernel(
     }
 }
 
+// Graph-capturable KV scatter: writes k_src/v_src [row_elems] into k_cache/v_cache at row *d_pos.
+__global__ void __launch_bounds__(256) gemma_kv_scatter_pos_kernel(
+    const float* __restrict__ k_src, const float* __restrict__ v_src,
+    float* __restrict__ k_cache, float* __restrict__ v_cache,
+    const int32_t* __restrict__ d_pos, int32_t row_elems) {
+    const int pos = *d_pos;
+    const size_t base = static_cast<size_t>(pos) * static_cast<size_t>(row_elems);
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if ((row_elems & 3) == 0) {
+        const int n4 = row_elems >> 2;
+        if (idx < n4) {
+            reinterpret_cast<float4*>(k_cache + base)[idx] = __ldg(&reinterpret_cast<const float4*>(k_src)[idx]);
+            reinterpret_cast<float4*>(v_cache + base)[idx] = __ldg(&reinterpret_cast<const float4*>(v_src)[idx]);
+        }
+    } else if (idx < row_elems) {
+        k_cache[base + idx] = __ldg(&k_src[idx]);
+        v_cache[base + idx] = __ldg(&v_src[idx]);
+    }
+}
+
+// Graph-capturable vectorized float4 FlashDecoding reading position *d_pos on device (kv_end = *d_pos + 1).
+template <int HD, int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32) gemma_attn_decode_pos_kernel_vec(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    float* __restrict__ out, const int32_t* __restrict__ d_pos,
+    int32_t n_heads, int32_t n_kv_heads, float scale, int32_t sliding_window, float softcap) {
+    constexpr int VEC = HD / 128;
+    const int head = static_cast<int>(blockIdx.x);
+    if (head >= n_heads) return;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int groups = n_heads / n_kv_heads;
+    const int kvh = head / groups;
+    const int kv_end = (*d_pos) + 1;
+    const int kv_start = (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window) : 0;
+
+    const float4* q4 = reinterpret_cast<const float4*>(q + static_cast<size_t>(head) * HD);
+    float4 q_reg[VEC];
+    float4 acc[VEC];
+    #pragma unroll
+    for (int r = 0; r < VEC; ++r) {
+        q_reg[r] = __ldg(&q4[r * 32 + lane]);
+        acc[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    for (int j = kv_start + warp; j < kv_end; j += NWARPS) {
+        const size_t kv_off = (static_cast<size_t>(j) * n_kv_heads + kvh) * HD;
+        const float4* k4 = reinterpret_cast<const float4*>(k + kv_off);
+        const float4* v4 = reinterpret_cast<const float4*>(v + kv_off);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < VEC; ++r) {
+            const float4 kv = __ldg(&k4[r * 32 + lane]);
+            dot = fmaf(q_reg[r].x, kv.x, dot);
+            dot = fmaf(q_reg[r].y, kv.y, dot);
+            dot = fmaf(q_reg[r].z, kv.z, dot);
+            dot = fmaf(q_reg[r].w, kv.w, dot);
+        }
+        float s = gemma_warp_sum(dot) * scale;
+        if (softcap > 0.0f) s = softcap * tanhf(s * inv_cap);
+        const float m_new = fmaxf(m, s);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float p = expf(s - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        #pragma unroll
+        for (int r = 0; r < VEC; ++r) {
+            const float4 vv = __ldg(&v4[r * 32 + lane]);
+            acc[r].x = fmaf(p, vv.x, acc[r].x * alpha);
+            acc[r].y = fmaf(p, vv.y, acc[r].y * alpha);
+            acc[r].z = fmaf(p, vv.z, acc[r].z * alpha);
+            acc[r].w = fmaf(p, vv.w, acc[r].w * alpha);
+        }
+    }
+
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_l[NWARPS];
+    __shared__ float4 sm_acc[NWARPS * (HD / 4)];
+    if (lane == 0) {
+        sm_m[warp] = m;
+        sm_l[warp] = l;
+    }
+    #pragma unroll
+    for (int r = 0; r < VEC; ++r) {
+        sm_acc[warp * (HD / 4) + r * 32 + lane] = acc[r];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_all = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) m_all = fmaxf(m_all, sm_m[w]);
+        float w_scale[NWARPS];
+        float l_all = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            const float sc = (sm_m[w] == -INFINITY) ? 0.0f : expf(sm_m[w] - m_all);
+            w_scale[w] = sc;
+            l_all += sm_l[w] * sc;
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float4* out4 = reinterpret_cast<float4*>(out + static_cast<size_t>(head) * HD);
+        #pragma unroll
+        for (int r = 0; r < VEC; ++r) {
+            float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll
+            for (int w = 0; w < NWARPS; ++w) {
+                const float4 a = sm_acc[w * (HD / 4) + r * 32 + lane];
+                const float sc = w_scale[w];
+                sv.x = fmaf(a.x, sc, sv.x);
+                sv.y = fmaf(a.y, sc, sv.y);
+                sv.z = fmaf(a.z, sc, sv.z);
+                sv.w = fmaf(a.w, sc, sv.w);
+            }
+            out4[r * 32 + lane] = make_float4(sv.x * inv_l, sv.y * inv_l, sv.z * inv_l, sv.w * inv_l);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) gemma_attn_decode_pos_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    float* __restrict__ out, const int32_t* __restrict__ d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap) {
+    const int head = static_cast<int>(blockIdx.x);
+    if (head >= n_heads) return;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int groups = n_heads / n_kv_heads;
+    const int kvh = head / groups;
+    const int kv_end = (*d_pos) + 1;
+    const int kv_start = (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window) : 0;
+
+    const float* qr = q + static_cast<size_t>(head) * head_dim;
+    float q_reg[16];
+    float acc[16];
+    const int n_iters = (head_dim + 31) >> 5;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        if (r < n_iters) {
+            const int d = r * 32 + lane;
+            q_reg[r] = (d < head_dim) ? __ldg(&qr[d]) : 0.0f;
+            acc[r] = 0.0f;
+        }
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    for (int j = kv_start + warp; j < kv_end; j += 8) {
+        const size_t kv_off = (static_cast<size_t>(j) * n_kv_heads + kvh) * head_dim;
+        const float* kr = k + kv_off;
+        const float* vr = v + kv_off;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < n_iters) {
+                const int d = r * 32 + lane;
+                if (d < head_dim) dot += q_reg[r] * __ldg(&kr[d]);
+            }
+        }
+        float s = gemma_warp_sum(dot) * scale;
+        if (softcap > 0.0f) s = softcap * tanhf(s * inv_cap);
+        const float m_new = fmaxf(m, s);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float p = expf(s - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < n_iters) {
+                const int d = r * 32 + lane;
+                if (d < head_dim) acc[r] = acc[r] * alpha + p * __ldg(&vr[d]);
+            }
+        }
+    }
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_acc[8 * 512];
+    if (lane == 0) { sm_m[warp] = m; sm_l[warp] = l; }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        if (r < n_iters) {
+            const int d = r * 32 + lane;
+            if (d < head_dim) sm_acc[warp * 512 + d] = acc[r];
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float m_all = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, sm_m[w]);
+        float w_scale[8];
+        float l_all = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float sc = (sm_m[w] == -INFINITY) ? 0.0f : expf(sm_m[w] - m_all);
+            w_scale[w] = sc;
+            l_all += sm_l[w] * sc;
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float* orow = out + static_cast<size_t>(head) * head_dim;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < n_iters) {
+                const int d = r * 32 + lane;
+                if (d < head_dim) {
+                    float sum_v = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) sum_v += sm_acc[w * 512 + d] * w_scale[w];
+                    orow[d] = sum_v * inv_l;
+                }
+            }
+        }
+    }
+}
+
 // 4 warps/block (128 threads), 1 warp per (q_tok, head), register-resident for head_dim <= 512.
 __global__ void gemma_attn_fwd_kernel(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
@@ -1931,6 +2162,35 @@ int32_t hsf_gemma_route_fwd(
     if (tokens == 0) return 1;
     gemma_route_fwd_kernel<<<static_cast<unsigned>(tokens), 32, 0, ds_stream()>>>(
         logits, per_expert_scale, topk_idx, topk_weights, tokens, n_experts, top_k);
+    return ds_status();
+}
+
+int32_t hsf_gemma_kv_scatter_pos(
+    const float* k_src, const float* v_src, float* k_cache, float* v_cache, const int32_t* d_pos, int32_t row_elems) {
+    if (!k_src || !v_src || !k_cache || !v_cache || !d_pos || row_elems <= 0) return -1;
+    if (!ds_has_device()) return 0;
+    const int n_work = ((row_elems & 3) == 0) ? (row_elems >> 2) : row_elems;
+    const unsigned blocks = static_cast<unsigned>((n_work + 255) / 256);
+    gemma_kv_scatter_pos_kernel<<<blocks, 256, 0, ds_stream()>>>(k_src, v_src, k_cache, v_cache, d_pos, row_elems);
+    return ds_status();
+}
+
+int32_t hsf_gemma_attn_decode_pos(
+    const float* q, const float* k_cache, const float* v_cache, float* out, const int32_t* d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap) {
+    if (!q || !k_cache || !v_cache || !out || !d_pos || n_heads <= 0 || n_kv_heads <= 0
+        || (n_heads % n_kv_heads) != 0 || head_dim <= 0 || head_dim > 512) return -1;
+    if (!ds_has_device()) return 0;
+    if (head_dim == 256) {
+        gemma_attn_decode_pos_kernel_vec<256, 8><<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+            q, k_cache, v_cache, out, d_pos, n_heads, n_kv_heads, scale, sliding_window, softcap);
+    } else if (head_dim == 512) {
+        gemma_attn_decode_pos_kernel_vec<512, 8><<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+            q, k_cache, v_cache, out, d_pos, n_heads, n_kv_heads, scale, sliding_window, softcap);
+    } else {
+        gemma_attn_decode_pos_kernel<<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+            q, k_cache, v_cache, out, d_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap);
+    }
     return ds_status();
 }
 

@@ -2308,6 +2308,33 @@ impl Backend for HostBackend {
         }
         self.wr(act_out, &out)
     }
+
+    fn gemma_kv_scatter_pos(
+        &self, k_src: DPtr, v_src: DPtr, k_cache: DPtr, v_cache: DPtr, d_pos: DPtr, row_elems: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| hb.gemma_kv_scatter_pos(k_src, v_src, k_cache, v_cache, d_pos, row_elems)));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        let kv = self.rd::<f32>(k_src, row_elems)?;
+        let vv = self.rd::<f32>(v_src, row_elems)?;
+        let off = (pos * row_elems * 4) as u64;
+        self.wr(k_cache + off, &kv)?;
+        self.wr(v_cache + off, &vv)
+    }
+
+    fn gemma_attn_decode_pos(
+        &self, q: DPtr, k_cache: DPtr, v_cache: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.gemma_attn_decode_pos(q, k_cache, v_cache, out, d_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+            }));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        self.gemma_attn_fwd(q, k_cache, v_cache, out, 0, 1, pos + 1, pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+    }
 }
 
 /// Per-head RMSNorm (optional) + rotate-half RoPE exactly like the CPU reference (f32 angle, f64 cos/sin).

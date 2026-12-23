@@ -4,7 +4,7 @@
 
 Train foundational models from scratch, specialize open-weight dense and MoE models (**7B–235B+**) into domain experts with continual pretraining (CPT), QLoRA SFT, preference alignment (DPO), multi-turn verifiable RL (GRPO), and hybrid RAG, quantize and run **GGUF / NF4 / MXFP4 / FP8** models on NVIDIA GPUs or Apple Silicon, and serve OpenAI-compatible APIs or autonomous coding agents — built entirely on `std`, C++20, CUDA/cuBLAS/cuBLASLt, Apple Metal/Accelerate, and Google TPU PJRT.
 
-> **338/338 tests passing** · **0 warnings** (macOS & Linux CUDA 12.8) · **0 Python files** · **0 third-party Rust crates**
+> **339/339 tests passing** (CUDA) · **338/338** (macOS) · **0 warnings** · **0 Python files** · **0 third-party Rust crates**
 
 ---
 
@@ -34,18 +34,26 @@ Helium is designed to take general-purpose open-weight foundational models and s
 
 ### Verified Blackwell Workstation Benchmarks (`RTX PRO 6000 Blackwell Max-Q`)
 
-- **GPU-Resident MLA / Gemma 4 / MXFP4 MoE Engine (single GPU):**
-  - `Gemma-4-E2B-it` (5B total / 2.3B effective PLE + 20 Shared-KV layers, MXFP4 `6.5 GiB`): **`198.0 tok/s`** greedy decode (`2.58×` speedup via vectorized `float4` FlashDecoding, fused MXFP4 `gate+up+GeGLU`, fused `rmsnorm_add` + `layer_scalar`, zero-copy GPU Shared-KV & PLE), live QLoRA SFT/DPO + multi-LoRA `/v1/chat/completions` serving.
-  - `Gemma-4-26B-A4B-it` (26B / 4B active, 128-expert parallel MoE + `K=V`, MXFP4 `14.5 GiB`): **`132.3 tok/s`** greedy decode (zero-sync GPU router + contiguous packed multi-expert MXFP4 `gate+up+GeGLU` & `down_reduce` decode), **`349.6 tok/s`** QLoRA SFT.
+- **GPU-Resident MLA / Gemma 4 / MXFP4 MoE Engine (single GPU, with CUDA Graph Decode):**
+  - `Gemma-4-E2B-it` (5B total / 2.3B effective PLE + 20 Shared-KV layers, MXFP4 `6.5 GiB`): **`212.8 tok/s`** greedy decode (`2.77×` total speedup via CUDA Graph capture/replay, vectorized `float4` FlashDecoding, fused MXFP4 `gate+up+GeGLU`, fused `rmsnorm_add` + `layer_scalar`, zero-copy GPU Shared-KV & PLE; bit-identical vs eager), live QLoRA SFT/DPO + multi-LoRA `/v1/chat/completions` serving.
+  - `Gemma-4-26B-A4B-it` (26B / 4B active, 128-expert parallel MoE + `K=V`, MXFP4 `14.5 GiB`): **`146.0 tok/s`** greedy decode (`1.32×` total speedup via CUDA Graph decode + zero-sync GPU router + contiguous packed multi-expert MXFP4 `gate+up+GeGLU` & `down_reduce`; bit-identical vs eager), **`349.6 tok/s`** QLoRA SFT.
+  - `Gemma-4-31B-it` (31B dense, 60 layers, MXFP4 `18.4 GiB`): **`39.0 tok/s`** greedy decode (~`717 GB/s` sustained HBM bandwidth), **`174.8 tok/s`** QLoRA SFT.
   - `Moonlight-16B-A3B` (16B / 3B active, MXFP4 `9.5 GiB`): **`161.0 tok/s`** decode (`8.3×` speedup), **`1,831.3 tok/s`** packed QLoRA SFT (`--pack --seq 1024`, `100%` GPU util).
   - `GLM-4.7-Flash` (30B / 3B active, MXFP4 `17.2 GiB`): **`99.2 tok/s`** decode (`6.9×` speedup), **`777.9 tok/s`** packed QLoRA SFT (`--pack --seq 1024`, `100%` GPU util).
   - `DeepSeek-V4-Flash` (284B / 13B active, 2× GPU GPipe MXFP4): **`~460 tok/s`** CSA + Lightning Indexer prefill (`4.4 min` full 197-item eval), **`88–100 tok/s`** QLoRA CPT/RAFT-SFT (`53.8 min` full CPT + SFT + DPO + GRPO pipeline).
-- **Locked H2-2026 Security Specialization Benchmark (`197` items, `0` parse fails):**
+- **Locked H2-2026 Security Specialization Benchmark (`v4_sec`, `197` items, `0` parse fails):**
+  - `Gemma-4-31B-it` (31B dense, 1× GPU, `18.4 GiB`): `base 71.57%` (`base+RAG 57.87%`) → **`RAFT-SFT 79.70%`** (`157/197`, **`+8.13 pts`**, `N1 71.6%`, `W1 64.3%`, **`W3 98.5%`**, `trunc=0`) / `DPO 78.68%` / `DPO+RAG 70.56%` (`+12.69 pts` vs `base+RAG`).
   - `DeepSeek-V4-Flash` (284B, 2× GPU): `base 73.10%` (`base+RAG 72.08%`) → **`77.66%` ungated / `78.68%` gated** (`+5.58 pts`, `p = 0.027`).
   - `GLM-4.7-Flash` (30B-A3B, 1× GPU, ~9 min QLoRA): `base 71.07%` (`base+RAG 60.41%`) → `dpo+RAG 71.07%` (`+10.66 pts` vs `base+RAG`, `N1 63.7%`) / **`72.59%` gated**.
-  - `Gemma-4-26B-A4B` (26B-A4B, 1× GPU, ~13 min QLoRA): `base 66.50%` (`base+RAG 51.78%`) → **`dpo 69.54%`** (`+3.04 pts` vs `base`, `W3 91.0%`) and `dpo+RAG 67.51%` (`+15.73 pts` vs `base+RAG`, truncations `56 → 9`).
   - `Moonlight-16B-A3B` (16B-A3B, 1× GPU, ~5.5 min QLoRA): `base 67.01%` (`base+RAG 65.48%`) → **`dpo+RAG 71.07%`** (`+4.06 pts` vs `base`, `+5.59 pts` vs `base+RAG`) / **`72.08%` gated**.
-- **From-Scratch Pretraining (`helium_304m_1b`):** `304.1M` params trained from scratch on `1.00B` code + domain tokens (2× GPU DDP + ZeRO-1 + BF16 MMA FlashAttention + Muon + WSD, `89.8k tok/s`, `3 hr 10 min`) — val perplexity `2.56`, BPB `1.3528 → 0.5878` (`2.30×` lower), exported cleanly to HF BF16 and GGUF `Q8_0`.
+  - `Gemma-4-26B-A4B` (26B-A4B, 1× GPU, ~13 min QLoRA): `base 66.50%` (`base+RAG 51.78%`) → **`dpo 69.54%`** (`+3.04 pts` vs `base`, `W3 91.0%`) and `dpo+RAG 67.51%` (`+15.73 pts` vs `base+RAG`, truncations `56 → 9`).
+- **Expanded Multi-Vendor H2-2026 Security Benchmark (`v5_sec`, `425` strictly held-out H2-2026 items incl. `138` C/C++ vulnerability patch diffs, `100` multi-vendor CWE advisories, `60` Linux kernel subsystems, `0` CVE overlap):**
+  - `Gemma-4-31B-it` (1× GPU): `base 75.29%` (`base+RAG 78.82%`) → **`RAFT-SFT / DPO+RAG 85.18%`** (`362/425`, **`+9.89 pts`**, `W1_DIFF 80.0%`, `N1_CWE 95.0%`, `N1_LINUX 90.0%`, `W3_WEBKIT 98.5%`, `trunc=0`) — outperforming the 9× larger 284B MoE on a single GPU.
+  - `DeepSeek-V4-Flash` (284B, 2× GPipe): `base 80.47%` (`base+RAG 81.65%`) → **`v4 GRPO zero-shot transfer + RAG 83.06%`** (`353/425`, `+2.59 pts`, `N1_LINUX 93.3%`, `W1_DIFF 75.5%`, `W3_WEBKIT 98.5%`) — proving genuine cross-vendor transfer without training on `v5_sec`.
+  - `Gemma-4-26B-A4B` (1× GPU): `base 76.94%` (`base+RAG 72.94%`) → **`DPO 78.59%`** (`334/425`, `+1.65 pts`, `W1_DIFF 70.9%`, `W3_WEBKIT 95.5%`) / `DPO+RAG 76.94%` (`+4.00 pts` vs `base+RAG`).
+  - `GLM-4.7-Flash` (1× GPU): `base 76.94%` (`base+RAG 68.94%`) → `DPO+RAG 75.76%` (`+6.82 pts` vs `base+RAG`, `N1_LINUX 90.0%`, `W3_WEBKIT 94.0%`, `trunc=0`).
+  - `Moonlight-16B-A3B` (1× GPU): `base 68.24%` (`base+RAG 62.12%`) → **`DPO 75.29%`** (`320/425`, **`+7.05 pts`**, `W1_DIFF +10.0 pts`, `W3_MULTI +16.7 pts`, `W3_WEBKIT 97.0%`).
+- **From-Scratch Pretraining & FP8 DDP Distilled Scaling (`helium_304m`):** `304.1M` params trained from scratch on `1.00B` code + domain tokens (2× GPU DDP + ZeRO-1 + BF16 MMA FlashAttention + Muon + WSD, `89.8k tok/s`, `3 hr 10 min`), then scaled to **`1.20B` tokens** with **cached cuBLASLt FP8 (`HSF_FP8_GEMM=1`) DDP + ZeRO-1** (**`93.4k tok/s`**, `644 MB/GPU` opt VRAM) mixing `18k` pre-H2 multi-vendor advisories and `474` frontier-distilled root-cause traces — `val_ppl 2.56 → 2.48`, H2-2026 `v4` BPB `1.3528 → 0.5878 → 0.5692`, multi-vendor `v5` BPB `1.1747 → 1.1318`, `piqa 47.5% → 50.0%`, exported cleanly to HF BF16 and GGUF `Q8_0`.
 
 ---
 

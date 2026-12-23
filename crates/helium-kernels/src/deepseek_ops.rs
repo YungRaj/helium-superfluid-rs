@@ -208,6 +208,13 @@ unsafe extern "C" {
         logits: *const f32, per_expert_scale: *const f32, topk_idx: *mut i32, topk_weights: *mut f32,
         tokens: i32, n_experts: i32, top_k: i32,
     ) -> i32;
+    pub fn hsf_gemma_kv_scatter_pos(
+        k_src: *const f32, v_src: *const f32, k_cache: *mut f32, v_cache: *mut f32, d_pos: *const i32, row_elems: i32,
+    ) -> i32;
+    pub fn hsf_gemma_attn_decode_pos(
+        q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32, d_pos: *const i32,
+        n_heads: i32, n_kv_heads: i32, head_dim: i32, scale: f32, sliding_window: i32, softcap: f32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

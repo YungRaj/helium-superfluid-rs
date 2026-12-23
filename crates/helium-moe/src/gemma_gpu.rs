@@ -904,12 +904,13 @@ fn hoist_gemma_rope_tables<B: Backend>(
 /// O(1) GPU-resident KV cache for Gemma 1/2/3/4 (zero per-token D2H, supports heterogeneous `head_dim` & shared KV).
 struct GemmaGpuKvCache {
     seq_len: usize,
+    cap_epoch: u64,
     layers: Vec<(DPtr, DPtr, usize)>, // (d_k, d_v, cap_tokens) per local layer
 }
 
 impl GemmaGpuKvCache {
     fn new(n_layers: usize) -> Self {
-        Self { seq_len: 0, layers: vec![(0, 0, 0); n_layers] }
+        Self { seq_len: 0, cap_epoch: 0, layers: vec![(0, 0, 0); n_layers] }
     }
 
     fn reset(&mut self) {
@@ -921,7 +922,7 @@ impl GemmaGpuKvCache {
         if need_toks <= old_cap && old_k != 0 {
             return Ok((old_k, old_v));
         }
-        let new_cap = need_toks.next_power_of_two().max(64);
+        let new_cap = need_toks.next_power_of_two().max(512);
         let row_bytes = nkv * hd * 4;
         let new_k = be.alloc(new_cap * row_bytes)?;
         let new_v = be.alloc(new_cap * row_bytes)?;
@@ -932,6 +933,7 @@ impl GemmaGpuKvCache {
         if old_k != 0 { be.free(old_k); }
         if old_v != 0 { be.free(old_v); }
         self.layers[local_li] = (new_k, new_v, new_cap);
+        self.cap_epoch += 1;
         Ok((new_k, new_v))
     }
 
@@ -942,6 +944,7 @@ impl GemmaGpuKvCache {
             *cap = 0;
         }
         self.seq_len = 0;
+        self.cap_epoch += 1;
     }
 }
 
@@ -2211,6 +2214,9 @@ pub struct GemmaBackendRunner<B: Backend> {
     allocs: Vec<DPtr>,
     scratch: DevScratch,
     gpu_kv: GemmaGpuKvCache,
+    decode_graph_greedy: Option<(u64, u64, u64)>, // (kv_epoch, scratch_epoch, exec_handle)
+    decode_graph_logits: Option<(u64, u64, u64)>, // (kv_epoch, scratch_epoch, exec_handle)
+    graph_failed: bool,
     pub lora: Option<GemmaLoraSet>,
     lora_enabled: bool,
     lora_registry: GemmaLoraRegistry,
@@ -2220,6 +2226,7 @@ pub struct GemmaBackendRunner<B: Backend> {
 
 impl<B: Backend> Drop for GemmaBackendRunner<B> {
     fn drop(&mut self) {
+        self.clear_decode_graphs();
         self.gpu_kv.free_all(&self.be);
         self.scratch.free_all(&self.be);
         for &p in &self.allocs {
@@ -2295,6 +2302,9 @@ impl<B: Backend> GemmaBackendRunner<B> {
             allocs,
             scratch: DevScratch::new(),
             gpu_kv: GemmaGpuKvCache::new(n_layers),
+            decode_graph_greedy: None,
+            decode_graph_logits: None,
+            graph_failed: false,
             lora: None,
             lora_enabled: true,
             lora_registry: GemmaLoraRegistry::new(),
@@ -2344,6 +2354,9 @@ impl<B: Backend> GemmaBackendRunner<B> {
             allocs,
             scratch: DevScratch::new(),
             gpu_kv: GemmaGpuKvCache::new(n_layers),
+            decode_graph_greedy: None,
+            decode_graph_logits: None,
+            graph_failed: false,
             lora: None,
             lora_enabled: true,
             lora_registry: GemmaLoraRegistry::new(),
@@ -2549,6 +2562,320 @@ impl<B: Backend> GemmaBackendRunner<B> {
         Ok(())
     }
 
+    fn clear_decode_graphs(&mut self) {
+        if let Some((_, _, g)) = self.decode_graph_greedy.take() {
+            self.be.graph_free(g);
+        }
+        if let Some((_, _, g)) = self.decode_graph_logits.take() {
+            self.be.graph_free(g);
+        }
+    }
+
+    fn can_capture_decode_graph(&self) -> bool {
+        if !self.be.graphs_supported() || self.graph_failed || self.lscale() != 0.0 || !self.d_lm_head.is_device() {
+            return false;
+        }
+        if std::env::var("HSF_NO_GRAPH").as_deref() == Ok("1") {
+            return false;
+        }
+        if let Some(ref p) = self.ple {
+            if !p.per_layer_model_projection.is_device() {
+                return false;
+            }
+        }
+        let ne = self.cfg.num_experts;
+        let top_k = self.cfg.top_k_experts;
+        for layer in &self.layers {
+            if !layer.q_proj.is_device()
+                || !layer.o_proj.is_device()
+                || layer.k_proj.as_ref().is_some_and(|l| !l.is_device())
+                || layer.v_proj.as_ref().is_some_and(|l| !l.is_device())
+                || !layer.mlp.gate_proj.is_device()
+                || !layer.mlp.up_proj.is_device()
+                || !layer.mlp.down_proj.is_device()
+            {
+                return false;
+            }
+            if let Some(ref moe) = layer.moe {
+                if !moe.router_proj_dev.is_device() || moe.packed.is_none() || ne > 512 || top_k > 32 {
+                    return false;
+                }
+            }
+            if let Some(ref lp) = layer.ple {
+                if !lp.input_gate.is_device() || !lp.projection.is_device() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Execute one single-token GPU decode step via CUDA Graph capture & replay (0 CPU launch bubbles!).
+    /// Returns `Ok(true)` if executed via graph, `Ok(false)` if ineligible or capture fell back to eager.
+    fn try_run_decode_graph(&mut self, token: u32, pos: usize, greedy: bool) -> BResult<bool> {
+        if !self.can_capture_decode_graph() {
+            return Ok(false);
+        }
+        self.be.set_device(0)?;
+        let h = self.cfg.hidden_size;
+        let nh = self.cfg.num_attention_heads;
+        let v = self.cfg.vocab_size;
+        let eps = self.cfg.rms_norm_eps;
+        let modes = self.cfg.kv_sharing_modes();
+        let softcap_attn = self.cfg.attn_logit_softcapping.unwrap_or(0.0);
+        let total_kv = pos + 1;
+
+        // 1. Pre-ensure ALL persistent GPU KV buffers and scratch slots BEFORE graph capture / epoch check
+        //    so zero allocations ever happen inside `graph_begin..graph_end`.
+        let mut max_hd = 1usize;
+        let mut max_nkv_hd = 1usize;
+        let mut max_nh_hd = 1usize;
+        let mut max_inter = 1usize;
+        let mut max_moe_ei = 1usize;
+        let valid_before = if pos == 0 { 0 } else { self.gpu_kv.seq_len.min(pos) };
+        let mut kv_ptrs: Vec<(DPtr, DPtr)> = Vec::with_capacity(self.layers.len());
+        for gi in 0..self.layers.len() {
+            let hd = self.cfg.layer_head_dim(gi);
+            let nkv = self.cfg.layer_n_kv_heads(gi);
+            max_hd = max_hd.max(hd);
+            max_nkv_hd = max_nkv_hd.max(nkv * hd);
+            max_nh_hd = max_nh_hd.max(nh * hd);
+            max_inter = max_inter.max(self.layers[gi].mlp.inter);
+            if let Some(ref moe) = self.layers[gi].moe {
+                if let Some(ref pk) = moe.packed {
+                    max_moe_ei = max_moe_ei.max(pk.inter);
+                }
+            }
+            if modes[gi] != KvShareMode::Reuse {
+                let p = self.gpu_kv.ensure_layer(&self.be, gi, total_kv, valid_before, nkv, hd)?;
+                kv_ptrs.push(p);
+            } else {
+                kv_ptrs.push((0, 0));
+            }
+        }
+
+        let ne = self.cfg.num_experts;
+        let top_k = self.cfg.top_k_experts;
+        let pd = self.cfg.hidden_size_per_layer_input;
+        let lpd = self.cfg.num_hidden_layers * pd;
+        let max_bf16_dim = h.max(v).max(lpd).max(max_nh_hd).max(max_inter).max(ne);
+
+        let d_hidden = self.scratch.slot(&self.be, 70, h * 4)?;
+        let d_x_norm = self.scratch.slot(&self.be, 71, h * 4)?;
+        let d_sub_out = self.scratch.slot(&self.be, 72, h * 4)?;
+        let d_q_raw = self.scratch.slot(&self.be, 0, max_nh_hd * 4)?;
+        let d_q = self.scratch.slot(&self.be, 1, max_nh_hd * 4)?;
+        let d_k_raw = self.scratch.slot(&self.be, 4, max_nkv_hd * 4)?;
+        let d_k_new = self.scratch.slot(&self.be, 5, max_nkv_hd * 4)?;
+        let d_v_raw = self.scratch.slot(&self.be, 6, max_nkv_hd * 4)?;
+        let d_v_new = self.scratch.slot(&self.be, 7, max_nkv_hd * 4)?;
+        let d_ctx = self.scratch.slot(&self.be, 8, max_nh_hd * 4)?;
+        let d_g = self.scratch.slot(&self.be, 20, max_inter * 4)?;
+        let d_u = self.scratch.slot(&self.be, 21, max_inter * 4)?;
+        let d_h1 = self.scratch.slot(&self.be, 22, h * 4)?;
+        let d_mr = self.scratch.slot(&self.be, 23, h * 4)?;
+        let d_r_in_or_pg = self.scratch.slot(&self.be, 25, h.max(pd) * 4)?;
+        let d_r_logits = self.scratch.slot(&self.be, 26, ne.max(1) * 4)?;
+        let d_topk_idx = self.scratch.slot(&self.be, 30, top_k.max(1) * 4)?;
+        let d_topk_w = self.scratch.slot(&self.be, 31, top_k.max(1) * 4)?;
+        let d_act = self.scratch.slot(&self.be, 33, (top_k.max(1) * max_moe_ei) * 4)?;
+        let d_logits = self.scratch.slot(&self.be, 55, v * 4)?;
+        let d_pos = self.scratch.slot(&self.be, 84, 4)?;
+        let d_idx = self.scratch.slot(&self.be, 85, 4)?;
+        let d_ones = if self.cfg.has_v_norm { self.scratch.ones(&self.be, max_hd)? } else { 0 };
+        let (d_ple_in, d_ple_proj, d_tok_ple, d_ple_lm) = if self.ple.is_some() {
+            (
+                self.scratch.slot(&self.be, 60, h * 4)?,
+                self.scratch.slot(&self.be, 61, lpd * 4)?,
+                self.scratch.slot(&self.be, 64, lpd * 4)?,
+                self.scratch.slot(&self.be, 80, lpd * 4)?,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let bf16_sc = self.scratch.ensure_bf16(&self.be, max_bf16_dim * 2)?;
+
+        // 2. Upload per-step dynamic inputs (token embedding, optional PLE inputs, position, RoPE cos/sin)
+        //    OUTSIDE the graph so the captured graph has 100% static pointers and 0 H2D copies inside it!
+        let hidden = self.embed(&[token]);
+        upload(&self.be, d_hidden, &hidden)?;
+        if let Some(ref p) = self.ple {
+            let ple_emb_scale = (pd as f32).sqrt();
+            let tid = (token as usize).min(self.cfg.vocab_size_per_layer_input - 1);
+            let src = &p.embed_tokens_per_layer_bf16[tid * lpd..(tid + 1) * lpd];
+            let tok_ple: Vec<f32> = src.iter().map(|&s| bf16_to_f32(s) * ple_emb_scale).collect();
+            let scale = (h as f32).powf(-0.5);
+            let scaled_emb: Vec<f32> = hidden.iter().map(|&x| x * scale).collect();
+            upload(&self.be, d_ple_in, &scaled_emb)?;
+            upload(&self.be, d_tok_ple, &tok_ple)?;
+        }
+        upload(&self.be, d_pos, &[pos as i32])?;
+        let rope_tables = hoist_gemma_rope_tables(&self.be, &mut self.scratch, &self.cfg, 0, self.layers.len(), pos, 1)?;
+
+        // 3. Check cached graph against (kv_epoch, scratch_epoch); capture once if missing or invalidated.
+        let kv_ep = self.gpu_kv.cap_epoch;
+        let sc_ep = self.scratch.alloc_epoch();
+        let cached = if greedy { self.decode_graph_greedy } else { self.decode_graph_logits };
+        let exec_g = if let Some((ck, cs, g)) = cached {
+            if ck == kv_ep && cs == sc_ep {
+                g
+            } else {
+                self.be.graph_free(g);
+                if greedy { self.decode_graph_greedy = None; } else { self.decode_graph_logits = None; }
+                0
+            }
+        } else {
+            0
+        };
+
+        let exec_g = if exec_g != 0 {
+            exec_g
+        } else {
+            if !self.be.graph_begin()? {
+                return Ok(false);
+            }
+            let cap_res: BResult = (|| {
+                // Optional PLE GPU projection + norm + combine into slot 80
+                if let Some(ref p) = self.ple {
+                    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+                    p.per_layer_model_projection.forward_dev(&self.be, bf16_sc, d_ple_in, d_ple_proj, 1)?;
+                    self.be.rmsnorm_fwd(d_ple_proj, p.d_per_layer_projection_norm, d_ple_lm, self.cfg.num_hidden_layers, pd, eps)?;
+                    self.be.ds_axpy(d_tok_ple, d_ple_lm, lpd, 1.0)?;
+                    self.be.ds_axpy(d_ple_lm, d_ple_lm, lpd, inv_sqrt2 - 1.0)?;
+                }
+
+                let mut shared_kv_dev: [Option<(DPtr, DPtr)>; 2] = [None, None];
+                for (gi, layer) in self.layers.iter().enumerate() {
+                    let hd = self.cfg.layer_head_dim(gi);
+                    let nkv = self.cfg.layer_n_kv_heads(gi);
+                    let lt_idx = if self.cfg.is_sliding(gi) { 0 } else { 1 };
+                    let win = self.cfg.layer_sliding_window(gi);
+                    let (d_cos, d_sin) = rope_tables[lt_idx].unwrap();
+
+                    self.be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, 1, h, eps)?;
+                    layer.q_proj.forward_dev(&self.be, bf16_sc, d_x_norm, d_q_raw, 1)?;
+                    self.be.headnorm_rope_fwd(d_q_raw, layer.d_q_norm, d_cos, d_sin, d_q, 1, nh, hd, 1, eps)?;
+
+                    let (d_k_all, d_v_all) = if modes[gi] == KvShareMode::Reuse {
+                        shared_kv_dev[lt_idx].ok_or("gemma graph: missing shared KV source")?
+                    } else {
+                        layer.k_proj.as_ref().unwrap().forward_dev(&self.be, bf16_sc, d_x_norm, d_k_raw, 1)?;
+                        self.be.headnorm_rope_fwd(d_k_raw, layer.d_k_norm, d_cos, d_sin, d_k_new, 1, nkv, hd, 1, eps)?;
+                        let d_v_src = if self.cfg.has_v_norm {
+                            let d_vr = if let Some(ref vp) = layer.v_proj {
+                                vp.forward_dev(&self.be, bf16_sc, d_x_norm, d_v_raw, 1)?;
+                                d_v_raw
+                            } else {
+                                d_k_raw
+                            };
+                            self.be.rmsnorm_fwd(d_vr, d_ones, d_v_new, nkv, hd, eps)?;
+                            d_v_new
+                        } else if let Some(ref vp) = layer.v_proj {
+                            vp.forward_dev(&self.be, bf16_sc, d_x_norm, d_v_raw, 1)?;
+                            d_v_raw
+                        } else {
+                            d_k_raw
+                        };
+                        let (dk_buf, dv_buf) = kv_ptrs[gi];
+                        self.be.gemma_kv_scatter_pos(d_k_new, d_v_src, dk_buf, dv_buf, d_pos, nkv * hd)?;
+                        if modes[gi] == KvShareMode::Store {
+                            shared_kv_dev[lt_idx] = Some((dk_buf, dv_buf));
+                        }
+                        (dk_buf, dv_buf)
+                    };
+
+                    self.be.gemma_attn_decode_pos(d_q, d_k_all, d_v_all, d_ctx, d_pos, nh, nkv, hd, self.cfg.attn_scale, win, softcap_attn)?;
+                    layer.o_proj.forward_dev(&self.be, bf16_sc, d_ctx, d_sub_out, 1)?;
+                    if self.cfg.has_post_norms {
+                        self.be.gemma_rmsnorm_add_fwd(d_sub_out, layer.d_post_attn_ln, d_hidden, 1, h, eps, 1.0)?;
+                    } else {
+                        self.be.ds_axpy(d_sub_out, d_hidden, h, 1.0)?;
+                    }
+
+                    let pre_ffn_ln = if layer.d_pre_ffn_ln != 0 { layer.d_pre_ffn_ln } else { layer.d_post_attn_ln };
+                    self.be.rmsnorm_fwd(d_hidden, pre_ffn_ln, d_x_norm, 1, h, eps)?;
+                    let inter = layer.mlp.inter;
+                    if let (Some((gc, gs)), Some((uc, us))) = (layer.mlp.gate_proj.mxfp4_ptrs(), layer.mlp.up_proj.mxfp4_ptrs()) {
+                        self.be.mxfp4_gate_up_geglu_fwd(d_x_norm, gc, gs, uc, us, d_g, inter, h)?;
+                    } else {
+                        layer.mlp.gate_proj.forward_dev(&self.be, bf16_sc, d_x_norm, d_g, 1)?;
+                        layer.mlp.up_proj.forward_dev(&self.be, bf16_sc, d_x_norm, d_u, 1)?;
+                        self.be.gemma_geglu_fwd(d_g, d_u, d_g, inter)?;
+                    }
+                    layer.mlp.down_proj.forward_dev(&self.be, bf16_sc, d_g, d_sub_out, 1)?;
+
+                    let d_ffn_out = if let Some(ref moe) = layer.moe {
+                        self.be.rmsnorm_fwd(d_sub_out, moe.d_post_ffn_ln_1, d_h1, 1, h, eps)?;
+                        self.be.rmsnorm_fwd(d_hidden, moe.d_router_scale_root, d_r_in_or_pg, 1, h, eps)?;
+                        moe.router_proj_dev.forward_dev(&self.be, bf16_sc, d_r_in_or_pg, d_r_logits, 1)?;
+                        self.be.rmsnorm_fwd(d_hidden, moe.d_pre_ffn_ln_2, d_x_norm, 1, h, eps)?;
+                        let pk = moe.packed.as_ref().unwrap();
+                        self.be.gemma_route_fwd(d_r_logits, moe.d_per_expert_scale, d_topk_idx, d_topk_w, 1, ne, top_k)?;
+                        self.be.mxfp4_moe_gate_up_geglu_decode(
+                            d_x_norm, pk.gate_codes, pk.gate_scales, pk.up_codes, pk.up_scales,
+                            d_topk_idx, d_act, h, pk.inter, top_k,
+                        )?;
+                        self.be.mxfp4_moe_down_reduce_decode(
+                            d_act, pk.down_codes, pk.down_scales, d_topk_idx, d_topk_w, d_mr, h, pk.inter, top_k, false,
+                        )?;
+                        self.be.gemma_rmsnorm_add_fwd(d_mr, moe.d_post_ffn_ln_2, d_h1, 1, h, eps, 1.0)?;
+                        d_h1
+                    } else {
+                        d_sub_out
+                    };
+
+                    let has_ple = layer.ple.is_some() && d_ple_lm != 0;
+                    let ffn_post_scale = if has_ple { 1.0 } else { layer.layer_scalar };
+                    if layer.d_post_ffn_ln != 0 {
+                        self.be.gemma_rmsnorm_add_fwd(d_ffn_out, layer.d_post_ffn_ln, d_hidden, 1, h, eps, ffn_post_scale)?;
+                    } else {
+                        self.be.ds_axpy(d_ffn_out, d_hidden, h, 1.0)?;
+                        if ffn_post_scale != 1.0 {
+                            self.be.ds_axpy(d_hidden, d_hidden, h, ffn_post_scale - 1.0)?;
+                        }
+                    }
+
+                    if let Some(ref lple) = layer.ple {
+                        lple.input_gate.forward_dev(&self.be, bf16_sc, d_hidden, d_r_in_or_pg, 1)?;
+                        let d_pli = d_ple_lm + (gi * pd * 4) as u64;
+                        self.be.gemma_geglu_fwd(d_r_in_or_pg, d_pli, d_r_in_or_pg, pd)?;
+                        lple.projection.forward_dev(&self.be, bf16_sc, d_r_in_or_pg, d_sub_out, 1)?;
+                        self.be.gemma_rmsnorm_add_fwd(d_sub_out, lple.d_post_norm, d_hidden, 1, h, eps, layer.layer_scalar)?;
+                    }
+                }
+
+                // Final norm + LM head + (greedy argmax OR optional logit softcap)
+                self.be.rmsnorm_fwd(d_hidden, self.d_norm, d_x_norm, 1, h, eps)?;
+                self.d_lm_head.forward_dev(&self.be, bf16_sc, d_x_norm, d_logits, 1)?;
+                if greedy {
+                    self.be.ds_argmax(d_logits, d_idx, v)?;
+                } else if let Some(cap) = self.cfg.final_logit_softcapping {
+                    self.be.gemma_softcap_fwd(d_logits, v, cap)?;
+                }
+                Ok(())
+            })();
+            let g = self.be.graph_end()?;
+            if cap_res.is_err() || g == 0 {
+                if g != 0 {
+                    self.be.graph_free(g);
+                }
+                self.graph_failed = true;
+                return Ok(false);
+            }
+            if greedy {
+                self.decode_graph_greedy = Some((kv_ep, sc_ep, g));
+            } else {
+                self.decode_graph_logits = Some((kv_ep, sc_ep, g));
+            }
+            g
+        };
+
+        // 4. Replay the captured CUDA Graph (single driver call!) and advance GPU KV position.
+        self.be.graph_launch(exec_g)?;
+        self.gpu_kv.seq_len = total_kv;
+        Ok(true)
+    }
+
     fn forward_with_cache_inner(
         &mut self,
         tokens: &[u32],
@@ -2556,6 +2883,12 @@ impl<B: Backend> GemmaBackendRunner<B> {
         gpu_only_start: usize,
         last_only: bool,
     ) -> BResult<Vec<f32>> {
+        if tokens.len() == 1 && cache.is_none() && last_only {
+            if self.try_run_decode_graph(tokens[0], gpu_only_start, false)? {
+                let d_logits = self.scratch.slot(&self.be, 55, self.cfg.vocab_size * 4)?;
+                return download(&self.be, d_logits, self.cfg.vocab_size);
+            }
+        }
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
@@ -2582,6 +2915,13 @@ impl<B: Backend> GemmaBackendRunner<B> {
     }
 
     fn step_greedy_gpu_only(&mut self, tokens: &[u32], start_pos: usize) -> BResult<u32> {
+        if tokens.len() == 1 {
+            if self.try_run_decode_graph(tokens[0], start_pos, true)? {
+                let d_idx = self.scratch.slot(&self.be, 85, 4)?;
+                let idx: Vec<i32> = download(&self.be, d_idx, 1)?;
+                return Ok(idx[0] as u32);
+            }
+        }
         self.be.set_device(0)?;
         let n_tok = tokens.len();
         let h = self.cfg.hidden_size;
@@ -4310,6 +4650,49 @@ mod tests {
             let got_y: Vec<f32> = download(be, dout, h_dim).unwrap();
             assert!(max_diff(&got_y, &ref_y) < 1e-3, "packed moe decode diff={}", max_diff(&got_y, &ref_y));
         }
+        // 8. Graph-capturable device-position KV scatter + decode attention (`hd = 64, 256, 512`)
+        for (hd, win, cap) in [(64usize, 4usize, 30.0f32), (256usize, 8usize, 50.0f32), (512usize, 0usize, 0.0f32)] {
+            let (kv_cap, nh, nkv) = (16usize, 4usize, 2usize);
+            let k_all: Vec<f32> = (0..kv_cap * nkv * hd).map(|i| ((i as f32) * 0.017).cos() * 0.5).collect();
+            let v_all: Vec<f32> = (0..kv_cap * nkv * hd).map(|i| ((i as f32) * 0.023).sin() * 0.5).collect();
+            let dk_buf = sc.zero_slot(be, 50, kv_cap * nkv * hd * 4).unwrap();
+            let dv_buf = sc.zero_slot(be, 51, kv_cap * nkv * hd * 4).unwrap();
+            let d_pos = sc.slot(be, 52, 4).unwrap();
+            let d_out = sc.slot(be, 53, nh * hd * 4).unwrap();
+            let scale = 1.0 / (hd as f32).sqrt();
+            let softcap = if cap > 0.0 { Some(cap) } else { None };
+            for pos in 0..10usize {
+                let k_row = &k_all[pos * nkv * hd..(pos + 1) * nkv * hd];
+                let v_row = &v_all[pos * nkv * hd..(pos + 1) * nkv * hd];
+                let q_row: Vec<f32> = (0..nh * hd).map(|i| (((pos * 97 + i) as f32) * 0.029).sin() * 0.4).collect();
+                let dk_src = sc.upload_slot(be, 54, k_row).unwrap();
+                let dv_src = sc.upload_slot(be, 55, v_row).unwrap();
+                let dq = sc.upload_slot(be, 56, &q_row).unwrap();
+                upload(be, d_pos, &[pos as i32]).unwrap();
+                be.gemma_kv_scatter_pos(dk_src, dv_src, dk_buf, dv_buf, d_pos, nkv * hd).unwrap();
+                be.gemma_attn_decode_pos(dq, dk_buf, dv_buf, d_out, d_pos, nh, nkv, hd, scale, win, cap).unwrap();
+                let got: Vec<f32> = download(be, d_out, nh * hd).unwrap();
+                let ref_o = crate::gemma::gemma_attn_fwd_cpu(
+                    &q_row,
+                    &k_all[..(pos + 1) * nkv * hd],
+                    &v_all[..(pos + 1) * nkv * hd],
+                    1,
+                    pos + 1,
+                    pos,
+                    nh,
+                    nkv,
+                    hd,
+                    scale,
+                    win,
+                    softcap,
+                );
+                assert!(
+                    max_diff(&got, &ref_o) < 1e-4,
+                    "decode_pos hd={hd} win={win} pos={pos} diff={}",
+                    max_diff(&got, &ref_o)
+                );
+            }
+        }
         sc.free_all(be);
     }
 
@@ -4408,6 +4791,54 @@ mod tests {
             let l_a = single.forward(&tokens).unwrap();
             let l_b = single2.forward(&tokens).unwrap();
             assert!(max_diff(&l_a, &l_b) < 1e-5, "{tag}: lora save/reload mismatch");
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gemma4_cuda_graph_decode_matches_eager() {
+        let Ok(be_probe) = crate::gpu::cuda::CudaBackend::new() else { return; };
+        if !be_probe.graphs_supported() {
+            return;
+        }
+        drop(be_probe);
+        let cfgs = [
+            (
+                "g4_moe_graph",
+                r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"num_global_key_value_heads":1,"head_dim":32,"global_head_dim":64,"attention_k_eq_v":true,"enable_moe_block":true,"num_experts":4,"top_k_experts":2,"moe_intermediate_size":64,"final_logit_softcapping":30.0,"sliding_window":4,"layer_types":["sliding_attention","full_attention"],"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"tie_word_embeddings":true}}"#,
+            ),
+            (
+                "g4_ple_graph",
+                r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"global_head_dim":64,"attention_k_eq_v":false,"enable_moe_block":false,"num_kv_shared_layers":2,"use_double_wide_mlp":true,"hidden_size_per_layer_input":32,"vocab_size_per_layer_input":64,"final_logit_softcapping":30.0,"sliding_window":4,"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"tie_word_embeddings":true}}"#,
+            ),
+        ];
+        let prompt = [1u32, 4, 9, 15, 22];
+        let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+        let sampled = SamplerConfig { temperature: 0.7, top_k: 16, top_p: 0.95, min_p: 0.0, repetition_penalty: 1.05 };
+        for (tag, cfg_json) in cfgs {
+            let cfg = GemmaConfig::from_json_str(cfg_json).unwrap();
+            let model = GemmaModel::random_tiny(cfg, 456);
+            let tmp = std::env::temp_dir().join(format!("helium_gemma_cuda_graph_{tag}"));
+            let _ = std::fs::remove_dir_all(&tmp);
+            model.save_hf_dir(&tmp, false).unwrap();
+            let hsfq = tmp.join("model.hsfq");
+            convert_gemma_hf_to_hsfq(&tmp, &hsfq, LinearFormat::MxFp4).unwrap();
+
+            let mut runner = GemmaBackendRunner::load_hsfq(crate::gpu::cuda::CudaBackend::new().unwrap(), &hsfq).unwrap();
+            let g_graph = runner.generate_with_sampler(&prompt, 8, &greedy, 1, &[], None, |_| {}).unwrap();
+            assert!(runner.decode_graph_greedy.is_some() && !runner.graph_failed, "{tag}: greedy CUDA graph did not capture");
+            let s_graph = runner.generate_with_sampler(&prompt, 8, &sampled, 7, &[], None, |_| {}).unwrap();
+            assert!(runner.decode_graph_logits.is_some() && !runner.graph_failed, "{tag}: logits CUDA graph did not capture");
+
+            // Force eager fallback and verify exact parity
+            runner.clear_decode_graphs();
+            runner.graph_failed = true;
+            let g_eager = runner.generate_with_sampler(&prompt, 8, &greedy, 1, &[], None, |_| {}).unwrap();
+            let s_eager = runner.generate_with_sampler(&prompt, 8, &sampled, 7, &[], None, |_| {}).unwrap();
+            assert_eq!(g_graph, g_eager, "{tag}: CUDA graph greedy mismatch vs eager");
+            assert_eq!(s_graph, s_eager, "{tag}: CUDA graph sampled mismatch vs eager");
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

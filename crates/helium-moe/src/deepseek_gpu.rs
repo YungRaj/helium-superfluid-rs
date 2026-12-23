@@ -1456,11 +1456,16 @@ pub(crate) struct DevScratch {
     bf16_cap: usize,
     ones_cap: usize,
     slots: Vec<(DPtr, usize)>,
+    alloc_epoch: u64,
 }
 
 impl DevScratch {
     pub(crate) fn new() -> Self {
-        Self { a: 0, a_cap: 0, b: 0, b_cap: 0, bf16: 0, bf16_cap: 0, ones_cap: 0, slots: Vec::new() }
+        Self { a: 0, a_cap: 0, b: 0, b_cap: 0, bf16: 0, bf16_cap: 0, ones_cap: 0, slots: Vec::new(), alloc_epoch: 0 }
+    }
+
+    pub(crate) fn alloc_epoch(&self) -> u64 {
+        self.alloc_epoch
     }
 
     pub(crate) fn ones<B: Backend>(&mut self, be: &B, n: usize) -> BResult<DPtr> {
@@ -1483,6 +1488,7 @@ impl DevScratch {
             let cap = bytes.max(1024);
             self.bf16 = be.alloc(cap)?;
             self.bf16_cap = cap;
+            self.alloc_epoch += 1;
         }
         Ok(self.bf16)
     }
@@ -1498,6 +1504,7 @@ impl DevScratch {
             }
             let p = be.alloc(need)?;
             self.slots[idx] = (p, need);
+            self.alloc_epoch += 1;
         }
         Ok(self.slots[idx].0)
     }

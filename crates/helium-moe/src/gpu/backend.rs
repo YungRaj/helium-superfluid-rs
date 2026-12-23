@@ -378,6 +378,16 @@ pub trait Backend {
         &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
         topk_idx: DPtr, act_out: DPtr, hidden: usize, inter: usize, top_k: usize,
     ) -> BResult;
+    /// Graph-capturable KV scatter writing `k_src`/`v_src` into `k_cache`/`v_cache` at row `*d_pos`.
+    fn gemma_kv_scatter_pos(
+        &self, k_src: DPtr, v_src: DPtr, k_cache: DPtr, v_cache: DPtr, d_pos: DPtr, row_elems: usize,
+    ) -> BResult;
+    /// Graph-capturable single-token FlashDecoding reading `*d_pos` on device (`kv_end = *d_pos + 1`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_attn_decode_pos(
+        &self, q: DPtr, k_cache: DPtr, v_cache: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

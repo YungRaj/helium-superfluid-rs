@@ -257,20 +257,26 @@ impl Msg {
 
 /// Split `<think>...</think>` or Gemma 4 `<|channel>thought\n...<channel|>` out of an assistant message.
 pub fn split_think(content: &str) -> (Option<String>, String) {
-    if let Some(p) = content.find("</think>") {
+    if let Some(p) = content.rfind("</think>") {
         let before = &content[..p];
-        let after = content.rsplit("</think>").next().unwrap_or("");
+        let after = &content[p + "</think>".len()..];
         let reasoning = before.rsplit("<think>").next().unwrap_or(before).trim_start_matches('\n').trim_end_matches('\n');
         (Some(reasoning.to_string()), after.trim_start_matches('\n').to_string())
-    } else if let Some(p) = content.find("<channel|>") {
+    } else if let Some(th) = content.rfind("<|channel>thought") {
+        let rest = &content[th + "<|channel>thought".len()..];
+        if let Some(end) = rest.find("<channel|>") {
+            let reasoning = rest[..end].trim_start_matches('\n').trim_end_matches('\n');
+            let after = rest[end + "<channel|>".len()..].trim_start_matches('\n');
+            (Some(reasoning.to_string()), after.to_string())
+        } else {
+            // Unclosed Gemma 4 thought block (e.g. hit max_tokens mid-thought): keep in reasoning, not final content.
+            let reasoning = rest.trim_start_matches('\n').trim_end_matches('\n');
+            (Some(reasoning.to_string()), String::new())
+        }
+    } else if let Some(p) = content.rfind("<channel|>") {
         let before = &content[..p];
-        let after = content.rsplit("<channel|>").next().unwrap_or("");
-        let reasoning = before
-            .rsplit("<|channel>thought")
-            .next()
-            .unwrap_or(before)
-            .trim_start_matches('\n')
-            .trim_end_matches('\n');
+        let after = &content[p + "<channel|>".len()..];
+        let reasoning = before.trim_start_matches('\n').trim_end_matches('\n');
         (Some(reasoning.to_string()), after.trim_start_matches('\n').to_string())
     } else {
         (None, content.to_string())

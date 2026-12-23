@@ -952,6 +952,31 @@ impl Backend for CudaBackend {
             "hsf_mxfp4_moe_gate_up_geglu_decode",
         ))
     }
+    fn gemma_kv_scatter_pos(
+        &self, k_src: DPtr, v_src: DPtr, k_cache: DPtr, v_cache: DPtr, d_pos: DPtr, row_elems: usize,
+    ) -> BResult {
+        self.t("hsf_gemma_kv_scatter", || rc(
+            unsafe {
+                hk::hsf_gemma_kv_scatter_pos(p(k_src), p(v_src), p(k_cache), p(v_cache), p(d_pos), i(row_elems, "row_elems")?)
+            },
+            "hsf_gemma_kv_scatter_pos",
+        ))
+    }
+    fn gemma_attn_decode_pos(
+        &self, q: DPtr, k_cache: DPtr, v_cache: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        self.t("hsf_gemma_attn_pos", || rc(
+            unsafe {
+                hk::hsf_gemma_attn_decode_pos(
+                    p(q), p(k_cache), p(v_cache), p(out), p(d_pos),
+                    i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?, i(head_dim, "head_dim")?,
+                    scale, i(sliding_window, "sliding_window")?, softcap,
+                )
+            },
+            "hsf_gemma_attn_decode_pos",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

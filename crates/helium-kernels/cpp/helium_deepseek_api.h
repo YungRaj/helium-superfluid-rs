@@ -293,6 +293,13 @@ int32_t hsf_gemma_rmsnorm_add_fwd(
 int32_t hsf_gemma_route_fwd(
     const float* logits, const float* per_expert_scale, int32_t* topk_idx, float* topk_weights,
     int32_t tokens, int32_t n_experts, int32_t top_k);
+/* Graph-capturable KV scatter: writes k_src/v_src [row_elems] into k_cache/v_cache at row *d_pos. */
+int32_t hsf_gemma_kv_scatter_pos(
+    const float* k_src, const float* v_src, float* k_cache, float* v_cache, const int32_t* d_pos, int32_t row_elems);
+/* Graph-capturable single-token FlashDecoding reading position *d_pos on device (kv_end = *d_pos + 1). */
+int32_t hsf_gemma_attn_decode_pos(
+    const float* q, const float* k_cache, const float* v_cache, float* out, const int32_t* d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap);
 
 #ifdef __cplusplus
 }

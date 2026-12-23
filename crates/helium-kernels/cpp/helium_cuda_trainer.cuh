@@ -490,12 +490,33 @@ inline bool fp8_gemm_shape_ok(bool trans_a, bool trans_b, int M, int N, int K) {
            (M % 16 == 0) && (N % 16 == 0) && (K % 16 == 0);
 }
 
-// FP8 (E4M3) Tensor-Core GEMM via cuBLASLt:
+struct Fp8PlanEntry {
+    int M = 0, N = 0, K = 0;
+    bool valid = false;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+
+inline void fp8_plan_cache_clear(std::vector<Fp8PlanEntry>& cache) {
+    for (auto& e : cache) {
+        if (e.c_desc) cublasLtMatrixLayoutDestroy(e.c_desc);
+        if (e.b_desc) cublasLtMatrixLayoutDestroy(e.b_desc);
+        if (e.a_desc) cublasLtMatrixLayoutDestroy(e.a_desc);
+        if (e.desc) cublasLtMatmulDescDestroy(e.desc);
+    }
+    cache.clear();
+}
+
+// FP8 (E4M3) Tensor-Core GEMM via cuBLASLt with per-shape (M, N, K) descriptor & heuristic caching:
 // Row-major C[M, N] = alpha * (scale_a * A[M, K]) @ (scale_b * B[N, K])^T + beta * C[M, N]
 // Exact FP32 accumulation (FAST_ACCUM = 0) for training stability. Returns false if unsupported
 // so callers cleanly fall back to BF16/FP32 GEMM.
 inline bool dev_fp8_gemm(
     cublasLtHandle_t cublas_lt,
+    std::vector<Fp8PlanEntry>& plan_cache,
     void* workspace, size_t workspace_bytes,
     bool trans_a, bool trans_b,
     int M, int N, int K,
@@ -506,78 +527,78 @@ inline bool dev_fp8_gemm(
 ) {
     if (!cublas_lt || !fp8_gemm_shape_ok(trans_a, trans_b, M, N, K)) return false;
 
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t a_desc = nullptr; // lt_A = dB (col-major [K, N], transposed -> [N, K])
-    cublasLtMatrixLayout_t b_desc = nullptr; // lt_B = dA (col-major [K, M], non-trans -> [K, M])
-    cublasLtMatrixLayout_t c_desc = nullptr; // lt_C/D = dC (col-major [N, M])
-    cublasLtMatmulPreference_t pref = nullptr;
-
-    auto cleanup = [&]() {
-        if (pref) cublasLtMatmulPreferenceDestroy(pref);
-        if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
-        if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
-        if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
-        if (desc) cublasLtMatmulDescDestroy(desc);
-    };
-
-    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
-        cleanup();
-        return false;
+    Fp8PlanEntry* plan = nullptr;
+    for (auto& e : plan_cache) {
+        if (e.M == M && e.N == N && e.K == K) {
+            plan = &e;
+            break;
+        }
     }
-    cublasOperation_t op_a = CUBLAS_OP_T;
-    cublasOperation_t op_b = CUBLAS_OP_N;
-    int8_t fast_accum = 0;
+    if (!plan) {
+        Fp8PlanEntry entry{};
+        entry.M = M;
+        entry.N = N;
+        entry.K = K;
+        cublasLtMatmulPreference_t pref = nullptr;
+        auto cleanup_fail = [&]() {
+            if (pref) cublasLtMatmulPreferenceDestroy(pref);
+            if (entry.c_desc) { cublasLtMatrixLayoutDestroy(entry.c_desc); entry.c_desc = nullptr; }
+            if (entry.b_desc) { cublasLtMatrixLayoutDestroy(entry.b_desc); entry.b_desc = nullptr; }
+            if (entry.a_desc) { cublasLtMatrixLayoutDestroy(entry.a_desc); entry.a_desc = nullptr; }
+            if (entry.desc) { cublasLtMatmulDescDestroy(entry.desc); entry.desc = nullptr; }
+        };
+        cublasOperation_t op_a = CUBLAS_OP_T;
+        cublasOperation_t op_b = CUBLAS_OP_N;
+        int8_t fast_accum = 0;
+        const void* scale_lt_a = static_cast<const void*>(d_scale_b);
+        const void* scale_lt_b = static_cast<const void*>(d_scale_a);
+        uint64_t max_ws = static_cast<uint64_t>(workspace_bytes);
+        cublasLtMatmulHeuristicResult_t heuristic{};
+        int returned = 0;
+        if (cublasLtMatmulDescCreate(&entry.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_lt_a, sizeof(scale_lt_a)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_lt_b, sizeof(scale_lt_b)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(entry.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&entry.a_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(K), static_cast<uint64_t>(N), static_cast<int64_t>(K)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&entry.b_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<int64_t>(K)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&entry.c_desc, CUDA_R_32F, static_cast<uint64_t>(N), static_cast<uint64_t>(M), static_cast<int64_t>(N)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoGetHeuristic(cublas_lt, entry.desc, entry.a_desc, entry.b_desc, entry.c_desc, entry.c_desc, pref, 1, &heuristic, &returned) == CUBLAS_STATUS_SUCCESS &&
+            returned > 0) {
+            cublasLtMatmulPreferenceDestroy(pref);
+            entry.algo = heuristic.algo;
+            entry.valid = true;
+        } else {
+            cleanup_fail();
+            entry.valid = false;
+        }
+        plan_cache.push_back(entry);
+        plan = &plan_cache.back();
+    }
+    if (!plan->valid) return false;
+
     const void* scale_lt_a = static_cast<const void*>(d_scale_b);
     const void* scale_lt_b = static_cast<const void*>(d_scale_a);
-
-    if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_lt_a, sizeof(scale_lt_a)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_lt_b, sizeof(scale_lt_b)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) != CUBLAS_STATUS_SUCCESS) {
-        cleanup();
-        return false;
-    }
-
-    if (cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(K), static_cast<uint64_t>(N), static_cast<int64_t>(K)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<int64_t>(K)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32F, static_cast<uint64_t>(N), static_cast<uint64_t>(M), static_cast<int64_t>(N)) != CUBLAS_STATUS_SUCCESS) {
-        cleanup();
-        return false;
-    }
-
-    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-        cleanup();
-        return false;
-    }
-    uint64_t max_ws = static_cast<uint64_t>(workspace_bytes);
-    if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)) != CUBLAS_STATUS_SUCCESS) {
-        cleanup();
-        return false;
-    }
-
-    cublasLtMatmulHeuristicResult_t heuristic{};
-    int returned = 0;
-    if (cublasLtMatmulAlgoGetHeuristic(
-            cublas_lt, desc, a_desc, b_desc, c_desc, c_desc,
-            pref, 1, &heuristic, &returned) != CUBLAS_STATUS_SUCCESS || returned == 0) {
-        cleanup();
+    if (cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_lt_a, sizeof(scale_lt_a)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_lt_b, sizeof(scale_lt_b)) != CUBLAS_STATUS_SUCCESS) {
         return false;
     }
 
     cublasStatus_t st = cublasLtMatmul(
-        cublas_lt, desc,
+        cublas_lt, plan->desc,
         &alpha,
-        dB, a_desc,
-        dA, b_desc,
+        dB, plan->a_desc,
+        dA, plan->b_desc,
         &beta,
-        dC, c_desc,
-        dC, c_desc,
-        &heuristic.algo,
+        dC, plan->c_desc,
+        dC, plan->c_desc,
+        &plan->algo,
         workspace, workspace_bytes,
         nullptr
     );
-    cleanup();
     return st == CUBLAS_STATUS_SUCCESS;
 }
 
@@ -881,6 +902,7 @@ struct CudaTrainerState {
     float* d_fp8_scale_a = nullptr;
     float* d_fp8_scale_b = nullptr;
     float* d_fp8_absmax = nullptr;
+    std::vector<Fp8PlanEntry> fp8_plans;
 
     std::vector<DeviceLayerActs> acts;
     DeviceLayerActs recompute_acts; // shared layer workspace when grad_checkpoint == true
@@ -1067,7 +1089,7 @@ static void trainer_fwd_gemm_prequant(
 ) {
     if (x_fp8_ready && st->d_params_fp8[w_idx] &&
         dev_fp8_gemm(
-            st->cublas_lt, st->d_lt_workspace, st->lt_workspace_bytes,
+            st->cublas_lt, st->fp8_plans, st->d_lt_workspace, st->lt_workspace_bytes,
             false, true, M, N, K,
             1.0f,
             st->d_fp8_a, st->d_fp8_scale_a,
@@ -1592,6 +1614,7 @@ void hsf_cuda_trainer_destroy(void* handle) {
     auto* st = static_cast<CudaTrainerState*>(handle);
     cudaSetDevice(st->device_id);
     if (st->cublas) cublasDestroy(st->cublas);
+    fp8_plan_cache_clear(st->fp8_plans);
     if (st->cublas_lt) cublasLtDestroy(st->cublas_lt);
     dev_free(st->d_lt_workspace);
     for (auto p : st->d_params) dev_free(p);

@@ -871,6 +871,7 @@ struct CudaTrainerState {
     int q_dim, kv_dim, max_rows;
     int lm_chunk = 512;
     float rope_theta, rms_norm_eps;
+    float z_loss_weight = 0.0f;
     bool qk_norm, qkv_bias, tie_word_embeddings;
     bool use_bf16_gemm = true;
     // lm_head (incl. tied input embeddings) GEMMs in BF16. Off by default: the logits / softmax
@@ -1313,6 +1314,12 @@ void* hsf_cuda_trainer_create_zero1(
     st->qkv_bias = (qkv_bias != 0);
     st->tie_word_embeddings = (tie_word_embeddings != 0);
     st->grad_checkpoint = (grad_checkpoint != 0);
+
+    st->z_loss_weight = 0.0f;
+    if (const char* z_env = std::getenv("HSF_Z_LOSS")) {
+        float zv = std::strtof(z_env, nullptr);
+        if (zv > 0.0f && std::isfinite(zv)) st->z_loss_weight = zv;
+    }
 
     // Chunk size for lm_head + fused cross-entropy (default 512, overridable via HSF_LM_CHUNK).
     st->lm_chunk = 512;
@@ -1810,7 +1817,7 @@ int32_t hsf_cuda_trainer_forward_backward_masked(
         if (st->use_fp8_gemm && fp8_gemm_shape_ok(false, true, c, st->vocab_size, dim)) {
             launch_f32_to_fp8_e4m3(h_chunk, st->d_fp8_a, st->d_fp8_absmax, st->d_fp8_scale_a, static_cast<size_t>(c) * dim);
             trainer_fwd_gemm_prequant(st, c, st->vocab_size, dim, h_chunk, true, head_idx, st->d_logits_chunk);
-            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid, st->z_loss_weight);
             if (st->lm_head_bf16) {
                 launch_f32_to_bf16(h_chunk, st->d_bf16_a, static_cast<size_t>(c) * dim);
                 launch_f32_to_bf16(st->d_logits_chunk, st->d_bf16_b, static_cast<size_t>(c) * st->vocab_size);
@@ -1827,13 +1834,13 @@ int32_t hsf_cuda_trainer_forward_backward_masked(
                 h_bf16 = st->d_bf16_a;
             }
             dev_bgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, h_bf16, st->d_params_bf16[head_idx], 0.0f, st->d_logits_chunk);
-            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid, st->z_loss_weight);
             launch_f32_to_bf16(st->d_logits_chunk, st->d_bf16_b, static_cast<size_t>(c) * st->vocab_size);
             dev_bgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_bf16_b, st->d_params_bf16[head_idx], 0.0f, dh_chunk);
             dev_bgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_bf16_b, h_bf16, 1.0f, st->d_grads[head_idx]);
         } else {
             dev_sgemm(st->cublas, false, true, c, st->vocab_size, dim, 1.0f, h_chunk, st->d_params[head_idx], 0.0f, st->d_logits_chunk);
-            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid);
+            cross_entropy_kernel<<<c, 256>>>(st->d_logits_chunk, st->d_targets + r0, st->d_logits_chunk, st->d_row_losses + r0, c, st->vocab_size, ignore_index, inv_valid, st->z_loss_weight);
             dev_sgemm(st->cublas, false, false, c, dim, st->vocab_size, 1.0f, st->d_logits_chunk, st->d_params[head_idx], 0.0f, dh_chunk);
             dev_sgemm(st->cublas, true, false, st->vocab_size, dim, c, 1.0f, st->d_logits_chunk, h_chunk, 1.0f, st->d_grads[head_idx]);
         }

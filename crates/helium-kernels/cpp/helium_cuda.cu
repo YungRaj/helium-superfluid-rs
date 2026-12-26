@@ -1281,7 +1281,7 @@ __global__ void attn_bwd_dkv_tiled_kernel(
 // over the whole vocabulary three times with fully uncoalesced loads). Launch <<<rows, 256>>>.
 __global__ void cross_entropy_kernel(
     const float* logits, const int32_t* targets, float* dlogits, float* row_losses,
-    int rows, int vocab_size, int ignore_index, float inv_valid
+    int rows, int vocab_size, int ignore_index, float inv_valid, float z_loss_weight = 0.0f
 ) {
     __shared__ float red[32];
     int r = blockIdx.x;
@@ -1303,12 +1303,13 @@ __global__ void cross_entropy_kernel(
     for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) se += expf(row[v] - m);
     se = block_sum(se, red);
     float lse = m + logf(se);
-    if (threadIdx.x == 0) row_losses[r] = lse - row[t];
+    if (threadIdx.x == 0) row_losses[r] = (lse - row[t]) + z_loss_weight * lse * lse;
     __syncthreads();
     if (drow) {
+        const float z_scale = 2.0f * z_loss_weight * lse;
         for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
             float p = expf(row[v] - lse);
-            drow[v] = (p - (v == t ? 1.0f : 0.0f)) * inv_valid;
+            drow[v] = ((1.0f + z_scale) * p - (v == t ? 1.0f : 0.0f)) * inv_valid;
         }
     }
 }

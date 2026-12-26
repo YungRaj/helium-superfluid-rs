@@ -17,6 +17,7 @@ USAGE:
   helium pack-cpt  [--data <dir>] [--packs <causal.jsonl>] [--rag <idx.hsfrag>] --tok <tok> --out <cpt.bin>
   helium init      --tok <tok> --out <ckpt.hsf> [--preset nano] [--dim N --layers N --heads N ...]
   helium train     (--data <path> | --bin <tokens.bin>) --tok <tok> --out <ckpt.hsf> [options]
+  helium cook      --size <tiny|50m|150m|350m|750m|1b> (--corpus <path> | --bin <t.bin>) --out <dir> [--sft <j>] [--dpo <j>] [--export-gguf]
   helium cpt       (--ckpt <m.hsf> | --hf-dir <qwen_or_gemma_dir>) (--mix <a.bin:0.5,b.bin:0.5> | --bin <t.bin>) --out <cpt.hsf>
   helium sft       --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
   helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf> [--lora-out <adapter.hsflora>]
@@ -62,6 +63,9 @@ OPTIONS:
   --muon-lr <LR>                          Muon learning rate for 2D projections (default: 0.02 or lr*20)
   --muon-momentum <M>                     Muon Nesterov momentum (default: 0.95)
   --doc-mask                              Block cross-document attention across EOS boundaries
+  --z-loss <F>                            Router/softmax z-loss stabilization coefficient (e.g. 1e-4; default: 0)
+  --spike-mult <F>                        Skip/flag gradient spikes > F * EMA(gnorm) after warmup (e.g. 10.0; default: 0)
+  --ema-decay <F>                         EMA weight averaging decay during final 30% of training (e.g. 0.99; default: 0)
   --devices <0|0,1|auto>                  CUDA device IDs for training / multi-GPU DDP (default: 0)
   --zero-stage <0|1>                      ZeRO optimizer sharding stage (0=DDP, 1=sharded optimizer; default: 0)
   --rank <R>                              LoRA rank (default: 16)
@@ -208,6 +212,15 @@ pub fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig
     }
     if let Some(v) = get_arg(args, "--grad-clip") {
         cfg.grad_clip = v.parse().map_err(|e| format!("--grad-clip: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--z-loss") {
+        cfg.z_loss = v.parse().map_err(|e| format!("--z-loss: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--spike-mult") {
+        cfg.spike_mult = v.parse().map_err(|e| format!("--spike-mult: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--ema-decay") {
+        cfg.ema_decay = v.parse().map_err(|e| format!("--ema-decay: {e}"))?;
     }
     if let Some(v) = get_arg(args, "--eval-every") {
         cfg.eval_every = v.parse().map_err(|e| format!("--eval-every: {e}"))?;

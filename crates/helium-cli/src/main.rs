@@ -35,6 +35,7 @@ fn main() {
         "pack-cpt" => cmd_data::cmd_pack_cpt(&args[2..]),
         "init" => cmd_train::cmd_init(&args[2..]),
         "train" => cmd_train::cmd_train(&args[2..]),
+        "cook" => cmd_train::cmd_cook(&args[2..]),
         "cpt" => cmd_train::cmd_cpt(&args[2..]),
         "sft" => cmd_train::cmd_sft(&args[2..]),
         "lora" => cmd_train::cmd_lora(&args[2..]),

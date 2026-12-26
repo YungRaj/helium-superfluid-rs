@@ -15,6 +15,23 @@ fn cursor_path_for(ckpt: &Path) -> PathBuf {
     ckpt.with_extension("cursor.json")
 }
 
+fn update_ema_weights(ema: &mut Option<Vec<Vec<f32>>>, model: &Transformer, decay: f32) {
+    let params = model.params();
+    match ema {
+        None => {
+            *ema = Some(params.iter().map(|p| p.data.clone()).collect());
+        }
+        Some(shadow) => {
+            let one_minus = 1.0 - decay;
+            for (s, p) in shadow.iter_mut().zip(params.iter()) {
+                for (sv, &pv) in s.iter_mut().zip(p.data.iter()) {
+                    *sv = decay * (*sv) + one_minus * pv;
+                }
+            }
+        }
+    }
+}
+
 fn compute_doc_ids_i32(inputs: &[i32], batch_size: usize, seq_len: usize, eos_id: i32) -> Vec<i32> {
     compute_doc_ids_batch(inputs, batch_size, seq_len, eos_id)
         .into_iter()
@@ -335,6 +352,15 @@ pub fn train_pretrain<D: BatchSource>(
 
     let mut cuda_trainers: Vec<helium_kernels::CudaDeviceTrainer> = Vec::new();
     if helium_kernels::cuda_available() && model.config.is_cuda_trainer_compatible() {
+        if train_cfg.z_loss > 0.0 && train_cfg.z_loss.is_finite() {
+            unsafe {
+                std::env::set_var("HSF_Z_LOSS", format!("{}", train_cfg.z_loss));
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("HSF_Z_LOSS");
+            }
+        }
         let use_zero1_gpu = train_cfg.zero_stage == 1 && devices.len() > 1;
         let zero_world_size = if use_zero1_gpu { devices.len() } else { 1 };
         for (rank, &dev_id) in devices.iter().enumerate() {
@@ -435,15 +461,19 @@ pub fn train_pretrain<D: BatchSource>(
         OptimizerKind::AdamW => "adamw",
         OptimizerKind::Muon => "muon",
     };
+    let param_count = model.config.param_count();
     println!(
-        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={} | opt={} | doc_mask={} | zero_stage={}",
-        model.config.param_count(),
+        "[Helium Pretrain] params={} | steps={} | tok/step={} | seq_len={} | opt={} | doc_mask={} | zero_stage={} | z_loss={:.1e} | spike_mult={:.1} | ema={:.4}",
+        param_count,
         train_cfg.steps,
         tokens_per_step,
         train_cfg.seq_len,
         opt_label,
         train_cfg.doc_mask,
-        train_cfg.zero_stage
+        train_cfg.zero_stage,
+        train_cfg.z_loss,
+        train_cfg.spike_mult,
+        train_cfg.ema_decay
     );
 
     let start_step = opt.step;
@@ -497,6 +527,13 @@ pub fn train_pretrain<D: BatchSource>(
     let metrics_path = train_cfg.checkpoint_out.with_extension("metrics.jsonl");
     let best_path = train_cfg.checkpoint_out.with_extension("best.hsf");
     let cursor_path = cursor_path_for(&train_cfg.checkpoint_out);
+
+    let mut ema_gnorm = 0.0f32;
+    let mut skipped_spikes = 0usize;
+    let use_ema = train_cfg.ema_decay > 0.0 && train_cfg.ema_decay < 1.0;
+    let ema_start_step = (train_cfg.steps * 7) / 10;
+    let ema_gpu_interval = train_cfg.eval_every.max(10);
+    let mut ema_weights: Option<Vec<Vec<f32>>> = None;
 
     for step in (start_step + 1)..=train_cfg.steps {
         let t0 = Instant::now();
@@ -641,6 +678,47 @@ pub fn train_pretrain<D: BatchSource>(
             }
         }
 
+        if !total_loss.is_finite() {
+            skipped_spikes += 1;
+            for ct in &cuda_trainers {
+                ct.zero_grad();
+            }
+            for g in &mut grads {
+                g.zero_grad();
+            }
+            println!(
+                "step {:>5}/{} | SKIPPED (non-finite loss: {total_loss}) | skipped_spikes={skipped_spikes}",
+                step, train_cfg.steps
+            );
+            continue;
+        }
+
+        // Host-path pre-step gradient spike guard (avoids corrupting weights/moments on bad batches).
+        if zero1_step_out.is_none()
+            && cuda_trainers.is_empty()
+            && train_cfg.spike_mult > 0.0
+            && step > train_cfg.warmup_steps.max(10)
+            && ema_gnorm > 0.0
+        {
+            let pre_gnorm = grads
+                .iter()
+                .flat_map(|g| g.data.iter())
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt() as f32;
+            if !pre_gnorm.is_finite() || pre_gnorm > train_cfg.spike_mult * ema_gnorm {
+                skipped_spikes += 1;
+                for g in &mut grads {
+                    g.zero_grad();
+                }
+                println!(
+                    "step {:>5}/{} | SKIPPED (grad spike {:.3} > {:.1}x ema {:.3}) | skipped_spikes={skipped_spikes}",
+                    step, train_cfg.steps, pre_gnorm, train_cfg.spike_mult, ema_gnorm
+                );
+                continue;
+            }
+        }
+
         let (grad_norm, lr) = if let Some((gn, lr)) = zero1_step_out {
             (gn, lr)
         } else if cuda_trainers.len() == 1 {
@@ -713,17 +791,45 @@ pub fn train_pretrain<D: BatchSource>(
         };
         let dt = t0.elapsed().as_secs_f32().max(1e-6);
         let tok_s = tokens_per_step as f32 / dt;
+        let bpt = total_loss / std::f32::consts::LN_2;
+        let tflops = (6.0 * param_count as f64 * tokens_per_step as f64) / (dt as f64) / 1e12;
+        let is_gpu_spike = train_cfg.spike_mult > 0.0
+            && step > train_cfg.warmup_steps.max(10)
+            && ema_gnorm > 0.0
+            && grad_norm.is_finite()
+            && grad_norm > train_cfg.spike_mult * ema_gnorm;
+        if grad_norm.is_finite() {
+            ema_gnorm = if ema_gnorm == 0.0 {
+                grad_norm
+            } else {
+                0.95 * ema_gnorm + 0.05 * grad_norm
+            };
+        }
 
-        if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps {
+        if use_ema && step >= ema_start_step {
+            if let Some(ref coord) = zero1_coord {
+                update_ema_weights(&mut ema_weights, &coord.models[0], train_cfg.ema_decay);
+            } else if cuda_trainers.is_empty() {
+                update_ema_weights(&mut ema_weights, &model, train_cfg.ema_decay);
+            } else if step % ema_gpu_interval == 0 || step == train_cfg.steps {
+                sync_cuda_trainers(&cuda_trainers, &mut model, &mut opt, train_cfg.zero_stage);
+                update_ema_weights(&mut ema_weights, &model, train_cfg.ema_decay);
+            }
+        }
+
+        if step % train_cfg.log_every == 0 || step == 1 || step == train_cfg.steps || is_gpu_spike {
+            let spike_tag = if is_gpu_spike { " [SPIKE]" } else { "" };
             println!(
-                "step {:>5}/{} | loss {:.4} | ppl {:>7.2} | gnorm {:.3} | lr {:.2e} | {:.0} tok/s",
+                "step {:>5}/{} | loss {:.4} | bpt {:.3} | ppl {:>7.2} | gnorm {:.3} | lr {:.2e} | {:.0} tok/s | {:.2} TF/s{spike_tag}",
                 step,
                 train_cfg.steps,
                 total_loss,
+                bpt,
                 total_loss.exp().min(99999.9),
                 grad_norm,
                 lr,
-                tok_s
+                tok_s,
+                tflops
             );
         }
 
@@ -796,7 +902,7 @@ pub fn train_pretrain<D: BatchSource>(
                     .collect();
                 let _ = writeln!(
                     mf,
-                    "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1},\"tokens_seen\":{},\"domains\":{{{}}}}}",
+                    "{{\"step\":{step},\"train_loss\":{total_loss:.4},\"bpt\":{bpt:.4},\"val_loss\":{vloss:.4},\"val_ppl\":{vppl:.2},\"lr\":{lr:.6},\"tok_s\":{tok_s:.1},\"tflops\":{tflops:.3},\"skipped_spikes\":{skipped_spikes},\"tokens_seen\":{},\"domains\":{{{}}}}}",
                     step * tokens_per_step,
                     dj.join(",")
                 );
@@ -840,6 +946,19 @@ pub fn train_pretrain<D: BatchSource>(
         sync_cuda_trainers(&cuda_trainers, &mut model, &mut opt, train_cfg.zero_stage);
     }
     save_checkpoint(&train_cfg.checkpoint_out, &model, Some(&opt))?;
+    if let Some(ema_vecs) = ema_weights {
+        let mut ema_model = model.clone();
+        for (p, ev) in ema_model.params_mut().iter_mut().zip(ema_vecs.iter()) {
+            p.data.copy_from_slice(ev);
+        }
+        let ema_path = train_cfg.checkpoint_out.with_extension("ema.hsf");
+        save_checkpoint(&ema_path, &ema_model, None)?;
+        println!(
+            "[Helium Pretrain] saved EMA weights (decay={:.4}) -> {}",
+            train_cfg.ema_decay,
+            ema_path.display()
+        );
+    }
     if let Some(cur) = dataset.snapshot_cursor(opt.step, &rng) {
         let _ = cur.save(&cursor_path);
     }
@@ -1374,5 +1493,61 @@ mod tests {
                 "ZeRO-1 param {i} diverged from ZeRO-0: max_diff={max_diff:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn test_pretrain_ema_and_spike_guard() {
+        let mut model_cfg = ModelConfig::nano(64);
+        model_cfg.dim = 32;
+        model_cfg.hidden_dim = 64;
+        model_cfg.n_layers = 1;
+        model_cfg.n_heads = 2;
+        model_cfg.n_kv_heads = 1;
+        model_cfg.head_dim = 16;
+        model_cfg.max_seq_len = 16;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "helium_ema_spike_test_{}.hsf",
+            std::process::id()
+        ));
+        let ema_path = tmp.with_extension("ema.hsf");
+        let _ = std::fs::remove_file(&ema_path);
+
+        let train_cfg = TrainConfig {
+            steps: 5,
+            batch_size: 2,
+            seq_len: 12,
+            grad_accum_steps: 1,
+            lr: 1e-3,
+            min_lr: 1e-4,
+            warmup_steps: 1,
+            z_loss: 1e-4,
+            spike_mult: 10.0,
+            ema_decay: 0.9,
+            eval_every: 5,
+            eval_batches: 1,
+            save_every: 0,
+            log_every: 10,
+            checkpoint_out: tmp.clone(),
+            ..Default::default()
+        };
+
+        let src = PackedDocSource { eos_id: 1 };
+        let model = train_pretrain(model_cfg, train_cfg, &src).expect("ema + spike guard pretrain");
+        for p in model.params() {
+            assert!(p.data.iter().all(|x| x.is_finite()), "non-finite weight after ema pretrain");
+        }
+        assert!(ema_path.is_file(), "expected EMA checkpoint at {}", ema_path.display());
+
+        let (ema_model, _) = load_checkpoint(&ema_path, None).expect("load ema checkpoint");
+        for p in ema_model.params() {
+            assert!(p.data.iter().all(|x| x.is_finite()), "non-finite EMA weight");
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&ema_path);
+        let _ = std::fs::remove_file(tmp.with_extension("metrics.jsonl"));
+        let _ = std::fs::remove_file(tmp.with_extension("best.hsf"));
+        let _ = std::fs::remove_file(tmp.with_extension("cursor.json"));
     }
 }

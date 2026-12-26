@@ -731,3 +731,428 @@ pub fn cmd_preflight(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+struct CookPreset {
+    model_cfg: ModelConfig,
+    default_vocab: usize,
+    default_steps: usize,
+    default_seq_len: usize,
+    default_batch_size: usize,
+    default_lr: f32,
+}
+
+fn cook_preset(size: &str, vocab_override: Option<usize>) -> Result<CookPreset, String> {
+    let make = |dim, n_layers, n_heads, n_kv_heads, hidden_dim, max_seq_len, rope_theta, vocab| {
+        let mut cfg = ModelConfig::nano(vocab);
+        cfg.dim = dim;
+        cfg.n_layers = n_layers;
+        cfg.n_heads = n_heads;
+        cfg.n_kv_heads = n_kv_heads;
+        cfg.head_dim = dim / n_heads;
+        cfg.hidden_dim = hidden_dim;
+        cfg.max_seq_len = max_seq_len;
+        cfg.rope_theta = rope_theta;
+        cfg.qk_norm = true;
+        cfg.tie_word_embeddings = true;
+        cfg.qkv_bias = false;
+        cfg
+    };
+    match size.to_lowercase().as_str() {
+        "tiny" => {
+            let vocab = vocab_override.unwrap_or(1024);
+            Ok(CookPreset {
+                model_cfg: make(128, 4, 4, 2, 352, 256, 10_000.0, vocab),
+                default_vocab: vocab,
+                default_steps: 40,
+                default_seq_len: 64,
+                default_batch_size: 4,
+                default_lr: 3e-3,
+            })
+        }
+        "50m" => {
+            let vocab = vocab_override.unwrap_or(16384);
+            Ok(CookPreset {
+                model_cfg: make(512, 12, 8, 4, 1408, 1024, 10_000.0, vocab),
+                default_vocab: vocab,
+                default_steps: 5000,
+                default_seq_len: 512,
+                default_batch_size: 8,
+                default_lr: 1e-3,
+            })
+        }
+        "150m" => {
+            let vocab = vocab_override.unwrap_or(32768);
+            Ok(CookPreset {
+                model_cfg: make(768, 16, 12, 4, 2048, 2048, 50_000.0, vocab),
+                default_vocab: vocab,
+                default_steps: 10000,
+                default_seq_len: 1024,
+                default_batch_size: 8,
+                default_lr: 8e-4,
+            })
+        }
+        "350m" => {
+            let vocab = vocab_override.unwrap_or(32768);
+            Ok(CookPreset {
+                model_cfg: make(1024, 24, 16, 4, 2816, 2048, 100_000.0, vocab),
+                default_vocab: vocab,
+                default_steps: 20000,
+                default_seq_len: 1024,
+                default_batch_size: 8,
+                default_lr: 6e-4,
+            })
+        }
+        "750m" => {
+            let vocab = vocab_override.unwrap_or(32768);
+            Ok(CookPreset {
+                model_cfg: make(1536, 24, 16, 4, 4096, 4096, 100_000.0, vocab),
+                default_vocab: vocab,
+                default_steps: 30000,
+                default_seq_len: 2048,
+                default_batch_size: 4,
+                default_lr: 4e-4,
+            })
+        }
+        "1b" | "coder-1b" => {
+            let vocab = vocab_override.unwrap_or(32768);
+            let mut cfg = ModelConfig::coder_1b(vocab);
+            cfg.qk_norm = true;
+            Ok(CookPreset {
+                model_cfg: cfg,
+                default_vocab: vocab,
+                default_steps: 40000,
+                default_seq_len: 2048,
+                default_batch_size: 4,
+                default_lr: 3e-4,
+            })
+        }
+        other => Err(format!(
+            "Unknown --size '{other}'. Available: tiny, 50m, 150m, 350m, 750m, 1b"
+        )),
+    }
+}
+
+/// Turnkey, resumable end-to-end from-scratch model training pipeline:
+/// Stage 0: Tokenizer + binary corpus preparation
+/// Stage 1: Base Pretraining (Muon + WSD + doc-mask + z-loss + spike-guard)
+/// Stage 2: Optional Midtrain / Cooldown + EMA weight averaging
+/// Stage 3: Optional SFT (chat/instruction tuning)
+/// Stage 4: Optional DPO (preference alignment)
+/// Stage 5: Optional GGUF export + sample generation verification
+pub fn cmd_cook(args: &[String]) -> Result<(), String> {
+    let t_all = Instant::now();
+    let size = get_arg(args, "--size").unwrap_or_else(|| "tiny".into());
+    let out_dir = PathBuf::from(get_arg(args, "--out").unwrap_or_else(|| format!("runs/cook_{size}")));
+    let force = has_flag(args, "--force");
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed to create output directory {}: {e}", out_dir.display()))?;
+
+    let vocab_override: Option<usize> = match get_arg(args, "--vocab-size") {
+        Some(v) => Some(v.parse().map_err(|e| format!("invalid --vocab-size: {e}"))?),
+        None => None,
+    };
+    let preset = cook_preset(&size, vocab_override)?;
+
+    let corpus_path = get_arg(args, "--corpus")
+        .or_else(|| get_arg(args, "--data"))
+        .map(PathBuf::from);
+    let bin_arg = get_arg(args, "--bin").map(PathBuf::from);
+    if corpus_path.is_none() && bin_arg.is_none() {
+        return Err("Provide --corpus <path> (or --bin <tokens.bin|shards_dir>) for `helium cook`".into());
+    }
+
+    // --- Stage 0: Tokenizer ---
+    let tok_path = if let Some(tp) = get_arg(args, "--tok") {
+        PathBuf::from(tp)
+    } else {
+        let p = out_dir.join("tokenizer.hsftok");
+        if p.is_file() && !force {
+            println!("[Helium Cook] Stage 0: reusing tokenizer {}", p.display());
+        } else {
+            let corpus = corpus_path
+                .as_ref()
+                .ok_or("Missing --tok when using --bin without --corpus")?;
+            let sample_mb: usize = get_arg(args, "--sample-mb")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32);
+            let text = helium_train::collect_corpus_text_balanced(corpus, sample_mb * 1024 * 1024)?;
+            let t0 = Instant::now();
+            println!(
+                "[Helium Cook] Stage 0: training BPE tokenizer (target vocab={}) on {:.2} MB...",
+                preset.default_vocab,
+                text.len() as f64 / 1e6
+            );
+            let bpe = helium_tokenizer::BpeTokenizer::train(&text, preset.default_vocab);
+            bpe.save(&p)?;
+            println!(
+                "[Helium Cook] Stage 0: saved tokenizer (vocab={}) -> {} ({:.2}s)",
+                bpe.vocab_size(),
+                p.display(),
+                t0.elapsed().as_secs_f32()
+            );
+        }
+        p
+    };
+    let tok = Tokenizer::load_auto(&tok_path)?;
+
+    let mut model_cfg = preset.model_cfg;
+    model_cfg.vocab_size = tok.vocab_size();
+    apply_arch_overrides(&mut model_cfg, args)?;
+
+    // --- Stage 0b: Prepare binary token stream ---
+    let data_bin = if let Some(bp) = bin_arg {
+        bp
+    } else {
+        let p = out_dir.join("tokens.bin");
+        if p.is_file() && !force {
+            println!("[Helium Cook] Stage 0b: reusing tokenized corpus {}", p.display());
+        } else {
+            let corpus = corpus_path.as_ref().unwrap();
+            let max_mb: usize = get_arg(args, "--max-mb")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(512);
+            let text = collect_corpus_text(corpus, max_mb * 1024 * 1024)?;
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let t0 = Instant::now();
+            let ids = tok.encode_parallel(&text, threads);
+            let ds = TokenDataset { tokens: ids };
+            ds.save_bin(&p)?;
+            println!(
+                "[Helium Cook] Stage 0b: prepared {} tokens -> {} ({:.2}s)",
+                ds.tokens.len(),
+                p.display(),
+                t0.elapsed().as_secs_f32()
+            );
+        }
+        p
+    };
+
+    let midtrain_steps: usize = get_arg(args, "--midtrain-steps")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    // Build Stage 1 TrainConfig with modern from-scratch defaults.
+    let stage1_out = out_dir.join("stage1_base.hsf");
+    let mut base_cfg = parse_train_cfg(args, &stage1_out.to_string_lossy())?;
+    base_cfg.checkpoint_out = stage1_out.clone();
+    base_cfg.eos_id = tok.eos_id();
+    if get_arg(args, "--steps").is_none() {
+        base_cfg.steps = preset.default_steps;
+    }
+    if get_arg(args, "--seq-len").is_none() {
+        base_cfg.seq_len = preset.default_seq_len;
+    }
+    if get_arg(args, "--batch-size").is_none() {
+        base_cfg.batch_size = preset.default_batch_size;
+    }
+    if get_arg(args, "--lr").is_none() {
+        base_cfg.lr = preset.default_lr;
+        base_cfg.min_lr = preset.default_lr * 0.1;
+        base_cfg.muon_lr = preset.default_lr * 15.0;
+    }
+    if get_arg(args, "--optimizer").is_none() {
+        base_cfg.optimizer = helium_core::OptimizerKind::Muon;
+    }
+    if get_arg(args, "--schedule").is_none() {
+        base_cfg.schedule = LrSchedule::Wsd { decay_fraction: 0.15 };
+    }
+    if !has_flag(args, "--no-doc-mask") {
+        base_cfg.doc_mask = true;
+    }
+    if get_arg(args, "--z-loss").is_none() {
+        base_cfg.z_loss = 1e-4;
+    }
+    if get_arg(args, "--spike-mult").is_none() {
+        base_cfg.spike_mult = 10.0;
+    }
+    if get_arg(args, "--ema-decay").is_none() && midtrain_steps == 0 {
+        base_cfg.ema_decay = 0.99;
+    }
+    if get_arg(args, "--warmup").is_none() {
+        base_cfg.warmup_steps = (base_cfg.steps / 10).max(1).min(200);
+    }
+
+    println!(
+        "=== Helium Cook [{size}] ===\n  backend={} | params={} | dim={} layers={} heads={}/{} vocab={}\n  out={}",
+        backend_name(),
+        model_cfg.param_count(),
+        model_cfg.dim,
+        model_cfg.n_layers,
+        model_cfg.n_heads,
+        model_cfg.n_kv_heads,
+        model_cfg.vocab_size,
+        out_dir.display()
+    );
+
+    // Helper to run pretrain on either sharded dir or single mmap bin.
+    let run_pretrain_on_bin =
+        |mcfg: ModelConfig, tcfg: helium_train::TrainConfig, bin: &PathBuf| -> Result<(), String> {
+            if bin.is_dir() {
+                let weights = parse_mix_weights(get_arg(args, "--mix-weights").as_deref())?;
+                let ds = ShardedMmapDataset::open_dir_weighted(bin, &weights)?;
+                let _ = train_pretrain(mcfg, tcfg, &ds)?;
+            } else {
+                let ds = MmapTokenDataset::open(bin)?;
+                let _ = train_pretrain(mcfg, tcfg, &ds)?;
+            }
+            Ok(())
+        };
+
+    // --- Stage 1: Base Pretraining ---
+    if stage1_out.is_file() && !force {
+        println!("[Helium Cook] Stage 1 (Base Pretrain): reusing {}", stage1_out.display());
+    } else {
+        println!(
+            "[Helium Cook] Stage 1 (Base Pretrain): {} steps -> {}",
+            base_cfg.steps,
+            stage1_out.display()
+        );
+        run_pretrain_on_bin(model_cfg.clone(), base_cfg.clone(), &data_bin)?;
+    }
+
+    let mut latest_ckpt = {
+        let ema = stage1_out.with_extension("ema.hsf");
+        if midtrain_steps == 0 && ema.is_file() {
+            ema
+        } else {
+            stage1_out.clone()
+        }
+    };
+
+    // --- Stage 2: Optional Midtrain / Cooldown + EMA ---
+    if midtrain_steps > 0 {
+        let stage2_out = out_dir.join("stage2_midtrain.hsf");
+        if stage2_out.is_file() && !force {
+            println!("[Helium Cook] Stage 2 (Midtrain/EMA): reusing {}", stage2_out.display());
+        } else {
+            let mut mid_cfg = base_cfg.clone();
+            mid_cfg.resume_from = Some(stage1_out.clone());
+            mid_cfg.checkpoint_out = stage2_out.clone();
+            mid_cfg.steps = base_cfg.steps + midtrain_steps;
+            mid_cfg.lr = base_cfg.lr * 0.25;
+            mid_cfg.min_lr = base_cfg.lr * 0.02;
+            mid_cfg.muon_lr = base_cfg.muon_lr * 0.25;
+            mid_cfg.schedule = LrSchedule::Cosine;
+            mid_cfg.ema_decay = get_arg(args, "--ema-decay")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.99);
+            println!(
+                "[Helium Cook] Stage 2 (Midtrain/EMA): +{} steps (ema={:.3}) -> {}",
+                midtrain_steps,
+                mid_cfg.ema_decay,
+                stage2_out.display()
+            );
+            run_pretrain_on_bin(model_cfg.clone(), mid_cfg, &data_bin)?;
+        }
+        let ema2 = stage2_out.with_extension("ema.hsf");
+        latest_ckpt = if ema2.is_file() { ema2 } else { stage2_out };
+    }
+
+    // --- Stage 3: Optional SFT ---
+    if let Some(sft_path) = get_arg(args, "--sft") {
+        let stage3_out = out_dir.join("stage3_sft.hsf");
+        if stage3_out.is_file() && !force {
+            println!("[Helium Cook] Stage 3 (SFT): reusing {}", stage3_out.display());
+        } else {
+            let sft_steps: usize = get_arg(args, "--sft-steps")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(200);
+            let mut sft_cfg = base_cfg.clone();
+            sft_cfg.resume_from = Some(latest_ckpt.clone());
+            sft_cfg.checkpoint_out = stage3_out.clone();
+            sft_cfg.steps = sft_steps;
+            sft_cfg.lr = (base_cfg.lr * 0.1).min(1e-4);
+            sft_cfg.min_lr = sft_cfg.lr * 0.1;
+            sft_cfg.optimizer = helium_core::OptimizerKind::AdamW;
+            sft_cfg.schedule = LrSchedule::Cosine;
+            sft_cfg.ema_decay = 0.0;
+            println!(
+                "[Helium Cook] Stage 3 (SFT): {} steps from {} -> {}",
+                sft_steps,
+                latest_ckpt.display(),
+                stage3_out.display()
+            );
+            let sft_ds = SftDataset::from_file_any(&PathBuf::from(sft_path), &tok, sft_cfg.seq_len)?;
+            let _ = train_sft(model_cfg.clone(), sft_cfg, &sft_ds)?;
+        }
+        latest_ckpt = stage3_out;
+    }
+
+    // --- Stage 4: Optional DPO ---
+    if let Some(dpo_path) = get_arg(args, "--dpo") {
+        let stage4_out = out_dir.join("stage4_dpo.hsf");
+        if stage4_out.is_file() && !force {
+            println!("[Helium Cook] Stage 4 (DPO): reusing {}", stage4_out.display());
+        } else {
+            let dpo_steps = get_arg(args, "--dpo-steps").unwrap_or_else(|| "50".into());
+            let dpo_args = vec![
+                "--ckpt".into(),
+                latest_ckpt.to_string_lossy().into_owned(),
+                "--tok".into(),
+                tok_path.to_string_lossy().into_owned(),
+                "--data".into(),
+                dpo_path,
+                "--steps".into(),
+                dpo_steps,
+                "--out".into(),
+                stage4_out.to_string_lossy().into_owned(),
+            ];
+            println!(
+                "[Helium Cook] Stage 4 (DPO): from {} -> {}",
+                latest_ckpt.display(),
+                stage4_out.display()
+            );
+            cmd_dpo(&dpo_args)?;
+        }
+        latest_ckpt = stage4_out;
+    }
+
+    // --- Stage 5: Optional GGUF Export ---
+    if has_flag(args, "--export-gguf") {
+        let gguf_out = out_dir.join("final.gguf");
+        let quant = get_arg(args, "--quant").unwrap_or_else(|| "q8_0".into());
+        println!(
+            "[Helium Cook] Stage 5 (GGUF Export): {} ({quant}) -> {}",
+            latest_ckpt.display(),
+            gguf_out.display()
+        );
+        let export_args = vec![
+            "--ckpt".into(),
+            latest_ckpt.to_string_lossy().into_owned(),
+            "--tok".into(),
+            tok_path.to_string_lossy().into_owned(),
+            "--quant".into(),
+            quant,
+            "--out".into(),
+            gguf_out.to_string_lossy().into_owned(),
+        ];
+        crate::cmd_infer::cmd_export_gguf(&export_args)?;
+    }
+
+    // --- Sample verification ---
+    if !has_flag(args, "--no-sample") {
+        let prompt = get_arg(args, "--sample-prompt").unwrap_or_else(|| "The ".into());
+        let gen_args = vec![
+            "--ckpt".into(),
+            latest_ckpt.to_string_lossy().into_owned(),
+            "--tok".into(),
+            tok_path.to_string_lossy().into_owned(),
+            "--prompt".into(),
+            prompt,
+            "--max-tokens".into(),
+            "32".into(),
+            "--temp".into(),
+            "0.7".into(),
+        ];
+        println!("[Helium Cook] Sample generation from {}:", latest_ckpt.display());
+        let _ = crate::cmd_infer::cmd_generate(&gen_args);
+    }
+
+    println!(
+        "=== Helium Cook Complete in {:.1}s ===\n  final checkpoint: {}\n  tokenizer: {}",
+        t_all.elapsed().as_secs_f32(),
+        latest_ckpt.display(),
+        tok_path.display()
+    );
+    Ok(())
+}

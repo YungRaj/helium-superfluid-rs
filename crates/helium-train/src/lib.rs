@@ -77,6 +77,12 @@ pub struct TrainConfig {
     pub eos_id: i32,
     /// ZeRO optimizer sharding stage (`0` = standard DDP, `1` = ZeRO-1 optimizer state sharding).
     pub zero_stage: u8,
+    /// Auxiliary logit z-loss coefficient (`z_loss * lse^2`) for BF16/FP8 pretraining stability (`0.0` disables; typical `1e-4`).
+    pub z_loss: f32,
+    /// Skip optimizer updates when `grad_norm > spike_mult * ema_grad_norm` after warmup (`0.0` disables; typical `10.0`).
+    pub spike_mult: f32,
+    /// Exponential moving average weight decay during the final training phase (`0.0` disables; typical `0.99`).
+    pub ema_decay: f32,
 }
 
 impl Default for TrainConfig {
@@ -107,6 +113,9 @@ impl Default for TrainConfig {
             doc_mask: false,
             eos_id: helium_tokenizer::EOS_ID,
             zero_stage: 0,
+            z_loss: 0.0,
+            spike_mult: 0.0,
+            ema_decay: 0.0,
         }
     }
 }
@@ -592,6 +601,9 @@ mod tests {
             doc_mask: true,
             eos_id: EOS_ID,
             zero_stage: 0,
+            z_loss: 0.0,
+            spike_mult: 0.0,
+            ema_decay: 0.0,
         };
         let _m1 = train_pretrain(cfg.clone(), tcfg1.clone(), &ds).unwrap();
         assert!(ckpt.is_file(), "Checkpoint not written");

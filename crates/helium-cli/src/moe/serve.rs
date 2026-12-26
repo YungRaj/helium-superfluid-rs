@@ -58,6 +58,7 @@ pub enum Ev {
 
 pub struct Job {
     pub prompt: Vec<i32>,
+    pub visual_spans: Vec<(usize, Vec<f32>)>,
     pub max_new: usize,
     pub sampler: SamplerConfig,
     pub seed: u64,
@@ -69,6 +70,7 @@ pub struct Job {
 
 struct ActiveJob {
     ctx: Vec<i32>,
+    visual_spans: Vec<(usize, Vec<f32>)>,
     max_new: usize,
     produced: usize,
     sampler: SamplerConfig,
@@ -113,6 +115,7 @@ fn admit_job<B: Backend>(eng: &Engine<B>, job: Job) -> Option<ActiveJob> {
     }
     Some(ActiveJob {
         ctx: job.prompt,
+        visual_spans: job.visual_spans,
         max_new,
         produced: 0,
         sampler: job.sampler,
@@ -398,7 +401,7 @@ pub fn worker_loop_with_options<B: Backend>(
             }
             let job = pending.remove(idx).unwrap();
             let s = sess.as_mut().unwrap();
-            match eng.model.continuous_admit(s, job.ctx, job.max_new, job.sampler, job.seed, eng.stops.clone()) {
+            match eng.model.continuous_admit_with_embeds(s, job.ctx, job.visual_spans, job.max_new, job.sampler, job.seed, eng.stops.clone()) {
                 Ok(handle) => {
                     sync_prefix_stats(eng, stats);
                     cb_jobs.insert(handle, CbJob { events: job.events, pending_toks: Vec::new() });
@@ -558,6 +561,7 @@ impl MoeChat {
     fn run(
         &self,
         prompt_ids: Vec<i32>,
+        visual_spans: Vec<(usize, Vec<f32>)>,
         p: &GenParams,
         think: Option<(bool, bool)>,
         response_format: ResponseFormat,
@@ -577,7 +581,7 @@ impl MoeChat {
         self.tx
             .lock()
             .map_err(|_| "worker lock poisoned")?
-            .send(Job { prompt: prompt_ids.clone(), max_new, sampler, seed: p.seed, response_format, adapter, events: etx })
+            .send(Job { prompt: prompt_ids.clone(), visual_spans, max_new, sampler, seed: p.seed, response_format, adapter, events: etx })
             .map_err(|_| "model worker is not running")?;
         let (starts_in, enabled) = think.unwrap_or((false, false));
         let mut split = ThinkSplitter::new(starts_in, enabled);
@@ -834,6 +838,10 @@ impl MoeChat {
         req: &ChatRequest,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
+        let mut visual_spans: Vec<(usize, Vec<f32>)> = Vec::new();
+        let has_images = req.messages.iter().any(|m| !m.images.is_empty());
+        let use_true_embeds = has_images
+            && self.vision.as_deref().is_some_and(|v| v.config.lm_hidden_size == self.hidden_size);
         let prompt = build_chat_prompt(
             req,
             self.system.as_deref(),
@@ -843,15 +851,31 @@ impl MoeChat {
             self.rag_min_score,
             &self.tmpl,
             self.default_think,
-            self.vision.as_deref(),
+            if use_true_embeds { None } else { self.vision.as_deref() },
             self.hidden_size,
         )?;
-        let ids = self.tok.encode(&prompt);
+        let mut ids = self.tok.encode(&prompt);
+        if use_true_embeds {
+            let enc = self.vision.as_deref().unwrap();
+            let mut prefix_placeholders: Vec<i32> = Vec::new();
+            for img_in in req.messages.iter().flat_map(|m| m.images.iter()) {
+                let rgb = decode_image_input(img_in)?;
+                let vis_t = enc.encode_image(&rgb)?;
+                let n_vis = vis_t.shape[0];
+                let start_idx = prefix_placeholders.len();
+                prefix_placeholders.resize(start_idx + n_vis, 0);
+                visual_spans.push((start_idx, vis_t.data));
+            }
+            if !prefix_placeholders.is_empty() {
+                prefix_placeholders.extend_from_slice(&ids);
+                ids = prefix_placeholders;
+            }
+        }
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
         let req_think = req.enable_thinking.unwrap_or(self.default_think);
         let enabled = !constrained && self.tmpl.mode != ThinkMode::Off && (req_think || self.tmpl.family == TemplateFamily::Gemma4);
         let think = if !enabled { None } else { Some((req_think && self.tmpl.starts_in_think(), true)) };
-        let res = self.run(ids, &req.params, think, req.response_format.clone(), adapter, on_delta)?;
+        let res = self.run(ids, visual_spans, &req.params, think, req.response_format.clone(), adapter, on_delta)?;
         if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
             // raw generated text (reasoning re-wrapped in <think>) for harnesses that grade tool-call format
             let raw = match res.reasoning.as_deref() {
@@ -871,7 +895,7 @@ impl MoeChat {
         params: &GenParams,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
-        self.run(self.tok.encode(prompt), params, None, ResponseFormat::Text, adapter, on_delta)
+        self.run(self.tok.encode(prompt), Vec::new(), params, None, ResponseFormat::Text, adapter, on_delta)
     }
 }
 
@@ -1492,6 +1516,8 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen, FBatch>(
         &[u64],
         &[&[u32]],
         &mut [Box<dyn FnMut(u32) -> bool + '_>],
+        usize,
+        &mut dyn FnMut() -> Option<ActiveDsReq>,
     ) -> Option<Result<Vec<Vec<u32>>, String>>,
 {
     let max_batch = std::env::var("HSF_DS_MAX_BATCH")
@@ -1571,7 +1597,31 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen, FBatch>(
                     .into_iter()
                     .map(|tx| Box::new(move |tok: u32| tx.send(Ok(Some(tok))).is_ok()) as Box<dyn FnMut(u32) -> bool>)
                     .collect();
-                if let Some(res) = run_batch(state, &prompts, &max_news, &samplers, &seeds, &stop_lists, &mut cbs) {
+                let mut poll_compat = || -> Option<ActiveDsReq> {
+                    if !disconnected {
+                        while let Ok(r) = jrx.try_recv() {
+                            queue.push_back(to_active(r));
+                        }
+                        if let Err(TryRecvError::Disconnected) = jrx.try_recv() {
+                            disconnected = true;
+                        }
+                    }
+                    let pos = queue.iter().position(|r| {
+                        r.adapter == target_adp && r.constraint.is_none() && r.visual_spans.is_empty()
+                    })?;
+                    queue.remove(pos)
+                };
+                if let Some(res) = run_batch(
+                    state,
+                    &prompts,
+                    &max_news,
+                    &samplers,
+                    &seeds,
+                    &stop_lists,
+                    &mut cbs,
+                    max_batch,
+                    &mut poll_compat,
+                ) {
                     match res {
                         Ok(_) => {
                             for r in batch_reqs {
@@ -1862,8 +1912,27 @@ impl DsQuantHandle {
                     V3Runner::Single(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                     V3Runner::Pipe(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                 },
-                |runner, prompts, max_news, samplers, seeds, stop_lists, cbs| match runner {
-                    V3Runner::Single(x) => Some(x.generate_batch_concurrent(prompts, max_news, samplers, seeds, stop_lists, cbs)),
+                |runner, prompts, max_news, samplers, seeds, stop_lists, cbs, max_batch, poll_compat| match runner {
+                    V3Runner::Single(x) => {
+                        let mut poll_v3 = || {
+                            let r = poll_compat()?;
+                            let tx_tok = r.tx.clone();
+                            let tx_done = r.tx;
+                            Some(helium_moe::deepseek_gpu::V3BatchReq {
+                                prompt: r.ctx,
+                                max_new: r.max_new.saturating_sub(r.produced),
+                                sampler: r.sampler,
+                                seed: r.seed,
+                                stops: r.stops,
+                                on_token: Box::new(move |tok| tx_tok.send(Ok(Some(tok))).is_ok()),
+                                on_done: Some(Box::new(move |res| match res {
+                                    Ok(()) => { let _ = tx_done.send(Ok(None)); }
+                                    Err(e) => { let _ = tx_done.send(Err(e)); }
+                                })),
+                            })
+                        };
+                        Some(x.generate_batch_continuous(prompts, max_news, samplers, seeds, stop_lists, cbs, max_batch, &mut poll_v3))
+                    }
                     V3Runner::Pipe(_) => None,
                 },
             );
@@ -2029,7 +2098,10 @@ impl DsQuantHandle {
                     V4Runner::Single(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                     V4Runner::Pipe(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                 },
-                |_runner, _prompts, _max_news, _samplers, _seeds, _stop_lists, _cbs| None,
+                |runner, prompts, max_news, samplers, seeds, stop_lists, cbs, _max_batch, _poll_compat| match runner {
+                    V4Runner::Single(x) => Some(x.generate_batch_concurrent(prompts, max_news, samplers, seeds, stop_lists, cbs)),
+                    V4Runner::Pipe(_) => None,
+                },
             );
         });
         let init = rrx.recv().map_err(|_| "deepseek-v4 worker exited".to_string());
@@ -2288,12 +2360,29 @@ impl DsQuantHandle {
                         x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb)
                     }
                 },
-                |(runner, draft_runner), prompts, max_news, samplers, seeds, stop_lists, cbs| match (runner, draft_runner) {
+                |(runner, draft_runner), prompts, max_news, samplers, seeds, stop_lists, cbs, max_batch, poll_compat| match (runner, draft_runner) {
                     (GemmaRunner::Single(x), None) => {
                         if let Ok(mut g) = stats_sink.lock() {
                             *g = None;
                         }
-                        Some(x.generate_batch_concurrent(prompts, max_news, samplers, seeds, stop_lists, cbs))
+                        let mut poll_g = || {
+                            let r = poll_compat()?;
+                            let tx_tok = r.tx.clone();
+                            let tx_done = r.tx;
+                            Some(helium_moe::gemma_gpu::GemmaBatchReq {
+                                prompt: r.ctx,
+                                max_new: r.max_new.saturating_sub(r.produced),
+                                sampler: r.sampler,
+                                seed: r.seed,
+                                stops: r.stops,
+                                on_token: Box::new(move |tok| tx_tok.send(Ok(Some(tok))).is_ok()),
+                                on_done: Some(Box::new(move |res| match res {
+                                    Ok(()) => { let _ = tx_done.send(Ok(None)); }
+                                    Err(e) => { let _ = tx_done.send(Err(e)); }
+                                })),
+                            })
+                        };
+                        Some(x.generate_batch_continuous(prompts, max_news, samplers, seeds, stop_lists, cbs, max_batch, &mut poll_g))
                     }
                     _ => None,
                 },

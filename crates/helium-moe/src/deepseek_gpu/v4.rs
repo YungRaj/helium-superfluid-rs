@@ -3127,6 +3127,69 @@ impl<B: Backend> DeepSeekV4BackendRunner<B> {
         Ok(generated)
     }
 
+    /// Concurrent multi-sequence generation for DeepSeek-V4 (mHC + Engram + DSA):
+    /// maintains an independent `CsaKvCache` per active sequence and advances all active sequences
+    /// step-by-step in lockstep with immediate retirement on stop token, `max_new`, or client disconnect.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_batch_concurrent(
+        &mut self,
+        prompts: &[&[u32]],
+        max_news: &[usize],
+        samplers: &[SamplerConfig],
+        seeds: &[u64],
+        stop_lists: &[&[u32]],
+        on_tokens: &mut [Box<dyn FnMut(u32) -> bool + '_>],
+    ) -> BResult<Vec<Vec<u32>>> {
+        let n_req = prompts.len();
+        if n_req == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.cfg.vocab_size;
+        let mut caches: Vec<CsaKvCache> = (0..n_req).map(|_| CsaKvCache::new(&self.cfg)).collect();
+        let mut results: Vec<Vec<u32>> = vec![Vec::new(); n_req];
+        let mut histories: Vec<Vec<i32>> = prompts.iter().map(|p| p.iter().map(|&t| t as i32).collect()).collect();
+        let mut rngs: Vec<Rng> = seeds.iter().map(|&s| Rng::new(s)).collect();
+        let mut last_toks: Vec<u32> = vec![0u32; n_req];
+        let mut active: Vec<usize> = Vec::with_capacity(n_req);
+
+        for i in 0..n_req {
+            if prompts[i].is_empty() {
+                return Err("deepseek_v4 batch: empty prompt".into());
+            }
+            if max_news[i] == 0 {
+                continue;
+            }
+            let mut logits = self.forward_with_cache_inner(prompts[i], &mut caches[i], true)?;
+            let start = logits.len() - v;
+            let tok = helium_core::sample_token(&mut logits[start..], &histories[i], &samplers[i], &mut rngs[i]) as u32;
+            results[i].push(tok);
+            histories[i].push(tok as i32);
+            last_toks[i] = tok;
+            let keep = on_tokens[i](tok);
+            if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                active.push(i);
+            }
+        }
+
+        while !active.is_empty() {
+            let mut next_active = Vec::with_capacity(active.len());
+            for &i in &active {
+                let mut logits = self.forward_with_cache_inner(&[last_toks[i]], &mut caches[i], true)?;
+                let start = logits.len() - v;
+                let tok = helium_core::sample_token(&mut logits[start..], &histories[i], &samplers[i], &mut rngs[i]) as u32;
+                results[i].push(tok);
+                histories[i].push(tok as i32);
+                last_toks[i] = tok;
+                let keep = on_tokens[i](tok);
+                if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                    next_active.push(i);
+                }
+            }
+            active = next_active;
+        }
+        Ok(results)
+    }
+
     fn forward_train(&mut self, tokens: &[u32]) -> BResult<(Vec<f32>, Vec<f32>, Vec<f32>, V4TrainSaved)> {
         self.be.set_device(0)?;
         let n_tok = tokens.len();

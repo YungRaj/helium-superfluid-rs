@@ -2638,6 +2638,17 @@ fn compute_ple_on_dev<B: Backend>(
 // ================================================================================================
 
 /// Quantized single-device Gemma 1/2/3/4 runner generic over `Backend` (`HostBackend` or `CudaBackend`).
+/// Request admitted dynamically mid-decode into [`GemmaBackendRunner::generate_batch_continuous`].
+pub struct GemmaBatchReq<'a> {
+    pub prompt: Vec<u32>,
+    pub max_new: usize,
+    pub sampler: SamplerConfig,
+    pub seed: u64,
+    pub stops: Vec<u32>,
+    pub on_token: Box<dyn FnMut(u32) -> bool + 'a>,
+    pub on_done: Option<Box<dyn FnOnce(Result<(), String>) + 'a>>,
+}
+
 pub struct GemmaBackendRunner<B: Backend> {
     pub be: B,
     pub cfg: GemmaConfig,
@@ -3783,8 +3794,42 @@ impl<B: Backend> GemmaBackendRunner<B> {
         stop_lists: &[&[u32]],
         on_tokens: &mut [Box<dyn FnMut(u32) -> bool + '_>],
     ) -> BResult<Vec<Vec<u32>>> {
-        let n_req = prompts.len();
-        if n_req == 0 {
+        let mut no_poll = || -> Option<GemmaBatchReq<'_>> { None };
+        self.generate_batch_continuous_inner(prompts, max_news, samplers, seeds, stop_lists, on_tokens, prompts.len().max(1), &mut no_poll)
+    }
+
+    /// Iteration-level continuous batched GPU decode: like [`Self::generate_batch_concurrent`], but
+    /// calls `poll_new()` between decode steps whenever `active.len() < max_batch` so newly arriving
+    /// HTTP requests are prefilled and join the active `B > 1` GPU decode batch on the very next token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_batch_continuous<'a>(
+        &mut self,
+        prompts: &[&[u32]],
+        max_news: &[usize],
+        samplers: &[SamplerConfig],
+        seeds: &[u64],
+        stop_lists: &[&[u32]],
+        on_tokens: &mut [Box<dyn FnMut(u32) -> bool + 'a>],
+        max_batch: usize,
+        poll_new: &mut dyn FnMut() -> Option<GemmaBatchReq<'a>>,
+    ) -> BResult<Vec<Vec<u32>>> {
+        self.generate_batch_continuous_inner(prompts, max_news, samplers, seeds, stop_lists, on_tokens, max_batch.max(1), poll_new)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_batch_continuous_inner<'a>(
+        &mut self,
+        prompts: &[&[u32]],
+        max_news: &[usize],
+        samplers: &[SamplerConfig],
+        seeds: &[u64],
+        stop_lists: &[&[u32]],
+        on_tokens: &mut [Box<dyn FnMut(u32) -> bool + 'a>],
+        max_batch: usize,
+        poll_new: &mut dyn FnMut() -> Option<GemmaBatchReq<'a>>,
+    ) -> BResult<Vec<Vec<u32>>> {
+        let n_init = prompts.len();
+        if n_init == 0 {
             return Ok(Vec::new());
         }
         self.be.set_device(0)?;
@@ -3794,20 +3839,45 @@ impl<B: Backend> GemmaBackendRunner<B> {
         let n_layers = self.layers.len();
         let lscale = self.lscale();
 
-        let mut kvs: Vec<GemmaGpuKvCache> = (0..n_req).map(|_| GemmaGpuKvCache::new(n_layers)).collect();
-        let mut results: Vec<Vec<u32>> = vec![Vec::new(); n_req];
-        let mut histories: Vec<Vec<i32>> = prompts.iter().map(|p| p.iter().map(|&t| t as i32).collect()).collect();
-        let mut rngs: Vec<Rng> = seeds.iter().map(|&s| Rng::new(s)).collect();
-        let mut positions: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
-        let mut last_toks: Vec<u32> = vec![0u32; n_req];
-        let mut active: Vec<usize> = Vec::with_capacity(n_req);
+        struct DynSlot<'a> {
+            kv: GemmaGpuKvCache,
+            result: Vec<u32>,
+            history: Vec<i32>,
+            rng: Rng,
+            pos: usize,
+            last_tok: u32,
+            max_new: usize,
+            sampler: SamplerConfig,
+            stops: Vec<u32>,
+            on_token: Option<Box<dyn FnMut(u32) -> bool + 'a>>,
+            on_done: Option<Box<dyn FnOnce(Result<(), String>) + 'a>>,
+        }
+
+        let mut slots: Vec<DynSlot<'a>> = Vec::with_capacity(n_init.max(max_batch));
+        for i in 0..n_init {
+            slots.push(DynSlot {
+                kv: GemmaGpuKvCache::new(n_layers),
+                result: Vec::new(),
+                history: prompts[i].iter().map(|&t| t as i32).collect(),
+                rng: Rng::new(seeds[i]),
+                pos: prompts[i].len(),
+                last_tok: 0,
+                max_new: max_news[i],
+                sampler: samplers[i].clone(),
+                stops: stop_lists[i].to_vec(),
+                on_token: None,
+                on_done: None,
+            });
+        }
+        let mut active: Vec<usize> = Vec::with_capacity(max_batch);
 
         let run_res: BResult<()> = (|| {
-            for i in 0..n_req {
+            // Prefill initial requests
+            for i in 0..n_init {
                 if prompts[i].is_empty() {
                     return Err("gemma batch: empty prompt".into());
                 }
-                if max_news[i] == 0 {
+                if slots[i].max_new == 0 {
                     continue;
                 }
                 let hidden = self.embed(prompts[i]);
@@ -3820,26 +3890,85 @@ impl<B: Backend> GemmaBackendRunner<B> {
                 let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
                 let d_h = gemma_run_layers_infer_dev(
                     &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
-                    prompts[i].len(), 0, lora_sl, dev_lora_sl, lscale, None, Some(&mut kvs[i]), &mut shared_kv, false,
+                    prompts[i].len(), 0, lora_sl, dev_lora_sl, lscale, None, Some(&mut slots[i].kv), &mut shared_kv, false,
                 )?;
                 let mut logits = gemma_head_forward_dev(
                     &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
                     prompts[i].len(), true, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
                 )?;
-                let tok = helium_core::sample_token(&mut logits, &histories[i], &samplers[i], &mut rngs[i]) as u32;
-                results[i].push(tok);
-                histories[i].push(tok as i32);
-                last_toks[i] = tok;
+                let s = &mut slots[i];
+                let tok = helium_core::sample_token(&mut logits, &s.history, &s.sampler, &mut s.rng) as u32;
+                s.result.push(tok);
+                s.history.push(tok as i32);
+                s.last_tok = tok;
                 let keep = on_tokens[i](tok);
-                if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                if keep && !s.stops.contains(&tok) && s.result.len() < s.max_new {
                     active.push(i);
+                } else {
+                    s.kv.free_all(&self.be);
                 }
             }
 
             while !active.is_empty() {
+                // Mid-decode dynamic admission: pull newly arrived requests while slots remain!
+                while active.len() < max_batch {
+                    let Some(mut req) = poll_new() else { break };
+                    if req.prompt.is_empty() || req.max_new == 0 {
+                        if let Some(done) = req.on_done.take() {
+                            done(if req.prompt.is_empty() { Err("gemma batch: empty prompt".into()) } else { Ok(()) });
+                        }
+                        continue;
+                    }
+                    let idx = slots.len();
+                    let mut kv = GemmaGpuKvCache::new(n_layers);
+                    let hidden = self.embed(&req.prompt);
+                    let d_ple_lm = match &self.ple {
+                        Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, &req.prompt, &hidden)?),
+                        None => None,
+                    };
+                    let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                    let dev_lora_sl = if self.lora_enabled { self.dev_lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                    let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+                    let d_h = gemma_run_layers_infer_dev(
+                        &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+                        req.prompt.len(), 0, lora_sl, dev_lora_sl, lscale, None, Some(&mut kv), &mut shared_kv, false,
+                    )?;
+                    let mut logits = gemma_head_forward_dev(
+                        &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+                        req.prompt.len(), true, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+                    )?;
+                    let mut history: Vec<i32> = req.prompt.iter().map(|&t| t as i32).collect();
+                    let mut rng = Rng::new(req.seed);
+                    let tok = helium_core::sample_token(&mut logits, &history, &req.sampler, &mut rng) as u32;
+                    history.push(tok as i32);
+                    let keep = (req.on_token)(tok);
+                    let finished = !keep || req.stops.contains(&tok) || req.max_new <= 1;
+                    if finished {
+                        kv.free_all(&self.be);
+                        if let Some(done) = req.on_done.take() {
+                            done(Ok(()));
+                        }
+                    } else {
+                        slots.push(DynSlot {
+                            kv,
+                            result: vec![tok],
+                            history,
+                            rng,
+                            pos: req.prompt.len(),
+                            last_tok: tok,
+                            max_new: req.max_new,
+                            sampler: req.sampler,
+                            stops: req.stops,
+                            on_token: Some(req.on_token),
+                            on_done: req.on_done,
+                        });
+                        active.push(idx);
+                    }
+                }
+
                 let bsz = active.len();
-                let cur_toks: Vec<u32> = active.iter().map(|&i| last_toks[i]).collect();
-                let cur_pos: Vec<usize> = active.iter().map(|&i| positions[i]).collect();
+                let cur_toks: Vec<u32> = active.iter().map(|&i| slots[i].last_tok).collect();
+                let cur_pos: Vec<usize> = active.iter().map(|&i| slots[i].pos).collect();
                 let hidden = self.embed(&cur_toks);
                 let d_ple_lm = match &self.ple {
                     Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, &cur_toks, &hidden)?),
@@ -3849,14 +3978,14 @@ impl<B: Backend> GemmaBackendRunner<B> {
                 let dev_lora_sl = if self.lora_enabled { self.dev_lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
                 let mut active_kvs: Vec<GemmaGpuKvCache> = Vec::with_capacity(bsz);
                 for &i in &active {
-                    active_kvs.push(std::mem::replace(&mut kvs[i], GemmaGpuKvCache::new(n_layers)));
+                    active_kvs.push(std::mem::replace(&mut slots[i].kv, GemmaGpuKvCache::new(n_layers)));
                 }
                 let step_res = gemma_run_layers_decode_batch_dev(
                     &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
                     &cur_pos, lora_sl, dev_lora_sl, lscale, &mut active_kvs,
                 );
                 for (&i, kv) in active.iter().zip(active_kvs) {
-                    kvs[i] = kv;
+                    slots[i].kv = kv;
                 }
                 let d_h = step_res?;
                 let mut logits_all = gemma_head_forward_dev(
@@ -3865,17 +3994,27 @@ impl<B: Backend> GemmaBackendRunner<B> {
                 )?;
                 let mut next_active = Vec::with_capacity(bsz);
                 for (slot, &i) in active.iter().enumerate() {
-                    positions[i] += 1;
+                    let s = &mut slots[i];
+                    s.pos += 1;
                     let row = &mut logits_all[slot * v..(slot + 1) * v];
-                    let tok = helium_core::sample_token(row, &histories[i], &samplers[i], &mut rngs[i]) as u32;
-                    results[i].push(tok);
-                    histories[i].push(tok as i32);
-                    last_toks[i] = tok;
-                    let keep = on_tokens[i](tok);
-                    if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                    let tok = helium_core::sample_token(row, &s.history, &s.sampler, &mut s.rng) as u32;
+                    s.result.push(tok);
+                    s.history.push(tok as i32);
+                    s.last_tok = tok;
+                    let keep = if i < n_init {
+                        on_tokens[i](tok)
+                    } else if let Some(ref mut cb) = s.on_token {
+                        cb(tok)
+                    } else {
+                        false
+                    };
+                    if keep && !s.stops.contains(&tok) && s.result.len() < s.max_new {
                         next_active.push(i);
                     } else {
-                        kvs[i].free_all(&self.be);
+                        s.kv.free_all(&self.be);
+                        if let Some(done) = s.on_done.take() {
+                            done(Ok(()));
+                        }
                     }
                 }
                 active = next_active;
@@ -3883,11 +4022,16 @@ impl<B: Backend> GemmaBackendRunner<B> {
             Ok(())
         })();
 
-        for kv in &mut kvs {
-            kv.free_all(&self.be);
+        for s in &mut slots {
+            s.kv.free_all(&self.be);
+            if let Err(ref e) = run_res {
+                if let Some(done) = s.on_done.take() {
+                    done(Err(e.clone()));
+                }
+            }
         }
         run_res?;
-        Ok(results)
+        Ok(slots.into_iter().take(n_init).map(|s| s.result).collect())
     }
 
     pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {

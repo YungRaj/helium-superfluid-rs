@@ -678,6 +678,17 @@ impl<B: Backend> GpuQwen3Moe<B> {
     /// Forward of `tokens` (rows of the sequences `ids`, already grown in `table`) through all partitions.
     /// `q_lens = None` = decode (one row per sequence). Final hidden rows end in slot 0 of the last partition (in-place residual stream).
     fn gen_forward(&mut self, table: &KvPageTable, ids: &[usize], tokens: &[i32], q_lens: Option<&[usize]>) -> BResult {
+        self.gen_forward_with_embeds(table, ids, tokens, q_lens, &[])
+    }
+
+    fn gen_forward_with_embeds(
+        &mut self,
+        table: &KvPageTable,
+        ids: &[usize],
+        tokens: &[i32],
+        q_lens: Option<&[usize]>,
+        embed_overrides: &[(usize, &[f32])],
+    ) -> BResult {
         let n = tokens.len();
         let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
         let kv_len = table.kv_lens(ids)?;
@@ -713,6 +724,9 @@ impl<B: Backend> GpuQwen3Moe<B> {
         self.be.set_device(self.parts[0].dev)?;
         upload(&self.be, self.tokens, tokens)?;
         self.be.embed(self.embed_table, self.tokens, self.slot(0, 0), n, h, v)?;
+        for &(row_off, slice) in embed_overrides {
+            upload(&self.be, self.slot(0, 0) + (row_off * h * 4) as u64, slice)?;
+        }
         for pi in 0..self.parts.len() {
             if pi > 0 {
                 let src = self.slot(pi - 1, 0);
@@ -1189,6 +1203,7 @@ struct ContinuousSeq {
     seq_id: usize,
     stream: i32,
     prompt: Vec<i32>,
+    visual_spans: Vec<(usize, Vec<f32>)>,
     prefill_off: usize,
     hist: Vec<i32>,
     produced: usize,
@@ -1304,13 +1319,40 @@ impl<B: Backend> GpuQwen3Moe<B> {
         seed: u64,
         stop: Vec<i32>,
     ) -> BResult<usize> {
+        self.continuous_admit_with_embeds(sess, prompt, Vec::new(), max_new, sampler, seed, stop)
+    }
+
+    /// Admit a multimodal request with true embedding-level visual splicing (`inputs_embeds`):
+    /// each `(start_idx, vis_embeds)` span replaces token embeddings directly in the GPU hidden
+    /// state during chunked prefill before layer 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn continuous_admit_with_embeds(
+        &mut self,
+        sess: &mut ContinuousBatchSession,
+        prompt: Vec<i32>,
+        visual_spans: Vec<(usize, Vec<f32>)>,
+        max_new: usize,
+        sampler: SamplerConfig,
+        seed: u64,
+        stop: Vec<i32>,
+    ) -> BResult<usize> {
         self.check_prompt(&prompt)?;
+        let h = self.cfg.hidden_size;
+        for (start_idx, vis) in &visual_spans {
+            if vis.len() % h != 0 {
+                return Err(format!("visual_embeds len {} not divisible by hidden_size {h}", vis.len()));
+            }
+            let n_vis = vis.len() / h;
+            if start_idx + n_vis > prompt.len() {
+                return Err(format!("visual span [{start_idx}..{}) exceeds prompt len {}", start_idx + n_vis, prompt.len()));
+            }
+        }
         if sess.seqs.len() >= sess.max_seqs {
             return Err("continuous_admit: session at max_seqs capacity".into());
         }
         let seq_id = sess.table.add_seq();
         let mut prefill_off = 0usize;
-        if self.genst.as_ref().is_some_and(|g| g.prefix_cache.is_enabled()) {
+        if visual_spans.is_empty() && self.genst.as_ref().is_some_and(|g| g.prefix_cache.is_enabled()) {
             let lora_on = self.lora_enabled;
             let adapter_id = self.active_adapter_id();
             let step = self.adam_step;
@@ -1333,6 +1375,7 @@ impl<B: Backend> GpuQwen3Moe<B> {
             stream,
             hist: prompt.clone(),
             prompt,
+            visual_spans,
             prefill_off,
             produced: 0,
             max_new,
@@ -1387,8 +1430,10 @@ impl<B: Backend> GpuQwen3Moe<B> {
 
         // ---- Phase A: Chunked prefill (bounded by `prefill_chunk_tokens`) ----
         let budget = sess.prefill_chunk_tokens.min(self.geo.max_tokens()).max(1);
+        let h_dim = self.cfg.hidden_size;
         let (mut p_ids, mut p_qls, mut p_toks, mut p_done): (Vec<usize>, Vec<usize>, Vec<i32>, Vec<(usize, usize)>) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut p_overrides: Vec<(usize, Vec<f32>)> = Vec::new();
         for (si, s) in sess.seqs.iter_mut().enumerate() {
             if s.prefill_off >= s.prompt.len() {
                 continue;
@@ -1398,17 +1443,33 @@ impl<B: Backend> GpuQwen3Moe<B> {
             if take == 0 {
                 break;
             }
-            sess.table.grow(s.seq_id, s.prefill_off + take)?;
+            let chunk_base_row = p_toks.len();
+            let chunk_start = s.prefill_off;
+            let chunk_end = chunk_start + take;
+            for (span_start, vis) in &s.visual_spans {
+                let n_vis = vis.len() / h_dim;
+                let span_end = span_start + n_vis;
+                let ov_start = chunk_start.max(*span_start);
+                let ov_end = chunk_end.min(span_end);
+                if ov_start < ov_end {
+                    let dst_row = chunk_base_row + (ov_start - chunk_start);
+                    let src_off = (ov_start - span_start) * h_dim;
+                    let src_end = (ov_end - span_start) * h_dim;
+                    p_overrides.push((dst_row, vis[src_off..src_end].to_vec()));
+                }
+            }
+            sess.table.grow(s.seq_id, chunk_end)?;
             p_ids.push(s.seq_id);
             p_qls.push(take);
-            p_toks.extend_from_slice(&s.prompt[s.prefill_off..s.prefill_off + take]);
-            s.prefill_off += take;
+            p_toks.extend_from_slice(&s.prompt[chunk_start..chunk_end]);
+            s.prefill_off = chunk_end;
             if s.prefill_off == s.prompt.len() {
                 p_done.push((si, p_toks.len() - 1));
             }
         }
         if !p_ids.is_empty() {
-            self.gen_forward(&sess.table, &p_ids, &p_toks, Some(&p_qls))?;
+            let ov_refs: Vec<(usize, &[f32])> = p_overrides.iter().map(|(r, v)| (*r, v.as_slice())).collect();
+            self.gen_forward_with_embeds(&sess.table, &p_ids, &p_toks, Some(&p_qls), &ov_refs)?;
             if !p_done.is_empty() {
                 // Group newly completed prefills by compatible sampler (+ seed if stochastic)
                 let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();

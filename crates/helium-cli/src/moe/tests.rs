@@ -418,6 +418,7 @@ fn serve_worker_batching_and_oversized_prompt_isolation() {
         let (etx, erx) = std::sync::mpsc::channel();
         jtx.send(super::serve::Job {
             prompt: p.clone(),
+            visual_spans: Vec::new(),
             max_new: *n,
             sampler: greedy.clone(),
             seed: 42,
@@ -431,6 +432,7 @@ fn serve_worker_batching_and_oversized_prompt_isolation() {
     let (bad_tx, bad_rx) = std::sync::mpsc::channel();
     jtx.send(super::serve::Job {
         prompt: vec![1; eng.cfg.max_position_embeddings + 4],
+        visual_spans: Vec::new(),
         max_new: 4,
         sampler: greedy.clone(),
         seed: 42,

@@ -43,6 +43,8 @@ COMMANDS
   generate  --prompt <text> [--system <text>] [--max-new 256] [--n 1] [--raw] [--show-think]
             [--draft-model <hf_dir|model.hsfq> [--draft-devices 0[,1]] [--draft-split <layers,layers>] [--spec-k 4]]
             (auto-detects DeepSeek/GLM/Kimi and Gemma 1/2/3/4 HF dirs & .hsfq)
+  bench     --model <hf_dir|model.hsfq> [--backend cuda|rocm|cpu] [--max-new 48] [--batch 4] [--prompt <text>]
+            benchmark single-stream (B=1) vs true multi-sequence batched (B=N) decode across all model families
   chat      interactive REPL (/reset, /exit) [--system <text>] [--max-new 1024] [--show-think]
             (auto-detects DeepSeek/GLM/Kimi and Gemma 1/2/3/4 HF dirs & .hsfq)
   sft       --data <train.jsonl|text> --out <dir> [--eval-data <f> | --eval-frac 0.02] [--steps N | --epochs 1]
@@ -210,6 +212,7 @@ pub fn cmd_moe(argv: &[String]) -> Result<(), String> {
         "plan" => cmd_plan(&a),
         "eval" => cmd_eval(&a),
         "generate" => cmd_generate(&a),
+        "bench" => cmd_bench(&a),
         "chat" => cmd_chat(&a),
         "sft" => cmd_sft(&a),
         "dpo" => cmd_dpo(&a),
@@ -224,6 +227,147 @@ pub fn cmd_moe(argv: &[String]) -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------------------------------------ fixture / convert / plan
+
+fn print_bench_table(label: &str, backend: &str, batch: usize, tok1: usize, ms1: f64, tokb: usize, msb: f64) {
+    let tps1 = if ms1 > 0.0 { tok1 as f64 / (ms1 / 1000.0) } else { 0.0 };
+    let tpsb = if msb > 0.0 { tokb as f64 / (msb / 1000.0) } else { 0.0 };
+    let sp = if tps1 > 0.0 { tpsb / tps1 } else { 0.0 };
+    println!("\n| Model | Backend | Mode | Tokens | Wall (ms) | Throughput | Speedup |");
+    println!("|---|---|---|---|---|---|---|");
+    println!("| `{label}` | `{backend}` | Single (`B=1`) | {tok1} | {ms1:.1} | **{tps1:.1} tok/s** | 1.00× |");
+    println!("| `{label}` | `{backend}` | Batched (`B={batch}`) | {tokb} | {msb:.1} | **{tpsb:.1} tok/s** | **{sp:.2}×** |");
+}
+
+struct BenchCmd {
+    label: String,
+    be_name: String,
+    prompt_i32: Vec<i32>,
+    max_new: usize,
+    batch: usize,
+}
+
+impl WithEngine for BenchCmd {
+    type Out = ();
+    fn run<B: Backend>(self, mut eng: Engine<B>) -> Result<(), String> {
+        let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+        let _ = eng.generate(std::slice::from_ref(&self.prompt_i32), 4, &greedy, 1)?;
+        let t0 = Instant::now();
+        let o1 = eng.generate(std::slice::from_ref(&self.prompt_i32), self.max_new, &greedy, 1)?;
+        let ms1 = t0.elapsed().as_secs_f64() * 1000.0;
+        let prompts = vec![self.prompt_i32.clone(); self.batch];
+        let tb0 = Instant::now();
+        let ob = eng.generate(&prompts, self.max_new, &greedy, 1)?;
+        let msb = tb0.elapsed().as_secs_f64() * 1000.0;
+        print_bench_table(&self.label, &self.be_name, self.batch, o1[0].tokens.len(), ms1, ob.iter().map(|g| g.tokens.len()).sum(), msb);
+        Ok(())
+    }
+}
+
+fn cmd_bench(a: &Args) -> Result<(), String> {
+    let mo = ModelOpts::parse(a)?;
+    let max_new: usize = a.num("--max-new", 48)?;
+    let batch: usize = a.num("--batch", 4usize)?.max(1);
+    let prompt_txt = a.get("--prompt").unwrap_or_else(|| "List five interesting facts about space exploration.".to_string());
+    let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+
+    let tok = chat::MoeTokenizer::load(&mo.tokenizer)?;
+    let prompt_i32 = tok.encode(&prompt_txt);
+    let prompt_u32: Vec<u32> = prompt_i32.iter().map(|&t| t as u32).collect();
+    let label = mo.model.file_name().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+
+    if let Some(kind) = detect_gemma_kind(&mo.model) {
+        let is_cuda = mo.backend != "cpu";
+        #[cfg(feature = "cuda")]
+        if is_cuda {
+            let be = helium_moe::gpu::cuda::CudaBackend::new()?;
+            let mut r = if mo.model.is_dir() {
+                helium_moe::gemma_gpu::GemmaBackendRunner::load_hf_dir(be, &mo.model, LinearFormat::Bf16)?
+            } else {
+                helium_moe::gemma_gpu::GemmaBackendRunner::load_hsfq(be, &mo.model)?
+            };
+            let _ = r.generate_with_sampler(&prompt_u32, 4, &greedy, 1, &[], None, |_| {})?;
+            let t0 = Instant::now();
+            let o1 = r.generate_with_sampler(&prompt_u32, max_new, &greedy, 1, &[], None, |_| {})?;
+            let ms1 = t0.elapsed().as_secs_f64() * 1000.0;
+            let prompts: Vec<&[u32]> = vec![prompt_u32.as_slice(); batch];
+            let max_news = vec![max_new; batch];
+            let samplers = vec![greedy.clone(); batch];
+            let seeds: Vec<u64> = (1..=batch as u64).collect();
+            let stops: Vec<&[u32]> = vec![&[]; batch];
+            let mut cbs: Vec<Box<dyn FnMut(u32) -> bool>> = (0..batch).map(|_| Box::new(|_: u32| true) as Box<dyn FnMut(u32) -> bool>).collect();
+            let tb0 = Instant::now();
+            let ob = r.generate_batch_concurrent(&prompts, &max_news, &samplers, &seeds, &stops, &mut cbs)?;
+            let msb = tb0.elapsed().as_secs_f64() * 1000.0;
+            print_bench_table(&format!("{label} ({kind})"), "gpu", batch, o1.len(), ms1, ob.iter().map(Vec::len).sum(), msb);
+            return Ok(());
+        }
+        let _ = is_cuda;
+        let be = helium_moe::gpu::HostBackend::new(1);
+        let mut r = if mo.model.is_dir() {
+            helium_moe::gemma_gpu::GemmaBackendRunner::load_hf_dir(be, &mo.model, LinearFormat::Bf16)?
+        } else {
+            helium_moe::gemma_gpu::GemmaBackendRunner::load_hsfq(be, &mo.model)?
+        };
+        let t0 = Instant::now();
+        let o1 = r.generate_with_sampler(&prompt_u32, max_new, &greedy, 1, &[], None, |_| {})?;
+        let ms1 = t0.elapsed().as_secs_f64() * 1000.0;
+        let prompts: Vec<&[u32]> = vec![prompt_u32.as_slice(); batch];
+        let max_news = vec![max_new; batch];
+        let samplers = vec![greedy.clone(); batch];
+        let seeds: Vec<u64> = (1..=batch as u64).collect();
+        let stops: Vec<&[u32]> = vec![&[]; batch];
+        let mut cbs: Vec<Box<dyn FnMut(u32) -> bool>> = (0..batch).map(|_| Box::new(|_: u32| true) as Box<dyn FnMut(u32) -> bool>).collect();
+        let tb0 = Instant::now();
+        let ob = r.generate_batch_concurrent(&prompts, &max_news, &samplers, &seeds, &stops, &mut cbs)?;
+        let msb = tb0.elapsed().as_secs_f64() * 1000.0;
+        print_bench_table(&format!("{label} ({kind})"), "cpu", batch, o1.len(), ms1, ob.iter().map(Vec::len).sum(), msb);
+        return Ok(());
+    }
+
+    if let Some(kind) = detect_deepseek_kind(&mo.model) {
+        if kind != "deepseek_v4" {
+            let is_cuda = mo.backend != "cpu";
+            #[cfg(feature = "cuda")]
+            if is_cuda {
+                let be = helium_moe::gpu::cuda::CudaBackend::new()?;
+                let mut r = if mo.model.is_dir() {
+                    helium_moe::deepseek_gpu::DeepSeekV3BackendRunner::load_hf_dir(be, &mo.model, LinearFormat::Bf16)?
+                } else {
+                    helium_moe::deepseek_gpu::DeepSeekV3BackendRunner::load_hsfq(be, &mo.model)?
+                };
+                let _ = r.generate_with_sampler(&prompt_u32, 4, &greedy, 1, &[], None, |_| {})?;
+                let t0 = Instant::now();
+                let o1 = r.generate_with_sampler(&prompt_u32, max_new, &greedy, 1, &[], None, |_| {})?;
+                let ms1 = t0.elapsed().as_secs_f64() * 1000.0;
+                let prompts: Vec<&[u32]> = vec![prompt_u32.as_slice(); batch];
+                let tb0 = Instant::now();
+                let ob = r.generate_batch(&prompts, max_new, &greedy, 1, &[])?;
+                let msb = tb0.elapsed().as_secs_f64() * 1000.0;
+                print_bench_table(&format!("{label} ({kind})"), "gpu", batch, o1.len(), ms1, ob.iter().map(Vec::len).sum(), msb);
+                return Ok(());
+            }
+            let _ = is_cuda;
+            let be = helium_moe::gpu::HostBackend::new(1);
+            let mut r = if mo.model.is_dir() {
+                helium_moe::deepseek_gpu::DeepSeekV3BackendRunner::load_hf_dir(be, &mo.model, LinearFormat::Bf16)?
+            } else {
+                helium_moe::deepseek_gpu::DeepSeekV3BackendRunner::load_hsfq(be, &mo.model)?
+            };
+            let t0 = Instant::now();
+            let o1 = r.generate_with_sampler(&prompt_u32, max_new, &greedy, 1, &[], None, |_| {})?;
+            let ms1 = t0.elapsed().as_secs_f64() * 1000.0;
+            let prompts: Vec<&[u32]> = vec![prompt_u32.as_slice(); batch];
+            let tb0 = Instant::now();
+            let ob = r.generate_batch(&prompts, max_new, &greedy, 1, &[])?;
+            let msb = tb0.elapsed().as_secs_f64() * 1000.0;
+            print_bench_table(&format!("{label} ({kind})"), "cpu", batch, o1.len(), ms1, ob.iter().map(Vec::len).sum(), msb);
+            return Ok(());
+        }
+    }
+
+    let be_name = if mo.backend == "cpu" { "cpu".to_string() } else { "gpu".to_string() };
+    dispatch(&mo, batch, a.num("--max-seq", 1024)?, BenchCmd { label, be_name, prompt_i32, max_new, batch })
+}
 
 /// Return the MLA+MoE / DeepSeek `model_type` if `path` is a DeepSeek-V2/V3/V4, GLM-4.7/5, or Kimi-K2/K2.5/Moonlight
 /// HF directory or `.hsfq` file.

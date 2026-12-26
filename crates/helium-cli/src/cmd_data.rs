@@ -637,9 +637,313 @@ pub fn cmd_pull(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ============================================================================
+// `helium fetch-data` — Zero-Python HuggingFace Dataset Fetcher & Shard Packer
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatasetSpec {
+    pub dataset: String,
+    pub config: String,
+    pub split: String,
+    pub column: String,
+    pub is_sft_messages: bool,
+}
+
+pub(crate) fn resolve_dataset_preset(
+    name: &str,
+    config_override: Option<&str>,
+    split_override: Option<&str>,
+    col_override: Option<&str>,
+    force_sft_jsonl: bool,
+) -> DatasetSpec {
+    let (ds, cfg, split, col, sft) = match name.to_lowercase().as_str() {
+        "tinystories" | "tiny-stories" => (
+            "roneneldan/TinyStories",
+            "default",
+            "train",
+            "text",
+            false,
+        ),
+        "fineweb-edu" | "fineweb" => (
+            "HuggingFaceFW/fineweb-edu",
+            "sample-10BT",
+            "train",
+            "text",
+            false,
+        ),
+        "cosmopedia" | "cosmopedia-v2" => (
+            "HuggingFaceTB/smollm-corpus",
+            "cosmopedia-v2",
+            "train",
+            "text",
+            false,
+        ),
+        "python-edu" => (
+            "HuggingFaceTB/smollm-corpus",
+            "python-edu",
+            "train",
+            "text",
+            false,
+        ),
+        "smoltalk" => (
+            "HuggingFaceTB/smoltalk",
+            "all",
+            "train",
+            "messages",
+            true,
+        ),
+        _ => (name, "default", "train", "text", false),
+    };
+    DatasetSpec {
+        dataset: ds.to_string(),
+        config: config_override.unwrap_or(cfg).to_string(),
+        split: split_override.unwrap_or(split).to_string(),
+        column: col_override.unwrap_or(col).to_string(),
+        is_sft_messages: force_sft_jsonl || sft,
+    }
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_hf_rows_response(
+    json_str: &str,
+    column: &str,
+    is_sft_messages: bool,
+) -> Result<(Vec<String>, usize), String> {
+    let val = parse_json(json_str)?;
+    let rows = val
+        .get("rows")
+        .and_then(JsonValue::as_arr)
+        .ok_or_else(|| "Unexpected datasets-server response (missing 'rows' array)".to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for entry in rows {
+        let Some(row) = entry.get("row") else {
+            continue;
+        };
+        if is_sft_messages {
+            let Some(msgs) = row.get(column).and_then(JsonValue::as_arr) else {
+                continue;
+            };
+            let mut parts = Vec::with_capacity(msgs.len());
+            for m in msgs {
+                let role = m.get("role").and_then(JsonValue::as_str).unwrap_or("");
+                let content = m.get("content").and_then(JsonValue::as_str).unwrap_or("");
+                if !role.is_empty() && !content.is_empty() {
+                    parts.push(format!(
+                        "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                        json_escape_str(role),
+                        json_escape_str(content)
+                    ));
+                }
+            }
+            if !parts.is_empty() {
+                out.push(format!("{{\"messages\":[{}]}}", parts.join(",")));
+            }
+        } else if let Some(text) = row.get(column).and_then(JsonValue::as_str) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok((out, rows.len()))
+}
+
+pub fn cmd_fetch_data(args: &[String]) -> Result<(), String> {
+    let ds_arg = get_arg(args, "--dataset")
+        .ok_or("Missing --dataset <tinystories|fineweb-edu|cosmopedia|smoltalk|org/repo>")?;
+    let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <corpus.txt|sft.jsonl>")?);
+    let max_mb: f64 = get_arg(args, "--max-mb")
+        .unwrap_or_else(|| "10".into())
+        .parse()
+        .map_err(|e| format!("invalid --max-mb: {e}"))?;
+    let max_rows: usize = get_arg(args, "--max-rows")
+        .unwrap_or_else(|| "100000".into())
+        .parse()
+        .map_err(|e| format!("invalid --max-rows: {e}"))?;
+    let start_offset: usize = get_arg(args, "--offset")
+        .unwrap_or_else(|| "0".into())
+        .parse()
+        .map_err(|e| format!("invalid --offset: {e}"))?;
+
+    let spec = resolve_dataset_preset(
+        &ds_arg,
+        get_arg(args, "--config").as_deref(),
+        get_arg(args, "--split").as_deref(),
+        get_arg(args, "--column").as_deref(),
+        has_flag(args, "--sft-jsonl"),
+    );
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+    }
+
+    let token = hf_token();
+    let max_bytes = (max_mb * 1024.0 * 1024.0) as usize;
+    let mut file = File::create(&out_path)
+        .map_err(|e| format!("Failed to create {}: {e}", out_path.display()))?;
+
+    println!(
+        "[Helium Fetch-Data] dataset={} config={} split={} col={} -> {} (limit {:.1} MB / {} rows)",
+        spec.dataset,
+        spec.config,
+        spec.split,
+        spec.column,
+        out_path.display(),
+        max_mb,
+        max_rows
+    );
+
+    let t0 = Instant::now();
+    let mut offset = start_offset;
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0usize;
+    let page_len = 100usize;
+
+    while total_rows < max_rows && total_bytes < max_bytes {
+        let req_len = page_len.min(max_rows - total_rows);
+        let url = format!(
+            "https://datasets-server.huggingface.co/rows?dataset={}&config={}&split={}&offset={}&length={}",
+            url_encode_query(&spec.dataset),
+            url_encode_query(&spec.config),
+            url_encode_query(&spec.split),
+            offset,
+            req_len
+        );
+
+        let mut body = None;
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match curl_fetch_text(&url, token.as_deref()) {
+                Ok(b) => {
+                    body = Some(b);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(500 * (attempt as u64 + 1)));
+                    }
+                }
+            }
+        }
+        let Some(json_str) = body else {
+            if total_rows > 0 {
+                println!(
+                    "[Helium Fetch-Data] warning: stopped early at offset {offset} after transient error: {last_err}"
+                );
+                break;
+            }
+            return Err(format!("Failed to fetch dataset rows from {url}: {last_err}"));
+        };
+
+        let (records, raw_count) = parse_hf_rows_response(&json_str, &spec.column, spec.is_sft_messages)?;
+        if raw_count == 0 {
+            break;
+        }
+        for rec in &records {
+            let sep = if spec.is_sft_messages { "\n" } else { "\n\n" };
+            file.write_all(rec.as_bytes())
+                .and_then(|_| file.write_all(sep.as_bytes()))
+                .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+            total_bytes += rec.len() + sep.len();
+            total_rows += 1;
+            if total_bytes >= max_bytes || total_rows >= max_rows {
+                break;
+            }
+        }
+        offset += raw_count;
+        if total_rows % 1000 < page_len {
+            println!(
+                "  fetched {:>6} rows | {:>6.2} MB | {:.1}s",
+                total_rows,
+                total_bytes as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f32()
+            );
+        }
+        if raw_count < req_len {
+            break;
+        }
+    }
+    file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+    println!(
+        "[Helium Fetch-Data] done: {} rows ({:.2} MB) -> {} in {:.1}s",
+        total_rows,
+        total_bytes as f64 / (1024.0 * 1024.0),
+        out_path.display(),
+        t0.elapsed().as_secs_f32()
+    );
+
+    // Optional direct tokenization into `<out>.bin` when `--tok <path>` is passed (non-SFT only).
+    if let Some(tok_p) = get_arg(args, "--tok") {
+        if !spec.is_sft_messages {
+            let tok = Tokenizer::load_auto(&PathBuf::from(tok_p))?;
+            let text = fs::read_to_string(&out_path)
+                .map_err(|e| format!("Failed to read {}: {e}", out_path.display()))?;
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let ids = tok.encode_parallel(&text, threads);
+            let bin_out = out_path.with_extension("bin");
+            let ds = TokenDataset { tokens: ids };
+            ds.save_bin(&bin_out)?;
+            println!(
+                "[Helium Fetch-Data] tokenized {} tokens -> {}",
+                ds.tokens.len(),
+                bin_out.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fetch_data_presets_and_parser() {
+        let s1 = resolve_dataset_preset("tinystories", None, None, None, false);
+        assert_eq!(s1.dataset, "roneneldan/TinyStories");
+        assert_eq!(s1.column, "text");
+        assert!(!s1.is_sft_messages);
+
+        let s2 = resolve_dataset_preset("fineweb-edu", None, None, None, false);
+        assert_eq!(s2.dataset, "HuggingFaceFW/fineweb-edu");
+        assert_eq!(s2.config, "sample-10BT");
+
+        let s3 = resolve_dataset_preset("smoltalk", None, None, None, false);
+        assert_eq!(s3.dataset, "HuggingFaceTB/smoltalk");
+        assert!(s3.is_sft_messages);
+
+        let text_json = r#"{"rows":[{"row":{"text":"Once upon a time."}},{"row":{"text":"   "}},{"row":{"text":"Second story."}}]}"#;
+        let (rows, raw) = parse_hf_rows_response(text_json, "text", false).unwrap();
+        assert_eq!(raw, 3);
+        assert_eq!(rows, vec!["Once upon a time.", "Second story."]);
+
+        let sft_json = r#"{"rows":[{"row":{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello!"}]}}]}"#;
+        let (sft_rows, raw2) = parse_hf_rows_response(sft_json, "messages", true).unwrap();
+        assert_eq!(raw2, 1);
+        assert_eq!(
+            sft_rows[0],
+            r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello!"}]}"#
+        );
+    }
 
     #[test]
     fn test_pull_repo_validation_and_urls() {

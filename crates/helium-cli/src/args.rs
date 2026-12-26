@@ -17,7 +17,7 @@ USAGE:
   helium pack-cpt  [--data <dir>] [--packs <causal.jsonl>] [--rag <idx.hsfrag>] --tok <tok> --out <cpt.bin>
   helium init      --tok <tok> --out <ckpt.hsf> [--preset nano] [--dim N --layers N --heads N ...]
   helium train     (--data <path> | --bin <tokens.bin>) --tok <tok> --out <ckpt.hsf> [options]
-  helium cook      --size <tiny|50m|150m|350m|750m|1b> (--corpus <path> | --bin <t.bin>) --out <dir> [--sft <j>] [--dpo <j>] [--export-gguf]
+  helium cook      --size <tiny|50m|150m|350m|750m|1b> (--corpus <path> | --bin <t.bin> | --dataset <preset|org/repo>) --out <dir> [--sft <j>] [--dpo <j>] [--export-gguf]
   helium cpt       (--ckpt <m.hsf> | --hf-dir <qwen_or_gemma_dir>) (--mix <a.bin:0.5,b.bin:0.5> | --bin <t.bin>) --out <cpt.hsf>
   helium sft       --data <sft.txt> --tok <tok> --out <ckpt.hsf> [options]
   helium lora      (--ckpt <base.hsf> | --hf-dir <dir>) --data <sft.txt> [--tok <tok>] --out <adapted.hsf> [--lora-out <adapter.hsflora>]
@@ -28,6 +28,7 @@ USAGE:
   helium cuda-attn-bench [--batch-size 64] [--seq-len 512] [--heads 8] [--kv-heads 2] [--head-dim 64] [--iters 10] [--naive]
                          (GPU pods: time naive / tiled / mma attention fwd+bwd kernels)
   helium fetch-bench [--out artifacts/bench] [--tasks hellaswag,arc_easy,...] [--limit 1000]
+  helium fetch-data --dataset <tinystories|fineweb-edu|cosmopedia|smoltalk|org/repo> --out <corpus.txt> [--max-mb 20] [--max-rows 5000] [--tok <tok>]
   helium eval-base (--ckpt <ckpt.hsf> | --hf-dir <dir> | --gguf <model.gguf>) [--tok <tok>] [--tasks artifacts/bench] [--limit 500] [--bpb <text_path>]... [--json-out r.json]
   helium preflight [--preset medium] [--tok <tok>] [--bin <shards_or.bin> | --data <path>] [--sft <sft.txt>] [--steps 3000] [--sft-steps 1200] [--batch-size 16] [--seq-len 256] [--gpu-hourly 2.09] [--dry-run]
   helium grpo      (--ckpt <base.hsf> | --hf-dir <dir>) --prompts <p.txt> [--tok <tok>] --verify <cmd> --out <rl.hsf>
@@ -66,6 +67,7 @@ OPTIONS:
   --z-loss <F>                            Router/softmax z-loss stabilization coefficient (e.g. 1e-4; default: 0)
   --spike-mult <F>                        Skip/flag gradient spikes > F * EMA(gnorm) after warmup (e.g. 10.0; default: 0)
   --ema-decay <F>                         EMA weight averaging decay during final 30% of training (e.g. 0.99; default: 0)
+  --fp8                                   Enable FP8 (E4M3) mixed-precision GEMMs on Ada/Hopper/Blackwell (sm_89+)
   --devices <0|0,1|auto>                  CUDA device IDs for training / multi-GPU DDP (default: 0)
   --zero-stage <0|1>                      ZeRO optimizer sharding stage (0=DDP, 1=sharded optimizer; default: 0)
   --rank <R>                              LoRA rank (default: 16)
@@ -222,6 +224,7 @@ pub fn parse_train_cfg(args: &[String], default_out: &str) -> Result<TrainConfig
     if let Some(v) = get_arg(args, "--ema-decay") {
         cfg.ema_decay = v.parse().map_err(|e| format!("--ema-decay: {e}"))?;
     }
+    cfg.fp8 = has_flag(args, "--fp8");
     if let Some(v) = get_arg(args, "--eval-every") {
         cfg.eval_every = v.parse().map_err(|e| format!("--eval-every: {e}"))?;
     }

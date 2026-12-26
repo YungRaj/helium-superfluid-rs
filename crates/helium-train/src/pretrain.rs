@@ -361,6 +361,11 @@ pub fn train_pretrain<D: BatchSource>(
                 std::env::remove_var("HSF_Z_LOSS");
             }
         }
+        if train_cfg.fp8 {
+            unsafe {
+                std::env::set_var("HSF_FP8_GEMM", "1");
+            }
+        }
         let use_zero1_gpu = train_cfg.zero_stage == 1 && devices.len() > 1;
         let zero_world_size = if use_zero1_gpu { devices.len() } else { 1 };
         for (rank, &dev_id) in devices.iter().enumerate() {

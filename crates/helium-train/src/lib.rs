@@ -83,6 +83,8 @@ pub struct TrainConfig {
     pub spike_mult: f32,
     /// Exponential moving average weight decay during the final training phase (`0.0` disables; typical `0.99`).
     pub ema_decay: f32,
+    /// Enable FP8 (E4M3) mixed-precision GEMMs via cuBLASLt on Ada/Hopper/Blackwell (`sm_89+`).
+    pub fp8: bool,
 }
 
 impl Default for TrainConfig {
@@ -116,6 +118,7 @@ impl Default for TrainConfig {
             z_loss: 0.0,
             spike_mult: 0.0,
             ema_decay: 0.0,
+            fp8: false,
         }
     }
 }
@@ -604,6 +607,7 @@ mod tests {
             z_loss: 0.0,
             spike_mult: 0.0,
             ema_decay: 0.0,
+            fp8: false,
         };
         let _m1 = train_pretrain(cfg.clone(), tcfg1.clone(), &ds).unwrap();
         assert!(ckpt.is_file(), "Checkpoint not written");

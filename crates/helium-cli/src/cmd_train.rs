@@ -853,12 +853,45 @@ pub fn cmd_cook(args: &[String]) -> Result<(), String> {
     };
     let preset = cook_preset(&size, vocab_override)?;
 
-    let corpus_path = get_arg(args, "--corpus")
+    let mut corpus_path = get_arg(args, "--corpus")
         .or_else(|| get_arg(args, "--data"))
         .map(PathBuf::from);
     let bin_arg = get_arg(args, "--bin").map(PathBuf::from);
     if corpus_path.is_none() && bin_arg.is_none() {
-        return Err("Provide --corpus <path> (or --bin <tokens.bin|shards_dir>) for `helium cook`".into());
+        if let Some(dataset) = get_arg(args, "--dataset") {
+            let fetched = out_dir.join("corpus.txt");
+            if fetched.is_file() && !force {
+                println!("[Helium Cook] Stage 00: reusing fetched dataset {}", fetched.display());
+            } else {
+                let default_mb = if size.eq_ignore_ascii_case("tiny") { "2" } else { "32" };
+                let ds_mb = get_arg(args, "--dataset-mb").unwrap_or_else(|| default_mb.into());
+                let mut fetch_args = vec![
+                    "--dataset".into(),
+                    dataset,
+                    "--out".into(),
+                    fetched.to_string_lossy().into_owned(),
+                    "--max-mb".into(),
+                    ds_mb,
+                ];
+                if let Some(c) = get_arg(args, "--dataset-config") {
+                    fetch_args.push("--config".into());
+                    fetch_args.push(c);
+                }
+                if let Some(s) = get_arg(args, "--dataset-split") {
+                    fetch_args.push("--split".into());
+                    fetch_args.push(s);
+                }
+                if let Some(col) = get_arg(args, "--dataset-column") {
+                    fetch_args.push("--column".into());
+                    fetch_args.push(col);
+                }
+                println!("[Helium Cook] Stage 00: fetching dataset into {}...", fetched.display());
+                crate::cmd_data::cmd_fetch_data(&fetch_args)?;
+            }
+            corpus_path = Some(fetched);
+        } else {
+            return Err("Provide --corpus <path>, --bin <tokens.bin|shards_dir>, or --dataset <preset|org/repo> for `helium cook`".into());
+        }
     }
 
     // --- Stage 0: Tokenizer ---

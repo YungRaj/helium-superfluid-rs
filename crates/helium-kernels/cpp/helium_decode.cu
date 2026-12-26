@@ -4,7 +4,7 @@
 // helium_decode_api.h. Compiled by build.rs when the `cuda` feature is on (same arch flags as the
 // other CUDA TUs: sm_80 SASS + compute_80 / compute_75 PTX; the tensor-core prefill is used only on
 // sm_80+, everything else runs on any CUDA GPU).
-#include <cuda_runtime.h>
+#include "helium_gpu_compat.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>

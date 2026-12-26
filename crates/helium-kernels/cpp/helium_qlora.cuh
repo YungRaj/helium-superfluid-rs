@@ -345,6 +345,16 @@ __device__ __forceinline__ void ql_ldsm_x4(uint32_t (&r)[4], const uint16_t* p) 
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#elif defined(__HIP_PLATFORM_AMD__)
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uintptr_t pv = reinterpret_cast<uintptr_t>(p);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(__shfl_sync(0xffffffffu, pv, j * 8 + g));
+        r[j] = static_cast<uint32_t>(row[2 * t]) | (static_cast<uint32_t>(row[2 * t + 1]) << 16);
+    }
 #else
     (void)r; (void)p; __trap();
 #endif
@@ -354,6 +364,17 @@ __device__ __forceinline__ void ql_ldsm_x4_trans(uint32_t (&r)[4], const uint16_
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#elif defined(__HIP_PLATFORM_AMD__)
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uintptr_t pv = reinterpret_cast<uintptr_t>(p);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint16_t* r0 = reinterpret_cast<const uint16_t*>(__shfl_sync(0xffffffffu, pv, j * 8 + 2 * t));
+        const uint16_t* r1 = reinterpret_cast<const uint16_t*>(__shfl_sync(0xffffffffu, pv, j * 8 + 2 * t + 1));
+        r[j] = static_cast<uint32_t>(r0[g]) | (static_cast<uint32_t>(r1[g]) << 16);
+    }
 #else
     (void)r; (void)p; __trap();
 #endif

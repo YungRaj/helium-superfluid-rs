@@ -74,7 +74,7 @@ __device__ __forceinline__ long long da_slot(const DaKv& c, int seq, int pos, in
 }
 
 __host__ __device__ inline uint32_t da_f2u(float x) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __float_as_uint(x);
 #else
     uint32_t u;
@@ -83,7 +83,7 @@ __host__ __device__ inline uint32_t da_f2u(float x) {
 #endif
 }
 __host__ __device__ inline float da_u2f(uint32_t u) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __uint_as_float(u);
 #else
     float x;
@@ -1073,7 +1073,7 @@ inline int da_num_sms() {
     if (n < 0) {
         int dev = 0, v = 0;
         // 16 == cudaDevAttrMultiProcessorCount (spelled numerically so the clang check stub needs no enumerator)
-        n = (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, static_cast<cudaDeviceAttr>(16), dev) == cudaSuccess && v > 0) ? v : 108;
+        n = (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && v > 0) ? v : 108;
     }
     return n;
 }

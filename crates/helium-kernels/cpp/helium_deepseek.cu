@@ -5,7 +5,7 @@
 
 #include "helium_deepseek_api.h"
 
-#if defined(HSF_CUDA_STUBS) || !defined(__CUDACC__)
+#if defined(HSF_CUDA_STUBS) || (!defined(__CUDACC__) && !defined(__HIPCC__))
 
 extern "C" {
 
@@ -371,7 +371,7 @@ int32_t hsf_gemma_attn_decode_pos_fp8(
 
 #else
 
-#include <cuda_runtime.h>
+#include "helium_gpu_compat.h"
 #include "helium_deepseek.cuh"
 #include "helium_stream.h"
 

@@ -28,7 +28,7 @@ constexpr int HSF_MXFP4_BLOCK_SIZE = 32;
 
 // Bit-exact float <-> uint32 conversions usable on both host and device.
 __host__ __device__ __forceinline__ uint32_t fp4_f2u(float x) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __float_as_uint(x);
 #else
     uint32_t u = 0;
@@ -38,7 +38,7 @@ __host__ __device__ __forceinline__ uint32_t fp4_f2u(float x) {
 }
 
 __host__ __device__ __forceinline__ float fp4_u2f(uint32_t u) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __uint_as_float(u);
 #else
     float x = 0.0f;

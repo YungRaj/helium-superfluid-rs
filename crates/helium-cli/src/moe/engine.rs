@@ -58,8 +58,13 @@ impl ModelOpts {
             Some(q) => helium_moe::WeightQuantFormat::parse(&q)?.to_linear_format(),
             None => LinearFormat::Nf4,
         };
+        let raw_backend = a.get("--backend").unwrap_or_else(|| default_backend.into());
+        let backend = match raw_backend.as_str() {
+            "rocm" | "hip" | "amd" => "cuda".to_string(),
+            _ => raw_backend,
+        };
         Ok(Self {
-            backend: a.get("--backend").unwrap_or_else(|| default_backend.into()),
+            backend,
             devices: a.list("--devices")?.unwrap_or_else(|| vec![0]),
             split: a.list("--split")?,
             model,

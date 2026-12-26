@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_cuda_trainer.cuh").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_cuda_dense_infer.cuh").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_attn_mma.cuh").display());
+    println!("cargo:rerun-if-changed={}", cpp_dir.join("helium_gpu_compat.h").display());
     for f in ["helium_qlora.cu", "helium_qlora.cuh", "helium_qlora_api.h", "helium_qlora_ref.h", "helium_fp4.cuh", "helium_stream.h"] {
         println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
     }
@@ -37,6 +38,8 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=HSF_CUDA_ARCH_FLAGS");
     println!("cargo:rerun-if-env-changed=HSF_CUDA_STUBS");
+    println!("cargo:rerun-if-env-changed=HSF_ROCM_ARCH");
+    println!("cargo:rerun-if-env-changed=HIPCC");
 
     let compiler = env::var("CXX").unwrap_or_else(|_| {
         for cand in [
@@ -56,9 +59,10 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let use_accelerate = env::var("CARGO_FEATURE_ACCELERATE").is_ok() && target_os == "macos";
     let use_metal = env::var("CARGO_FEATURE_METAL").is_ok() && target_os == "macos";
-    // HSF_CUDA_STUBS=1: type-check / build a `cuda`-feature crate graph on a machine without nvcc (the
-    // CUDA entry points then link against the C++ stubs and report "unsupported").
-    let use_cuda = env::var("CARGO_FEATURE_CUDA").is_ok() && env::var("HSF_CUDA_STUBS").map_or(true, |v| v != "1");
+    // HSF_CUDA_STUBS=1: type-check / build a `cuda` or `rocm`-feature crate graph on a machine without nvcc/hipcc.
+    let stubs = env::var("HSF_CUDA_STUBS").map_or(false, |v| v == "1");
+    let use_rocm = env::var("CARGO_FEATURE_ROCM").is_ok() && !stubs;
+    let use_cuda = !use_rocm && env::var("CARGO_FEATURE_CUDA").is_ok() && !stubs;
     let use_tpu = env::var("CARGO_FEATURE_TPU").is_ok();
 
     let mut objs = Vec::new();
@@ -88,8 +92,11 @@ fn main() {
     if use_metal {
         cmd.arg("-DHELIUM_USE_METAL=1");
     }
-    if use_cuda {
+    if use_cuda || use_rocm {
         cmd.arg("-DHELIUM_USE_CUDA=1");
+    }
+    if use_rocm {
+        cmd.arg("-DHELIUM_USE_ROCM=1");
     }
     if use_tpu {
         cmd.arg("-DHELIUM_USE_TPU=1");
@@ -245,6 +252,93 @@ fn main() {
         dscmd.arg(cpp_dir.join("helium_deepseek.cu")).arg("-o").arg(&obj_ds);
         assert!(dscmd.status().expect("Failed to invoke nvcc").success());
         objs.push(obj_ds);
+    } else if use_rocm {
+        // 4b. AMD ROCm / HIP backend (MI300X gfx942, MI250X gfx90a, RDNA3 gfx1100, RDNA4 gfx1201)
+        let hipcc = env::var("HIPCC").unwrap_or_else(|_| {
+            if PathBuf::from("/opt/rocm/bin/hipcc").exists() {
+                "/opt/rocm/bin/hipcc".to_string()
+            } else {
+                "hipcc".to_string()
+            }
+        });
+        let rocm_archs: Vec<String> = match env::var("HSF_ROCM_ARCH") {
+            Ok(s) if !s.trim().is_empty() => s
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|x| !x.is_empty())
+                .map(|a| format!("--offload-arch={a}"))
+                .collect(),
+            _ => {
+                let enumerator = if PathBuf::from("/opt/rocm/bin/rocm_agent_enumerator").exists() {
+                    "/opt/rocm/bin/rocm_agent_enumerator"
+                } else {
+                    "rocm_agent_enumerator"
+                };
+                let detected = Command::new(enumerator)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let mut archs: Vec<String> = txt
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| l.starts_with("gfx") && *l != "gfx000")
+                            .map(str::to_string)
+                            .collect();
+                        archs.sort();
+                        archs.dedup();
+                        if archs.is_empty() { None } else { Some(archs) }
+                    });
+                match detected {
+                    Some(archs) => archs.into_iter().map(|a| format!("--offload-arch={a}")).collect(),
+                    None => vec!["--offload-arch=gfx942".into()],
+                }
+            }
+        };
+        let hip_units = [
+            ("helium_cuda.cu", "helium_cuda.o"),
+            ("helium_qlora.cu", "helium_qlora.o"),
+            ("helium_moe_ops.cu", "helium_moe_ops.o"),
+            ("helium_decode.cu", "helium_decode.o"),
+            ("helium_deepseek.cu", "helium_deepseek.o"),
+        ];
+        let hip_objs: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = hip_units
+                .iter()
+                .map(|&(src_name, obj_name)| {
+                    let obj_path = out_dir.join(obj_name);
+                    let hipcc = &hipcc;
+                    let rocm_archs = &rocm_archs;
+                    let cpp_dir = &cpp_dir;
+                    s.spawn(move || {
+                        let mut hcmd = Command::new(hipcc);
+                        hcmd.args(rocm_archs);
+                        hcmd.arg("-x")
+                            .arg("hip")
+                            .arg("-O3")
+                            .arg("-std=c++17")
+                            .arg("-fPIC")
+                            .arg("-D__HIP_PLATFORM_AMD__")
+                            .arg("-DHELIUM_USE_ROCM=1")
+                            .arg("-Wno-unused-result")
+                            .arg("-Wno-pass-failed")
+                            .arg("-I")
+                            .arg(cpp_dir)
+                            .arg("-c")
+                            .arg(cpp_dir.join(src_name))
+                            .arg("-o")
+                            .arg(&obj_path);
+                        assert!(
+                            hcmd.status().unwrap_or_else(|e| panic!("Failed to invoke hipcc on {src_name}: {e}")).success(),
+                            "hipcc compilation failed for {src_name}"
+                        );
+                        obj_path
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("hipcc thread panicked")).collect()
+        });
+        objs.extend(hip_objs);
     } else {
         // Compile C++20 stubs for DeepSeek CUDA entry points so both non-CUDA builds and
         // HSF_CUDA_STUBS=1 --features cuda link cleanly with zero warnings.
@@ -299,5 +393,11 @@ fn main() {
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rustc-link-lib=cublas");
         println!("cargo:rustc-link-lib=cublasLt");
+    } else if use_rocm {
+        if PathBuf::from("/opt/rocm/lib").exists() {
+            println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+        }
+        println!("cargo:rustc-link-lib=amdhip64");
+        println!("cargo:rustc-link-lib=hipblas");
     }
 }

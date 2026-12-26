@@ -10,6 +10,8 @@ path = "src/main.rs"
 [features]
 # Real CUDA kernels for `helium moe --backend cuda` (Qwen3-MoE GPU runtime).
 cuda = ["helium-moe/cuda", "helium-kernels/cuda"]
+# AMD ROCm / HIP GPU kernels (MI300X, MI250X, RDNA3/4) compiled via hipcc.
+rocm = ["cuda", "helium-moe/rocm", "helium-kernels/rocm"]
 # Apple Silicon Metal GPU kernels (macOS only; no-op on other platforms).
 metal = ["helium-kernels/metal"]
 

@@ -3,8 +3,10 @@
 // shared-memory attributes, and the lm_head GEMMs through cuBLAS (one handle per device). C ABI:
 // helium_moe_ops_api.h. Compiled by build.rs when the `cuda` feature is on (same arch flags as the
 // other CUDA translation units).
-#include <cuda_runtime.h>
+#include "helium_gpu_compat.h"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(HELIUM_USE_ROCM)
 #include <cublas_v2.h>
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>

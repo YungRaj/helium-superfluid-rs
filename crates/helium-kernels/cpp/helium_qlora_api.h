@@ -173,7 +173,7 @@ int32_t hsf_mxfp4_moe_gate_up_geglu_decode(
 /* GPU self-test verifying MXFP4 quantize/dequantize roundtrip and GEMV/GEMM vs FP64 reference. */
 int32_t hsf_mxfp4_selftest(uint64_t seed, float* errs_out);
 
-#if !defined(HELIUM_USE_CUDA) && !defined(__CUDACC__) && !defined(__CUDA__) && defined(__cplusplus)
+#if !defined(HELIUM_USE_CUDA) && !defined(__CUDACC__) && !defined(__CUDA__) && !defined(__HIPCC__) && defined(__cplusplus)
 /* Non-CUDA build stubs (compiled once via helium_kernels.cpp; report 0 = unsupported). */
 inline int32_t hsf_mxfp4_stub_unsupported(void) { return 0; }
 int32_t hsf_mxfp4_quantize(const float*, uint8_t*, uint8_t*, int32_t, int32_t) { return hsf_mxfp4_stub_unsupported(); }

@@ -3,8 +3,10 @@
 // Kernels and host orchestration live in helium_qlora.cuh (also run by the CPU warp simulator,
 // scripts/sim_qlora.sh); the C ABI is declared in helium_qlora_api.h. Compiled by build.rs when the
 // `cuda` feature is on (same arch flags as helium_cuda.cu: sm_80 SASS + compute_80/compute_75 PTX).
-#include <cuda_runtime.h>
+#include "helium_gpu_compat.h"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(HELIUM_USE_ROCM)
 #include <cublas_v2.h>
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>

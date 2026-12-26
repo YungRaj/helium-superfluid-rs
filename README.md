@@ -1,8 +1,8 @@
 # Helium Superfluid (`hsf`)
 
-**A zero-Python, zero-external-crate, pure Rust + C++20/CUDA single-binary LLM engine.**
+**A zero-Python, zero-external-crate, pure Rust + C++20/CUDA/ROCm single-binary LLM engine.**
 
-Train foundational models from scratch, specialize open-weight dense and MoE models (**7B–235B+**) into domain experts with continual pretraining (CPT), QLoRA SFT, preference alignment (DPO), multi-turn verifiable RL (GRPO), and hybrid RAG, quantize and run **GGUF / NF4 / MXFP4 / FP8** models on NVIDIA GPUs or Apple Silicon, and serve OpenAI-compatible APIs or autonomous coding agents — built entirely on `std`, C++20, CUDA/cuBLAS/cuBLASLt, Apple Metal/Accelerate, and Google TPU PJRT.
+Train foundational models from scratch, specialize open-weight dense and MoE models (**7B–235B+**) into domain experts with continual pretraining (CPT), QLoRA SFT, preference alignment (DPO), multi-turn verifiable RL (GRPO), and hybrid RAG, quantize and run **GGUF / NF4 / MXFP4 / FP8** models on NVIDIA GPUs, AMD ROCm GPUs, or Apple Silicon, and serve OpenAI-compatible APIs or autonomous coding agents — built entirely on `std`, C++20, CUDA/cuBLAS/cuBLASLt, AMD ROCm/HIP/hipBLAS, Apple Metal/Accelerate, and Google TPU PJRT.
 
 > **339/339 tests passing** (CUDA) · **338/338** (macOS) · **0 warnings** · **0 Python files** · **0 third-party Rust crates**
 
@@ -66,6 +66,10 @@ cargo test --workspace --release
 
 # Linux NVIDIA CUDA (auto-detects host sm_80 / sm_89 / sm_90 / sm_120 native SASS)
 cargo build --release --no-default-features --features cuda -p helium-cli
+
+# Linux AMD ROCm / HIP (auto-detects host gfx942 MI300X / gfx950 MI350X / gfx90a / gfx1100 via rocm_agent_enumerator; override with HSF_ROCM_ARCH=gfx942)
+cargo build --release --no-default-features --features rocm -p helium-cli
+# Use --backend rocm (or --backend hip / --backend amd) with any `helium moe` subcommand
 
 # Pull and run a HuggingFace Q4_K_M GGUF locally in two commands
 ./target/release/helium pull Qwen/Qwen2.5-0.5B-Instruct-GGUF --auto

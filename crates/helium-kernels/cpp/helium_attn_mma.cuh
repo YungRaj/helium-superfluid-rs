@@ -35,6 +35,46 @@ __device__ __forceinline__ void mma_bf16_16816(float (&c)[4], const uint32_t (&a
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__HIP_PLATFORM_AMD__)
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    auto bf2f = [](uint16_t u) -> float {
+        return __uint_as_float(static_cast<uint32_t>(u) << 16);
+    };
+    for (int kt = 0; kt < 4; ++kt) {
+        const int src_a = g * 4 + kt;
+        const uint32_t a0 = __shfl_sync(0xffffffffu, a[0], src_a);
+        const uint32_t a1 = __shfl_sync(0xffffffffu, a[1], src_a);
+        const uint32_t a2 = __shfl_sync(0xffffffffu, a[2], src_a);
+        const uint32_t a3 = __shfl_sync(0xffffffffu, a[3], src_a);
+        const float ar0k0 = bf2f(static_cast<uint16_t>(a0 & 0xffffu));
+        const float ar0k1 = bf2f(static_cast<uint16_t>(a0 >> 16));
+        const float ar1k0 = bf2f(static_cast<uint16_t>(a1 & 0xffffu));
+        const float ar1k1 = bf2f(static_cast<uint16_t>(a1 >> 16));
+        const float ar0k8 = bf2f(static_cast<uint16_t>(a2 & 0xffffu));
+        const float ar0k9 = bf2f(static_cast<uint16_t>(a2 >> 16));
+        const float ar1k8 = bf2f(static_cast<uint16_t>(a3 & 0xffffu));
+        const float ar1k9 = bf2f(static_cast<uint16_t>(a3 >> 16));
+        const int src_b0 = (2 * t) * 4 + kt;
+        const int src_b1 = (2 * t + 1) * 4 + kt;
+        const uint32_t bn0_0 = __shfl_sync(0xffffffffu, b0, src_b0);
+        const uint32_t bn0_1 = __shfl_sync(0xffffffffu, b1, src_b0);
+        const uint32_t bn1_0 = __shfl_sync(0xffffffffu, b0, src_b1);
+        const uint32_t bn1_1 = __shfl_sync(0xffffffffu, b1, src_b1);
+        const float bn0k0 = bf2f(static_cast<uint16_t>(bn0_0 & 0xffffu));
+        const float bn0k1 = bf2f(static_cast<uint16_t>(bn0_0 >> 16));
+        const float bn0k8 = bf2f(static_cast<uint16_t>(bn0_1 & 0xffffu));
+        const float bn0k9 = bf2f(static_cast<uint16_t>(bn0_1 >> 16));
+        const float bn1k0 = bf2f(static_cast<uint16_t>(bn1_0 & 0xffffu));
+        const float bn1k1 = bf2f(static_cast<uint16_t>(bn1_0 >> 16));
+        const float bn1k8 = bf2f(static_cast<uint16_t>(bn1_1 & 0xffffu));
+        const float bn1k9 = bf2f(static_cast<uint16_t>(bn1_1 >> 16));
+        c[0] += ar0k0 * bn0k0 + ar0k1 * bn0k1 + ar0k8 * bn0k8 + ar0k9 * bn0k9;
+        c[1] += ar0k0 * bn1k0 + ar0k1 * bn1k1 + ar0k8 * bn1k8 + ar0k9 * bn1k9;
+        c[2] += ar1k0 * bn0k0 + ar1k1 * bn0k1 + ar1k8 * bn0k8 + ar1k9 * bn0k9;
+        c[3] += ar1k0 * bn1k0 + ar1k1 * bn1k1 + ar1k8 * bn1k8 + ar1k9 * bn1k9;
+    }
 #else
     // Never launched below sm_80 (the host checks the device compute capability first).
     (void)c; (void)a; (void)b0; (void)b1;

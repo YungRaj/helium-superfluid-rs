@@ -391,7 +391,11 @@ int32_t hsf_get_backend(void) {
 const char* hsf_backend_name(void) {
     switch (g_backend.load(std::memory_order_relaxed)) {
         case 1: return hsf_metal_available() ? "Apple Metal GPU" : "CPU (Metal unavailable)";
+#if defined(HELIUM_USE_ROCM)
+        case 2: return hsf_cuda_available() ? "AMD ROCm / HIP + hipBLAS" : "CPU (ROCm unavailable)";
+#else
         case 2: return hsf_cuda_available() ? "Nvidia CUDA + cuBLAS" : "CPU (CUDA unavailable)";
+#endif
         case 3: return hsf_tpu_available() ? "Google TPU (PJRT)" : "CPU (TPU unavailable)";
         default:
 #if defined(HELIUM_USE_ACCELERATE)

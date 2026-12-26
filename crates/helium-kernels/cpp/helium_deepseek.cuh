@@ -1,7 +1,7 @@
 // Native CUDA kernels for DeepSeek-V3 (MLA) and DeepSeek-V4 (mHC Sinkhorn-Knopp,
 // sqrtsoftplus + tid2eid hash-routing MoE, CSA + Lightning Indexer sparse causal attention).
 #pragma once
-#include <cuda_runtime.h>
+#include "helium_gpu_compat.h"
 #include <math.h>
 #include <stdint.h>
 

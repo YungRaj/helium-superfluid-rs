@@ -1175,6 +1175,351 @@ impl<B: Backend> GpuQwen3Moe<B> {
     }
 }
 
+/// One token emitted by a [`ContinuousBatchSession`] iteration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContinuousEvent {
+    pub handle: usize,
+    pub token: i32,
+    pub logprob: f32,
+    pub finished: bool,
+}
+
+struct ContinuousSeq {
+    handle: usize,
+    seq_id: usize,
+    stream: i32,
+    prompt: Vec<i32>,
+    prefill_off: usize,
+    hist: Vec<i32>,
+    produced: usize,
+    max_new: usize,
+    sampler: SamplerConfig,
+    seed: u64,
+    stop: Vec<i32>,
+    step: i32,
+}
+
+/// Persistent iteration-level continuous-batching scheduler owning a live [`KvPageTable`].
+///
+/// Keeps KV pages resident across SSE streaming chunks, interleaves chunked prefills of newly
+/// admitted requests with CUDA/HIP-Graph batched decode iterations, restores prefix-cache hits
+/// on admission, and immediately reclaims KV pages upon completion or client cancellation.
+pub struct ContinuousBatchSession {
+    table: KvPageTable,
+    max_seqs: usize,
+    max_seq_len: usize,
+    prefill_chunk_tokens: usize,
+    next_handle: usize,
+    seqs: Vec<ContinuousSeq>,
+}
+
+impl ContinuousBatchSession {
+    pub fn active_count(&self) -> usize {
+        self.seqs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seqs.is_empty()
+    }
+
+    pub fn free_pages(&self) -> usize {
+        self.table.free_pages()
+    }
+
+    pub fn num_pages(&self) -> usize {
+        self.table.num_pages()
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.table.page_size()
+    }
+
+    pub fn max_seqs(&self) -> usize {
+        self.max_seqs
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+}
+
+fn continuous_sampler_eq(a: &SamplerConfig, b: &SamplerConfig) -> bool {
+    a.temperature.to_bits() == b.temperature.to_bits()
+        && a.top_k == b.top_k
+        && a.top_p.to_bits() == b.top_p.to_bits()
+        && a.min_p.to_bits() == b.min_p.to_bits()
+        && a.repetition_penalty.to_bits() == b.repetition_penalty.to_bits()
+}
+
+impl<B: Backend> GpuQwen3Moe<B> {
+    /// Start a persistent iteration-level continuous-batching session backed by a live paged KV pool.
+    pub fn start_continuous_session(
+        &mut self,
+        max_seqs: usize,
+        max_seq_len: usize,
+        prefill_chunk_tokens: usize,
+    ) -> BResult<ContinuousBatchSession> {
+        let max_seqs = max_seqs.max(1);
+        let max_seq_len = max_seq_len.max(2);
+        if let Err(e) = self.gen_ensure(max_seqs, max_seq_len) {
+            if !self.drop_caches() {
+                return Err(e);
+            }
+            self.gen_ensure(max_seqs, max_seq_len)?;
+        }
+        let (np, ps) = {
+            let g = self.genst.as_ref().unwrap();
+            (g.num_pages, g.opts.page_size)
+        };
+        let cap = self.geo.max_tokens().max(1);
+        let chunk = if prefill_chunk_tokens == 0 { cap } else { prefill_chunk_tokens.min(cap) };
+        Ok(ContinuousBatchSession {
+            table: KvPageTable::new(np, ps)?,
+            max_seqs,
+            max_seq_len,
+            prefill_chunk_tokens: chunk,
+            next_handle: 1,
+            seqs: Vec::with_capacity(max_seqs),
+        })
+    }
+
+    /// Whether `sess` currently has both a sequence slot and enough free KV pages to admit a request.
+    pub fn continuous_can_admit(&self, sess: &ContinuousBatchSession, prompt_len: usize, max_new: usize) -> bool {
+        if sess.seqs.len() >= sess.max_seqs {
+            return false;
+        }
+        let ps = sess.table.page_size().max(1);
+        let need_tokens = prompt_len.saturating_add(max_new.min(ps)).min(sess.max_seq_len);
+        let need_pages = need_tokens.div_ceil(ps);
+        sess.table.free_pages() >= need_pages
+    }
+
+    /// Admit a new request into the live continuous-batching session, restoring any prefix-cache hit.
+    pub fn continuous_admit(
+        &mut self,
+        sess: &mut ContinuousBatchSession,
+        prompt: Vec<i32>,
+        max_new: usize,
+        sampler: SamplerConfig,
+        seed: u64,
+        stop: Vec<i32>,
+    ) -> BResult<usize> {
+        self.check_prompt(&prompt)?;
+        if sess.seqs.len() >= sess.max_seqs {
+            return Err("continuous_admit: session at max_seqs capacity".into());
+        }
+        let seq_id = sess.table.add_seq();
+        let mut prefill_off = 0usize;
+        if self.genst.as_ref().is_some_and(|g| g.prefix_cache.is_enabled()) {
+            let lora_on = self.lora_enabled;
+            let adapter_id = self.active_adapter_id();
+            let step = self.adam_step;
+            let g = self.genst.as_mut().unwrap();
+            let ps = g.opts.page_size;
+            let dtype = g.opts.kv_dtype();
+            let toks_u32: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+            if let Some((snap, matched_len)) = g.prefix_cache.longest_prefix_match_compat(&toks_u32, ps, dtype, lora_on, adapter_id, step) {
+                if Self::restore_prefix_pages(&self.be, &self.parts, &g.parts, &mut sess.table, seq_id, snap, matched_len).is_ok() {
+                    prefill_off = matched_len;
+                }
+            }
+        }
+        let handle = sess.next_handle;
+        sess.next_handle = sess.next_handle.wrapping_add(1).max(1);
+        let stream = (handle.wrapping_sub(1) & 0x7fff_ffff) as i32;
+        sess.seqs.push(ContinuousSeq {
+            handle,
+            seq_id,
+            stream,
+            hist: prompt.clone(),
+            prompt,
+            prefill_off,
+            produced: 0,
+            max_new,
+            sampler,
+            seed,
+            stop,
+            step: 1,
+        });
+        Ok(handle)
+    }
+
+    /// Retire a sequence (on completion or client disconnect), optionally snapshotting its prefix into
+    /// the LRU prefix cache and immediately reclaiming its KV pages.
+    pub fn continuous_retire(&mut self, sess: &mut ContinuousBatchSession, handle: usize, snapshot_prefix: bool) -> BResult {
+        let Some(pos) = sess.seqs.iter().position(|s| s.handle == handle) else {
+            return Ok(());
+        };
+        let seq = sess.seqs.remove(pos);
+        if snapshot_prefix {
+            if let Some(min_p) = self.genst.as_ref().filter(|g| g.prefix_cache.is_enabled()).map(|g| g.prefix_cache.min_prefix_tokens()) {
+                let kv_len = seq.hist.len().saturating_sub(1).min(sess.table.len(seq.seq_id).unwrap_or(0));
+                if kv_len >= min_p {
+                    self.be.sync()?;
+                    let toks_u32: Vec<u32> = seq.hist[..kv_len].iter().map(|&t| t as u32).collect();
+                    if let Ok(snap) = self.snapshot_prefix(&sess.table, seq.seq_id, &toks_u32) {
+                        self.genst.as_mut().unwrap().prefix_cache.insert(snap);
+                    }
+                }
+            }
+        }
+        sess.table.free_seq(seq.seq_id)
+    }
+
+    /// Run one iteration of continuous batching:
+    /// 1. Advance prefilling sequences by up to `prefill_chunk_tokens` total tokens (chunked prefill).
+    ///    Any sequence finishing prefill samples its first token immediately.
+    /// 2. Run one batched decode iteration (with CUDA/HIP Graph replay) across all sequences that
+    ///    were already in decode before this tick.
+    /// 3. Immediately retire finished sequences (snapshotting prefix cache + freeing KV pages).
+    pub fn continuous_step(&mut self, sess: &mut ContinuousBatchSession) -> BResult<Vec<ContinuousEvent>> {
+        let mut events = Vec::new();
+        let mut to_retire: Vec<usize> = Vec::new();
+
+        // Snapshot which handles are ALREADY in decode before Phase A so each sequence emits at most
+        // 1 token per `continuous_step` call.
+        let decode_handles: Vec<usize> = sess
+            .seqs
+            .iter()
+            .filter(|s| s.prefill_off >= s.prompt.len() && s.produced < s.max_new)
+            .map(|s| s.handle)
+            .collect();
+
+        // ---- Phase A: Chunked prefill (bounded by `prefill_chunk_tokens`) ----
+        let budget = sess.prefill_chunk_tokens.min(self.geo.max_tokens()).max(1);
+        let (mut p_ids, mut p_qls, mut p_toks, mut p_done): (Vec<usize>, Vec<usize>, Vec<i32>, Vec<(usize, usize)>) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (si, s) in sess.seqs.iter_mut().enumerate() {
+            if s.prefill_off >= s.prompt.len() {
+                continue;
+            }
+            let rem = s.prompt.len() - s.prefill_off;
+            let take = rem.min(budget.saturating_sub(p_toks.len()));
+            if take == 0 {
+                break;
+            }
+            sess.table.grow(s.seq_id, s.prefill_off + take)?;
+            p_ids.push(s.seq_id);
+            p_qls.push(take);
+            p_toks.extend_from_slice(&s.prompt[s.prefill_off..s.prefill_off + take]);
+            s.prefill_off += take;
+            if s.prefill_off == s.prompt.len() {
+                p_done.push((si, p_toks.len() - 1));
+            }
+        }
+        if !p_ids.is_empty() {
+            self.gen_forward(&sess.table, &p_ids, &p_toks, Some(&p_qls))?;
+            if !p_done.is_empty() {
+                // Group newly completed prefills by compatible sampler (+ seed if stochastic)
+                let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+                for &(si, row) in &p_done {
+                    let s = &sess.seqs[si];
+                    if let Some(g) = groups.iter_mut().find(|g| {
+                        let r0 = &sess.seqs[g[0].0];
+                        continuous_sampler_eq(&r0.sampler, &s.sampler)
+                            && (r0.sampler.temperature <= 0.0 || r0.seed == s.seed)
+                    }) {
+                        g.push((si, row));
+                    } else {
+                        groups.push(vec![(si, row)]);
+                    }
+                }
+                for group in groups {
+                    let s0 = &sess.seqs[group[0].0];
+                    let sp = sargs(&s0.sampler, s0.seed);
+                    let rows: Vec<usize> = group.iter().map(|&(_, r)| r).collect();
+                    let meta: Vec<(i32, i32, &[i32])> = group
+                        .iter()
+                        .map(|&(si, _)| {
+                            let s = &sess.seqs[si];
+                            (s.stream, 0, s.hist.as_slice())
+                        })
+                        .collect();
+                    let (toks, lps) = self.gen_sample(&rows, &meta, &sp, p_toks.len())?;
+                    for (k, &(si, _)) in group.iter().enumerate() {
+                        let s = &mut sess.seqs[si];
+                        let tok = toks[k];
+                        let lp = lps[k];
+                        s.hist.push(tok);
+                        s.produced += 1;
+                        let finished = s.stop.contains(&tok) || s.produced >= s.max_new || s.hist.len() >= sess.max_seq_len;
+                        events.push(ContinuousEvent { handle: s.handle, token: tok, logprob: lp, finished });
+                        if finished {
+                            to_retire.push(s.handle);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Phase B: Iteration-level batched decode (CUDA/HIP Graph accelerated) ----
+        if !decode_handles.is_empty() {
+            let decode_indices: Vec<usize> = decode_handles
+                .iter()
+                .filter_map(|&h| sess.seqs.iter().position(|s| s.handle == h))
+                .collect();
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for si in decode_indices {
+                let s = &sess.seqs[si];
+                if let Some(g) = groups.iter_mut().find(|g| {
+                    let r0 = &sess.seqs[g[0]];
+                    continuous_sampler_eq(&r0.sampler, &s.sampler)
+                        && (r0.sampler.temperature <= 0.0 || r0.seed == s.seed)
+                }) {
+                    g.push(si);
+                } else {
+                    groups.push(vec![si]);
+                }
+            }
+            for group in groups {
+                let mut ids = Vec::with_capacity(group.len());
+                let mut toks = Vec::with_capacity(group.len());
+                let mut streams = Vec::with_capacity(group.len());
+                let mut steps = Vec::with_capacity(group.len());
+                let mut active_group = Vec::with_capacity(group.len());
+                for &si in &group {
+                    let s = &sess.seqs[si];
+                    let cur_len = sess.table.len(s.seq_id)?;
+                    if cur_len >= sess.max_seq_len || sess.table.grow(s.seq_id, cur_len + 1).is_err() {
+                        to_retire.push(s.handle);
+                        continue;
+                    }
+                    ids.push(s.seq_id);
+                    toks.push(*s.hist.last().unwrap());
+                    streams.push(s.stream);
+                    steps.push(s.step);
+                    active_group.push(si);
+                }
+                if ids.is_empty() {
+                    continue;
+                }
+                let s0 = &sess.seqs[active_group[0]];
+                let sp = sargs(&s0.sampler, s0.seed);
+                let hists: Vec<&[i32]> = active_group.iter().map(|&si| sess.seqs[si].hist.as_slice()).collect();
+                let (out_toks, out_lps) = self.decode_step(&sess.table, &ids, &toks, &streams, &steps, &hists, &sp)?;
+                for (k, &si) in active_group.iter().enumerate() {
+                    let s = &mut sess.seqs[si];
+                    let tok = out_toks[k];
+                    let lp = out_lps[k];
+                    s.hist.push(tok);
+                    s.produced += 1;
+                    s.step += 1;
+                    let finished = s.stop.contains(&tok) || s.produced >= s.max_new || s.hist.len() >= sess.max_seq_len;
+                    events.push(ContinuousEvent { handle: s.handle, token: tok, logprob: lp, finished });
+                    if finished {
+                        to_retire.push(s.handle);
+                    }
+                }
+            }
+        }
+
+        for h in to_retire {
+            self.continuous_retire(sess, h, true)?;
+        }
+        Ok(events)
+    }
+}
+
 #[cfg(test)]
 mod graph_path_tests {
     use super::FORCE_LAG;
@@ -1489,5 +1834,82 @@ mod graph_path_tests {
         assert!(saved4 >= prompt1.len() as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuous_batching_chunked_prefill_staggered_admit_and_page_reclaim() {
+        let w = gpu_tiny_weights(0, 73).unwrap();
+        let lora = test_lora(&w.config, 74);
+        let opts = GpuOptions { devices: vec![0], split: None, max_batch: 4, max_seq: 48, lm_chunk: 4, capacities: None, micro_batches: 1 };
+        let mut g = GpuQwen3Moe::with_backend(HostBackend::new(1), &w, &lora, &opts).unwrap();
+        g.set_gen_options(GenOptions { page_size: 4, kv_f32: true, ..Default::default() }).unwrap();
+        g.set_prefix_cache_config(8 * 1024 * 1024, 16, 4);
+        let greedy = helium_core::SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+
+        let p0: Vec<i32> = (0..6).map(|i| ((i * 19 + 5) % 384) as i32).collect();
+        let p1: Vec<i32> = (0..15).map(|i| ((i * 23 + 11) % 384) as i32).collect();
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&[7, 13, 29]);
+
+        // Reference outputs from standalone generate_batch (disable prefix cache momentarily for clean baseline)
+        let ref0 = g.generate_batch(std::slice::from_ref(&p0), 10, &greedy, 1, &[]).unwrap().remove(0);
+        let ref1 = g.generate_batch(std::slice::from_ref(&p1), 6, &greedy, 2, &[]).unwrap().remove(0);
+        let ref2 = g.generate_batch(std::slice::from_ref(&p2), 5, &greedy, 3, &[]).unwrap().remove(0);
+        g.clear_prefix_cache();
+
+        // Start a continuous session with small prefill_chunk_tokens = 4 so p1 (15 tokens) requires
+        // 4 interleaved chunked-prefill iterations while p0 keeps decoding 1 token per tick!
+        let mut sess = g.start_continuous_session(4, 48, 4).unwrap();
+        let total_pages = sess.num_pages();
+        assert_eq!(sess.free_pages(), total_pages);
+
+        let h0 = g.continuous_admit(&mut sess, p0.clone(), 10, greedy.clone(), 1, vec![]).unwrap();
+        let mut out0 = Vec::new();
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        let mut h1: Option<usize> = None;
+        let mut h2: Option<usize> = None;
+        let mut ticks = 0usize;
+        let mut p0_emitted_during_p1_prefill = 0usize;
+
+        while !sess.is_empty() || h1.is_none() || h2.is_none() {
+            ticks += 1;
+            assert!(ticks < 64, "continuous batch session did not terminate");
+            if ticks == 3 && h1.is_none() {
+                assert!(g.continuous_can_admit(&sess, p1.len(), 6));
+                h1 = Some(g.continuous_admit(&mut sess, p1.clone(), 6, greedy.clone(), 2, vec![]).unwrap());
+            }
+            let p1_prefilling = h1.is_some() && out1.is_empty();
+            let evs = g.continuous_step(&mut sess).unwrap();
+            for ev in evs {
+                if ev.handle == h0 {
+                    if p1_prefilling {
+                        p0_emitted_during_p1_prefill += 1;
+                    }
+                    out0.push(ev.token);
+                } else if Some(ev.handle) == h1 {
+                    out1.push(ev.token);
+                } else if Some(ev.handle) == h2 {
+                    out2.push(ev.token);
+                }
+            }
+            // Once h1 finishes, admit h2 (which shares p1 as prefix -> must hit prefix cache!)
+            if h2.is_none() && out1.len() == 6 {
+                h2 = Some(g.continuous_admit(&mut sess, p2.clone(), 5, greedy.clone(), 3, vec![]).unwrap());
+            }
+        }
+
+        assert!(p0_emitted_during_p1_prefill >= 2, "p0 must keep decoding while p1 chunk-prefills (got {p0_emitted_during_p1_prefill})");
+        assert_eq!(out0, ref0.tokens, "seq 0 continuous output must match generate_batch bit-exactly");
+        assert_eq!(out1, ref1.tokens, "seq 1 continuous output must match generate_batch bit-exactly");
+        assert_eq!(out2, ref2.tokens, "seq 2 continuous output (prefix-cached) must match generate_batch bit-exactly");
+        assert_eq!(sess.free_pages(), total_pages, "all KV pages must be reclaimed after retirement");
+
+        // Verify immediate page reclamation on early client disconnect/cancellation
+        let hc = g.continuous_admit(&mut sess, p1.clone(), 8, greedy.clone(), 4, vec![]).unwrap();
+        let _ = g.continuous_step(&mut sess).unwrap();
+        assert!(sess.free_pages() < total_pages);
+        g.continuous_retire(&mut sess, hc, false).unwrap();
+        assert_eq!(sess.free_pages(), total_pages, "cancelled sequence must immediately reclaim KV pages");
     }
 }

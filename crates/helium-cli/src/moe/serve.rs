@@ -85,14 +85,6 @@ impl ActiveJob {
     }
 }
 
-fn sampler_eq(a: &SamplerConfig, b: &SamplerConfig) -> bool {
-    a.temperature.to_bits() == b.temperature.to_bits()
-        && a.top_k == b.top_k
-        && a.top_p.to_bits() == b.top_p.to_bits()
-        && a.min_p.to_bits() == b.min_p.to_bits()
-        && a.repetition_penalty.to_bits() == b.repetition_penalty.to_bits()
-}
-
 /// Validate a queued job before admitting it to the active batch so a bad or oversized prompt
 /// returns an error cleanly without failing the rest of the batch.
 fn admit_job<B: Backend>(eng: &Engine<B>, job: Job) -> Option<ActiveJob> {
@@ -230,6 +222,12 @@ pub fn worker_loop_with_stats<B: Backend>(
 }
 
 /// Worker loop with optional shared prefix-cache counters and default-adapter preservation.
+///
+/// Uses true iteration-level continuous batching + chunked prefill ([`helium_moe::gpu::ContinuousBatchSession`])
+/// for unconstrained non-speculative requests: KV pages remain resident across SSE streaming chunks,
+/// newly arriving requests are admitted mid-decode on the very next iteration, long prompts are
+/// chunk-prefilled so active decode streams never stall, and finished/cancelled requests reclaim
+/// KV pages immediately.
 pub fn worker_loop_with_options<B: Backend>(
     eng: &mut Engine<B>,
     jobs: Receiver<Job>,
@@ -237,35 +235,50 @@ pub fn worker_loop_with_options<B: Backend>(
     stats: Option<&PrefixCacheCounters>,
     has_default_adapter: bool,
 ) {
+    struct CbJob {
+        events: Sender<Ev>,
+        pending_toks: Vec<i32>,
+    }
+
     let default_lora = if has_default_adapter && !eng.model.registered_adapters().is_empty() {
         eng.model.lora().ok()
     } else {
         None
     };
     let max_batch = eng.max_batch.max(1);
-    let mut active: Vec<ActiveJob> = Vec::with_capacity(max_batch);
+    let prefill_chunk = std::env::var("HSF_PREFILL_CHUNK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(512);
+
+    let mut pending: std::collections::VecDeque<ActiveJob> = std::collections::VecDeque::new();
+    let mut sess: Option<helium_moe::gpu::ContinuousBatchSession> = None;
+    let mut cb_jobs: std::collections::HashMap<usize, CbJob> = std::collections::HashMap::new();
+    let mut cb_adapter: Option<Option<String>> = None;
     let mut disconnected = false;
 
     loop {
-        // Block for the first request when idle.
-        while active.is_empty() {
+        // Block for the first request when completely idle.
+        while pending.is_empty() && cb_jobs.is_empty() {
             match jobs.recv() {
                 Ok(job) => {
                     if let Some(aj) = admit_job(eng, job) {
-                        active.push(aj);
+                        pending.push_back(aj);
                     }
                 }
                 Err(_) => return,
             }
         }
 
-        // Immediately drain up to `max_batch - active.len()` additional ready requests (non-speculative only).
-        if eng.draft.is_none() && !disconnected {
-            while active.len() < max_batch {
+        // Non-blocking drain of newly arrived requests on every single iteration so incoming
+        // requests join active decode batches immediately (iteration-level continuous batching).
+        if !disconnected {
+            while pending.len() + cb_jobs.len() < max_batch.saturating_mul(4).max(8) {
                 match jobs.try_recv() {
                     Ok(job) => {
                         if let Some(aj) = admit_job(eng, job) {
-                            active.push(aj);
+                            pending.push_back(aj);
                         }
                     }
                     Err(TryRecvError::Empty) => break,
@@ -277,36 +290,33 @@ pub fn worker_loop_with_options<B: Backend>(
             }
         }
 
-        // Constrained JSON jobs run individually through logits masking + JsonConstraint
-        if let Some(cidx) = active.iter().position(|j| !matches!(j.response_format, ResponseFormat::Text)) {
-            let mut job = active.remove(cidx);
-            if let Err(e) = apply_job_adapter(eng, job.adapter.as_deref(), default_lora.as_ref()) {
-                let _ = job.events.send(Ev::Err(e));
-                continue;
-            }
-            run_constrained_job(eng, &mut job);
-            continue;
-        }
-
-        // Single-request path (zero extra latency; also used when speculative decoding is active).
-        if active.len() == 1 || eng.draft.is_some() {
-            let mut keep = true;
-            {
-                let job = &mut active[0];
+        // If no continuous-batch sequences are live, handle any constrained JSON or speculative job first.
+        if cb_jobs.is_empty() {
+            if let Some(cidx) = pending.iter().position(|j| !matches!(j.response_format, ResponseFormat::Text)) {
+                let mut job = pending.remove(cidx).unwrap();
+                sess = None;
+                cb_adapter = None;
                 if let Err(e) = apply_job_adapter(eng, job.adapter.as_deref(), default_lora.as_ref()) {
                     let _ = job.events.send(Ev::Err(e));
-                    keep = false;
-                } else {
+                    continue;
+                }
+                run_constrained_job(eng, &mut job);
+                continue;
+            }
+            if eng.draft.is_some() {
+                let mut job = pending.pop_front().unwrap();
+                sess = None;
+                cb_adapter = None;
+                if let Err(e) = apply_job_adapter(eng, job.adapter.as_deref(), default_lora.as_ref()) {
+                    let _ = job.events.send(Ev::Err(e));
+                    continue;
+                }
+                let mut keep = true;
+                while keep && job.left() > 0 {
                     let left = job.left();
                     let n = if stream_chunk == 0 { left } else { stream_chunk.min(left) };
                     let seed = job.seed.wrapping_add(job.iter.wrapping_mul(0x9E37_79B9));
-                    let res = if eng.draft.is_some() {
-                        eng.generate_speculative(&job.ctx, n, &job.sampler, seed).map(|(g, _)| g)
-                    } else {
-                        let out = eng.generate(std::slice::from_ref(&job.ctx), n, &job.sampler, seed).map(|mut v| v.remove(0));
-                        sync_prefix_stats(eng, stats);
-                        out
-                    };
+                    let res = eng.generate_speculative(&job.ctx, n, &job.sampler, seed).map(|(g, _)| g);
                     job.iter += 1;
                     match res {
                         Ok(g) => {
@@ -314,7 +324,7 @@ pub fn worker_loop_with_options<B: Backend>(
                             job.ctx.extend_from_slice(&g.tokens);
                             let done = g.finished || job.produced >= job.max_new || g.tokens.is_empty();
                             if job.events.send(Ev::Toks(g.tokens)).is_err() {
-                                keep = false; // client went away
+                                keep = false;
                             } else if done {
                                 let _ = job.events.send(Ev::Done { finished: g.finished });
                                 keep = false;
@@ -326,104 +336,147 @@ pub fn worker_loop_with_options<B: Backend>(
                         }
                     }
                 }
+                continue;
             }
-            if !keep {
-                active.remove(0);
+        }
+
+        // Admit compatible unconstrained Text jobs into the live ContinuousBatchSession.
+        let mut idx = 0usize;
+        while idx < pending.len() {
+            if !matches!(pending[idx].response_format, ResponseFormat::Text) {
+                idx += 1;
+                continue;
             }
+            // Never mix different LoRA adapters in the same active continuous batch.
+            if let Some(ref active_adp) = cb_adapter {
+                if !cb_jobs.is_empty() && &pending[idx].adapter != active_adp {
+                    idx += 1;
+                    continue;
+                }
+            }
+            let need_len = pending[idx].ctx.len().saturating_add(pending[idx].max_new);
+            let want_max_seq = need_len.max(eng.max_seq).min(eng.cfg.max_position_embeddings);
+            if cb_jobs.is_empty() {
+                let target_adp = pending[idx].adapter.clone();
+                if let Err(e) = apply_job_adapter(eng, target_adp.as_deref(), default_lora.as_ref()) {
+                    let bad = pending.remove(idx).unwrap();
+                    let _ = bad.events.send(Ev::Err(e));
+                    continue;
+                }
+                cb_adapter = Some(target_adp);
+                let need_new_sess = sess
+                    .as_ref()
+                    .map(|s| s.max_seq_len() < want_max_seq || s.max_seqs() < max_batch)
+                    .unwrap_or(true);
+                if need_new_sess {
+                    match eng.model.start_continuous_session(max_batch, want_max_seq, prefill_chunk) {
+                        Ok(s) => sess = Some(s),
+                        Err(e) => {
+                            let bad = pending.remove(idx).unwrap();
+                            let _ = bad.events.send(Ev::Err(e));
+                            continue;
+                        }
+                    }
+                }
+            }
+            let can_admit = sess
+                .as_ref()
+                .is_some_and(|s| eng.model.continuous_can_admit(s, pending[idx].ctx.len(), pending[idx].max_new));
+            if !can_admit {
+                if cb_jobs.is_empty() {
+                    // Single request doesn't fit even on an empty session — fail it cleanly instead of spinning.
+                    let bad = pending.remove(idx).unwrap();
+                    let _ = bad.events.send(Ev::Err(format!(
+                        "request ({} prompt + {} max_new tokens) exceeds KV cache capacity",
+                        bad.ctx.len(),
+                        bad.max_new
+                    )));
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            let job = pending.remove(idx).unwrap();
+            let s = sess.as_mut().unwrap();
+            match eng.model.continuous_admit(s, job.ctx, job.max_new, job.sampler, job.seed, eng.stops.clone()) {
+                Ok(handle) => {
+                    sync_prefix_stats(eng, stats);
+                    cb_jobs.insert(handle, CbJob { events: job.events, pending_toks: Vec::new() });
+                }
+                Err(e) => {
+                    let _ = job.events.send(Ev::Err(e));
+                }
+            }
+        }
+
+        if cb_jobs.is_empty() {
             continue;
         }
 
-        // Batched path (`active.len() >= 2`, non-speculative):
-        // Group active requests by BOTH adapter target and compatible `SamplerConfig` so concurrent
-        // requests targeting different adapters never mix LoRA weights in the same batch.
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for (idx, job) in active.iter().enumerate() {
-            if let Some(g) = groups
-                .iter_mut()
-                .find(|g| active[g[0]].adapter == job.adapter && sampler_eq(&active[g[0]].sampler, &job.sampler))
-            {
-                g.push(idx);
-            } else {
-                groups.push(vec![idx]);
-            }
-        }
-
-        let mut keep = vec![true; active.len()];
-        for group in groups {
-            let group_adapter = active[group[0]].adapter.clone();
-            if let Err(e) = apply_job_adapter(eng, group_adapter.as_deref(), default_lora.as_ref()) {
-                for &i in &group {
-                    let _ = active[i].events.send(Ev::Err(e.clone()));
-                    keep[i] = false;
-                }
-                continue;
-            }
-            let sampler = active[group[0]].sampler.clone();
-            let longest = group.iter().map(|&i| active[i].ctx.len()).max().unwrap_or(0);
-            let ctx_headroom = eng.cfg.max_position_embeddings.saturating_sub(longest).max(1);
-            let batch_n = group
-                .iter()
-                .map(|&i| {
-                    let left = active[i].left();
-                    if stream_chunk == 0 { left } else { stream_chunk.min(left) }
-                })
-                .max()
-                .unwrap_or(0)
-                .min(ctx_headroom);
-            if batch_n == 0 {
-                for &i in &group {
-                    let _ = active[i].events.send(Ev::Done { finished: false });
-                    keep[i] = false;
-                }
-                continue;
-            }
-            let seed = active[group[0]].seed.wrapping_add(active[group[0]].iter.wrapping_mul(0x9E37_79B9));
-            let prompts: Vec<Vec<i32>> = group.iter().map(|&i| active[i].ctx.clone()).collect();
-            let res = eng.generate(&prompts, batch_n, &sampler, seed);
-            sync_prefix_stats(eng, stats);
-            for &i in &group {
-                active[i].iter += 1;
-            }
-            match res {
-                Ok(outs) => {
-                    for (&i, mut g) in group.iter().zip(outs) {
-                        let job = &mut active[i];
-                        let left = job.left();
-                        let truncated = g.tokens.len() > left;
-                        if truncated {
-                            g.tokens.truncate(left);
+        // Run ONE continuous-batching iteration (bounded chunked prefill + CUDA/HIP Graph batched decode).
+        let step_res = {
+            let s = sess.as_mut().unwrap();
+            eng.model.continuous_step(s)
+        };
+        sync_prefix_stats(eng, stats);
+        match step_res {
+            Ok(events) => {
+                for ev in events {
+                    let mut remove_handle = false;
+                    let mut client_gone = false;
+                    if let Some(cj) = cb_jobs.get_mut(&ev.handle) {
+                        cj.pending_toks.push(ev.token);
+                        let should_flush = ev.finished || (stream_chunk > 0 && cj.pending_toks.len() >= stream_chunk);
+                        if should_flush && !cj.pending_toks.is_empty() {
+                            let toks = std::mem::take(&mut cj.pending_toks);
+                            if cj.events.send(Ev::Toks(toks)).is_err() {
+                                client_gone = true;
+                                remove_handle = true;
+                            }
                         }
-                        let finished = if truncated {
-                            g.tokens.last().is_some_and(|t| eng.stops.contains(t))
-                        } else {
-                            g.finished
-                        };
-                        job.produced += g.tokens.len();
-                        job.ctx.extend_from_slice(&g.tokens);
-                        let done = finished || job.produced >= job.max_new || g.tokens.is_empty();
-                        if job.events.send(Ev::Toks(g.tokens)).is_err() {
-                            keep[i] = false; // client went away
-                        } else if done {
-                            let _ = job.events.send(Ev::Done { finished });
-                            keep[i] = false;
+                        if ev.finished && !client_gone {
+                            let _ = cj.events.send(Ev::Done { finished: eng.stops.contains(&ev.token) });
+                            remove_handle = true;
                         }
                     }
+                    if client_gone {
+                        if let Some(s) = sess.as_mut() {
+                            let _ = eng.model.continuous_retire(s, ev.handle, false);
+                        }
+                    }
+                    if remove_handle {
+                        cb_jobs.remove(&ev.handle);
+                    }
                 }
-                Err(e) => {
-                    for &i in &group {
-                        let _ = active[i].events.send(Ev::Err(e.clone()));
-                        keep[i] = false;
+                // Retire any handle whose session slot ended without emitting a final event (e.g. KV limit).
+                let dead: Vec<usize> = {
+                    let s = sess.as_ref().unwrap();
+                    if s.is_empty() {
+                        cb_jobs.keys().copied().collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for h in dead {
+                    if let Some(mut cj) = cb_jobs.remove(&h) {
+                        if !cj.pending_toks.is_empty() {
+                            let _ = cj.events.send(Ev::Toks(std::mem::take(&mut cj.pending_toks)));
+                        }
+                        let _ = cj.events.send(Ev::Done { finished: false });
                     }
                 }
             }
+            Err(e) => {
+                for (_, cj) in cb_jobs.drain() {
+                    let _ = cj.events.send(Ev::Err(e.clone()));
+                }
+                sess = None;
+                cb_adapter = None;
+            }
         }
-
-        let mut idx = 0;
-        active.retain(|_| {
-            let k = keep[idx];
-            idx += 1;
-            k
-        });
+        if cb_jobs.is_empty() {
+            cb_adapter = None;
+        }
     }
 }
 

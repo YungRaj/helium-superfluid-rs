@@ -393,7 +393,7 @@ pub struct GpuQwen3Moe<B: Backend> {
 
 #[path = "generate.rs"]
 mod generate;
-pub use generate::{GenOptions, GenOut};
+pub use generate::{ContinuousBatchSession, ContinuousEvent, GenOptions, GenOut};
 
 impl<B: Backend> Drop for GpuQwen3Moe<B> {
     fn drop(&mut self) {

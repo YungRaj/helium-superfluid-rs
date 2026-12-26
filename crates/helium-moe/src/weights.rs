@@ -494,11 +494,12 @@ pub(crate) fn check_finite(name: &str, v: &[f32]) -> Result<(), String> {
 pub struct HfSource {
     pub st: StCollection,
     used: BTreeSet<String>,
+    tie_word_embeddings: bool,
 }
 
 impl HfSource {
-    pub fn open(dir: &Path, _cfg: &Qwen3MoeConfig) -> Result<Self, String> {
-        Ok(Self { st: StCollection::open_dir(dir)?, used: BTreeSet::new() })
+    pub fn open(dir: &Path, cfg: &Qwen3MoeConfig) -> Result<Self, String> {
+        Ok(Self { st: StCollection::open_dir(dir)?, used: BTreeSet::new(), tie_word_embeddings: cfg.tie_word_embeddings })
     }
 
     /// Error if the checkpoint contains tensors we did not consume (unsupported features).
@@ -506,7 +507,11 @@ impl HfSource {
         let unused: Vec<&String> = self
             .st
             .names()
-            .filter(|n| !self.used.contains(*n) && !n.ends_with("rotary_emb.inv_freq"))
+            .filter(|n| {
+                !self.used.contains(*n)
+                    && !n.ends_with("rotary_emb.inv_freq")
+                    && !(self.tie_word_embeddings && n.as_str() == "lm_head.weight")
+            })
             .collect();
         if !unused.is_empty() {
             return Err(format!(

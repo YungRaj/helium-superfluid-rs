@@ -134,7 +134,14 @@ pub fn plan_stream(cfg: &Qwen3MoeConfig, weight_map: &BTreeMap<String, String>) 
     for s in &sources {
         used.insert(s.tensor.as_str());
     }
-    let unused: Vec<&String> = weight_map.keys().filter(|k| !used.contains(k.as_str()) && !k.ends_with("rotary_emb.inv_freq")).collect();
+    let unused: Vec<&String> = weight_map
+        .keys()
+        .filter(|k| {
+            !used.contains(k.as_str())
+                && !k.ends_with("rotary_emb.inv_freq")
+                && !(cfg.tie_word_embeddings && k.as_str() == "lm_head.weight")
+        })
+        .collect();
     if !unused.is_empty() {
         return Err(format!(
             "checkpoint contains {} unexpected tensors (unsupported architecture feature?), e.g. {:?}",

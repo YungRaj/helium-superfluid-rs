@@ -10,6 +10,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+/// Saved per-workspace routing state for the GPU-resident MXFP4 MoE path.
+struct Mxfp4MoeCache {
+    tokens: usize,
+    probs: Vec<f32>,
+    sel: Vec<usize>,
+    wts: Vec<f32>,
+    perm_slot: Vec<usize>, // for each permuted row r in 0..P, its original (t * k + j) slot
+    offsets: Vec<usize>,   // [E + 1]
+}
+
 /// Real GPU backend. Not `Send`: CUDA's current device is per host thread, so keep a backend (and the
 /// trainer owning it) on one thread.
 pub struct CudaBackend {
@@ -17,6 +27,7 @@ pub struct CudaBackend {
     /// `HSF_PROF=1`: synchronize after every op and accumulate wall time per op (printed on drop).
     prof: Option<RefCell<HashMap<&'static str, (f64, u64)>>>,
     allocs: RefCell<HashMap<u64, usize>>,
+    mxfp4_moe: RefCell<HashMap<DPtr, Mxfp4MoeCache>>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -43,7 +54,13 @@ impl CudaBackend {
         if n <= 0 {
             return Err("no CUDA device (build with --features cuda on a GPU machine)".into());
         }
-        Ok(Self { n: n as usize, prof: std::env::var("HSF_PROF").ok().filter(|v| v != "0").map(|_| RefCell::new(HashMap::new())), allocs: RefCell::new(HashMap::new()), _not_send: std::marker::PhantomData })
+        Ok(Self {
+            n: n as usize,
+            prof: std::env::var("HSF_PROF").ok().filter(|v| v != "0").map(|_| RefCell::new(HashMap::new())),
+            allocs: RefCell::new(HashMap::new()),
+            mxfp4_moe: RefCell::new(HashMap::new()),
+            _not_send: std::marker::PhantomData,
+        })
     }
 
     fn moe_w(w: &MoeDev) -> BResult<hk::HsfMoeWeights> {
@@ -105,6 +122,317 @@ impl CudaBackend {
         p.borrow_mut().insert(name, (e.0 + t0.elapsed().as_secs_f64(), e.1 + 1));
         r
     }
+
+    fn carve_mxfp4_ws(w: &MoeDev, ws: DPtr, tokens: usize) -> Mxfp4Ws {
+        let (h, im, ne, p) = (w.hidden, w.inter, w.n_experts, tokens * w.top_k);
+        let a = |b: usize| ((b + 255) & !255) as u64;
+        let mut cur = ws;
+        let mut take = |b: usize| -> DPtr {
+            let ptr = cur;
+            cur += a(b);
+            ptr
+        };
+        let logits = take(tokens * ne * 4);
+        let probs_scr = take(tokens * ne * 4);
+        let dlogits = take(tokens * ne * 4);
+        let _topk_idx = take(p * 4);
+        let _topk_w = take(p * 4);
+        let perm_tok = take(p * 4);
+        let perm_w = take(p * 4);
+        let _inv = take(p * 4);
+        let dw = take(p * 4);
+        let _counts = take(ne * 4);
+        let _offsets = take((ne + 1) * 4);
+        let _tile_off = take((ne + 1) * 4);
+        let gu = take(p * 2 * im * 4);
+        let g = gu;
+        let u = gu + (p * im * 4) as u64;
+        let act = take(p * im * 4);
+        let yp = take(p * h * 4);
+        let dxp = take(p * h * 4);
+        Mxfp4Ws { logits, probs_scr, dlogits, perm_tok, perm_w, dw, g, u, act, yp, dxp }
+    }
+
+    fn moe_mxfp4_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let (h, im, ne, k, p_tot) = (w.hidden, w.inter, w.n_experts, w.top_k, tokens * w.top_k);
+        let c = Self::carve_mxfp4_ws(w, ws, tokens);
+        // 1. Router logits on GPU (c.dxp has p_tot * h * 4 >= tokens * h * 2 bytes for bf16 scratch)
+        self.lm_logits(x, w.router, c.logits, c.dxp, tokens, h, ne)?;
+        let mut logits_h = vec![0.0f32; tokens * ne];
+        self.d2h(super::backend::as_bytes_mut(&mut logits_h), c.logits)?;
+        // 2. Softmax + top-k routing (matches HostBackend::route)
+        let mut probs = vec![0.0f32; tokens * ne];
+        let mut sel = vec![0usize; p_tot];
+        let mut wts = vec![0.0f32; p_tot];
+        let mut counts = vec![0usize; ne];
+        for t in 0..tokens {
+            let row = &logits_h[t * ne..(t + 1) * ne];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for e in 0..ne {
+                let v = (row[e] - mx).exp();
+                probs[t * ne + e] = v;
+                sum += v;
+            }
+            let inv_s = 1.0 / sum.max(1e-30);
+            for e in 0..ne {
+                probs[t * ne + e] *= inv_s;
+            }
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&a, &b| probs[t * ne + b].total_cmp(&probs[t * ne + a]).then(a.cmp(&b)));
+            let mut wsum = 0.0f32;
+            for j in 0..k {
+                let e = idx[j];
+                sel[t * k + j] = e;
+                let wv = probs[t * ne + e];
+                wts[t * k + j] = wv;
+                wsum += wv;
+                counts[e] += 1;
+            }
+            if w.norm_topk && wsum > 0.0 {
+                let inv_w = 1.0 / wsum;
+                for j in 0..k {
+                    wts[t * k + j] *= inv_w;
+                }
+            }
+        }
+        // 3. Group active (token, slot) pairs by expert
+        let mut offsets = vec![0usize; ne + 1];
+        for e in 0..ne {
+            offsets[e + 1] = offsets[e] + counts[e];
+        }
+        let mut cursor = offsets[..ne].to_vec();
+        let mut perm_tok = vec![0i32; p_tot];
+        let mut perm_w = vec![0.0f32; p_tot];
+        let mut perm_slot = vec![0usize; p_tot];
+        for t in 0..tokens {
+            for j in 0..k {
+                let e = sel[t * k + j];
+                let pos = cursor[e];
+                cursor[e] += 1;
+                perm_tok[pos] = t as i32;
+                perm_w[pos] = wts[t * k + j];
+                perm_slot[pos] = t * k + j;
+            }
+        }
+        self.h2d(c.perm_tok, super::backend::as_bytes(&perm_tok))?;
+        self.h2d(c.perm_w, super::backend::as_bytes(&perm_w))?;
+        // 4. Gather permuted input rows on GPU into c.dxp
+        rc(
+            unsafe { hk::hsf_ds_gather_rows(p(x), p(c.perm_tok), std::ptr::null(), p(c.dxp), i(p_tot, "p")?, i(h, "h")?) },
+            "hsf_ds_gather_rows",
+        )?;
+        // 5. Run MXFP4 expert GEMMs + SwiGLU + optional expert-LoRA on GPU
+        let (cb_gu, sb_gu) = super::plan::mxfp4_bytes(im, h);
+        let (cb_d, sb_d) = super::plan::mxfp4_bytes(h, im);
+        let a_lora = |b: usize| ((b + 255) & !255) as u64;
+        for e in 0..ne {
+            let off = offsets[e];
+            let nt = offsets[e + 1] - off;
+            if nt == 0 {
+                continue;
+            }
+            let xs_e = c.dxp + (off * h * 4) as u64;
+            let g_e = c.g + (off * im * 4) as u64;
+            let u_e = c.u + (off * im * 4) as u64;
+            let act_e = c.act + (off * im * 4) as u64;
+            let ye_e = c.yp + (off * h * 4) as u64;
+            self.mxfp4_fwd(xs_e, w.gate_codes + (e * cb_gu) as u64, w.gate_scales + (e * sb_gu) as u64, g_e, nt, h, im, false)?;
+            self.mxfp4_fwd(xs_e, w.up_codes + (e * cb_gu) as u64, w.up_scales + (e * sb_gu) as u64, u_e, nt, h, im, false)?;
+            if let Some(l) = lora {
+                let r = l.r;
+                let stride_r = a_lora(p_tot * r * 4);
+                let tmp_g = l.ws + (off * r * 4) as u64;
+                let tmp_u = l.ws + stride_r + (off * r * 4) as u64;
+                self.lora_fwd(xs_e, l.a[0] + (e * l.astride[0] * 4) as u64, l.b[0] + (e * l.bstride[0] * 4) as u64, tmp_g, g_e, nt, h, im, r, l.scale)?;
+                self.lora_fwd(xs_e, l.a[1] + (e * l.astride[1] * 4) as u64, l.b[1] + (e * l.bstride[1] * 4) as u64, tmp_u, u_e, nt, h, im, r, l.scale)?;
+            }
+            self.swiglu_fwd(g_e, u_e, act_e, nt * im)?;
+            self.mxfp4_fwd(act_e, w.down_codes + (e * cb_d) as u64, w.down_scales + (e * sb_d) as u64, ye_e, nt, im, h, false)?;
+            if let Some(l) = lora {
+                let r = l.r;
+                let stride_r = a_lora(p_tot * r * 4);
+                let tmp_d = l.ws + 2 * stride_r + (off * r * 4) as u64;
+                self.lora_fwd(act_e, l.a[2] + (e * l.astride[2] * 4) as u64, l.b[2] + (e * l.bstride[2] * 4) as u64, tmp_d, ye_e, nt, im, h, r, l.scale)?;
+            }
+        }
+        // 6. Weighted scatter-add into y
+        if !acc {
+            self.memset0(y, tokens * h * 4)?;
+        }
+        rc(
+            unsafe { hk::hsf_ds_scatter_add_rows(p(c.yp), p(c.perm_tok), p(c.perm_w), p(y), i(p_tot, "p")?, i(h, "h")?) },
+            "hsf_ds_scatter_add_rows",
+        )?;
+        self.mxfp4_moe.borrow_mut().insert(ws, Mxfp4MoeCache { tokens, probs, sel, wts, perm_slot, offsets });
+        Ok(())
+    }
+
+    fn moe_mxfp4_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, _x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let cache = self.mxfp4_moe.borrow_mut().remove(&ws).ok_or("moe_bwd: MXFP4 workspace holds no forward state")?;
+        if cache.tokens != tokens {
+            return Err("moe_bwd: token count differs from the forward".into());
+        }
+        let (h, im, ne, k, p_tot) = (w.hidden, w.inter, w.n_experts, w.top_k, tokens * w.top_k);
+        let c = Self::carve_mxfp4_ws(w, ws, tokens);
+        // 1. Router weight grads: dw_perm[r] = dot(dy[perm_tok[r]], yp[r])
+        rc(
+            unsafe { hk::hsf_ds_row_dot_gather(p(dy), p(c.perm_tok), p(c.yp), p(c.dw), i(p_tot, "p")?, i(h, "h")?) },
+            "hsf_ds_row_dot_gather",
+        )?;
+        let mut dw_perm = vec![0.0f32; p_tot];
+        self.d2h(super::backend::as_bytes_mut(&mut dw_perm), c.dw)?;
+        // 2. Gather weighted dye[r] = perm_w[r] * dy[perm_tok[r]] into c.yp (c.dxp still holds xs from fwd!)
+        rc(
+            unsafe { hk::hsf_ds_gather_rows(p(dy), p(c.perm_tok), p(c.perm_w), p(c.yp), i(p_tot, "p")?, i(h, "h")?) },
+            "hsf_ds_gather_rows",
+        )?;
+        // 3. Per-expert MXFP4 backward + SwiGLU backward + optional expert-LoRA backward
+        let (cb_gu, sb_gu) = super::plan::mxfp4_bytes(im, h);
+        let (cb_d, sb_d) = super::plan::mxfp4_bytes(h, im);
+        let a_lora = |b: usize| ((b + 255) & !255) as u64;
+        for e in 0..ne {
+            let off = cache.offsets[e];
+            let nt = cache.offsets[e + 1] - off;
+            if nt == 0 {
+                continue;
+            }
+            let xs_e = c.dxp + (off * h * 4) as u64;
+            let g_e = c.g + (off * im * 4) as u64;
+            let u_e = c.u + (off * im * 4) as u64;
+            let act_e = c.act + (off * im * 4) as u64;
+            let dye_e = c.yp + (off * h * 4) as u64;
+            let dact_e = if let Some(l) = lora {
+                let stride_r = a_lora(p_tot * l.r * 4);
+                l.ws + 4 * stride_r + (off * im * 4) as u64
+            } else {
+                act_e
+            };
+            self.mxfp4_bwd(dye_e, w.down_codes + (e * cb_d) as u64, w.down_scales + (e * sb_d) as u64, dact_e, nt, im, h, false)?;
+            if let Some(l) = lora {
+                let r = l.r;
+                let stride_r = a_lora(p_tot * r * 4);
+                let tmp_d = l.ws + 2 * stride_r + (off * r * 4) as u64;
+                let dtmp = l.ws + 3 * stride_r + (off * r * 4) as u64;
+                self.lora_bwd(
+                    act_e,
+                    l.a[2] + (e * l.astride[2] * 4) as u64,
+                    l.b[2] + (e * l.bstride[2] * 4) as u64,
+                    tmp_d,
+                    dye_e,
+                    dtmp,
+                    dact_e,
+                    l.ga[2] + (e * l.astride[2] * 4) as u64,
+                    l.gb[2] + (e * l.bstride[2] * 4) as u64,
+                    nt,
+                    im,
+                    h,
+                    r,
+                    l.scale,
+                )?;
+            }
+            // In-place SwiGLU backward: overwrites g_e -> dg_e, u_e -> du_e
+            self.swiglu_bwd(dact_e, g_e, u_e, g_e, u_e, nt * im)?;
+            // Now dye_e is free: reuse it as dxp_e!
+            let dxp_e = dye_e;
+            self.mxfp4_bwd(g_e, w.gate_codes + (e * cb_gu) as u64, w.gate_scales + (e * sb_gu) as u64, dxp_e, nt, h, im, false)?;
+            self.mxfp4_bwd(u_e, w.up_codes + (e * cb_gu) as u64, w.up_scales + (e * sb_gu) as u64, dxp_e, nt, h, im, true)?;
+            if let Some(l) = lora {
+                let r = l.r;
+                let stride_r = a_lora(p_tot * r * 4);
+                let tmp_g = l.ws + (off * r * 4) as u64;
+                let tmp_u = l.ws + stride_r + (off * r * 4) as u64;
+                let dtmp = l.ws + 3 * stride_r + (off * r * 4) as u64;
+                self.lora_bwd(
+                    xs_e,
+                    l.a[0] + (e * l.astride[0] * 4) as u64,
+                    l.b[0] + (e * l.bstride[0] * 4) as u64,
+                    tmp_g,
+                    g_e,
+                    dtmp,
+                    dxp_e,
+                    l.ga[0] + (e * l.astride[0] * 4) as u64,
+                    l.gb[0] + (e * l.bstride[0] * 4) as u64,
+                    nt,
+                    h,
+                    im,
+                    r,
+                    l.scale,
+                )?;
+                self.lora_bwd(
+                    xs_e,
+                    l.a[1] + (e * l.astride[1] * 4) as u64,
+                    l.b[1] + (e * l.bstride[1] * 4) as u64,
+                    tmp_u,
+                    u_e,
+                    dtmp,
+                    dxp_e,
+                    l.ga[1] + (e * l.astride[1] * 4) as u64,
+                    l.gb[1] + (e * l.bstride[1] * 4) as u64,
+                    nt,
+                    h,
+                    im,
+                    r,
+                    l.scale,
+                )?;
+            }
+        }
+        // 4. Scatter-add dxp (stored in c.yp) into dx
+        if !acc {
+            self.memset0(dx, tokens * h * 4)?;
+        }
+        rc(
+            unsafe { hk::hsf_ds_scatter_add_rows(p(c.yp), p(c.perm_tok), std::ptr::null(), p(dx), i(p_tot, "p")?, i(h, "h")?) },
+            "hsf_ds_scatter_add_rows",
+        )?;
+        // 5. Router backward Jacobian -> dlogits @ router_w accumulated into dx
+        let mut dw = vec![0.0f32; p_tot];
+        for (r, &slot) in cache.perm_slot.iter().enumerate() {
+            dw[slot] = dw_perm[r];
+        }
+        let mut dlogits = vec![0.0f32; tokens * ne];
+        for t in 0..tokens {
+            let pr = &cache.probs[t * ne..(t + 1) * ne];
+            let mut dp = vec![0.0f32; ne];
+            if w.norm_topk {
+                let ssum: f32 = (0..k).map(|j| pr[cache.sel[t * k + j]]).sum();
+                let dot: f32 = (0..k).map(|j| dw[t * k + j] * cache.wts[t * k + j]).sum();
+                for j in 0..k {
+                    dp[cache.sel[t * k + j]] += (dw[t * k + j] - dot) / ssum;
+                }
+            } else {
+                for j in 0..k {
+                    dp[cache.sel[t * k + j]] += dw[t * k + j];
+                }
+            }
+            let dot: f32 = (0..ne).map(|e| dp[e] * pr[e]).sum();
+            for e in 0..ne {
+                dlogits[t * ne + e] = pr[e] * (dp[e] - dot);
+            }
+        }
+        self.h2d(c.dlogits, super::backend::as_bytes(&dlogits))?;
+        self.lm_dx(c.dlogits, w.router, dx, c.probs_scr, tokens, h, ne, true)
+    }
+}
+
+struct Mxfp4Ws {
+    logits: DPtr,
+    probs_scr: DPtr,
+    dlogits: DPtr,
+    perm_tok: DPtr,
+    perm_w: DPtr,
+    dw: DPtr,
+    g: DPtr,
+    u: DPtr,
+    act: DPtr,
+    yp: DPtr,
+    dxp: DPtr,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,6 +611,9 @@ impl Backend for CudaBackend {
         }
     }
     fn moe_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult {
+        if w.quant == WeightQuantFormat::MxFp4 {
+            return self.moe_mxfp4_fwd(w, ws, lora, x, y, tokens, acc);
+        }
         let hw = Self::moe_w(w)?;
         let t = i(tokens, "tokens")?;
         let wsp = Self::carve(&hw, ws, t)?;
@@ -293,6 +624,14 @@ impl Backend for CudaBackend {
         self.t(if tokens * w.top_k <= 256 { "moe_fwd_small" } else { "moe_fwd" }, || rc(unsafe { hk::hsf_moe_forward(&hw, &wsp, p(x), p(y), t, acc as i32) }, "hsf_moe_forward"))
     }
     fn moe_topk(&self, w: &MoeDev, ws: DPtr, tokens: usize) -> BResult<Vec<i32>> {
+        if w.quant == WeightQuantFormat::MxFp4 {
+            let m = self.mxfp4_moe.borrow();
+            let c = m.get(&ws).ok_or("moe_topk: MXFP4 workspace holds no forward state")?;
+            if c.sel.len() != tokens * w.top_k {
+                return Err("moe_topk: token count differs from the forward".into());
+            }
+            return Ok(c.sel.iter().map(|&e| e as i32).collect());
+        }
         let hw = Self::moe_w(w)?;
         let wsp = Self::carve(&hw, ws, i(tokens, "tokens")?)?;
         let mut v = vec![0i32; tokens * w.top_k];
@@ -300,6 +639,9 @@ impl Backend for CudaBackend {
         Ok(v)
     }
     fn moe_bwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, dy: DPtr, dx: DPtr, tokens: usize, acc: bool) -> BResult {
+        if w.quant == WeightQuantFormat::MxFp4 {
+            return self.moe_mxfp4_bwd(w, ws, lora, x, dy, dx, tokens, acc);
+        }
         let hw = Self::moe_w(w)?;
         let t = i(tokens, "tokens")?;
         let wsp = Self::carve(&hw, ws, t)?;

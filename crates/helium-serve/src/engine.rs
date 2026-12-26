@@ -219,7 +219,156 @@ fn json_to_string(v: &JsonValue) -> String {
     }
 }
 
-/// Extract one or more Qwen3 `<tool_call>...</tool_call>` blocks from assistant text.
+/// Opening delimiters that begin a native model tool-call block across supported families:
+/// Qwen3 / GLM-4 (`<tool_call>`), Gemma 4 (`<|tool_call>`, `<|call:`), and DeepSeek-V3/V4 (`<｜tool▁...`).
+pub const TOOL_CALL_OPEN_TAGS: &[&str] = &[
+    "<tool_call>",
+    "<|tool_call>",
+    "<|call:",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁call▁begin｜>",
+];
+
+/// Return the earliest byte offset in `s` where any supported tool-call opening tag begins.
+pub fn find_tool_call_open(s: &str) -> Option<usize> {
+    TOOL_CALL_OPEN_TAGS.iter().filter_map(|tag| s.find(tag)).min()
+}
+
+/// Return how many trailing bytes of `s` could be a partial prefix of any tool-call opening tag
+/// (so SSE streaming holds back only those bytes until the next token resolves whether a tool call started).
+pub fn tool_call_open_prefix_keep(s: &str) -> usize {
+    let mut keep = 0usize;
+    for tag in TOOL_CALL_OPEN_TAGS {
+        let max_k = (tag.len() - 1).min(s.len());
+        for k in (1..=max_k).rev() {
+            if s.is_char_boundary(s.len() - k) && tag.starts_with(&s[s.len() - k..]) {
+                keep = keep.max(k);
+                break;
+            }
+        }
+    }
+    keep
+}
+
+/// Parse GLM-4.7 style `<tool_call>func_name\n<arg_key>k</arg_key><arg_value>v</arg_value>\n</tool_call>` inner body.
+fn parse_glm_xml_tool_call(inner: &str) -> Option<(String, String)> {
+    let first_key = inner.find("<arg_key>")?;
+    let name = inner[..first_key].trim();
+    if name.is_empty() || name.contains('{') || name.contains('<') {
+        return None;
+    }
+    let mut rest = &inner[first_key..];
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    while let Some(ks) = rest.find("<arg_key>") {
+        let after_k = &rest[ks + "<arg_key>".len()..];
+        let ke = after_k.find("</arg_key>")?;
+        let key = after_k[..ke].trim().to_string();
+        let after_ke = &after_k[ke + "</arg_key>".len()..];
+        let vs = after_ke.find("<arg_value>")?;
+        let after_v = &after_ke[vs + "<arg_value>".len()..];
+        let ve = after_v.find("</arg_value>")?;
+        let val_raw = after_v[..ve].trim();
+        let val_json = if parse_json(val_raw).is_ok() {
+            val_raw.to_string()
+        } else {
+            format!("\"{}\"", json_escape(val_raw))
+        };
+        pairs.push((key, val_json));
+        rest = &after_v[ve + "</arg_value>".len()..];
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut args = String::from("{");
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            args.push(',');
+        }
+        args.push('"');
+        args.push_str(&json_escape(k));
+        args.push_str("\":");
+        args.push_str(v);
+    }
+    args.push('}');
+    Some((name.to_string(), args))
+}
+
+/// Extract DeepSeek-V3/V4 native `<｜tool▁call▁begin｜>...<｜tool▁call▁end｜>` blocks.
+fn extract_deepseek_tool_calls(text: &str) -> Option<(String, Vec<ParsedToolCall>)> {
+    const CALL_BEGIN: &str = "<｜tool▁call▁begin｜>";
+    const CALL_END: &str = "<｜tool▁call▁end｜>";
+    const SEP: &str = "<｜tool▁sep｜>";
+    if !text.contains(CALL_BEGIN) {
+        return None;
+    }
+    let mut visible = String::new();
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(CALL_BEGIN) {
+        visible.push_str(&rest[..start]);
+        let after_open = &rest[start + CALL_BEGIN.len()..];
+        let Some(end) = after_open.find(CALL_END) else {
+            visible.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let inner = after_open[..end].trim();
+        let parsed = if let Some(sep_i) = inner.find(SEP) {
+            let after_sep = inner[sep_i + SEP.len()..].trim();
+            // Format A: `function<｜tool▁sep｜>name\n```json\n{...}\n```` or `name\n{...}`
+            // Format B: `name<｜tool▁sep｜>{...}`
+            let before_sep = inner[..sep_i].trim();
+            if before_sep != "function" && !before_sep.is_empty() && after_sep.starts_with('{') {
+                let args = parse_json(after_sep).ok().map(|v| json_to_string(&v)).unwrap_or_else(|| after_sep.to_string());
+                Some((before_sep.to_string(), args))
+            } else {
+                let nl = after_sep.find(|c: char| c == '\n' || c == '{' || c == '`');
+                let (name, body) = match nl {
+                    Some(idx) => (after_sep[..idx].trim(), after_sep[idx..].trim()),
+                    None => (after_sep.trim(), "{}"),
+                };
+                let cleaned = body
+                    .trim_start_matches("```json")
+                    .trim_start_matches("```")
+                    .trim_end_matches("```")
+                    .trim();
+                if name.is_empty() {
+                    None
+                } else {
+                    let args = if cleaned.is_empty() {
+                        "{}".to_string()
+                    } else if let Ok(v) = parse_json(cleaned) {
+                        json_to_string(&v)
+                    } else {
+                        cleaned.to_string()
+                    };
+                    Some((name.to_string(), args))
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((name, arguments)) = parsed {
+            let id = format!("call_{}", calls.len());
+            calls.push(ParsedToolCall { id, name, arguments });
+        } else {
+            visible.push_str(&rest[start..start + CALL_BEGIN.len() + end + CALL_END.len()]);
+        }
+        rest = &after_open[end + CALL_END.len()..];
+    }
+    visible.push_str(rest);
+    if calls.is_empty() {
+        return None;
+    }
+    let cleaned_vis = visible
+        .replace("<｜tool▁calls▁begin｜>", "")
+        .replace("<｜tool▁calls▁end｜>", "");
+    Some((cleaned_vis.trim().to_string(), calls))
+}
+
+/// Extract one or more native tool-call blocks across Qwen3 (`<tool_call>{...}</tool_call>`),
+/// GLM-4.7 (`<tool_call>name\n<arg_key>...</arg_value></tool_call>`), Gemma 4 (`<|tool_call>call:...|>`
+/// and `<|call:...<call|>`), and DeepSeek-V3/V4 (`<｜tool▁call▁begin｜>...<｜tool▁call▁end｜>`).
 ///
 /// Returns `(remaining_visible_content, parsed_tool_calls)` where each tool call's `arguments`
 /// is formatted as a JSON string per the OpenAI specification.
@@ -238,15 +387,18 @@ pub fn extract_qwen_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
             break;
         };
         let inner = after_open[..end].trim();
-        let parsed = parse_json(inner).ok().and_then(|v| {
-            let name = v.get("name").and_then(JsonValue::as_str)?.to_string();
-            let arguments = match v.get("arguments") {
-                Some(JsonValue::Str(s)) => s.clone(),
-                Some(arg_val) => json_to_string(arg_val),
-                None => "{}".to_string(),
-            };
-            Some((name, arguments))
-        });
+        let parsed = parse_json(inner)
+            .ok()
+            .and_then(|v| {
+                let name = v.get("name").and_then(JsonValue::as_str)?.to_string();
+                let arguments = match v.get("arguments") {
+                    Some(JsonValue::Str(s)) => s.clone(),
+                    Some(arg_val) => json_to_string(arg_val),
+                    None => "{}".to_string(),
+                };
+                Some((name, arguments))
+            })
+            .or_else(|| parse_glm_xml_tool_call(inner));
         if let Some((name, arguments)) = parsed {
             let id = format!("call_{}", calls.len());
             calls.push(ParsedToolCall { id, name, arguments });
@@ -256,8 +408,13 @@ pub fn extract_qwen_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
         rest = &after_open[end + CLOSE.len()..];
     }
     visible.push_str(rest);
-    if calls.is_empty() && text.contains("<|tool_call>") {
-        let parsed = crate::template::parse_assistant_output(text);
+    if calls.is_empty() && (text.contains("<|tool_call>") || text.contains("<|call:")) {
+        let normalized = if text.contains("<|call:") && !text.contains("<|tool_call>") {
+            text.replace("<|call:", "<|tool_call>call:").replace("<call|>", "<tool_call|>")
+        } else {
+            text.to_string()
+        };
+        let parsed = crate::template::parse_assistant_output(&normalized);
         if !parsed.tool_calls.is_empty() {
             for (i, tc) in parsed.tool_calls.into_iter().enumerate() {
                 calls.push(ParsedToolCall {
@@ -267,6 +424,11 @@ pub fn extract_qwen_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
                 });
             }
             return (parsed.content.trim().to_string(), calls);
+        }
+    }
+    if calls.is_empty() {
+        if let Some((vis, ds_calls)) = extract_deepseek_tool_calls(text) {
+            return (vis, ds_calls);
         }
     }
     if calls.is_empty() {
@@ -624,7 +786,7 @@ pub fn write_responses_sse(
                     if !buffering_tool {
                         let p_trim = pending.trim_start();
                         if p_trim.starts_with('{')
-                            || pending.contains("<tool_call>")
+                            || find_tool_call_open(&pending).is_some()
                             || pending.contains("<|tool_call|>")
                             || pending.contains("[TOOL_CALLS]")
                             || pending.contains("<|python_tag|>")
@@ -755,7 +917,6 @@ fn handle_chat(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str) {
     let created = now_secs();
     let model = json_escape(&engine.model_id());
     if is_stream {
-        const OPEN_TAG: &str = "<tool_call>";
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         if stream.write_all(hdr.as_bytes()).is_err() {
             return;
@@ -791,7 +952,7 @@ fn handle_chat(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str) {
                         saw_content_delta = true;
                         pending.push_str(t);
                         if !buffering_tool {
-                            if let Some(pos) = pending.find(OPEN_TAG) {
+                            if let Some(pos) = find_tool_call_open(&pending) {
                                 if pos > 0 {
                                     let prefix = &pending[..pos];
                                     let c = format!(
@@ -803,14 +964,7 @@ fn handle_chat(stream: &mut TcpStream, engine: &dyn ChatEngine, body: &str) {
                                 pending.drain(..pos);
                                 buffering_tool = true;
                             } else {
-                                let keep = (1..OPEN_TAG.len())
-                                    .rev()
-                                    .find(|&k| {
-                                        pending.len() >= k
-                                            && pending.is_char_boundary(pending.len() - k)
-                                            && OPEN_TAG.starts_with(&pending[pending.len() - k..])
-                                    })
-                                    .unwrap_or(0);
+                                let keep = tool_call_open_prefix_keep(&pending);
                                 let emit_len = pending.len() - keep;
                                 if emit_len > 0 {
                                     let piece = &pending[..emit_len];
@@ -1256,6 +1410,56 @@ mod tests {
         assert_eq!(calls[1].id, "call_1");
         assert_eq!(calls[1].name, "echo");
         assert_eq!(calls[1].arguments, r#"{"msg":"hi"}"#);
+
+        // 4. Gemma 4 native <|tool_call>call:name{...}<tool_call|> and <|call:name{...}<call|>
+        let (vis_g4, calls_g4) = extract_qwen_tool_calls(
+            "Inspecting binary.\n<|tool_call>call:decompile_fn{addr:<|\"|>0x401000<|\"|>,depth:2}<tool_call|>",
+        );
+        assert_eq!(vis_g4, "Inspecting binary.");
+        assert_eq!(calls_g4.len(), 1);
+        assert_eq!(calls_g4[0].name, "decompile_fn");
+        let args_g4 = parse_json(&calls_g4[0].arguments).unwrap();
+        assert_eq!(args_g4.get("addr").and_then(JsonValue::as_str), Some("0x401000"));
+        assert_eq!(args_g4.get("depth").and_then(JsonValue::as_usize), Some(2));
+
+        let (vis_g4b, calls_g4b) = extract_qwen_tool_calls(
+            "<|call:list_symbols{filter:<|\"|>parse<|\"|>}<call|>",
+        );
+        assert_eq!(vis_g4b, "");
+        assert_eq!(calls_g4b.len(), 1);
+        assert_eq!(calls_g4b[0].name, "list_symbols");
+        let args_g4b = parse_json(&calls_g4b[0].arguments).unwrap();
+        assert_eq!(args_g4b.get("filter").and_then(JsonValue::as_str), Some("parse"));
+
+        // 5. GLM-4.7 XML-argument <tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
+        let (vis_glm, calls_glm) = extract_qwen_tool_calls(
+            "Running check.\n<tool_call>run_shell\n<arg_key>cmd</arg_key><arg_value>clang -fsanitize=address test.c</arg_value>\n<arg_key>timeout</arg_key><arg_value>10</arg_value>\n</tool_call>",
+        );
+        assert_eq!(vis_glm, "Running check.");
+        assert_eq!(calls_glm.len(), 1);
+        assert_eq!(calls_glm[0].name, "run_shell");
+        let args_glm = parse_json(&calls_glm[0].arguments).unwrap();
+        assert_eq!(args_glm.get("cmd").and_then(JsonValue::as_str), Some("clang -fsanitize=address test.c"));
+        assert_eq!(args_glm.get("timeout").and_then(JsonValue::as_usize), Some(10));
+
+        // 6. DeepSeek-V3/V4 native <｜tool▁call▁begin｜>...<｜tool▁call▁end｜>
+        let (vis_ds, calls_ds) = extract_qwen_tool_calls(
+            "Checking xref.\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>find_xrefs\n```json\n{\"symbol\":\"memcpy\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+        );
+        assert_eq!(vis_ds, "Checking xref.");
+        assert_eq!(calls_ds.len(), 1);
+        assert_eq!(calls_ds[0].name, "find_xrefs");
+        let args_ds = parse_json(&calls_ds[0].arguments).unwrap();
+        assert_eq!(args_ds.get("symbol").and_then(JsonValue::as_str), Some("memcpy"));
+
+        // 7. Streaming open-tag detection & prefix holdback across families
+        assert_eq!(find_tool_call_open("hi <|tool_call>call:f{}"), Some(3));
+        assert_eq!(find_tool_call_open("hi <|call:f{}"), Some(3));
+        assert_eq!(find_tool_call_open("hi <｜tool▁call▁begin｜>"), Some(3));
+        assert_eq!(tool_call_open_prefix_keep("hello <|tool_"), "<|tool_".len());
+        assert_eq!(tool_call_open_prefix_keep("hello <|ca"), "<|ca".len());
+        assert_eq!(tool_call_open_prefix_keep("hello <｜tool"), "<｜tool".len());
+        assert_eq!(tool_call_open_prefix_keep("hello world"), 0);
     }
 
     #[test]

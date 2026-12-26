@@ -20,8 +20,8 @@ use helium_moe::gemma_gpu::{speculative_generate_gemma, GemmaBackendRunner, Gemm
 use helium_moe::gpu::{Backend, HostBackend, Input, SpeculativeStats};
 use helium_moe::{LinearFormat, LoraSet};
 use helium_serve::engine::{
-    extract_qwen_tool_calls, parse_chat_request, parse_gen_params, parse_responses_request,
-    write_responses_json, write_responses_sse, ImageInput,
+    extract_qwen_tool_calls, find_tool_call_open, parse_chat_request, parse_gen_params, parse_responses_request,
+    tool_call_open_prefix_keep, write_responses_json, write_responses_sse, ImageInput,
 };
 use helium_serve::{ChatEngine, ChatRequest, ChatResult, Delta, GenParams, JsonConstraint, ResponseFormat};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -796,8 +796,8 @@ impl MoeChat {
         let ids = self.tok.encode(&prompt);
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
         let req_think = req.enable_thinking.unwrap_or(self.default_think);
-        let enabled = !constrained && req_think && self.tmpl.mode != ThinkMode::Off;
-        let think = if constrained || !req_think { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off && (req_think || self.tmpl.family == TemplateFamily::Gemma4);
+        let think = if !enabled { None } else { Some((req_think && self.tmpl.starts_in_think(), true)) };
         let res = self.run(ids, &req.params, think, req.response_format.clone(), adapter, on_delta)?;
         if let Ok(dir) = std::env::var("HSF_DUMP_REQUESTS") {
             // raw generated text (reasoning re-wrapped in <think>) for harnesses that grade tool-call format
@@ -1026,7 +1026,6 @@ fn handle_moe_chat<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine: &E, b
     let created = now_secs();
     let model = json_escape(&resp_model);
     if is_stream {
-        const OPEN_TAG: &str = "<tool_call>";
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         if stream.write_all(hdr.as_bytes()).is_err() {
             return;
@@ -1062,7 +1061,7 @@ fn handle_moe_chat<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine: &E, b
                         saw_content_delta = true;
                         pending.push_str(t);
                         if !buffering_tool {
-                            if let Some(pos) = pending.find(OPEN_TAG) {
+                            if let Some(pos) = find_tool_call_open(&pending) {
                                 if pos > 0 {
                                     let prefix = &pending[..pos];
                                     let c = format!(
@@ -1074,14 +1073,7 @@ fn handle_moe_chat<E: MultiLoraChatEngine>(stream: &mut TcpStream, engine: &E, b
                                 pending.drain(..pos);
                                 buffering_tool = true;
                             } else {
-                                let keep = (1..OPEN_TAG.len())
-                                    .rev()
-                                    .find(|&k| {
-                                        pending.len() >= k
-                                            && pending.is_char_boundary(pending.len() - k)
-                                            && OPEN_TAG.starts_with(&pending[pending.len() - k..])
-                                    })
-                                    .unwrap_or(0);
+                                let keep = tool_call_open_prefix_keep(&pending);
                                 let emit_len = pending.len() - keep;
                                 if emit_len > 0 {
                                     let piece = &pending[..emit_len];
@@ -2504,8 +2496,8 @@ impl DeepSeekChat {
         let ids = self.tok.encode(&prompt);
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
         let req_think = req.enable_thinking.unwrap_or(self.default_think);
-        let enabled = !constrained && req_think && self.tmpl.mode != ThinkMode::Off;
-        let think = if constrained || !req_think { None } else { Some((self.tmpl.starts_in_think(), enabled)) };
+        let enabled = !constrained && self.tmpl.mode != ThinkMode::Off && (req_think || self.tmpl.family == TemplateFamily::Gemma4);
+        let think = if !enabled { None } else { Some((req_think && self.tmpl.starts_in_think(), true)) };
         self.run(ids, &req.params, think, &req.response_format, adapter, on_delta)
     }
 

@@ -2204,32 +2204,35 @@ impl Backend for HostBackend {
 
     fn mxfp4_gate_up_geglu_fwd(
         &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
-        out: DPtr, n: usize, k: usize,
+        out: DPtr, m: usize, n: usize, k: usize,
     ) -> BResult {
         if self.deferring() {
             return self.enqueue(Box::new(move |hb| {
-                hb.mxfp4_gate_up_geglu_fwd(x, gate_codes, gate_scales, up_codes, up_scales, out, n, k)
+                hb.mxfp4_gate_up_geglu_fwd(x, gate_codes, gate_scales, up_codes, up_scales, out, m, n, k)
             }));
         }
-        if n == 0 { return Ok(()); }
-        let xv = self.rd::<f32>(x, k)?;
+        if m == 0 || n == 0 { return Ok(()); }
+        let xv = self.rd::<f32>(x, m * k)?;
         let gc = self.rd::<u8>(gate_codes, n * (k / 2))?;
         let gs = self.rd::<u8>(gate_scales, n * (k / crate::mxfp4::MXFP4_BLOCK))?;
         let uc = self.rd::<u8>(up_codes, n * (k / 2))?;
         let us = self.rd::<u8>(up_scales, n * (k / crate::mxfp4::MXFP4_BLOCK))?;
         let gw = crate::mxfp4::MxFp4Tensor { out_dim: n, in_dim: k, codes: gc, scales: gs }.dequantize();
         let uw = crate::mxfp4::MxFp4Tensor { out_dim: n, in_dim: k, codes: uc, scales: us }.dequantize();
-        let mut ov = vec![0.0f32; n];
-        for row in 0..n {
-            let mut dg = 0.0f32;
-            let mut du = 0.0f32;
-            let base = row * k;
-            for j in 0..k {
-                let xj = xv[j];
-                dg += xj * gw[base + j];
-                du += xj * uw[base + j];
+        let mut ov = vec![0.0f32; m * n];
+        for r in 0..m {
+            let xr = &xv[r * k..(r + 1) * k];
+            for row in 0..n {
+                let mut dg = 0.0f32;
+                let mut du = 0.0f32;
+                let base = row * k;
+                for j in 0..k {
+                    let xj = xr[j];
+                    dg += xj * gw[base + j];
+                    du += xj * uw[base + j];
+                }
+                ov[r * n + row] = crate::gemma::gelu_tanh(dg) * du;
             }
-            ov[row] = crate::gemma::gelu_tanh(dg) * du;
         }
         self.wr(out, &ov)
     }

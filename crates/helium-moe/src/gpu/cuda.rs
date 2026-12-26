@@ -910,13 +910,13 @@ impl Backend for CudaBackend {
     }
     fn mxfp4_gate_up_geglu_fwd(
         &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
-        out: DPtr, n: usize, k: usize,
+        out: DPtr, m: usize, n: usize, k: usize,
     ) -> BResult {
-        if n == 0 { return Ok(()); }
+        if m == 0 || n == 0 { return Ok(()); }
         self.t("mxfp4_gate_up_geglu", || rc(
             unsafe {
                 hk::hsf_mxfp4_gate_up_geglu_fwd(
-                    p(x), p(gate_codes), p(gate_scales), p(up_codes), p(up_scales), p(out), i(n, "n")?, i(k, "k")?,
+                    p(x), p(gate_codes), p(gate_scales), p(up_codes), p(up_scales), p(out), i(m, "m")?, i(n, "n")?, i(k, "k")?,
                 )
             },
             "hsf_mxfp4_gate_up_geglu_fwd",

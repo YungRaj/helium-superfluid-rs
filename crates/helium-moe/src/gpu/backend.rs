@@ -360,11 +360,11 @@ pub trait Backend {
     fn gemma_rmsnorm_add_fwd(
         &self, x: DPtr, w: DPtr, residual: DPtr, rows: usize, dim: usize, eps: f32, post_scale: f32,
     ) -> BResult;
-    /// Single-token fused MXFP4 `gate_proj + up_proj + Gemma GeGLU` decode kernel (`k % 32 == 0`).
+    /// Small-M (1..=8) fused MXFP4 `gate_proj + up_proj + Gemma GeGLU` kernel (`k % 32 == 0`).
     #[allow(clippy::too_many_arguments)]
     fn mxfp4_gate_up_geglu_fwd(
         &self, x: DPtr, gate_codes: DPtr, gate_scales: DPtr, up_codes: DPtr, up_scales: DPtr,
-        out: DPtr, n: usize, k: usize,
+        out: DPtr, m: usize, n: usize, k: usize,
     ) -> BResult;
     /// GPU-resident Gemma 4 MoE router: softmax -> top-k -> renormalize -> per_expert_scale (0 D2H sync).
     #[allow(clippy::too_many_arguments)]

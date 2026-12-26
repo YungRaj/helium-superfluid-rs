@@ -16,8 +16,8 @@ use helium_moe::deepseek::DeepSeekV3Model;
 use helium_moe::deepseek_gpu::{DeepSeekV3BackendRunner, DeepSeekV3PipeRunner, DeepSeekV4BackendRunner, DeepSeekV4PipeRunner};
 use helium_moe::deepseek_v4::DeepSeekV4Model;
 use helium_moe::gemma::GemmaModel;
-use helium_moe::gemma_gpu::{GemmaBackendRunner, GemmaPipeRunner};
-use helium_moe::gpu::{Backend, HostBackend, Input};
+use helium_moe::gemma_gpu::{speculative_generate_gemma, GemmaBackendRunner, GemmaPipeRunner};
+use helium_moe::gpu::{Backend, HostBackend, Input, SpeculativeStats};
 use helium_moe::{LinearFormat, LoraSet};
 use helium_serve::engine::{
     extract_qwen_tool_calls, parse_chat_request, parse_gen_params, parse_responses_request,
@@ -1417,6 +1417,7 @@ pub struct DsQuantHandle {
     kv_compression: f64,
     max_pos: usize,
     adapters: Vec<String>,
+    last_spec_stats: Arc<Mutex<Option<SpeculativeStats>>>,
 }
 
 impl Drop for DsQuantHandle {
@@ -1620,6 +1621,7 @@ impl DsQuantHandle {
             kv_compression,
             max_pos,
             adapters,
+            last_spec_stats: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1802,12 +1804,17 @@ impl DsQuantHandle {
             kv_compression,
             max_pos,
             adapters,
+            last_spec_stats: Arc::new(Mutex::new(None)),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_gemma_with_backend<B: Backend + 'static>(
         path: std::path::PathBuf,
+        default_adapter: Option<std::path::PathBuf>,
         adapters: Vec<(String, std::path::PathBuf)>,
+        draft_model: Option<std::path::PathBuf>,
+        spec_k: usize,
         prefix_cache_mb: usize,
         devices: Vec<usize>,
         split: Option<Vec<usize>>,
@@ -1818,10 +1825,29 @@ impl DsQuantHandle {
             Single(GemmaBackendRunner<B>),
             Pipe(GemmaPipeRunner<B>),
         }
+        fn resolve_adapter_file(p: &std::path::Path) -> std::path::PathBuf {
+            if p.is_dir() {
+                if p.join("adapter_model.safetensors").is_file() {
+                    p.join("adapter_model.safetensors")
+                } else if p.join("lora.safetensors").is_file() {
+                    p.join("lora.safetensors")
+                } else {
+                    p.join("adapter.safetensors")
+                }
+            } else {
+                p.to_path_buf()
+            }
+        }
         let (rtx, rrx) = channel();
         let (jtx, jrx) = channel::<DsQuantReq>();
+        let last_spec_stats: Arc<Mutex<Option<SpeculativeStats>>> = Arc::new(Mutex::new(None));
+        let stats_sink = Arc::clone(&last_spec_stats);
         let worker = std::thread::spawn(move || {
             let loaded: Result<GemmaRunner<B>, String> = if devices.len() > 1 {
+                if draft_model.is_some() {
+                    let _ = rtx.send(Err("Gemma speculative decoding (--draft-model) requires a single-device target".into()));
+                    return;
+                }
                 let mut bes = Vec::with_capacity(devices.len());
                 for _ in 0..devices.len() {
                     match make_backend() {
@@ -1853,22 +1879,38 @@ impl DsQuantHandle {
                     GemmaBackendRunner::load_hsfq(be, &path).map(GemmaRunner::Single)
                 }
             };
+            let mut draft_runner: Option<GemmaBackendRunner<B>> = None;
             let mut runner = match loaded {
                 Ok(mut r) => {
                     match &mut r {
                         GemmaRunner::Single(x) => x.set_prefix_cache_mb(prefix_cache_mb),
                         GemmaRunner::Pipe(x) => x.set_prefix_cache_mb(prefix_cache_mb),
                     }
+                    if let Some(ref ap) = default_adapter {
+                        let file = resolve_adapter_file(ap);
+                        let res = match &mut r {
+                            GemmaRunner::Single(x) => x.load_lora(&file),
+                            GemmaRunner::Pipe(x) => x.load_lora(&file),
+                        };
+                        match res {
+                            Ok(()) => eprintln!("[moe gemma] loaded LoRA adapter {}", file.display()),
+                            Err(e) => {
+                                let _ = rtx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
                     for (name, apath) in &adapters {
+                        let file = resolve_adapter_file(apath);
                         let reg = match &mut r {
-                            GemmaRunner::Single(x) => x.register_lora_adapter(name, apath),
-                            GemmaRunner::Pipe(x) => x.register_lora_adapter(name, apath),
+                            GemmaRunner::Single(x) => x.register_lora_adapter(name, &file),
+                            GemmaRunner::Pipe(x) => x.register_lora_adapter(name, &file),
                         };
                         match reg {
                             Ok(id) => {
                                 eprintln!(
                                     "[moe serve] registered Gemma LoRA adapter '{name}' (id={id}) from {}",
-                                    apath.display()
+                                    file.display()
                                 );
                             }
                             Err(e) => {
@@ -1877,7 +1919,7 @@ impl DsQuantHandle {
                             }
                         }
                     }
-                    if !adapters.is_empty() {
+                    if !adapters.is_empty() && default_adapter.is_none() {
                         let sel = match &mut r {
                             GemmaRunner::Single(x) => x.select_lora_adapter(None),
                             GemmaRunner::Pipe(x) => x.select_lora_adapter(None),
@@ -1885,6 +1927,49 @@ impl DsQuantHandle {
                         if let Err(e) = sel {
                             let _ = rtx.send(Err(e));
                             return;
+                        }
+                    }
+                    if let Some(ref dpath) = draft_model {
+                        let t0_d = std::time::Instant::now();
+                        let dbe = match make_backend() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = rtx.send(Err(e));
+                                return;
+                            }
+                        };
+                        let d_loaded = if dpath.is_dir() {
+                            GemmaBackendRunner::load_hf_dir(dbe, dpath, fmt)
+                        } else {
+                            GemmaBackendRunner::load_hsfq(dbe, dpath)
+                        };
+                        match d_loaded {
+                            Ok(dr) => {
+                                let tvocab = match &r {
+                                    GemmaRunner::Single(x) => x.cfg.vocab_size,
+                                    GemmaRunner::Pipe(x) => x.cfg.vocab_size,
+                                };
+                                if dr.cfg.vocab_size != tvocab {
+                                    let _ = rtx.send(Err(format!(
+                                        "Gemma draft vocab ({}) != target vocab ({tvocab})",
+                                        dr.cfg.vocab_size
+                                    )));
+                                    return;
+                                }
+                                eprintln!(
+                                    "[moe gemma] loaded draft {} ({} layers, vocab {}) in {:.2}s | spec-k {}",
+                                    dpath.display(),
+                                    dr.cfg.num_hidden_layers,
+                                    dr.cfg.vocab_size,
+                                    t0_d.elapsed().as_secs_f64(),
+                                    spec_k.max(1)
+                                );
+                                draft_runner = Some(dr);
+                            }
+                            Err(e) => {
+                                let _ = rtx.send(Err(e));
+                                return;
+                            }
                         }
                     }
                     let (cfg, registered) = match &r {
@@ -1944,9 +2029,30 @@ impl DsQuantHandle {
                     }
                     let _ = req.tx.send(Ok(Some(tok)));
                 };
-                let res = match &mut runner {
-                    GemmaRunner::Single(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
-                    GemmaRunner::Pipe(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
+                let res = match (&mut runner, &mut draft_runner) {
+                    (GemmaRunner::Single(x), Some(d)) => {
+                        match speculative_generate_gemma(x, d, &req.prompt, req.max_new, spec_k.max(1), &req.sampler, req.seed, &req.stops, on_logits, cb) {
+                            Ok((toks, st)) => {
+                                if let Ok(mut g) = stats_sink.lock() {
+                                    *g = Some(st);
+                                }
+                                Ok(toks)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    (GemmaRunner::Single(x), None) => {
+                        if let Ok(mut g) = stats_sink.lock() {
+                            *g = None;
+                        }
+                        x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb)
+                    }
+                    (GemmaRunner::Pipe(x), _) => {
+                        if let Ok(mut g) = stats_sink.lock() {
+                            *g = None;
+                        }
+                        x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb)
+                    }
                 };
                 match res {
                     Ok(_) => { let _ = req.tx.send(Ok(None)); }
@@ -1969,7 +2075,12 @@ impl DsQuantHandle {
             kv_compression,
             max_pos,
             adapters,
+            last_spec_stats,
         })
+    }
+
+    pub fn last_spec_stats(&self) -> Option<SpeculativeStats> {
+        self.last_spec_stats.lock().ok().and_then(|g| *g)
     }
 
     pub fn registered_adapters(&self) -> Vec<String> {
@@ -2052,6 +2163,13 @@ impl DeepSeekServeModel {
         match self {
             Self::Quant(q) => q.registered_adapters(),
             Self::V3Fp32(_) | Self::V4Fp32(_) | Self::GemmaFp32(_) => Vec::new(),
+        }
+    }
+
+    pub fn last_spec_stats(&self) -> Option<SpeculativeStats> {
+        match self {
+            Self::Quant(q) => q.last_spec_stats(),
+            Self::V3Fp32(_) | Self::V4Fp32(_) | Self::GemmaFp32(_) => None,
         }
     }
 

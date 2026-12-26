@@ -1047,7 +1047,7 @@ fn load_deepseek_bundle_with_options(
             _ => {}
         }
     }
-    let use_runner = !o.model.is_dir() || !adapters.is_empty() || o.backend == "cuda" || o.devices.len() > 1;
+    let use_runner = !o.model.is_dir() || !adapters.is_empty() || o.adapter.is_some() || o.draft_model.is_some() || o.backend == "cuda" || o.devices.len() > 1;
     let model = if !use_runner {
         if is_gemma {
             serve::DeepSeekServeModel::GemmaFp32(helium_moe::gemma::GemmaModel::load_hf_dir(&o.model)?)
@@ -1063,7 +1063,10 @@ fn load_deepseek_bundle_with_options(
                 let nd = o.devices.iter().max().copied().unwrap_or(0) + 1;
                 serve::DsQuantHandle::spawn_gemma_with_backend(
                     o.model.clone(),
+                    o.adapter.clone(),
                     adapters,
+                    o.draft_model.clone(),
+                    o.spec_k,
                     prefix_cache_mb,
                     o.devices.clone(),
                     o.split.clone(),
@@ -1157,8 +1160,21 @@ fn cmd_generate_deepseek(a: &Args, o: &ModelOpts) -> Result<(), String> {
     let seed = eng_seed(a);
     let t0 = Instant::now();
     let mut outs: Vec<(Vec<i32>, bool)> = Vec::with_capacity(n);
+    let mut agg_spec: Option<helium_moe::gpu::SpeculativeStats> = None;
     for i in 0..n {
         let toks_u32 = model.generate_with_format(&prompt_u32, max_new, &sampler, seed.wrapping_add(i as u64), &stops_u32, &helium_serve::ResponseFormat::Text, &[], |_| {})?;
+        if let Some(st) = model.last_spec_stats() {
+            let acc = agg_spec.get_or_insert_with(Default::default);
+            acc.generated_tokens += st.generated_tokens;
+            acc.target_steps += st.target_steps;
+            acc.draft_tokens_proposed += st.draft_tokens_proposed;
+            acc.draft_tokens_accepted += st.draft_tokens_accepted;
+            acc.acceptance_rate = if acc.draft_tokens_proposed > 0 {
+                acc.draft_tokens_accepted as f32 / acc.draft_tokens_proposed as f32
+            } else {
+                0.0
+            };
+        }
         let toks: Vec<i32> = toks_u32.into_iter().map(|t| t as i32).collect();
         let finished = toks.last().is_some_and(|t| stops.contains(t));
         outs.push((toks, finished));
@@ -1178,13 +1194,27 @@ fn cmd_generate_deepseek(a: &Args, o: &ModelOpts) -> Result<(), String> {
         println!("{content}");
     }
     let tag_label = if model.model_type().starts_with("gemma") { "gemma" } else { "deepseek" };
-    eprintln!(
-        "[moe {tag_label}] ({}) prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | KV compression {:.1}x",
-        model.model_type(),
-        ids.len(),
-        total as f64 / el.max(1e-9),
-        model.kv_compression_ratio(),
-    );
+    if let Some(st) = agg_spec {
+        eprintln!(
+            "[moe {tag_label}] ({}) prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | spec-k {} | target_steps {} | accepted {}/{} ({:.1}%)",
+            model.model_type(),
+            ids.len(),
+            total as f64 / el.max(1e-9),
+            o.spec_k,
+            st.target_steps,
+            st.draft_tokens_accepted,
+            st.draft_tokens_proposed,
+            st.acceptance_rate * 100.0
+        );
+    } else {
+        eprintln!(
+            "[moe {tag_label}] ({}) prompt {} tokens, generated {total} tokens in {el:.2}s ({:.1} tok/s) | KV compression {:.1}x",
+            model.model_type(),
+            ids.len(),
+            total as f64 / el.max(1e-9),
+            model.kv_compression_ratio(),
+        );
+    }
     Ok(())
 }
 
@@ -1897,7 +1927,10 @@ fn spawn_gemma_cuda(
 ) -> Result<serve::DsQuantHandle, String> {
     serve::DsQuantHandle::spawn_gemma_with_backend(
         o.model.clone(),
+        o.adapter.clone(),
         adapters,
+        o.draft_model.clone(),
+        o.spec_k,
         prefix_cache_mb,
         o.devices.clone(),
         o.split.clone(),

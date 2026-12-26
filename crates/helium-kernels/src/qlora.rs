@@ -92,10 +92,10 @@ unsafe extern "C" {
         topk_idx: *const i32, topk_w: *const f32, y: *mut f32,
         hidden: i32, inter: i32, top_k: i32, accumulate: i32,
     ) -> i32;
-    /// Single-token fused MXFP4 `gate_proj + up_proj + Gemma GeGLU` decode kernel.
+    /// Small-M (1..=8) fused MXFP4 `gate_proj + up_proj + Gemma GeGLU` kernel.
     pub fn hsf_mxfp4_gate_up_geglu_fwd(
         x: *const f32, gate_codes: *const u8, gate_scales: *const u8,
-        up_codes: *const u8, up_scales: *const u8, out: *mut f32, n: i32, k: i32,
+        up_codes: *const u8, up_scales: *const u8, out: *mut f32, m: i32, n: i32, k: i32,
     ) -> i32;
     /// Single-token fused MXFP4 multi-expert `gate + up + Gemma GeGLU` decode kernel.
     pub fn hsf_mxfp4_moe_gate_up_geglu_decode(

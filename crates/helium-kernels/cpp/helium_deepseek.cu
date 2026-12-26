@@ -1282,16 +1282,19 @@ __global__ void gemma_attn_decode_kernel(
     float* __restrict__ out,
     int32_t total_kv, int32_t start_pos, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
     float scale, int32_t sliding_window, float softcap) {
-    const int head = blockIdx.x;
+    const int head = static_cast<int>(blockIdx.x);
+    const int qi = static_cast<int>(blockIdx.y);
     if (head >= n_heads) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int groups = n_heads / n_kv_heads;
     const int kvh = head / groups;
-    const int kv_end = (start_pos + 1 < total_kv) ? (start_pos + 1) : total_kv;
+    const int q_pos = start_pos + qi;
+    const int kv_end = (q_pos + 1 < total_kv) ? (q_pos + 1) : total_kv;
     const int kv_start = (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window) : 0;
 
-    const float* qr = q + static_cast<size_t>(head) * head_dim;
+    const size_t q_off = (static_cast<size_t>(qi) * n_heads + head) * head_dim;
+    const float* qr = q + q_off;
     float q_reg[16];
     float acc[16];
     const int n_iters = (head_dim + 31) >> 5;
@@ -1365,7 +1368,7 @@ __global__ void gemma_attn_decode_kernel(
             l_all += sm_l[w] * sc;
         }
         const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        float* orow = out + static_cast<size_t>(head) * head_dim;
+        float* orow = out + q_off;
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             if (r < n_iters) {
@@ -1391,15 +1394,18 @@ __global__ void __launch_bounds__(NWARPS * 32) gemma_attn_decode_kernel_vec(
     float scale, int32_t sliding_window, float softcap) {
     constexpr int VEC = HD / 128;  // 2 for HD=256, 4 for HD=512
     const int head = static_cast<int>(blockIdx.x);
+    const int qi = static_cast<int>(blockIdx.y);
     if (head >= n_heads) return;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int groups = n_heads / n_kv_heads;
     const int kvh = head / groups;
-    const int kv_end = (start_pos + 1 < total_kv) ? (start_pos + 1) : total_kv;
+    const int q_pos = start_pos + qi;
+    const int kv_end = (q_pos + 1 < total_kv) ? (q_pos + 1) : total_kv;
     const int kv_start = (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window) : 0;
 
-    const float4* q4 = reinterpret_cast<const float4*>(q + static_cast<size_t>(head) * HD);
+    const size_t q_off = (static_cast<size_t>(qi) * n_heads + head) * HD;
+    const float4* q4 = reinterpret_cast<const float4*>(q + q_off);
     float4 q_reg[VEC];
     float4 acc[VEC];
     #pragma unroll
@@ -1468,7 +1474,7 @@ __global__ void __launch_bounds__(NWARPS * 32) gemma_attn_decode_kernel_vec(
             l_all += sm_l[w] * sc;
         }
         const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        float4* out4 = reinterpret_cast<float4*>(out + static_cast<size_t>(head) * HD);
+        float4* out4 = reinterpret_cast<float4*>(out + q_off);
         #pragma unroll
         for (int r = 0; r < VEC; ++r) {
             float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2089,32 +2095,34 @@ int32_t hsf_gemma_attn_fwd(
         || (n_heads % n_kv_heads) != 0 || head_dim <= 0 || head_dim > 512) return -1;
     if (!ds_has_device()) return 0;
     if (n_q == 0) return 1;
-    if (n_q == 1 && lse_out == nullptr) {
-        const int kv_end = (start_pos + 1 < total_kv) ? (start_pos + 1) : total_kv;
+    if (lse_out == nullptr && n_q <= 65535) {
+        const int last_pos = start_pos + n_q - 1;
+        const int kv_end = (last_pos + 1 < total_kv) ? (last_pos + 1) : total_kv;
         const int kv_start = (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window) : 0;
         const int kv_len = kv_end - kv_start;
-        if (head_dim == 256 && kv_len >= 16) {
+        const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(n_q));
+        if (head_dim == 256 && kv_len >= 4) {
             if (kv_len < 128) {
-                gemma_attn_decode_kernel_vec<256, 4><<<static_cast<unsigned>(n_heads), 128, 0, ds_stream()>>>(
+                gemma_attn_decode_kernel_vec<256, 4><<<grid, 128, 0, ds_stream()>>>(
                     q, k, v, out, total_kv, start_pos, n_heads, n_kv_heads, scale, sliding_window, softcap);
             } else {
-                gemma_attn_decode_kernel_vec<256, 8><<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+                gemma_attn_decode_kernel_vec<256, 8><<<grid, 256, 0, ds_stream()>>>(
                     q, k, v, out, total_kv, start_pos, n_heads, n_kv_heads, scale, sliding_window, softcap);
             }
             return ds_status();
         }
-        if (head_dim == 512 && kv_len >= 16) {
+        if (head_dim == 512 && kv_len >= 4) {
             if (kv_len < 128) {
-                gemma_attn_decode_kernel_vec<512, 4><<<static_cast<unsigned>(n_heads), 128, 0, ds_stream()>>>(
+                gemma_attn_decode_kernel_vec<512, 4><<<grid, 128, 0, ds_stream()>>>(
                     q, k, v, out, total_kv, start_pos, n_heads, n_kv_heads, scale, sliding_window, softcap);
             } else {
-                gemma_attn_decode_kernel_vec<512, 8><<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+                gemma_attn_decode_kernel_vec<512, 8><<<grid, 256, 0, ds_stream()>>>(
                     q, k, v, out, total_kv, start_pos, n_heads, n_kv_heads, scale, sliding_window, softcap);
             }
             return ds_status();
         }
-        if (kv_len >= 32) {
-            gemma_attn_decode_kernel<<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+        if (kv_len >= 16) {
+            gemma_attn_decode_kernel<<<grid, 256, 0, ds_stream()>>>(
                 q, k, v, out, total_kv, start_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap);
             return ds_status();
         }

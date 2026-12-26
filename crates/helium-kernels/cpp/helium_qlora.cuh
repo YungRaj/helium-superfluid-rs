@@ -730,7 +730,49 @@ __global__ void __launch_bounds__(256) ql_lora_a_small_kernel(
     }
 }
 
-// Y[M, N] += s * tmp[M, r] B[N, r]^T. One thread per output.
+// Y[M, N] += s * tmp[M, r] B[N, r]^T.
+// Coalesced 4-lane-per-row float4 path when `r % 4 == 0`: 32 lanes read 8 contiguous rows x float4
+// (100% coalesced 128B transactions) and reuse B across all M <= QL_GEMV_MAX_M rows in registers.
+__global__ void __launch_bounds__(256) ql_lora_b_small_vec4_kernel(
+    const float* __restrict__ tmp, const float* __restrict__ B, float* __restrict__ Y, int M, int N, int r, float s
+) {
+    const int sub = static_cast<int>(threadIdx.x & 3);
+    const int n = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x >> 2);
+    const bool valid = (n < N);
+    const float* br = valid ? (B + static_cast<size_t>(n) * r) : nullptr;
+    float acc[QL_GEMV_MAX_M];
+    #pragma unroll
+    for (int m = 0; m < QL_GEMV_MAX_M; ++m) acc[m] = 0.0f;
+    if (valid) {
+        for (int j = sub * 4; j < r; j += 16) {
+            const float4 bv = *reinterpret_cast<const float4*>(br + j);
+            #pragma unroll
+            for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
+                if (m < M) {
+                    const float4 tv = *reinterpret_cast<const float4*>(tmp + static_cast<size_t>(m) * r + j);
+                    acc[m] = fmaf(tv.x, bv.x, acc[m]);
+                    acc[m] = fmaf(tv.y, bv.y, acc[m]);
+                    acc[m] = fmaf(tv.z, bv.z, acc[m]);
+                    acc[m] = fmaf(tv.w, bv.w, acc[m]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < QL_GEMV_MAX_M; ++m) {
+        if (m < M) {
+            float a = acc[m];
+            a += __shfl_xor_sync(0xffffffffu, a, 2);
+            a += __shfl_xor_sync(0xffffffffu, a, 1);
+            if (valid && sub == 0) {
+                const size_t idx = static_cast<size_t>(m) * N + n;
+                Y[idx] = fmaf(s, a, Y[idx]);
+            }
+        }
+    }
+}
+
+// Y[M, N] += s * tmp[M, r] B[N, r]^T. Fallback for non-multiple-of-4 ranks.
 __global__ void __launch_bounds__(256) ql_lora_b_small_kernel(
     const float* __restrict__ tmp, const float* __restrict__ B, float* __restrict__ Y, int M, int N, int r, float s
 ) {
@@ -1360,10 +1402,14 @@ inline void ql_sgemm(int M, int N, int K, float alpha, const float* A, int lda, 
 
 inline void ql_lora_fwd(const float* x, const float* A, const float* B, float* tmp, float* y, int M, int in, int out, int r, float s) {
     if (M <= 0) return;
-    if (M <= QL_GEMV_MAX_M && in % 4 == 0) {  // decode: warp-per-rank GEMV + one thread per output
+    if (M <= QL_GEMV_MAX_M && in % 4 == 0) {  // decode: warp-per-rank GEMV + coalesced vec4 LoRA-B
         QL_LAUNCH(ql_lora_a_small_kernel, dim3(r), 256, 8 * QL_GEMV_MAX_M * sizeof(float), x, A, tmp, M, in, r);
-        const long long n = static_cast<long long>(M) * out;
-        QL_LAUNCH(ql_lora_b_small_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), 256, 0, tmp, B, y, M, out, r, s);
+        if ((r & 3) == 0) {
+            QL_LAUNCH(ql_lora_b_small_vec4_kernel, dim3(static_cast<unsigned>((out + 63) / 64)), 256, 0, tmp, B, y, M, out, r, s);
+        } else {
+            const long long n = static_cast<long long>(M) * out;
+            QL_LAUNCH(ql_lora_b_small_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), 256, 0, tmp, B, y, M, out, r, s);
+        }
         return;
     }
     ql_sgemm<false, true, float>(M, r, in, 1.0f, x, in, A, in, 0.0f, tmp, r);

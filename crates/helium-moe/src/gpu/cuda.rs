@@ -977,6 +977,77 @@ impl Backend for CudaBackend {
             "hsf_gemma_attn_decode_pos",
         ))
     }
+    fn ds_rope_interleaved_split_pos(
+        &self, src: DPtr, inv_freq: DPtr, nope_out: DPtr, rope_out: DPtr,
+        n_heads: usize, nope_dim: usize, rope_dim: usize, d_pos: DPtr, cs_scale: f32,
+    ) -> BResult {
+        self.t("hsf_ds_rope_pos", || rc(
+            unsafe {
+                hk::hsf_ds_rope_interleaved_split_pos(
+                    p(src), p(inv_freq), p(nope_out), p(rope_out),
+                    i(n_heads, "n_heads")?, i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?,
+                    p(d_pos), cs_scale,
+                )
+            },
+            "hsf_ds_rope_interleaved_split_pos",
+        ))
+    }
+    fn ds_mla_kv_scatter_pos(
+        &self, kvb_src: DPtr, k_pe_src: DPtr, kn_cache: DPtr, kp_cache: DPtr, v_cache: DPtr,
+        d_pos: DPtr, n_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
+    ) -> BResult {
+        self.t("hsf_ds_kv_scatter", || rc(
+            unsafe {
+                hk::hsf_ds_mla_kv_scatter_pos(
+                    p(kvb_src), p(k_pe_src), p(kn_cache), p(kp_cache), p(v_cache), p(d_pos),
+                    i(n_heads, "n_heads")?, i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?, i(v_dim, "v_dim")?,
+                )
+            },
+            "hsf_ds_mla_kv_scatter_pos",
+        ))
+    }
+    fn ds_mla_attn_decode_pos(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, scale: f32,
+    ) -> BResult {
+        self.t("hsf_ds_mla_attn_pos", || rc(
+            unsafe {
+                hk::hsf_ds_mla_attn_decode_pos(
+                    p(q_nope), p(q_rope), p(k_nope), p(k_pe), p(v), p(out), p(d_pos),
+                    i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?,
+                    i(nope_dim, "nope_dim")?, i(rope_dim, "rope_dim")?, i(v_dim, "v_dim")?, scale,
+                )
+            },
+            "hsf_ds_mla_attn_decode_pos",
+        ))
+    }
+    fn kv_f32_to_fp8_scatter_pos(
+        &self, k_src: DPtr, v_src: DPtr, k_fp8_cache: DPtr, v_fp8_cache: DPtr, d_pos: DPtr, row_elems: usize,
+    ) -> BResult {
+        self.t("hsf_kv_fp8_scatter", || rc(
+            unsafe {
+                hk::hsf_kv_f32_to_fp8_scatter_pos(
+                    p(k_src), p(v_src), p(k_fp8_cache), p(v_fp8_cache), p(d_pos), i(row_elems, "row_elems")?,
+                )
+            },
+            "hsf_kv_f32_to_fp8_scatter_pos",
+        ))
+    }
+    fn gemma_attn_decode_pos_fp8(
+        &self, q: DPtr, k_fp8_cache: DPtr, v_fp8_cache: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        self.t("hsf_gemma_attn_fp8", || rc(
+            unsafe {
+                hk::hsf_gemma_attn_decode_pos_fp8(
+                    p(q), p(k_fp8_cache), p(v_fp8_cache), p(out), p(d_pos),
+                    i(n_heads, "n_heads")?, i(n_kv_heads, "n_kv_heads")?, i(head_dim, "head_dim")?,
+                    scale, i(sliding_window, "sliding_window")?, softcap,
+                )
+            },
+            "hsf_gemma_attn_decode_pos_fp8",
+        ))
+    }
 }
 
 fn hlora(l: &MoeLoraDev) -> BResult<hk::HsfMoeLora> {

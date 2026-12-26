@@ -410,6 +410,98 @@ kernel void metal_gqa_attn_decode(
         o_ptr[d] = acc[d] * inv_l;
     }
 }
+
+struct QuantMatvecParams {
+    uint N;
+    uint K;
+};
+
+constant float kNf4Lut[16] = {
+    -1.0f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+    0.0f,
+    0.07958029955625534f,
+    0.16093020141124725f,
+    0.24611230194568634f,
+    0.33791524171829224f,
+    0.44070982933044434f,
+    0.5626170039176941f,
+    0.7229568362236023f,
+    1.0f
+};
+
+kernel void nf4_matvec(
+    device const float* x [[buffer(0)]],
+    device const uchar* codes [[buffer(1)]],
+    device const float* absmax [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant QuantMatvecParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    if (gid >= p.N) return;
+    const uint row_bytes = p.K >> 1;
+    const uint row_blocks = p.K >> 6;
+    device const uchar* rc = codes + gid * row_bytes;
+    device const float* ra = absmax + gid * row_blocks;
+    float sum = 0.0f;
+    for (uint b = lane; b < row_blocks; b += 32u) {
+        const float sc = ra[b];
+        const uint k0 = b << 6;
+        const uint byte0 = b << 5;
+        float blk = 0.0f;
+        for (uint i = 0; i < 32u; ++i) {
+            const uchar packed = rc[byte0 + i];
+            blk = fma(kNf4Lut[packed & 0x0Fu], x[k0 + 2u * i], blk);
+            blk = fma(kNf4Lut[packed >> 4], x[k0 + 2u * i + 1u], blk);
+        }
+        sum = fma(blk, sc, sum);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) y[gid] = sum;
+}
+
+constant float kFp4E2M1Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+kernel void mxfp4_matvec(
+    device const float* x [[buffer(0)]],
+    device const uchar* codes [[buffer(1)]],
+    device const uchar* scales [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant QuantMatvecParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    if (gid >= p.N) return;
+    const uint row_bytes = p.K >> 1;
+    const uint row_blocks = p.K >> 5;
+    device const uchar* rc = codes + gid * row_bytes;
+    device const uchar* rs = scales + gid * row_blocks;
+    float sum = 0.0f;
+    for (uint b = lane; b < row_blocks; b += 32u) {
+        const uchar e = rs[b];
+        const float sc = (e == 0u) ? 0.0f : as_type<float>(uint(e) << 23);
+        const uint k0 = b << 5;
+        const uint byte0 = b << 4;
+        float blk = 0.0f;
+        for (uint i = 0; i < 16u; ++i) {
+            const uchar packed = rc[byte0 + i];
+            blk = fma(kFp4E2M1Lut[packed & 0x0Fu], x[k0 + 2u * i], blk);
+            blk = fma(kFp4E2M1Lut[packed >> 4], x[k0 + 2u * i + 1u], blk);
+        }
+        sum = fma(blk, sc, sum);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) y[gid] = sum;
+}
 )";
 
 struct MetalContext {
@@ -419,6 +511,8 @@ struct MetalContext {
     id<MTLComputePipelineState> q4_pso = nil;
     id<MTLComputePipelineState> q4k_pso = nil;
     id<MTLComputePipelineState> q6k_pso = nil;
+    id<MTLComputePipelineState> nf4_pso = nil;
+    id<MTLComputePipelineState> mxfp4_pso = nil;
     id<MTLComputePipelineState> rmsnorm_pso = nil;
     id<MTLComputePipelineState> rope_pso = nil;
     id<MTLComputePipelineState> swiglu_pso = nil;
@@ -459,6 +553,14 @@ struct MetalContext {
             id<MTLFunction> q6k_fn = [lib newFunctionWithName:@"q6k_matvec"];
             if (q6k_fn) {
                 q6k_pso = [device newComputePipelineStateWithFunction:q6k_fn error:&err];
+            }
+            id<MTLFunction> nf4_fn = [lib newFunctionWithName:@"nf4_matvec"];
+            if (nf4_fn) {
+                nf4_pso = [device newComputePipelineStateWithFunction:nf4_fn error:&err];
+            }
+            id<MTLFunction> mxfp4_fn = [lib newFunctionWithName:@"mxfp4_matvec"];
+            if (mxfp4_fn) {
+                mxfp4_pso = [device newComputePipelineStateWithFunction:mxfp4_fn error:&err];
             }
             id<MTLFunction> rms_fn = [lib newFunctionWithName:@"metal_rmsnorm"];
             if (rms_fn) {
@@ -992,6 +1094,102 @@ int32_t helium_metal_gqa_attn_decode(
         [bufK release];
         [bufV release];
         [bufO release];
+    }
+    return 1;
+}
+
+int32_t hsf_metal_nf4_matvec(
+    const float* x,
+    const uint8_t* codes,
+    const float* absmax,
+    float* y,
+    int32_t n,
+    int32_t k
+) {
+    auto& ctx = metal_ctx();
+    if (!ctx.ok || !ctx.nf4_pso || !x || !codes || !absmax || !y || n <= 0 || k <= 0 || (k & 63) != 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    @autoreleasepool {
+        size_t szX = static_cast<size_t>(k) * sizeof(float);
+        size_t szC = static_cast<size_t>(n) * static_cast<size_t>(k / 2);
+        size_t szA = static_cast<size_t>(n) * static_cast<size_t>(k / 64) * sizeof(float);
+        size_t szY = static_cast<size_t>(n) * sizeof(float);
+
+        id<MTLBuffer> bufX = [ctx.device newBufferWithBytes:x length:szX options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufC = [ctx.device newBufferWithBytes:codes length:szC options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufA = [ctx.device newBufferWithBytes:absmax length:szA options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufY = [ctx.device newBufferWithLength:szY options:MTLResourceStorageModeShared];
+
+        struct { uint32_t N, K; } params = { static_cast<uint32_t>(n), static_cast<uint32_t>(k) };
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ctx.nf4_pso];
+        [enc setBuffer:bufX offset:0 atIndex:0];
+        [enc setBuffer:bufC offset:0 atIndex:1];
+        [enc setBuffer:bufA offset:0 atIndex:2];
+        [enc setBuffer:bufY offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        std::memcpy(y, [bufY contents], szY);
+
+        [bufX release];
+        [bufC release];
+        [bufA release];
+        [bufY release];
+    }
+    return 1;
+}
+
+int32_t hsf_metal_mxfp4_matvec(
+    const float* x,
+    const uint8_t* codes,
+    const uint8_t* scales,
+    float* y,
+    int32_t n,
+    int32_t k
+) {
+    auto& ctx = metal_ctx();
+    if (!ctx.ok || !ctx.mxfp4_pso || !x || !codes || !scales || !y || n <= 0 || k <= 0 || (k & 31) != 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    @autoreleasepool {
+        size_t szX = static_cast<size_t>(k) * sizeof(float);
+        size_t szC = static_cast<size_t>(n) * static_cast<size_t>(k / 2);
+        size_t szS = static_cast<size_t>(n) * static_cast<size_t>(k / 32);
+        size_t szY = static_cast<size_t>(n) * sizeof(float);
+
+        id<MTLBuffer> bufX = [ctx.device newBufferWithBytes:x length:szX options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufC = [ctx.device newBufferWithBytes:codes length:szC options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufS = [ctx.device newBufferWithBytes:scales length:szS options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufY = [ctx.device newBufferWithLength:szY options:MTLResourceStorageModeShared];
+
+        struct { uint32_t N, K; } params = { static_cast<uint32_t>(n), static_cast<uint32_t>(k) };
+        id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ctx.mxfp4_pso];
+        [enc setBuffer:bufX offset:0 atIndex:0];
+        [enc setBuffer:bufC offset:0 atIndex:1];
+        [enc setBuffer:bufS offset:0 atIndex:2];
+        [enc setBuffer:bufY offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        std::memcpy(y, [bufY contents], szY);
+
+        [bufX release];
+        [bufC release];
+        [bufS release];
+        [bufY release];
     }
     return 1;
 }

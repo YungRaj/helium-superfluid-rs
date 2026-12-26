@@ -301,6 +301,32 @@ int32_t hsf_gemma_attn_decode_pos(
     const float* q, const float* k_cache, const float* v_cache, float* out, const int32_t* d_pos,
     int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap);
 
+/* ---- DeepSeek-V3/V4 / Kimi / GLM graph-capturable device-position decode kernels ---- */
+/* Single-token interleaved RoPE split reading *d_pos on device + fused cs_scale multiply. */
+int32_t hsf_ds_rope_interleaved_split_pos(
+    const float* src, const float* inv_freq, float* nope_out, float* rope_out,
+    int32_t n_heads, int32_t nope_dim, int32_t rope_dim, const int32_t* d_pos, float cs_scale);
+/* Single-token fused MLA KV scatter at row *d_pos: splits kvb_src [n_heads, nope+v_dim] into
+ * kn_cache[*d_pos] / v_cache[*d_pos] and copies k_pe_src [rope_dim] into kp_cache[*d_pos]. */
+int32_t hsf_ds_mla_kv_scatter_pos(
+    const float* kvb_src, const float* k_pe_src, float* kn_cache, float* kp_cache, float* v_cache,
+    const int32_t* d_pos, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t v_dim);
+/* Graph-capturable single-token MLA/CSA FlashDecoding reading *d_pos on device (kv_end = *d_pos + 1). */
+int32_t hsf_ds_mla_attn_decode_pos(
+    const float* q_nope, const float* q_rope, const float* k_nope, const float* k_pe, const float* v,
+    float* out, const int32_t* d_pos, int32_t n_heads, int32_t n_kv_heads,
+    int32_t nope_dim, int32_t rope_dim, int32_t v_dim, float scale);
+
+/* ---- FP8 E4M3FN KV-cache scatter & FlashDecoding kernels ---- */
+/* Graph-capturable FP8 E4M3FN KV scatter: quantizes k_src/v_src [row_elems] -> uint8_t E4M3FN at row *d_pos. */
+int32_t hsf_kv_f32_to_fp8_scatter_pos(
+    const float* k_src, const float* v_src, uint8_t* k_fp8_cache, uint8_t* v_fp8_cache,
+    const int32_t* d_pos, int32_t row_elems);
+/* Graph-capturable single-token Gemma FlashDecoding over FP8 E4M3FN KV cache reading *d_pos on device. */
+int32_t hsf_gemma_attn_decode_pos_fp8(
+    const float* q, const uint8_t* k_fp8_cache, const uint8_t* v_fp8_cache, float* out, const int32_t* d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap);
+
 #ifdef __cplusplus
 }
 #endif

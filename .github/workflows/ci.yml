@@ -63,3 +63,17 @@ jobs:
           HSF_CUDA_STUBS: "1"
           RUSTFLAGS: "-D warnings"
         run: cargo check --no-default-features --features cuda -p helium-cli -p helium-moe -p helium-kernels --all-targets
+
+  cuda-simulators:
+    name: CUDA Kernel CPU Warp Simulators
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run CPU Warp Simulators (Decode, QLoRA, MoE Ops, Attn MMA)
+        run: |
+          bash scripts/sim_decode.sh --quick
+          bash scripts/sim_qlora.sh
+          bash scripts/sim_moe_ops.sh
+          bash scripts/sim_attn_mma.sh

@@ -215,6 +215,27 @@ unsafe extern "C" {
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32, d_pos: *const i32,
         n_heads: i32, n_kv_heads: i32, head_dim: i32, scale: f32, sliding_window: i32, softcap: f32,
     ) -> i32;
+    pub fn hsf_ds_rope_interleaved_split_pos(
+        src: *const f32, inv_freq: *const f32, nope_out: *mut f32, rope_out: *mut f32,
+        n_heads: i32, nope_dim: i32, rope_dim: i32, d_pos: *const i32, cs_scale: f32,
+    ) -> i32;
+    pub fn hsf_ds_mla_kv_scatter_pos(
+        kvb_src: *const f32, k_pe_src: *const f32, kn_cache: *mut f32, kp_cache: *mut f32, v_cache: *mut f32,
+        d_pos: *const i32, n_heads: i32, nope_dim: i32, rope_dim: i32, v_dim: i32,
+    ) -> i32;
+    pub fn hsf_ds_mla_attn_decode_pos(
+        q_nope: *const f32, q_rope: *const f32, k_nope: *const f32, k_pe: *const f32, v: *const f32,
+        out: *mut f32, d_pos: *const i32, n_heads: i32, n_kv_heads: i32,
+        nope_dim: i32, rope_dim: i32, v_dim: i32, scale: f32,
+    ) -> i32;
+    pub fn hsf_kv_f32_to_fp8_scatter_pos(
+        k_src: *const f32, v_src: *const f32, k_fp8_cache: *mut u8, v_fp8_cache: *mut u8,
+        d_pos: *const i32, row_elems: i32,
+    ) -> i32;
+    pub fn hsf_gemma_attn_decode_pos_fp8(
+        q: *const f32, k_fp8_cache: *const u8, v_fp8_cache: *const u8, out: *mut f32, d_pos: *const i32,
+        n_heads: i32, n_kv_heads: i32, head_dim: i32, scale: f32, sliding_window: i32, softcap: f32,
+    ) -> i32;
 }
 
 // ------------------------------------------------------------------ Safe CUDA wrappers ----

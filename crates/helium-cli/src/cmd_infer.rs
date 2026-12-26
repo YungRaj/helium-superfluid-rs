@@ -329,6 +329,32 @@ pub(crate) fn nf4_roundtrip_base(model: &mut Transformer) -> Result<usize, Strin
     Ok(n)
 }
 
+/// Round-trip all block-32-aligned dense linears through Blackwell OCP MXFP4 (`E2M1` + `E8M0`)
+/// so a merged LoRA adapter matches the exact frozen MXFP4 weights trained against in `helium moe sft`.
+pub(crate) fn mxfp4_roundtrip_base(model: &mut Transformer) -> Result<usize, String> {
+    let mut n = 0usize;
+    for layer in model.layers.iter_mut() {
+        for w in [
+            &mut layer.wq,
+            &mut layer.wk,
+            &mut layer.wv,
+            &mut layer.wo,
+            &mut layer.w_gate,
+            &mut layer.w_up,
+            &mut layer.w_down,
+        ] {
+            let (out_dim, in_dim) = (w.shape[0], w.shape[1]);
+            if in_dim % helium_moe::MXFP4_BLOCK != 0 {
+                continue;
+            }
+            let q = helium_moe::MxFp4Tensor::quantize(&w.data, out_dim, in_dim)?;
+            w.data = q.dequantize();
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(get_arg(args, "--out").ok_or("Missing --out <model.gguf>")?);
     let quant_str = get_arg(args, "--quant").unwrap_or_else(|| "q8_0".into());
@@ -337,9 +363,17 @@ pub fn cmd_export_gguf(args: &[String]) -> Result<(), String> {
 
     let t0 = Instant::now();
     let (mut model, step) = load_model_from_args(args)?;
-    if has_flag(args, "--nf4-base") {
+    let use_nf4 = has_flag(args, "--nf4-base");
+    let use_mxfp4 = has_flag(args, "--mxfp4-base");
+    if use_nf4 && use_mxfp4 {
+        return Err("cannot pass both --nf4-base and --mxfp4-base".into());
+    }
+    if use_nf4 {
         let n = nf4_roundtrip_base(&mut model)?;
         println!("[Helium Export-GGUF] NF4 round-trip of {n} base linears (train/serve parity with NF4 QLoRA)");
+    } else if use_mxfp4 {
+        let n = mxfp4_roundtrip_base(&mut model)?;
+        println!("[Helium Export-GGUF] MXFP4 round-trip of {n} base linears (train/serve parity with Blackwell MXFP4 QLoRA)");
     }
     if let Some(p) = get_arg(args, "--peft-adapter") {
         let p = PathBuf::from(p);
@@ -425,6 +459,9 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         None => None,
     };
     helium_serve::set_serve_dialect(dialect_override);
+    if let Some(api_key) = get_arg(args, "--api-key") {
+        helium_serve::set_serve_api_key(Some(api_key));
+    }
     // Opt-in generation-only repetition penalty (applies under greedy decoding too; prompt tokens never
     // penalized). Absent = unchanged decoding. A request's own `repetition_penalty` overrides it.
     let gen_penalty = match get_arg(args, "--repetition-penalty") {
@@ -1417,6 +1454,39 @@ mod tests {
         let once = model.layers[0].wq.data.clone();
         nf4_roundtrip_base(&mut model).unwrap();
         assert_eq!(model.layers[0].wq.data, once);
+    }
+
+    #[test]
+    fn test_mxfp4_roundtrip_base_matches_training_weights() {
+        let cfg = ModelConfig {
+            vocab_size: 128,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rope_scaling: Default::default(),
+            rms_norm_eps: 1e-5,
+            qk_norm: false,
+            tie_word_embeddings: false,
+            n_experts: 1,
+            n_experts_per_tok: 1,
+            qkv_bias: false,
+            act_fn: ActFn::Silu,
+            embed_scale: false,
+            gemma: None,
+        };
+        let mut model = Transformer::new(cfg, 7).unwrap();
+        let orig = model.layers[1].w_down.data.clone();
+        let (o, i) = (model.layers[1].w_down.shape[0], model.layers[1].w_down.shape[1]);
+        let expected = helium_moe::MxFp4Tensor::quantize(&orig, o, i).unwrap().dequantize();
+        let n = mxfp4_roundtrip_base(&mut model).unwrap();
+        assert_eq!(n, 14, "all 7 linears x 2 layers have in_dim % 32 == 0");
+        assert_eq!(model.layers[1].w_down.data, expected, "bit-identical to MXFP4 QLoRA training weights");
+        assert_ne!(model.layers[1].w_down.data, orig);
     }
 
     #[test]

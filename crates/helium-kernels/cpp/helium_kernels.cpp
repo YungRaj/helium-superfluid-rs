@@ -326,6 +326,8 @@ extern "C" {
 
 #if !defined(HELIUM_USE_METAL)
 int32_t hsf_metal_available(void) { return 0; }
+int32_t hsf_metal_nf4_matvec(const float*, const uint8_t*, const float*, float*, int32_t, int32_t) { return 0; }
+int32_t hsf_metal_mxfp4_matvec(const float*, const uint8_t*, const uint8_t*, float*, int32_t, int32_t) { return 0; }
 int32_t helium_metal_rmsnorm(const float*, const float*, float*, int32_t, int32_t, float) { return 0; }
 int32_t helium_metal_rope_single(float*, float*, int32_t, int32_t, int32_t, int32_t, float) { return 0; }
 int32_t helium_metal_swiglu(const float*, const float*, float*, int32_t) { return 0; }

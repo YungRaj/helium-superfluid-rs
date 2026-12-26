@@ -2071,6 +2071,36 @@ impl VisionConfig {
         }
     }
 
+    /// Gemma 3 SigLIP vision tower preset (`896×896`, `14×14` patches -> `64×64` grid -> 4×4 merge -> 256 visual tokens).
+    pub fn gemma3_siglip_896(lm_hidden_size: usize) -> Self {
+        Self {
+            image_size: 896,
+            patch_size: 14,
+            hidden_size: 1152,
+            intermediate_size: 4304,
+            num_layers: 27,
+            num_heads: 16,
+            lm_hidden_size,
+            spatial_merge_size: 4,
+            layer_norm_eps: 1e-6,
+        }
+    }
+
+    /// Gemma 4 SigLIP vision tower preset (`448×448`, `14×14` patches -> `32×32` grid -> 2×2 merge -> 256 visual tokens).
+    pub fn gemma4_siglip(lm_hidden_size: usize) -> Self {
+        Self {
+            image_size: 448,
+            patch_size: 14,
+            hidden_size: 1152,
+            intermediate_size: 4304,
+            num_layers: 27,
+            num_heads: 16,
+            lm_hidden_size,
+            spatial_merge_size: 2,
+            layer_norm_eps: 1e-6,
+        }
+    }
+
     /// Compact Qwen2.5-VL-style preset (`112×112`, `14×14` patches, 2×2 spatial patch merge -> 16 visual tokens).
     pub fn qwen2_5_vl_tiny() -> Self {
         Self {

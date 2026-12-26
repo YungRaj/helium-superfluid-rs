@@ -331,6 +331,41 @@ int32_t hsf_gemma_attn_decode_pos(
     (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)scale; (void)sliding_window; (void)softcap;
     return 0;
 }
+int32_t hsf_ds_rope_interleaved_split_pos(
+    const float* src, const float* inv_freq, float* nope_out, float* rope_out,
+    int32_t n_heads, int32_t nope_dim, int32_t rope_dim, const int32_t* d_pos, float cs_scale) {
+    (void)src; (void)inv_freq; (void)nope_out; (void)rope_out;
+    (void)n_heads; (void)nope_dim; (void)rope_dim; (void)d_pos; (void)cs_scale;
+    return 0;
+}
+int32_t hsf_ds_mla_kv_scatter_pos(
+    const float* kvb_src, const float* k_pe_src, float* kn_cache, float* kp_cache, float* v_cache,
+    const int32_t* d_pos, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t v_dim) {
+    (void)kvb_src; (void)k_pe_src; (void)kn_cache; (void)kp_cache; (void)v_cache;
+    (void)d_pos; (void)n_heads; (void)nope_dim; (void)rope_dim; (void)v_dim;
+    return 0;
+}
+int32_t hsf_ds_mla_attn_decode_pos(
+    const float* q_nope, const float* q_rope, const float* k_nope, const float* k_pe, const float* v,
+    float* out, const int32_t* d_pos, int32_t n_heads, int32_t n_kv_heads,
+    int32_t nope_dim, int32_t rope_dim, int32_t v_dim, float scale) {
+    (void)q_nope; (void)q_rope; (void)k_nope; (void)k_pe; (void)v; (void)out; (void)d_pos;
+    (void)n_heads; (void)n_kv_heads; (void)nope_dim; (void)rope_dim; (void)v_dim; (void)scale;
+    return 0;
+}
+int32_t hsf_kv_f32_to_fp8_scatter_pos(
+    const float* k_src, const float* v_src, uint8_t* k_fp8_cache, uint8_t* v_fp8_cache,
+    const int32_t* d_pos, int32_t row_elems) {
+    (void)k_src; (void)v_src; (void)k_fp8_cache; (void)v_fp8_cache; (void)d_pos; (void)row_elems;
+    return 0;
+}
+int32_t hsf_gemma_attn_decode_pos_fp8(
+    const float* q, const uint8_t* k_fp8_cache, const uint8_t* v_fp8_cache, float* out, const int32_t* d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap) {
+    (void)q; (void)k_fp8_cache; (void)v_fp8_cache; (void)out; (void)d_pos;
+    (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)scale; (void)sliding_window; (void)softcap;
+    return 0;
+}
 
 }  // extern "C"
 
@@ -2047,6 +2082,383 @@ __global__ void gemma_attn_bwd_kernel(
     }
 }
 
+__global__ void ds_rope_interleaved_split_pos_kernel(
+    const float* __restrict__ src,
+    const float* __restrict__ inv_freq,
+    float* __restrict__ nope_out,
+    float* __restrict__ rope_out,
+    int n_heads,
+    int nope_dim,
+    int rope_dim,
+    const int32_t* __restrict__ d_pos,
+    float cs_scale) {
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const int pos = *d_pos;
+    const int stride = nope_dim + rope_dim;
+    const float* s = src + h * stride;
+    if (nope_out && nope_dim > 0) {
+        float* n_dst = nope_out + h * nope_dim;
+        for (int d = threadIdx.x; d < nope_dim; d += blockDim.x) {
+            n_dst[d] = s[d];
+        }
+    }
+    if (rope_out && rope_dim > 0) {
+        float* r_dst = rope_out + h * rope_dim;
+        const float* r_src = s + nope_dim;
+        const int half = rope_dim >> 1;
+        if (inv_freq) {
+            for (int i = threadIdx.x; i < half; i += blockDim.x) {
+                const float ang = static_cast<float>(pos) * inv_freq[i];
+                const float c = cosf(ang) * cs_scale;
+                const float sn = sinf(ang) * cs_scale;
+                const float x0 = r_src[2 * i];
+                const float x1 = r_src[2 * i + 1];
+                r_dst[2 * i] = x0 * c - x1 * sn;
+                r_dst[2 * i + 1] = x0 * sn + x1 * c;
+            }
+        } else {
+            for (int d = threadIdx.x; d < rope_dim; d += blockDim.x) {
+                r_dst[d] = r_src[d] * cs_scale;
+            }
+        }
+    }
+}
+
+__global__ void ds_mla_kv_scatter_pos_kernel(
+    const float* __restrict__ kvb_src,
+    const float* __restrict__ k_pe_src,
+    float* __restrict__ kn_cache,
+    float* __restrict__ kp_cache,
+    float* __restrict__ v_cache,
+    const int32_t* __restrict__ d_pos,
+    int n_heads,
+    int nope_dim,
+    int rope_dim,
+    int v_dim) {
+    const int64_t pos = static_cast<int64_t>(*d_pos);
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int kn_total = n_heads * nope_dim;
+    const int v_total = n_heads * v_dim;
+    const int stride = nope_dim + v_dim;
+    if (tid < kn_total) {
+        const int h = tid / nope_dim;
+        const int d = tid - h * nope_dim;
+        kn_cache[pos * kn_total + tid] = kvb_src[h * stride + d];
+    } else if (tid < kn_total + v_total) {
+        const int idx = tid - kn_total;
+        const int h = idx / v_dim;
+        const int d = idx - h * v_dim;
+        v_cache[pos * v_total + idx] = kvb_src[h * stride + nope_dim + d];
+    } else if (k_pe_src && kp_cache && rope_dim > 0) {
+        const int d = tid - kn_total - v_total;
+        if (d < rope_dim) {
+            kp_cache[pos * rope_dim + d] = k_pe_src[d];
+        }
+    }
+}
+
+__global__ void ds_mla_attn_decode_pos_kernel(
+    const float* __restrict__ q_nope,
+    const float* __restrict__ q_rope,
+    const float* __restrict__ k_nope,
+    const float* __restrict__ k_pe,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    const int32_t* __restrict__ d_pos,
+    int n_heads,
+    int n_kv_heads,
+    int nope_dim,
+    int rope_dim,
+    int v_dim,
+    float scale) {
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const int kv_end = (*d_pos) + 1;
+    const int kvh = (n_kv_heads == n_heads) ? h : (h / (n_heads / n_kv_heads));
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    constexpr int NWARPS = 8;
+
+    const float* qn_row = q_nope + static_cast<int64_t>(h) * nope_dim;
+    const float* qr_row = (q_rope && rope_dim > 0) ? (q_rope + static_cast<int64_t>(h) * rope_dim) : nullptr;
+
+    float qn_reg[8];
+    float qr_reg[4];
+    float acc[8];
+    const int n_nope_it = (nope_dim + 31) >> 5;
+    const int n_rope_it = (rope_dim + 31) >> 5;
+    const int n_v_it = (v_dim + 31) >> 5;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int d = r * 32 + lane;
+        qn_reg[r] = (r < n_nope_it && d < nope_dim) ? qn_row[d] : 0.0f;
+        acc[r] = 0.0f;
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int d = r * 32 + lane;
+        qr_reg[r] = (qr_row && r < n_rope_it && d < rope_dim) ? qr_row[d] : 0.0f;
+    }
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    const int64_t kn_stride = static_cast<int64_t>(n_kv_heads) * nope_dim;
+    const int64_t v_stride = static_cast<int64_t>(n_kv_heads) * v_dim;
+
+    for (int kv = warp; kv < kv_end; kv += NWARPS) {
+        const float* kn_r = k_nope + static_cast<int64_t>(kv) * kn_stride + static_cast<int64_t>(kvh) * nope_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < n_nope_it) {
+                const int d = r * 32 + lane;
+                if (d < nope_dim) dot += qn_reg[r] * kn_r[d];
+            }
+        }
+        if (qr_row && k_pe && rope_dim > 0) {
+            const float* kp_r = k_pe + static_cast<int64_t>(kv) * rope_dim;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < n_rope_it) {
+                    const int d = r * 32 + lane;
+                    if (d < rope_dim) dot += qr_reg[r] * kp_r[d];
+                }
+            }
+        }
+        const float s = gemma_warp_sum(dot) * scale;
+        const float m_new = fmaxf(m_w, s);
+        const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+        const float p = expf(s - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+        const float* vr = v + static_cast<int64_t>(kv) * v_stride + static_cast<int64_t>(kvh) * v_dim;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < n_v_it) {
+                const int d = r * 32 + lane;
+                if (d < v_dim) acc[r] = acc[r] * alpha + p * vr[d];
+            }
+        }
+    }
+
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_l[NWARPS];
+    __shared__ float sm_o[NWARPS][256];
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < n_v_it) {
+            const int d = r * 32 + lane;
+            if (d < v_dim) sm_o[warp][d] = acc[r];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_tot = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) m_tot = fmaxf(m_tot, sm_m[w]);
+        float l_tot = 0.0f;
+        float w_scale[NWARPS];
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            w_scale[w] = (sm_l[w] > 0.0f) ? expf(sm_m[w] - m_tot) : 0.0f;
+            l_tot += sm_l[w] * w_scale[w];
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        float* o_row = out + static_cast<int64_t>(h) * v_dim;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < n_v_it) {
+                const int d = r * 32 + lane;
+                if (d < v_dim) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < NWARPS; ++w) sum += sm_o[w][d] * w_scale[w];
+                    o_row[d] = sum * inv_l;
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint8_t ds_f32_to_e4m3fn(float x) {
+    if (isnan(x)) return 0x7fu;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float ax = fabsf(x);
+    if (ax > 448.0f) ax = 448.0f;
+    if (ax < 1.953125e-3f) {  // < 2^-9 -> subnormal (step 2^-9)
+        int m = __float2int_rn(ax * 512.0f);
+        if (m < 0) m = 0;
+        if (m > 7) m = 7;
+        return sign | static_cast<uint8_t>(m);
+    }
+    uint32_t bits = __float_as_uint(ax);
+    int exp = static_cast<int>((bits >> 23) & 0xffu) - 127;
+    int e_biased = exp + 7;
+    if (e_biased <= 0) {
+        int m = __float2int_rn(ax * 512.0f);
+        if (m > 7) return sign | 0x08u;
+        return sign | static_cast<uint8_t>(m);
+    }
+    uint32_t mant = (bits >> 20) & 0x7u;
+    uint32_t rem = bits & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant & 1u))) {
+        mant += 1u;
+        if (mant == 8u) {
+            mant = 0u;
+            e_biased += 1;
+        }
+    }
+    if (e_biased > 15 || (e_biased == 15 && mant > 6u)) {
+        return sign | 0x7eu;  // 448.0
+    }
+    return sign | static_cast<uint8_t>((e_biased << 3) | mant);
+}
+
+__device__ __forceinline__ float ds_e4m3fn_to_f32(uint8_t b) {
+    const uint32_t sign = (b & 0x80u) ? 0x80000000u : 0u;
+    const uint32_t exp = (b >> 3) & 0xfu;
+    const uint32_t mant = b & 0x7u;
+    if (exp == 0u) {
+        const float v = static_cast<float>(mant) * (1.0f / 512.0f);
+        return sign ? -v : v;
+    }
+    if (exp == 15u && mant == 7u) return 0.0f;
+    const uint32_t f32_exp = (exp + 120u) << 23;
+    const uint32_t f32_mant = mant << 20;
+    return __uint_as_float(sign | f32_exp | f32_mant);
+}
+
+__global__ void kv_f32_to_fp8_scatter_pos_kernel(
+    const float* __restrict__ k_src,
+    const float* __restrict__ v_src,
+    uint8_t* __restrict__ k_fp8_cache,
+    uint8_t* __restrict__ v_fp8_cache,
+    const int32_t* __restrict__ d_pos,
+    int row_elems) {
+    const int64_t base = static_cast<int64_t>(*d_pos) * row_elems;
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < row_elems) {
+        k_fp8_cache[base + i] = ds_f32_to_e4m3fn(k_src[i]);
+        v_fp8_cache[base + i] = ds_f32_to_e4m3fn(v_src[i]);
+    }
+}
+
+__global__ void gemma_attn_decode_pos_fp8_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    const int32_t* __restrict__ d_pos,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale,
+    int sliding_window,
+    float softcap) {
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const int kv_end = (*d_pos) + 1;
+    const int kv_start = (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window) : 0;
+    const int group = n_heads / n_kv_heads;
+    const int kvh = h / group;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    constexpr int NWARPS = 8;
+
+    const float* qr = q + static_cast<int64_t>(h) * head_dim;
+    float q_reg[16];
+    float acc[16];
+    const int n_iters = (head_dim + 31) >> 5;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        const int d = r * 32 + lane;
+        q_reg[r] = (r < n_iters && d < head_dim) ? qr[d] : 0.0f;
+        acc[r] = 0.0f;
+    }
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const int64_t kv_row_stride = static_cast<int64_t>(n_kv_heads) * head_dim;
+
+    for (int kv = kv_start + warp; kv < kv_end; kv += NWARPS) {
+        const int64_t off = static_cast<int64_t>(kv) * kv_row_stride + static_cast<int64_t>(kvh) * head_dim;
+        const uint8_t* kr = k_cache + off;
+        const uint8_t* vr = v_cache + off;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < n_iters) {
+                const int d = r * 32 + lane;
+                if (d < head_dim) dot += q_reg[r] * ds_e4m3fn_to_f32(kr[d]);
+            }
+        }
+        float s = gemma_warp_sum(dot) * scale;
+        if (softcap > 0.0f) s = softcap * tanhf(s * inv_cap);
+        const float m_new = fmaxf(m_w, s);
+        const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+        const float p = expf(s - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < n_iters) {
+                const int d = r * 32 + lane;
+                if (d < head_dim) acc[r] = acc[r] * alpha + p * ds_e4m3fn_to_f32(vr[d]);
+            }
+        }
+    }
+
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_l[NWARPS];
+    __shared__ float sm_o[NWARPS][512];
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        if (r < n_iters) {
+            const int d = r * 32 + lane;
+            if (d < head_dim) sm_o[warp][d] = acc[r];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_tot = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) m_tot = fmaxf(m_tot, sm_m[w]);
+        float l_tot = 0.0f;
+        float w_scale[NWARPS];
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            w_scale[w] = (sm_l[w] > 0.0f) ? expf(sm_m[w] - m_tot) : 0.0f;
+            l_tot += sm_l[w] * w_scale[w];
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        float* o_row = out + static_cast<int64_t>(h) * head_dim;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < n_iters) {
+                const int d = r * 32 + lane;
+                if (d < head_dim) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < NWARPS; ++w) sum += sm_o[w][d] * w_scale[w];
+                    o_row[d] = sum * inv_l;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2199,6 +2611,63 @@ int32_t hsf_gemma_attn_decode_pos(
         gemma_attn_decode_pos_kernel<<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
             q, k_cache, v_cache, out, d_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap);
     }
+    return ds_status();
+}
+
+int32_t hsf_ds_rope_interleaved_split_pos(
+    const float* src, const float* inv_freq, float* nope_out, float* rope_out,
+    int32_t n_heads, int32_t nope_dim, int32_t rope_dim, const int32_t* d_pos, float cs_scale) {
+    if (!src || !d_pos || n_heads <= 0 || nope_dim < 0 || rope_dim < 0 || (rope_dim & 1) != 0) return -1;
+    if (!ds_has_device()) return 0;
+    ds_rope_interleaved_split_pos_kernel<<<static_cast<unsigned>(n_heads), 128, 0, ds_stream()>>>(
+        src, inv_freq, nope_out, rope_out, n_heads, nope_dim, rope_dim, d_pos, cs_scale);
+    return ds_status();
+}
+
+int32_t hsf_ds_mla_kv_scatter_pos(
+    const float* kvb_src, const float* k_pe_src, float* kn_cache, float* kp_cache, float* v_cache,
+    const int32_t* d_pos, int32_t n_heads, int32_t nope_dim, int32_t rope_dim, int32_t v_dim) {
+    if (!kvb_src || !kn_cache || !v_cache || !d_pos || n_heads <= 0 || nope_dim <= 0 || v_dim <= 0 || rope_dim < 0) return -1;
+    if (!ds_has_device()) return 0;
+    const int total = n_heads * (nope_dim + v_dim) + rope_dim;
+    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+    ds_mla_kv_scatter_pos_kernel<<<blocks, 256, 0, ds_stream()>>>(
+        kvb_src, k_pe_src, kn_cache, kp_cache, v_cache, d_pos, n_heads, nope_dim, rope_dim, v_dim);
+    return ds_status();
+}
+
+int32_t hsf_ds_mla_attn_decode_pos(
+    const float* q_nope, const float* q_rope, const float* k_nope, const float* k_pe, const float* v,
+    float* out, const int32_t* d_pos, int32_t n_heads, int32_t n_kv_heads,
+    int32_t nope_dim, int32_t rope_dim, int32_t v_dim, float scale) {
+    if (!q_nope || !k_nope || !v || !out || !d_pos || n_heads <= 0 || n_kv_heads <= 0
+        || (n_heads % n_kv_heads) != 0 || nope_dim <= 0 || nope_dim > 256 || rope_dim < 0 || rope_dim > 128
+        || v_dim <= 0 || v_dim > 256) return -1;
+    if (!ds_has_device()) return 0;
+    ds_mla_attn_decode_pos_kernel<<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+        q_nope, q_rope, k_nope, k_pe, v, out, d_pos, n_heads, n_kv_heads, nope_dim, rope_dim, v_dim, scale);
+    return ds_status();
+}
+
+int32_t hsf_kv_f32_to_fp8_scatter_pos(
+    const float* k_src, const float* v_src, uint8_t* k_fp8_cache, uint8_t* v_fp8_cache,
+    const int32_t* d_pos, int32_t row_elems) {
+    if (!k_src || !v_src || !k_fp8_cache || !v_fp8_cache || !d_pos || row_elems <= 0) return -1;
+    if (!ds_has_device()) return 0;
+    const unsigned blocks = static_cast<unsigned>((row_elems + 255) / 256);
+    kv_f32_to_fp8_scatter_pos_kernel<<<blocks, 256, 0, ds_stream()>>>(
+        k_src, v_src, k_fp8_cache, v_fp8_cache, d_pos, row_elems);
+    return ds_status();
+}
+
+int32_t hsf_gemma_attn_decode_pos_fp8(
+    const float* q, const uint8_t* k_fp8_cache, const uint8_t* v_fp8_cache, float* out, const int32_t* d_pos,
+    int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, float scale, int32_t sliding_window, float softcap) {
+    if (!q || !k_fp8_cache || !v_fp8_cache || !out || !d_pos || n_heads <= 0 || n_kv_heads <= 0
+        || (n_heads % n_kv_heads) != 0 || head_dim <= 0 || head_dim > 512) return -1;
+    if (!ds_has_device()) return 0;
+    gemma_attn_decode_pos_fp8_kernel<<<static_cast<unsigned>(n_heads), 256, 0, ds_stream()>>>(
+        q, k_fp8_cache, v_fp8_cache, out, d_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap);
     return ds_status();
 }
 

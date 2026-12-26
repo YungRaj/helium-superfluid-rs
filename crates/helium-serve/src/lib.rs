@@ -14,7 +14,75 @@ use helium_core::{
 use helium_tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+static SERVE_API_KEY: OnceLock<String> = OnceLock::new();
+static SERVE_REQ_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SERVE_AUTH_FAIL_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SERVE_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Configure an optional bearer API key for the HTTP server (also read from `HSF_API_KEY` env var).
+pub fn set_serve_api_key(key: Option<String>) {
+    if let Some(k) = key.filter(|s| !s.is_empty()) {
+        let _ = SERVE_API_KEY.set(k);
+    }
+}
+
+fn active_api_key() -> Option<String> {
+    if let Some(k) = SERVE_API_KEY.get() {
+        return Some(k.clone());
+    }
+    std::env::var("HSF_API_KEY").ok().filter(|s| !s.is_empty())
+}
+
+/// Constant-time string equality for bearer token verification.
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn check_bearer_auth(auth_header: Option<&str>, x_api_key: Option<&str>, expected: &str) -> bool {
+    if let Some(h) = auth_header {
+        let trimmed = h.trim();
+        if let Some(tok) = trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")) {
+            if ct_eq_bytes(tok.trim().as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    if let Some(k) = x_api_key {
+        if ct_eq_bytes(k.trim().as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Format Prometheus-compatible server metrics snapshot.
+pub fn format_prometheus_metrics() -> String {
+    format!(
+        "# HELP helium_requests_total Total HTTP requests received.\n\
+         # TYPE helium_requests_total counter\n\
+         helium_requests_total {}\n\
+         # HELP helium_requests_auth_failed_total Total HTTP requests rejected by bearer auth.\n\
+         # TYPE helium_requests_auth_failed_total counter\n\
+         helium_requests_auth_failed_total {}\n\
+         # HELP helium_requests_in_flight Currently active in-flight HTTP requests.\n\
+         # TYPE helium_requests_in_flight gauge\n\
+         helium_requests_in_flight {}\n",
+        SERVE_REQ_TOTAL.load(Ordering::Relaxed),
+        SERVE_AUTH_FAIL_TOTAL.load(Ordering::Relaxed),
+        SERVE_IN_FLIGHT.load(Ordering::Relaxed),
+    )
+}
 
 struct DensePrefixEntry {
     model_id: String,
@@ -700,9 +768,17 @@ pub fn format_chatml_with_tools(messages: &[JsonValue], tools: Option<&[JsonValu
 }
 
 pub(crate) fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
-    // TODO(security): Local inference server binds to 127.0.0.1 by default; add bearer auth/rate-limiting if exposed beyond localhost.
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+pub(crate) fn write_http_text(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -743,6 +819,7 @@ fn read_chunked_request_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Re
 /// Read one HTTP/1.1 request: `(method, path, body)`. Writes the error response itself and returns `None`
 /// for bad / oversized / unsupported requests (and answers CORS preflight `OPTIONS`).
 pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone().ok()?);
 
     let mut request_line = String::new();
@@ -759,6 +836,8 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, Strin
     let mut content_len = 0usize;
     let mut is_chunked = false;
     let mut expect_continue = false;
+    let mut auth_header: Option<String> = None;
+    let mut x_api_key: Option<String> = None;
     loop {
         let mut hdr = String::new();
         if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
@@ -779,6 +858,26 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, Strin
                 && v.to_ascii_lowercase().contains("100-continue")
             {
                 expect_continue = true;
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("x-api-key") {
+                x_api_key = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    if method != "OPTIONS" && path != "/health" {
+        if let Some(expected_key) = active_api_key() {
+            if !check_bearer_auth(auth_header.as_deref(), x_api_key.as_deref(), &expected_key) {
+                SERVE_AUTH_FAIL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                let body = "{\"error\":{\"message\":\"invalid or missing API key\",\"type\":\"authentication_error\"}}";
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                return None;
             }
         }
     }
@@ -829,6 +928,16 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<(String, Strin
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
+    SERVE_REQ_TOTAL.fetch_add(1, Ordering::Relaxed);
+    SERVE_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            SERVE_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let _guard = InFlightGuard;
+
     let Some((method, raw_path, body_str)) = read_http_request(&mut stream) else {
         return;
     };
@@ -845,6 +954,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
                 state.model.config().param_count()
             );
             write_http_json(&mut stream, "200 OK", &b);
+        }
+        ("GET", "/metrics") => {
+            let m = format_prometheus_metrics();
+            write_http_text(&mut stream, "200 OK", &m);
         }
         ("GET", "/v1/models") => {
             let b = format!(
@@ -3030,5 +3143,22 @@ mod tests {
         assert!(prompt.contains("randomized bucketed zones"), "RAG chunk missing:\n{prompt}");
         let without = format_responses_prompt(&json, ModelDialect::Qwen, None, 2);
         assert!(!without.contains("randomized bucketed zones"));
+    }
+
+    #[test]
+    fn test_bearer_auth_and_prometheus_metrics() {
+        assert!(check_bearer_auth(Some("Bearer secret-123"), None, "secret-123"));
+        assert!(check_bearer_auth(Some("bearer secret-123"), None, "secret-123"));
+        assert!(check_bearer_auth(None, Some("secret-123"), "secret-123"));
+        assert!(!check_bearer_auth(Some("Bearer wrong"), None, "secret-123"));
+        assert!(!check_bearer_auth(Some("Basic secret-123"), None, "secret-123"));
+        assert!(!check_bearer_auth(None, None, "secret-123"));
+        assert!(ct_eq_bytes(b"abc", b"abc"));
+        assert!(!ct_eq_bytes(b"abc", b"abd"));
+        assert!(!ct_eq_bytes(b"abc", b"ab"));
+        let metrics = format_prometheus_metrics();
+        assert!(metrics.contains("helium_requests_total"));
+        assert!(metrics.contains("helium_requests_auth_failed_total"));
+        assert!(metrics.contains("helium_requests_in_flight"));
     }
 }

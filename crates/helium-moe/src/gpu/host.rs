@@ -439,6 +439,15 @@ impl Backend for HostBackend {
 
     fn nf4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
         if self.deferring() { return self.enqueue(Box::new(move |hb| hb.nf4_fwd(x, codes, scales, y, m, inp, out, acc))); }
+        if m == 1 && out * inp >= 65_536 && inp % 64 == 0 && helium_kernels::metal_available() {
+            let xv = self.rd::<f32>(x, inp)?;
+            let cv = self.rd::<u8>(codes, out * (inp / 2))?;
+            let sv = self.rd::<f32>(scales, out * (inp / 64))?;
+            let mut yv = vec![0.0f32; out];
+            if helium_kernels::metal_nf4_matvec(&xv, &cv, &sv, &mut yv, out, inp) {
+                return self.put(y, &yv, acc);
+            }
+        }
         let w = self.deq(codes, scales, out, inp)?;
         let xv = self.rd::<f32>(x, m * inp)?;
         let mut yv = vec![0.0f32; m * out];
@@ -455,6 +464,15 @@ impl Backend for HostBackend {
     }
     fn mxfp4_fwd(&self, x: DPtr, codes: DPtr, scales: DPtr, y: DPtr, m: usize, inp: usize, out: usize, acc: bool) -> BResult {
         if self.deferring() { return self.enqueue(Box::new(move |hb| hb.mxfp4_fwd(x, codes, scales, y, m, inp, out, acc))); }
+        if m == 1 && out * inp >= 65_536 && inp % 32 == 0 && helium_kernels::metal_available() {
+            let xv = self.rd::<f32>(x, inp)?;
+            let cv = self.rd::<u8>(codes, out * (inp / 2))?;
+            let sv = self.rd::<u8>(scales, out * (inp / 32))?;
+            let mut yv = vec![0.0f32; out];
+            if helium_kernels::metal_mxfp4_matvec(&xv, &cv, &sv, &mut yv, out, inp) {
+                return self.put(y, &yv, acc);
+            }
+        }
         let w = self.deq_mxfp4(codes, scales, out, inp)?;
         let xv = self.rd::<f32>(x, m * inp)?;
         let mut yv = vec![0.0f32; m * out];
@@ -2337,6 +2355,102 @@ impl Backend for HostBackend {
         }
         let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
         self.gemma_attn_fwd(q, k_cache, v_cache, out, 0, 1, pos + 1, pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+    }
+
+    fn ds_rope_interleaved_split_pos(
+        &self, src: DPtr, inv_freq: DPtr, nope_out: DPtr, rope_out: DPtr,
+        n_heads: usize, nope_dim: usize, rope_dim: usize, d_pos: DPtr, cs_scale: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_rope_interleaved_split_pos(src, inv_freq, nope_out, rope_out, n_heads, nope_dim, rope_dim, d_pos, cs_scale)
+            }));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        self.ds_rope_interleaved_split(src, inv_freq, nope_out, rope_out, 1, n_heads, nope_dim, rope_dim, pos)?;
+        if rope_out != 0 && rope_dim > 0 && cs_scale != 1.0 {
+            self.ds_axpy(rope_out, rope_out, n_heads * rope_dim, cs_scale - 1.0)?;
+        }
+        Ok(())
+    }
+
+    fn ds_mla_kv_scatter_pos(
+        &self, kvb_src: DPtr, k_pe_src: DPtr, kn_cache: DPtr, kp_cache: DPtr, v_cache: DPtr,
+        d_pos: DPtr, n_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_mla_kv_scatter_pos(kvb_src, k_pe_src, kn_cache, kp_cache, v_cache, d_pos, n_heads, nope_dim, rope_dim, v_dim)
+            }));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        let kn_dst = kn_cache + (pos * n_heads * nope_dim * 4) as u64;
+        let v_dst = v_cache + (pos * n_heads * v_dim * 4) as u64;
+        self.ds_rope_interleaved_split(kvb_src, 0, kn_dst, v_dst, 1, n_heads, nope_dim, v_dim, 0)?;
+        if k_pe_src != 0 && kp_cache != 0 && rope_dim > 0 {
+            let kp_dst = kp_cache + (pos * rope_dim * 4) as u64;
+            self.copy_d2d(kp_dst, k_pe_src, rope_dim * 4)?;
+        }
+        Ok(())
+    }
+
+    fn ds_mla_attn_decode_pos(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, scale: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.ds_mla_attn_decode_pos(q_nope, q_rope, k_nope, k_pe, v, out, d_pos, n_heads, n_kv_heads, nope_dim, rope_dim, v_dim, scale)
+            }));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        self.ds_csa_attn_fwd(q_nope, q_rope, k_nope, k_pe, v, 0, 0, out, 0, 1, pos + 1, pos, n_heads, n_kv_heads, nope_dim, rope_dim, v_dim, 0, scale)
+    }
+
+    fn kv_f32_to_fp8_scatter_pos(
+        &self, k_src: DPtr, v_src: DPtr, k_fp8_cache: DPtr, v_fp8_cache: DPtr, d_pos: DPtr, row_elems: usize,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.kv_f32_to_fp8_scatter_pos(k_src, v_src, k_fp8_cache, v_fp8_cache, d_pos, row_elems)
+            }));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        let kv = self.rd::<f32>(k_src, row_elems)?;
+        let vv = self.rd::<f32>(v_src, row_elems)?;
+        let k_u8: Vec<u8> = kv.iter().map(|&x| helium_kernels::decode_gpu::f32_to_fp8_e4m3fn(x)).collect();
+        let v_u8: Vec<u8> = vv.iter().map(|&x| helium_kernels::decode_gpu::f32_to_fp8_e4m3fn(x)).collect();
+        let off = (pos * row_elems) as u64;
+        self.wr(k_fp8_cache + off, &k_u8)?;
+        self.wr(v_fp8_cache + off, &v_u8)
+    }
+
+    fn gemma_attn_decode_pos_fp8(
+        &self, q: DPtr, k_fp8_cache: DPtr, v_fp8_cache: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult {
+        if self.deferring() {
+            return self.enqueue(Box::new(move |hb| {
+                hb.gemma_attn_decode_pos_fp8(q, k_fp8_cache, v_fp8_cache, out, d_pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+            }));
+        }
+        let pos = self.rd::<i32>(d_pos, 1)?[0] as usize;
+        let total_kv = pos + 1;
+        let row_elems = n_kv_heads * head_dim;
+        let k_u8 = self.rd::<u8>(k_fp8_cache, total_kv * row_elems)?;
+        let v_u8 = self.rd::<u8>(v_fp8_cache, total_kv * row_elems)?;
+        let k_f32: Vec<f32> = k_u8.iter().map(|&b| helium_kernels::decode_gpu::fp8_e4m3fn_to_f32(b)).collect();
+        let v_f32: Vec<f32> = v_u8.iter().map(|&b| helium_kernels::decode_gpu::fp8_e4m3fn_to_f32(b)).collect();
+        let dk = self.alloc(k_f32.len() * 4)?;
+        let dv = self.alloc(v_f32.len() * 4)?;
+        let res = (|| {
+            self.wr(dk, &k_f32)?;
+            self.wr(dv, &v_f32)?;
+            self.gemma_attn_fwd(q, dk, dv, out, 0, 1, total_kv, pos, n_heads, n_kv_heads, head_dim, scale, sliding_window, softcap)
+        })();
+        self.free(dk);
+        self.free(dv);
+        res
     }
 }
 

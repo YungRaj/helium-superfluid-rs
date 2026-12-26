@@ -388,6 +388,34 @@ pub trait Backend {
         &self, q: DPtr, k_cache: DPtr, v_cache: DPtr, out: DPtr, d_pos: DPtr,
         n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
     ) -> BResult;
+    /// Graph-capturable single-token interleaved RoPE split reading `*d_pos` on device + fused `cs_scale`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_rope_interleaved_split_pos(
+        &self, src: DPtr, inv_freq: DPtr, nope_out: DPtr, rope_out: DPtr,
+        n_heads: usize, nope_dim: usize, rope_dim: usize, d_pos: DPtr, cs_scale: f32,
+    ) -> BResult;
+    /// Graph-capturable single-token fused MLA KV scatter at row `*d_pos`.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_mla_kv_scatter_pos(
+        &self, kvb_src: DPtr, k_pe_src: DPtr, kn_cache: DPtr, kp_cache: DPtr, v_cache: DPtr,
+        d_pos: DPtr, n_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize,
+    ) -> BResult;
+    /// Graph-capturable single-token MLA/CSA FlashDecoding reading `*d_pos` on device.
+    #[allow(clippy::too_many_arguments)]
+    fn ds_mla_attn_decode_pos(
+        &self, q_nope: DPtr, q_rope: DPtr, k_nope: DPtr, k_pe: DPtr, v: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, nope_dim: usize, rope_dim: usize, v_dim: usize, scale: f32,
+    ) -> BResult;
+    /// Graph-capturable FP8 E4M3FN KV scatter at row `*d_pos` (4x lower KV VRAM vs F32).
+    fn kv_f32_to_fp8_scatter_pos(
+        &self, k_src: DPtr, v_src: DPtr, k_fp8_cache: DPtr, v_fp8_cache: DPtr, d_pos: DPtr, row_elems: usize,
+    ) -> BResult;
+    /// Graph-capturable single-token Gemma FlashDecoding over FP8 E4M3FN KV cache.
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_attn_decode_pos_fp8(
+        &self, q: DPtr, k_fp8_cache: DPtr, v_fp8_cache: DPtr, out: DPtr, d_pos: DPtr,
+        n_heads: usize, n_kv_heads: usize, head_dim: usize, scale: f32, sliding_window: usize, softcap: f32,
+    ) -> BResult;
 }
 
 /// A device stream handle (CUDA: `cudaStream_t`; 0 = legacy default stream).

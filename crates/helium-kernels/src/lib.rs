@@ -26,6 +26,14 @@ unsafe extern "C" {
     pub fn hsf_invalidate_weights();
     /// Returns non-zero if Apple Metal acceleration is available at runtime.
     pub fn hsf_metal_available() -> i32;
+    /// Apple Metal single-token NF4 matrix-vector multiply (`y[n] = W_nf4[n, k] @ x[k]`).
+    pub fn hsf_metal_nf4_matvec(
+        x: *const f32, codes: *const u8, absmax: *const f32, y: *mut f32, n: i32, k: i32,
+    ) -> i32;
+    /// Apple Metal single-token OCP MXFP4 matrix-vector multiply (`y[n] = W_mxfp4[n, k] @ x[k]`).
+    pub fn hsf_metal_mxfp4_matvec(
+        x: *const f32, codes: *const u8, scales: *const u8, y: *mut f32, n: i32, k: i32,
+    ) -> i32;
     /// Returns non-zero if NVIDIA CUDA acceleration is available at runtime.
     pub fn hsf_cuda_available() -> i32;
     /// Returns non-zero if TPU/XLA acceleration is available at runtime.
@@ -77,6 +85,26 @@ pub fn backend_name() -> String {
 /// Returns `true` if Apple Metal GPU acceleration is available at runtime.
 pub fn metal_available() -> bool {
     unsafe { hsf_metal_available() > 0 }
+}
+
+/// Run a single-token NF4 matvec on Apple Metal if available; returns `true` if executed on Metal.
+pub fn metal_nf4_matvec(x: &[f32], codes: &[u8], absmax: &[f32], y: &mut [f32], n: usize, k: usize) -> bool {
+    if n == 0 || k == 0 || k % 64 != 0 || x.len() < k || y.len() < n
+        || codes.len() < n * (k / 2) || absmax.len() < n * (k / 64)
+    {
+        return false;
+    }
+    unsafe { hsf_metal_nf4_matvec(x.as_ptr(), codes.as_ptr(), absmax.as_ptr(), y.as_mut_ptr(), n as i32, k as i32) > 0 }
+}
+
+/// Run a single-token OCP MXFP4 matvec on Apple Metal if available; returns `true` if executed on Metal.
+pub fn metal_mxfp4_matvec(x: &[f32], codes: &[u8], scales: &[u8], y: &mut [f32], n: usize, k: usize) -> bool {
+    if n == 0 || k == 0 || k % 32 != 0 || x.len() < k || y.len() < n
+        || codes.len() < n * (k / 2) || scales.len() < n * (k / 32)
+    {
+        return false;
+    }
+    unsafe { hsf_metal_mxfp4_matvec(x.as_ptr(), codes.as_ptr(), scales.as_ptr(), y.as_mut_ptr(), n as i32, k as i32) > 0 }
 }
 
 /// Returns `true` if a CUDA-capable device and runtime are available.

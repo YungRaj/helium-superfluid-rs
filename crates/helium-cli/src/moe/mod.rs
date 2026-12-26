@@ -987,16 +987,38 @@ fn load_moe_vision_encoder(
         return Ok(None);
     };
     let path = PathBuf::from(&vw);
-    let mut vcfg = helium_core::vision::VisionConfig::qwen2_5_vl_tiny();
-    vcfg.lm_hidden_size = lm_dim.max(8);
-    let enc = match helium_core::vision::VisionEncoder::load_safetensors(&path, vcfg) {
-        Ok(e) => e,
-        Err(_) => {
-            let mut tiny = helium_core::vision::VisionConfig::tiny_fixture();
-            tiny.lm_hidden_size = lm_dim.max(8);
-            helium_core::vision::VisionEncoder::load_safetensors(&path, tiny)?
+    let dim = lm_dim.max(8);
+    let candidates = [
+        helium_core::vision::VisionConfig::gemma4_siglip(dim),
+        helium_core::vision::VisionConfig::gemma3_siglip_896(dim),
+        {
+            let mut c = helium_core::vision::VisionConfig::siglip_so400m_384();
+            c.lm_hidden_size = dim;
+            c
+        },
+        {
+            let mut c = helium_core::vision::VisionConfig::qwen2_5_vl_tiny();
+            c.lm_hidden_size = dim;
+            c
+        },
+        {
+            let mut c = helium_core::vision::VisionConfig::tiny_fixture();
+            c.lm_hidden_size = dim;
+            c
+        },
+    ];
+    let mut last_err = String::new();
+    let mut loaded = None;
+    for cfg in candidates {
+        match helium_core::vision::VisionEncoder::load_safetensors(&path, cfg) {
+            Ok(e) => {
+                loaded = Some(e);
+                break;
+            }
+            Err(e) => last_err = e,
         }
-    };
+    }
+    let enc = loaded.ok_or_else(|| format!("failed to load vision weights {}: {last_err}", path.display()))?;
     eprintln!(
         "[moe serve] loaded VisionEncoder weights from {} (visual_tokens={}, lm_dim={})",
         path.display(),

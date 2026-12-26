@@ -202,6 +202,22 @@ inline void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n) {
     f32_to_bf16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(src, dst, n);
 }
 
+__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        uint32_t bits = static_cast<uint32_t>(src[idx]) << 16;
+        dst[idx] = __uint_as_float(bits);
+    }
+}
+
+__global__ void add_bf16_to_f32_kernel(float* __restrict__ dst, const uint16_t* __restrict__ src, size_t n) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        uint32_t bits = static_cast<uint32_t>(src[idx]) << 16;
+        dst[idx] += __uint_as_float(bits);
+    }
+}
+
 // Fused RMSNorm forward with optional BF16 shadow output in a single pass over x.
 // Uses warp-shuffle block_sum and caches up to 16 floats/thread (dim <= 4096 at 256 threads)
 // in registers to avoid a second HBM read of x and eliminate a separate f32_to_bf16 launch.
@@ -2202,8 +2218,11 @@ void hsf_cuda_trainer_sync_to_host(
 }
 
 // Average FP32 gradients across `n_devices` trainers (sum into device 0, scale by 1/n_devices,
-// broadcast back to devices 1..n_devices-1). Uses P2P cudaMemcpyPeerAsync when available, with a
-// pinned-host staging fallback otherwise. Returns 1 on success, 0 on failure.
+// Bulk flat-buffer multi-GPU gradient allreduce (averages gradients across all devices).
+// Packs all parameter gradients into a single contiguous staging buffer per GPU (BF16 when
+// mixed-precision GEMMs are active for 2x lower PCIe/P2P bandwidth; override with
+// HSF_FP32_ALLREDUCE=1 for FP32), turning hundreds of per-tensor PCIe transfers into 2 bulk bursts.
+// Returns 1 on success, 0 on failure.
 int32_t hsf_cuda_trainer_allreduce_grads(void* const* handles, int32_t n_devices) {
     if (n_devices <= 1) return 1;
     if (!handles) return 0;
@@ -2218,17 +2237,18 @@ int32_t hsf_cuda_trainer_allreduce_grads(void* const* handles, int32_t n_devices
         if (sts[d]->d_grads.size() != n_params) return 0;
     }
 
-    // Ensure all devices have completed backward passes before reading their gradient buffers.
-    for (int d = 0; d < n_devices; ++d) {
-        cudaSetDevice(sts[d]->device_id);
-        cudaDeviceSynchronize();
-    }
-
-    size_t max_elems = 0;
+    size_t total_elems = 0;
     for (size_t i = 0; i < n_params; ++i) {
-        if (st0->param_sizes[i] > max_elems) max_elems = st0->param_sizes[i];
+        total_elems += st0->param_sizes[i];
     }
-    if (max_elems == 0) return 1;
+    if (total_elems == 0) return 1;
+
+    const char* fp32_env = std::getenv("HSF_FP32_ALLREDUCE");
+    bool use_bf16_comm = (st0->use_bf16_gemm || st0->use_fp8_gemm) &&
+                         !(fp32_env && std::strcmp(fp32_env, "1") == 0);
+    size_t elem_bytes = use_bf16_comm ? sizeof(uint16_t) : sizeof(float);
+    size_t total_bytes = total_elems * elem_bytes;
+    size_t buf_floats = (total_bytes + sizeof(float) - 1) / sizeof(float);
 
     // Check/enable P2P between device 0 and each peer device.
     std::vector<bool> p2p(static_cast<size_t>(n_devices), false);
@@ -2250,68 +2270,146 @@ int32_t hsf_cuda_trainer_allreduce_grads(void* const* handles, int32_t n_devices
         if (!p2p[d]) need_host_fallback = true;
     }
 
-    cudaSetDevice(st0->device_id);
-    if (st0->allreduce_buf_elems < max_elems) {
-        dev_free(st0->d_allreduce_buf);
-        st0->d_allreduce_buf = dev_alloc(max_elems);
-        if (!st0->d_allreduce_buf) {
-            st0->allreduce_buf_elems = 0;
-            return 0;
+    // Ensure every GPU has a flat contiguous staging buffer large enough for `total_bytes`.
+    for (int d = 0; d < n_devices; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        if (sts[d]->allreduce_buf_elems < buf_floats) {
+            dev_free(sts[d]->d_allreduce_buf);
+            sts[d]->d_allreduce_buf = dev_alloc(buf_floats);
+            if (!sts[d]->d_allreduce_buf) {
+                sts[d]->allreduce_buf_elems = 0;
+                return 0;
+            }
+            sts[d]->allreduce_buf_elems = buf_floats;
         }
-        st0->allreduce_buf_elems = max_elems;
     }
-    if (need_host_fallback && st0->h_allreduce_buf_elems < max_elems) {
+    if (need_host_fallback && st0->h_allreduce_buf_elems < buf_floats) {
+        cudaSetDevice(st0->device_id);
         if (st0->h_allreduce_buf) {
             cudaFreeHost(st0->h_allreduce_buf);
             st0->h_allreduce_buf = nullptr;
             st0->h_allreduce_buf_elems = 0;
         }
-        if (cudaHostAlloc(reinterpret_cast<void**>(&st0->h_allreduce_buf), max_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&st0->h_allreduce_buf), buf_floats * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
             st0->h_allreduce_buf = nullptr;
             return 0;
         }
-        st0->h_allreduce_buf_elems = max_elems;
+        st0->h_allreduce_buf_elems = buf_floats;
     }
 
-    // Reduce-to-0: sum gradients from devices 1..n_devices-1 into device 0.
+    // 1. Pack gradients on peer GPUs 1..n_devices-1 asynchronously on each GPU's default stream.
     for (int d = 1; d < n_devices; ++d) {
-        for (size_t i = 0; i < n_params; ++i) {
-            size_t n = st0->param_sizes[i];
-            size_t bytes = n * sizeof(float);
-            if (p2p[d]) {
-                cudaSetDevice(st0->device_id);
-                cudaMemcpyPeerAsync(st0->d_allreduce_buf, st0->device_id, sts[d]->d_grads[i], sts[d]->device_id, bytes, 0);
-            } else {
-                cudaSetDevice(sts[d]->device_id);
-                cudaMemcpy(st0->h_allreduce_buf, sts[d]->d_grads[i], bytes, cudaMemcpyDeviceToHost);
-                cudaSetDevice(st0->device_id);
-                cudaMemcpyAsync(st0->d_allreduce_buf, st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice, 0);
+        cudaSetDevice(sts[d]->device_id);
+        size_t off = 0;
+        if (use_bf16_comm) {
+            auto* dst_bf16 = reinterpret_cast<uint16_t*>(sts[d]->d_allreduce_buf);
+            for (size_t i = 0; i < n_params; ++i) {
+                size_t n = sts[d]->param_sizes[i];
+                if (n > 0) launch_f32_to_bf16(sts[d]->d_grads[i], dst_bf16 + off, n);
+                off += n;
             }
-            add_inplace_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], st0->d_allreduce_buf, n);
+        } else {
+            float* dst_f32 = sts[d]->d_allreduce_buf;
+            for (size_t i = 0; i < n_params; ++i) {
+                size_t n = sts[d]->param_sizes[i];
+                if (n > 0) cudaMemcpyAsync(dst_f32 + off, sts[d]->d_grads[i], n * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+                off += n;
+            }
         }
     }
 
-    // Scale summed gradients on device 0 by 1.0 / n_devices.
+    // Ensure all GPUs have finished backward (and peer packing) before cross-GPU transfers.
+    for (int d = 0; d < n_devices; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        cudaDeviceSynchronize();
+    }
+
+    // 2. Bulk reduce-to-0: 1 bulk transfer per peer + on-GPU accumulation into st0->d_grads[i].
+    for (int d = 1; d < n_devices; ++d) {
+        if (p2p[d]) {
+            cudaSetDevice(st0->device_id);
+            cudaMemcpyPeerAsync(st0->d_allreduce_buf, st0->device_id, sts[d]->d_allreduce_buf, sts[d]->device_id, total_bytes, 0);
+        } else {
+            cudaSetDevice(sts[d]->device_id);
+            cudaMemcpy(st0->h_allreduce_buf, sts[d]->d_allreduce_buf, total_bytes, cudaMemcpyDeviceToHost);
+            cudaSetDevice(st0->device_id);
+            cudaMemcpyAsync(st0->d_allreduce_buf, st0->h_allreduce_buf, total_bytes, cudaMemcpyHostToDevice, 0);
+        }
+        cudaSetDevice(st0->device_id);
+        size_t off = 0;
+        if (use_bf16_comm) {
+            const auto* src_bf16 = reinterpret_cast<const uint16_t*>(st0->d_allreduce_buf);
+            for (size_t i = 0; i < n_params; ++i) {
+                size_t n = st0->param_sizes[i];
+                if (n > 0) {
+                    add_bf16_to_f32_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], src_bf16 + off, n);
+                }
+                off += n;
+            }
+        } else {
+            const float* src_f32 = st0->d_allreduce_buf;
+            for (size_t i = 0; i < n_params; ++i) {
+                size_t n = st0->param_sizes[i];
+                if (n > 0) {
+                    add_inplace_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], src_f32 + off, n);
+                }
+                off += n;
+            }
+        }
+    }
+
+    // 3. Scale averaged gradients on device 0 and pack into st0->d_allreduce_buf for bulk broadcast.
     cudaSetDevice(st0->device_id);
     float inv_n = 1.0f / static_cast<float>(n_devices);
+    size_t off = 0;
     for (size_t i = 0; i < n_params; ++i) {
         size_t n = st0->param_sizes[i];
-        scale_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], inv_n, n);
+        if (n > 0) {
+            scale_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(st0->d_grads[i], inv_n, n);
+            if (use_bf16_comm) {
+                launch_f32_to_bf16(st0->d_grads[i], reinterpret_cast<uint16_t*>(st0->d_allreduce_buf) + off, n);
+            } else {
+                cudaMemcpyAsync(st0->d_allreduce_buf + off, st0->d_grads[i], n * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+            }
+        }
+        off += n;
     }
     cudaDeviceSynchronize();
 
-    // Broadcast averaged gradients from device 0 to devices 1..n_devices-1.
+    // 4. Bulk broadcast from device 0 to peers 1..n_devices-1, then unpack asynchronously on each peer.
+    bool host_staged = false;
     for (int d = 1; d < n_devices; ++d) {
-        for (size_t i = 0; i < n_params; ++i) {
-            size_t bytes = st0->param_sizes[i] * sizeof(float);
-            if (p2p[d]) {
-                cudaSetDevice(sts[d]->device_id);
-                cudaMemcpyPeerAsync(sts[d]->d_grads[i], sts[d]->device_id, st0->d_grads[i], st0->device_id, bytes, 0);
-            } else {
+        if (p2p[d]) {
+            cudaSetDevice(sts[d]->device_id);
+            cudaMemcpyPeerAsync(sts[d]->d_allreduce_buf, sts[d]->device_id, st0->d_allreduce_buf, st0->device_id, total_bytes, 0);
+        } else {
+            if (!host_staged) {
                 cudaSetDevice(st0->device_id);
-                cudaMemcpy(st0->h_allreduce_buf, st0->d_grads[i], bytes, cudaMemcpyDeviceToHost);
-                cudaSetDevice(sts[d]->device_id);
-                cudaMemcpy(sts[d]->d_grads[i], st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice);
+                cudaMemcpy(st0->h_allreduce_buf, st0->d_allreduce_buf, total_bytes, cudaMemcpyDeviceToHost);
+                host_staged = true;
+            }
+            cudaSetDevice(sts[d]->device_id);
+            cudaMemcpyAsync(sts[d]->d_allreduce_buf, st0->h_allreduce_buf, total_bytes, cudaMemcpyHostToDevice, 0);
+        }
+        cudaSetDevice(sts[d]->device_id);
+        size_t uoff = 0;
+        if (use_bf16_comm) {
+            const auto* src_bf16 = reinterpret_cast<const uint16_t*>(sts[d]->d_allreduce_buf);
+            for (size_t i = 0; i < n_params; ++i) {
+                size_t n = sts[d]->param_sizes[i];
+                if (n > 0) {
+                    bf16_to_f32_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(src_bf16 + uoff, sts[d]->d_grads[i], n);
+                }
+                uoff += n;
+            }
+        } else {
+            const float* src_f32 = sts[d]->d_allreduce_buf;
+            for (size_t i = 0; i < n_params; ++i) {
+                size_t n = sts[d]->param_sizes[i];
+                if (n > 0) {
+                    cudaMemcpyAsync(sts[d]->d_grads[i], src_f32 + uoff, n * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+                }
+                uoff += n;
             }
         }
     }
@@ -2357,11 +2455,18 @@ int32_t hsf_cuda_ddp_allgather_weights(void* const* handles, int32_t num_gpus) {
         cudaDeviceSynchronize();
     }
 
-    size_t max_elems = 0;
+    // Compute per-owner shard sizes so each owner broadcasts its updated FP32 shard in ONE bulk transfer.
+    std::vector<size_t> shard_elems(static_cast<size_t>(num_gpus), 0);
     for (size_t i = 0; i < n_params; ++i) {
-        if (st0->param_sizes[i] > max_elems) max_elems = st0->param_sizes[i];
+        int owner = (i < st0->owner_rank.size()) ? st0->owner_rank[i] : 0;
+        if (owner < 0 || owner >= num_gpus) return 0;
+        shard_elems[static_cast<size_t>(owner)] += st0->param_sizes[i];
     }
-    if (max_elems == 0) return 1;
+    size_t max_shard_elems = 0;
+    for (size_t s : shard_elems) {
+        if (s > max_shard_elems) max_shard_elems = s;
+    }
+    if (max_shard_elems == 0) return 1;
 
     // Check/enable P2P access for every ordered (src, dst) pair.
     std::vector<uint8_t> p2p(static_cast<size_t>(num_gpus) * static_cast<size_t>(num_gpus), 0);
@@ -2390,50 +2495,89 @@ int32_t hsf_cuda_ddp_allgather_weights(void* const* handles, int32_t num_gpus) {
         }
     }
 
-    if (need_host_fallback && st0->h_allreduce_buf_elems < max_elems) {
+    for (int d = 0; d < num_gpus; ++d) {
+        cudaSetDevice(sts[d]->device_id);
+        if (sts[d]->allreduce_buf_elems < max_shard_elems) {
+            dev_free(sts[d]->d_allreduce_buf);
+            sts[d]->d_allreduce_buf = dev_alloc(max_shard_elems);
+            if (!sts[d]->d_allreduce_buf) {
+                sts[d]->allreduce_buf_elems = 0;
+                return 0;
+            }
+            sts[d]->allreduce_buf_elems = max_shard_elems;
+        }
+    }
+    if (need_host_fallback && st0->h_allreduce_buf_elems < max_shard_elems) {
         cudaSetDevice(st0->device_id);
         if (st0->h_allreduce_buf) {
             cudaFreeHost(st0->h_allreduce_buf);
             st0->h_allreduce_buf = nullptr;
             st0->h_allreduce_buf_elems = 0;
         }
-        if (cudaHostAlloc(reinterpret_cast<void**>(&st0->h_allreduce_buf), max_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&st0->h_allreduce_buf), max_shard_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
             st0->h_allreduce_buf = nullptr;
             return 0;
         }
-        st0->h_allreduce_buf_elems = max_elems;
+        st0->h_allreduce_buf_elems = max_shard_elems;
     }
 
-    // Broadcast each parameter from its owner GPU to all non-owner GPUs.
-    for (size_t i = 0; i < n_params; ++i) {
-        int owner = (i < st0->owner_rank.size()) ? st0->owner_rank[i] : 0;
-        if (owner < 0 || owner >= num_gpus) return 0;
-        size_t bytes = st0->param_sizes[i] * sizeof(float);
-        if (bytes == 0) continue;
+    // Bulk shard broadcast: each owner packs its owned FP32 params into one contiguous buffer,
+    // sends 1 bulk transfer to each peer, and each peer unpacks asynchronously via D2D.
+    for (int owner = 0; owner < num_gpus; ++owner) {
+        size_t n_shard = shard_elems[static_cast<size_t>(owner)];
+        if (n_shard == 0) continue;
+        size_t bytes = n_shard * sizeof(float);
+        int owner_dev = sts[owner]->device_id;
+
+        cudaSetDevice(owner_dev);
+        size_t off = 0;
+        for (size_t i = 0; i < n_params; ++i) {
+            int p_owner = (i < st0->owner_rank.size()) ? st0->owner_rank[i] : 0;
+            if (p_owner != owner) continue;
+            size_t n = sts[owner]->param_sizes[i];
+            if (n > 0) {
+                cudaMemcpyAsync(sts[owner]->d_allreduce_buf + off, sts[owner]->d_params[i], n * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+            }
+            off += n;
+        }
+        cudaDeviceSynchronize();
 
         bool staged_on_host = false;
-        int owner_dev = sts[owner]->device_id;
-        const float* src_ptr = sts[owner]->d_params[i];
-
         for (int r = 0; r < num_gpus; ++r) {
             if (r == owner) continue;
             int dst_dev = sts[r]->device_id;
-            float* dst_ptr = sts[r]->d_params[i];
             if (dst_dev == owner_dev) {
                 cudaSetDevice(dst_dev);
-                cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, 0);
+                cudaMemcpyAsync(sts[r]->d_allreduce_buf, sts[owner]->d_allreduce_buf, bytes, cudaMemcpyDeviceToDevice, 0);
             } else if (p2p[static_cast<size_t>(owner) * num_gpus + r]) {
                 cudaSetDevice(dst_dev);
-                cudaMemcpyPeerAsync(dst_ptr, dst_dev, src_ptr, owner_dev, bytes, 0);
+                cudaMemcpyPeerAsync(sts[r]->d_allreduce_buf, dst_dev, sts[owner]->d_allreduce_buf, owner_dev, bytes, 0);
             } else {
                 if (!staged_on_host) {
                     cudaSetDevice(owner_dev);
-                    cudaMemcpy(st0->h_allreduce_buf, src_ptr, bytes, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(st0->h_allreduce_buf, sts[owner]->d_allreduce_buf, bytes, cudaMemcpyDeviceToHost);
                     staged_on_host = true;
                 }
                 cudaSetDevice(dst_dev);
-                cudaMemcpy(dst_ptr, st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(sts[r]->d_allreduce_buf, st0->h_allreduce_buf, bytes, cudaMemcpyHostToDevice, 0);
             }
+            cudaSetDevice(dst_dev);
+            size_t uoff = 0;
+            for (size_t i = 0; i < n_params; ++i) {
+                int p_owner = (i < st0->owner_rank.size()) ? st0->owner_rank[i] : 0;
+                if (p_owner != owner) continue;
+                size_t n = sts[r]->param_sizes[i];
+                if (n > 0) {
+                    cudaMemcpyAsync(sts[r]->d_params[i], sts[r]->d_allreduce_buf + uoff, n * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+                }
+                uoff += n;
+            }
+        }
+        // Synchronize peers before the next owner reuses its staging buffer.
+        for (int r = 0; r < num_gpus; ++r) {
+            if (r == owner) continue;
+            cudaSetDevice(sts[r]->device_id);
+            cudaDeviceSynchronize();
         }
     }
 

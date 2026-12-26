@@ -693,14 +693,67 @@ impl SftDataset {
         let mut cur = String::new();
         for line in r.lines() {
             let line = line.map_err(|e| e.to_string())?;
-            if line.trim() == "---" {
+            let trimmed = line.trim();
+            if trimmed == "---" {
                 if !cur.trim().is_empty() {
                     records.push(std::mem::take(&mut cur));
                 }
-            } else {
-                cur.push_str(&line);
-                cur.push('\n');
+                continue;
             }
+            // Native OpenAI/SmolTalk JSONL support (`{"messages":[...]}`, `{"text":...}`, `{"prompt":...,"response":...}`).
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(j) = helium_core::json::parse_json(trimmed) {
+                    if let Some(msgs) = j.get("messages").and_then(helium_core::json::JsonValue::as_arr) {
+                        if !cur.trim().is_empty() {
+                            records.push(std::mem::take(&mut cur));
+                        }
+                        let mut chatml = String::new();
+                        for m in msgs {
+                            let role = m.get("role").and_then(helium_core::json::JsonValue::as_str).unwrap_or("");
+                            let content = m.get("content").and_then(helium_core::json::JsonValue::as_str).unwrap_or("");
+                            if !role.is_empty() && !content.is_empty() {
+                                chatml.push_str("<|im_start|>");
+                                chatml.push_str(role);
+                                chatml.push('\n');
+                                chatml.push_str(content);
+                                chatml.push_str("<|im_end|>\n");
+                            }
+                        }
+                        if !chatml.is_empty() {
+                            records.push(chatml);
+                        }
+                        continue;
+                    }
+                    if let Some(text) = j.get("text").and_then(helium_core::json::JsonValue::as_str) {
+                        if !cur.trim().is_empty() {
+                            records.push(std::mem::take(&mut cur));
+                        }
+                        if !text.trim().is_empty() {
+                            records.push(text.to_string());
+                        }
+                        continue;
+                    }
+                    let prompt = j
+                        .get("prompt")
+                        .or_else(|| j.get("instruction"))
+                        .and_then(helium_core::json::JsonValue::as_str);
+                    let resp = j
+                        .get("response")
+                        .or_else(|| j.get("output"))
+                        .and_then(helium_core::json::JsonValue::as_str);
+                    if let (Some(p), Some(a)) = (prompt, resp) {
+                        if !cur.trim().is_empty() {
+                            records.push(std::mem::take(&mut cur));
+                        }
+                        records.push(format!(
+                            "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n{a}<|im_end|>\n"
+                        ));
+                        continue;
+                    }
+                }
+            }
+            cur.push_str(&line);
+            cur.push('\n');
         }
         if !cur.trim().is_empty() {
             records.push(cur);

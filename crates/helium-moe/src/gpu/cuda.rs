@@ -270,7 +270,7 @@ impl Backend for CudaBackend {
                 let b = unsafe { hk::hsf_moe_workspace_bytes(&hw, t) } as usize;
                 if b == 0 { super::plan::moe_ws_bytes(w.hidden, w.inter, w.n_experts, w.top_k, tokens) } else { b }
             }
-            _ => usize::MAX,
+            _ => super::plan::moe_ws_bytes(w.hidden, w.inter, w.n_experts, w.top_k, tokens),
         }
     }
     fn moe_lora_ws_bytes(&self, w: &MoeDev, r: usize, tokens: usize) -> usize {
@@ -279,7 +279,7 @@ impl Backend for CudaBackend {
                 let b = unsafe { hk::hsf_mo_moe_lora_ws_bytes(&hw, r as i32, tokens as i32) } as usize;
                 if b == 0 { super::plan::moe_lora_ws_bytes(tokens * w.top_k, w.inter, r) } else { b }
             }
-            Err(_) => usize::MAX,
+            Err(_) => super::plan::moe_lora_ws_bytes(tokens * w.top_k, w.inter, r),
         }
     }
     fn moe_fwd(&self, w: &MoeDev, ws: DPtr, lora: Option<&MoeLoraDev>, x: DPtr, y: DPtr, tokens: usize, acc: bool) -> BResult {

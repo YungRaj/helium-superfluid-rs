@@ -796,6 +796,150 @@ fn v3_run_layers_infer_dev<B: Backend>(
     Ok(d_hidden)
 }
 
+/// True multi-sequence batched GPU decode step for DeepSeek-V3 / GLM / Kimi (`B = positions.len()`
+/// concurrent sequences in ONE forward pass): all linear projections (Q, KV_a, KV_b, O, Dense/MoE FFN)
+/// run batched across all `B` sequences (amortizing weight HBM reads by `B×`), while per-sequence
+/// RoPE, KV cache append, and MLA attention operate on each sequence's `batch_kvs[b]` at `positions[b]`.
+#[allow(clippy::too_many_arguments)]
+fn v3_run_layers_decode_batch_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &DeepSeekV3Config,
+    d_inv_freq: DPtr,
+    layers: &[DevV3Layer],
+    hidden_in: &[f32],
+    positions: &[usize],
+    lora: Option<&[MlaLoraLayer]>,
+    lscale: f32,
+    batch_kvs: &mut [V3GpuKvCache],
+) -> BResult<DPtr> {
+    let bsz = positions.len();
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let nope = cfg.qk_nope_head_dim;
+    let rd = cfg.qk_rope_head_dim;
+    let vd = cfg.v_head_dim;
+    let qk_d = nope + rd;
+    let kvr = cfg.kv_lora_rank;
+    let kv_out = kvr + rd;
+    let kv_b_stride = nope + vd;
+    let cs_scale = cfg.rope_cos_sin_scale();
+    let attn_scale = cfg.attn_scale();
+
+    let d_hidden = scratch.upload_slot(be, 70, &hidden_in[..bsz * h])?;
+    let d_x_norm = scratch.slot(be, 71, bsz * h * 4)?;
+    let d_sub_out = scratch.slot(be, 72, bsz * h * 4)?;
+
+    for (local_i, layer) in layers.iter().enumerate() {
+        let lora_l = lora.map(|s| &s[local_i]);
+        be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, bsz, h, cfg.rms_norm_eps)?;
+
+        // 1. Batched Q projection across all B sequences
+        let d_q_full = scratch.slot(be, 2, bsz * nh * qk_d * 4)?;
+        match &layer.q_path {
+            DevMlaQ::Lora { q_a, d_q_a_norm, q_b, q_lora_rank, .. } => {
+                let qr = *q_lora_rank;
+                let d_q_lat = scratch.slot(be, 0, bsz * qr * 4)?;
+                let d_q_lat_norm = scratch.slot(be, 1, bsz * qr * 4)?;
+                q_a.forward_lora_dev(be, scratch, d_x_norm, d_q_lat, bsz, lora_l.and_then(|l| l.q_a.as_ref()), lscale)?;
+                be.rmsnorm_fwd(d_q_lat, *d_q_a_norm, d_q_lat_norm, bsz, qr, cfg.rms_norm_eps)?;
+                q_b.forward_lora_dev(be, scratch, d_q_lat_norm, d_q_full, bsz, lora_l.and_then(|l| l.q_b.as_ref()), lscale)?;
+            }
+            DevMlaQ::Direct { q_proj } => {
+                q_proj.forward_lora_dev(be, scratch, d_x_norm, d_q_full, bsz, lora_l.and_then(|l| l.q_proj.as_ref()), lscale)?;
+            }
+        }
+        let d_qn = scratch.slot(be, 3, bsz * nh * nope * 4)?;
+        let d_qr = if rd > 0 { scratch.slot(be, 4, bsz * nh * rd * 4)? } else { 0 };
+        for (b, &pos) in positions.iter().enumerate() {
+            let q_off = (b * nh * qk_d * 4) as u64;
+            let qn_off = (b * nh * nope * 4) as u64;
+            let qr_off = if rd > 0 { (b * nh * rd * 4) as u64 } else { 0 };
+            be.ds_rope_interleaved_split(
+                d_q_full + q_off, d_inv_freq, d_qn + qn_off, if rd > 0 { d_qr + qr_off } else { 0 },
+                1, nh, nope, rd, pos,
+            )?;
+        }
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_qr, d_qr, bsz * nh * rd, cs_scale - 1.0)?;
+        }
+
+        // 2. Batched KV latent compression + per-sequence RoPE + batched RMSNorm + batched kv_b_proj
+        let d_kv_a = scratch.slot(be, 5, bsz * kv_out * 4)?;
+        layer.kv_a_proj.forward_lora_dev(be, scratch, d_x_norm, d_kv_a, bsz, lora_l.and_then(|l| l.kv_a.as_ref()), lscale)?;
+        let d_c_kv_raw = scratch.slot(be, 6, bsz * kvr * 4)?;
+        let d_k_pe_new = if rd > 0 { scratch.slot(be, 7, bsz * rd * 4)? } else { 0 };
+        for (b, &pos) in positions.iter().enumerate() {
+            let kva_off = (b * kv_out * 4) as u64;
+            let ckv_off = (b * kvr * 4) as u64;
+            let kp_off = if rd > 0 { (b * rd * 4) as u64 } else { 0 };
+            be.ds_rope_interleaved_split(
+                d_kv_a + kva_off, d_inv_freq, d_c_kv_raw + ckv_off, if rd > 0 { d_k_pe_new + kp_off } else { 0 },
+                1, 1, kvr, rd, pos,
+            )?;
+        }
+        if rd > 0 && cs_scale != 1.0 {
+            be.ds_axpy(d_k_pe_new, d_k_pe_new, bsz * rd, cs_scale - 1.0)?;
+        }
+        let d_c_kv_new = scratch.slot(be, 8, bsz * kvr * 4)?;
+        be.rmsnorm_fwd(d_c_kv_raw, layer.d_kv_a_norm, d_c_kv_new, bsz, kvr, cfg.rms_norm_eps)?;
+
+        let d_kvb_new = scratch.slot(be, 9, bsz * nh * kv_b_stride * 4)?;
+        layer.kv_b_proj.forward_lora_dev(be, scratch, d_c_kv_new, d_kvb_new, bsz, lora_l.and_then(|l| l.kv_b.as_ref()), lscale)?;
+
+        // 3. Per-sequence KV append + MLA attention
+        let d_ctx = scratch.slot(be, 12, bsz * nh * vd * 4)?;
+        for (b, &pos) in positions.iter().enumerate() {
+            let total_kv = pos + 1;
+            let valid_before = batch_kvs[b].seq_len.min(pos);
+            let (d_kn_buf, d_kp_buf, d_v_buf) =
+                batch_kvs[b].ensure_layer_cap(be, local_i, total_kv, valid_before, nh, nope, rd, vd)?;
+            let kn_dst = d_kn_buf + (pos * nh * nope * 4) as u64;
+            let v_dst = d_v_buf + (pos * nh * vd * 4) as u64;
+            be.ds_rope_interleaved_split(
+                d_kvb_new + (b * nh * kv_b_stride * 4) as u64, 0, kn_dst, v_dst, 1, nh, nope, vd, 0,
+            )?;
+            if rd > 0 {
+                be.copy_d2d(d_kp_buf + (pos * rd * 4) as u64, d_k_pe_new + (b * rd * 4) as u64, rd * 4)?;
+            }
+            be.ds_csa_attn_fwd(
+                d_qn + (b * nh * nope * 4) as u64,
+                if rd > 0 { d_qr + (b * nh * rd * 4) as u64 } else { 0 },
+                d_kn_buf,
+                d_kp_buf,
+                d_v_buf,
+                0,
+                0,
+                d_ctx + (b * nh * vd * 4) as u64,
+                0,
+                1,
+                total_kv,
+                pos,
+                nh,
+                nh,
+                nope,
+                rd,
+                vd,
+                0,
+                attn_scale,
+            )?;
+        }
+
+        // 4. Batched O proj + residual + post_ln + batched Dense/MoE FFN + residual
+        layer.o_proj.forward_lora_dev(be, scratch, d_ctx, d_sub_out, bsz, lora_l.and_then(|l| l.o_proj.as_ref()), lscale)?;
+        be.ds_axpy(d_sub_out, d_hidden, bsz * h, 1.0)?;
+
+        be.rmsnorm_fwd(d_hidden, layer.d_post_ln, d_x_norm, bsz, h, cfg.rms_norm_eps)?;
+        v3_ffn_forward_dev(be, scratch, cfg, layer, d_x_norm, d_sub_out, bsz)?;
+        be.ds_axpy(d_sub_out, d_hidden, bsz * h, 1.0)?;
+    }
+
+    for (b, &pos) in positions.iter().enumerate() {
+        batch_kvs[b].seq_len = pos + 1;
+    }
+    Ok(d_hidden)
+}
+
 /// GPU-resident final RMSNorm + `lm_head` projection (`last_only` computes only the final row).
 #[allow(clippy::too_many_arguments)]
 fn v3_head_forward_dev<B: Backend>(
@@ -2308,7 +2452,180 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         Ok(generated)
     }
 
-    /// Batched generation across multiple prompts reusing the LRU prefix KV cache and CUDA Graph decode.
+    /// Multimodal generation with true embedding-level visual splicing (`inputs_embeds`):
+    /// replaces token embeddings at each `(start_idx, visual_embeds)` span directly in the GPU
+    /// hidden-state buffer before layer 0, then decodes autoregressively on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_embeds(
+        &mut self,
+        prompt: &[u32],
+        visual_spans: &[(usize, Vec<f32>)],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() { return Err("v3 runner: empty prompt".into()); }
+        if max_new == 0 { return Ok(Vec::new()); }
+        self.be.set_device(0)?;
+        let n_tok = prompt.len();
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let mut hidden = self.embed(prompt);
+        for (start_idx, vis) in visual_spans {
+            if vis.len() % h != 0 {
+                return Err(format!("v3 visual_embeds length {} not divisible by hidden_size {h}", vis.len()));
+            }
+            let n_vis = vis.len() / h;
+            if start_idx + n_vis > n_tok {
+                return Err(format!("v3 visual span [{start_idx}..{}) exceeds prompt len {n_tok}", start_idx + n_vis));
+            }
+            hidden[start_idx * h..(start_idx + n_vis) * h].copy_from_slice(vis);
+        }
+        self.gpu_kv.reset();
+        let lscale = if self.lora_enabled { self.lora.as_ref().map_or(0.0, |l| l.scale()) } else { 0.0 };
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let d_h = v3_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers, 0,
+            &hidden, n_tok, 0, lora_sl, lscale, Some(&mut self.gpu_kv), None, false,
+        )?;
+        let mut logits = v3_head_forward_dev(
+            &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+            n_tok, true, h, v, self.cfg.rms_norm_eps,
+        )?;
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut pos = prompt.len();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let off = logits.len() - v;
+            let last = &mut logits[off..];
+            if let Some(ref mut proc_fn) = on_logits { proc_fn(last); }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) { break; }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
+            }
+        }
+        Ok(generated)
+    }
+
+    /// True multi-sequence batched GPU decode (`B` concurrent requests in ONE forward pass):
+    /// prefills each request into its own GPU KV cache, then decodes all active requests together
+    /// in batched GPU GEMMs (amortizing weight HBM reads by `B×`), retiring each sequence
+    /// immediately upon stop token, `max_new`, or client disconnect (`on_token` -> `false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_batch_concurrent(
+        &mut self,
+        prompts: &[&[u32]],
+        max_news: &[usize],
+        samplers: &[SamplerConfig],
+        seeds: &[u64],
+        stop_lists: &[&[u32]],
+        on_tokens: &mut [Box<dyn FnMut(u32) -> bool + '_>],
+    ) -> BResult<Vec<Vec<u32>>> {
+        let n_req = prompts.len();
+        if n_req == 0 {
+            return Ok(Vec::new());
+        }
+        self.be.set_device(0)?;
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let n_layers = self.layers.len();
+        let lscale = if self.lora_enabled { self.lora.as_ref().map_or(0.0, |l| l.scale()) } else { 0.0 };
+
+        let mut kvs: Vec<V3GpuKvCache> = (0..n_req).map(|_| V3GpuKvCache::new(n_layers)).collect();
+        let mut results: Vec<Vec<u32>> = vec![Vec::new(); n_req];
+        let mut histories: Vec<Vec<i32>> = prompts.iter().map(|p| p.iter().map(|&t| t as i32).collect()).collect();
+        let mut rngs: Vec<Rng> = seeds.iter().map(|&s| Rng::new(s)).collect();
+        let mut positions: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+        let mut last_toks: Vec<u32> = vec![0u32; n_req];
+        let mut active: Vec<usize> = Vec::with_capacity(n_req);
+
+        let run_res: BResult<()> = (|| {
+            for i in 0..n_req {
+                if prompts[i].is_empty() {
+                    return Err("v3 batch: empty prompt".into());
+                }
+                if max_news[i] == 0 {
+                    continue;
+                }
+                let hidden = self.embed(prompts[i]);
+                let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                let d_h = v3_run_layers_infer_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers, 0,
+                    &hidden, prompts[i].len(), 0, lora_sl, lscale, Some(&mut kvs[i]), None, false,
+                )?;
+                let mut logits = v3_head_forward_dev(
+                    &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+                    prompts[i].len(), true, h, v, self.cfg.rms_norm_eps,
+                )?;
+                let tok = helium_core::sample_token(&mut logits, &histories[i], &samplers[i], &mut rngs[i]) as u32;
+                results[i].push(tok);
+                histories[i].push(tok as i32);
+                last_toks[i] = tok;
+                let keep = on_tokens[i](tok);
+                if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                    active.push(i);
+                }
+            }
+
+            while !active.is_empty() {
+                let bsz = active.len();
+                let cur_toks: Vec<u32> = active.iter().map(|&i| last_toks[i]).collect();
+                let cur_pos: Vec<usize> = active.iter().map(|&i| positions[i]).collect();
+                let hidden = self.embed(&cur_toks);
+                let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                let mut active_kvs: Vec<V3GpuKvCache> = Vec::with_capacity(bsz);
+                for &i in &active {
+                    active_kvs.push(std::mem::replace(&mut kvs[i], V3GpuKvCache::new(n_layers)));
+                }
+                let step_res = v3_run_layers_decode_batch_dev(
+                    &self.be, &mut self.scratch, &self.cfg, self.d_rope_inv_freq, &self.layers,
+                    &hidden, &cur_pos, lora_sl, lscale, &mut active_kvs,
+                );
+                for (&i, kv) in active.iter().zip(active_kvs) {
+                    kvs[i] = kv;
+                }
+                let d_h = step_res?;
+                let mut logits_all = v3_head_forward_dev(
+                    &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+                    bsz, false, h, v, self.cfg.rms_norm_eps,
+                )?;
+                let mut next_active = Vec::with_capacity(bsz);
+                for (slot, &i) in active.iter().enumerate() {
+                    positions[i] += 1;
+                    let row = &mut logits_all[slot * v..(slot + 1) * v];
+                    let tok = helium_core::sample_token(row, &histories[i], &samplers[i], &mut rngs[i]) as u32;
+                    results[i].push(tok);
+                    histories[i].push(tok as i32);
+                    last_toks[i] = tok;
+                    let keep = on_tokens[i](tok);
+                    if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                        next_active.push(i);
+                    } else {
+                        kvs[i].free_all(&self.be);
+                    }
+                }
+                active = next_active;
+            }
+            Ok(())
+        })();
+
+        for kv in &mut kvs {
+            kv.free_all(&self.be);
+        }
+        run_res?;
+        Ok(results)
+    }
+
+    /// Batched generation across multiple prompts using true `B > 1` multi-sequence GPU decode.
     pub fn generate_batch(
         &mut self,
         prompts: &[&[u32]],
@@ -2317,13 +2634,22 @@ impl<B: Backend> DeepSeekV3BackendRunner<B> {
         seed: u64,
         stop_tokens: &[u32],
     ) -> BResult<Vec<Vec<u32>>> {
-        let mut results = Vec::with_capacity(prompts.len());
-        for (i, &p) in prompts.iter().enumerate() {
-            let s = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let toks = self.generate_with_prefix_cache(p, max_new, sampler, s, stop_tokens, None, |_| {})?;
-            results.push(toks);
+        if prompts.len() <= 1 {
+            let mut results = Vec::with_capacity(prompts.len());
+            for (i, &p) in prompts.iter().enumerate() {
+                let s = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let toks = self.generate_with_prefix_cache(p, max_new, sampler, s, stop_tokens, None, |_| {})?;
+                results.push(toks);
+            }
+            return Ok(results);
         }
-        Ok(results)
+        let n = prompts.len();
+        let max_news = vec![max_new; n];
+        let samplers = vec![sampler.clone(); n];
+        let seeds: Vec<u64> = (0..n).map(|i| seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+        let stop_lists = vec![stop_tokens; n];
+        let mut cbs: Vec<Box<dyn FnMut(u32) -> bool>> = (0..n).map(|_| Box::new(|_: u32| true) as Box<dyn FnMut(u32) -> bool>).collect();
+        self.generate_batch_concurrent(prompts, &max_news, &samplers, &seeds, &stop_lists, &mut cbs)
     }
 
     /// Lossless speculative decoding for DeepSeek-V3 / Kimi / GLM using a smaller draft runner with

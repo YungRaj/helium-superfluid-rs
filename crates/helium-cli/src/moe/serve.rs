@@ -1442,6 +1442,7 @@ pub fn serve_deepseek_engine(addr: &str, engine: Arc<DeepSeekChat>) -> Result<()
 
 struct ActiveDsReq {
     ctx: Vec<u32>,
+    visual_spans: Vec<(usize, Vec<f32>)>,
     produced: usize,
     max_new: usize,
     sampler: SamplerConfig,
@@ -1457,21 +1458,25 @@ struct ActiveDsReq {
 
 /// Shared continuous-serving worker loop for DeepSeek-V3, DeepSeek-V4, and Gemma 2/3/4 runners.
 ///
-/// Drains newly arrived requests between chunks, groups concurrent requests by adapter to avoid
-/// LoRA swap thrashing, interleaves unconstrained multi-client generations in `chunk_tokens`
-/// slices (resuming via the runner's prefix cache so newly arriving clients stream immediately
-/// without starving behind long generations), and drops disconnected clients immediately.
-fn run_ds_quant_worker_loop<S, FSelect, FGen>(
+/// When `>= 2` compatible unconstrained requests targeting the same adapter are queued, dispatches
+/// them together via `run_batch` (true `B > 1` multi-sequence batched GPU decode, amortizing HBM
+/// weight reads by `B×`). Single requests, constrained JSON jobs, speculative decoding, and
+/// multimodal `visual_spans` requests use `run_gen` with prefix-cache reuse and immediate disconnect
+/// cancellation.
+#[allow(clippy::too_many_arguments)]
+fn run_ds_quant_worker_loop<S, FSelect, FGen, FBatch>(
     jrx: Receiver<DsQuantReq>,
     chunk_tokens: usize,
     state: &mut S,
     mut select_adapter: FSelect,
     mut run_gen: FGen,
+    mut run_batch: FBatch,
 ) where
     FSelect: FnMut(&mut S, Option<&str>) -> Result<(), String>,
     FGen: FnMut(
         &mut S,
         &[u32],
+        &[(usize, Vec<f32>)],
         usize,
         &SamplerConfig,
         u64,
@@ -1479,11 +1484,26 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen>(
         Option<&mut dyn FnMut(&mut [f32])>,
         &mut dyn FnMut(u32),
     ) -> Result<Vec<u32>, String>,
+    FBatch: FnMut(
+        &mut S,
+        &[&[u32]],
+        &[usize],
+        &[SamplerConfig],
+        &[u64],
+        &[&[u32]],
+        &mut [Box<dyn FnMut(u32) -> bool + '_>],
+    ) -> Option<Result<Vec<Vec<u32>>, String>>,
 {
+    let max_batch = std::env::var("HSF_DS_MAX_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(8);
     let mut queue: std::collections::VecDeque<ActiveDsReq> = std::collections::VecDeque::new();
     let mut disconnected = false;
     let to_active = |req: DsQuantReq| ActiveDsReq {
         ctx: req.prompt,
+        visual_spans: req.visual_spans,
         produced: 0,
         max_new: req.max_new,
         sampler: req.sampler,
@@ -1512,6 +1532,69 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen>(
                 disconnected = true;
             }
         }
+
+        // True B>1 batched GPU decode fast path when >= 2 compatible unconstrained requests are queued.
+        let can_batch_head = queue.len() >= 2
+            && queue[0].constraint.is_none()
+            && queue[0].visual_spans.is_empty();
+        if can_batch_head {
+            let target_adp = queue[0].adapter.clone();
+            let mut batch_reqs: Vec<ActiveDsReq> = Vec::with_capacity(max_batch);
+            let mut i = 0;
+            while i < queue.len() && batch_reqs.len() < max_batch {
+                if queue[i].adapter == target_adp
+                    && queue[i].constraint.is_none()
+                    && queue[i].visual_spans.is_empty()
+                {
+                    batch_reqs.push(queue.remove(i).unwrap());
+                } else {
+                    i += 1;
+                }
+            }
+            if batch_reqs.len() >= 2 {
+                if let Err(e) = select_adapter(state, target_adp.as_deref()) {
+                    for r in batch_reqs {
+                        let _ = r.tx.send(Err(e.clone()));
+                    }
+                    continue;
+                }
+                let prompts: Vec<&[u32]> = batch_reqs.iter().map(|r| r.ctx.as_slice()).collect();
+                let max_news: Vec<usize> = batch_reqs.iter().map(|r| r.max_new.saturating_sub(r.produced)).collect();
+                let samplers: Vec<SamplerConfig> = batch_reqs.iter().map(|r| r.sampler.clone()).collect();
+                let seeds: Vec<u64> = batch_reqs
+                    .iter()
+                    .map(|r| r.seed.wrapping_add(r.iter.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                    .collect();
+                let stop_lists: Vec<&[u32]> = batch_reqs.iter().map(|r| r.stops.as_slice()).collect();
+                let txs: Vec<Sender<Result<Option<u32>, String>>> = batch_reqs.iter().map(|r| r.tx.clone()).collect();
+                let mut cbs: Vec<Box<dyn FnMut(u32) -> bool>> = txs
+                    .into_iter()
+                    .map(|tx| Box::new(move |tok: u32| tx.send(Ok(Some(tok))).is_ok()) as Box<dyn FnMut(u32) -> bool>)
+                    .collect();
+                if let Some(res) = run_batch(state, &prompts, &max_news, &samplers, &seeds, &stop_lists, &mut cbs) {
+                    match res {
+                        Ok(_) => {
+                            for r in batch_reqs {
+                                let _ = r.tx.send(Ok(None));
+                            }
+                        }
+                        Err(e) => {
+                            for r in batch_reqs {
+                                let _ = r.tx.send(Err(e.clone()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Runner does not support true B>1 batching (e.g., V4 or Pipe): push back to front and interleave.
+                for r in batch_reqs.into_iter().rev() {
+                    queue.push_front(r);
+                }
+            } else if let Some(r) = batch_reqs.pop() {
+                queue.push_front(r);
+            }
+        }
+
         let mut req = queue.pop_front().unwrap();
         if let Err(e) = select_adapter(state, req.adapter.as_deref()) {
             let _ = req.tx.send(Err(e));
@@ -1522,9 +1605,7 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen>(
             let _ = req.tx.send(Ok(None));
             continue;
         }
-        // When another request is waiting (or chunk_tokens > 0 and multiple clients are active),
-        // slice into `chunk_tokens` so concurrent streams interleave smoothly via the prefix cache.
-        let slice_n = if !queue.is_empty() && req.constraint.is_none() && chunk_tokens > 0 {
+        let slice_n = if !queue.is_empty() && req.constraint.is_none() && req.visual_spans.is_empty() && chunk_tokens > 0 {
             chunk_tokens.min(left)
         } else {
             left
@@ -1563,9 +1644,10 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen>(
                 client_alive = false;
             }
         };
-        let res = run_gen(state, &req.ctx, slice_n, &req.sampler, seed, &req.stops, on_logits, &mut cb);
+        let res = run_gen(state, &req.ctx, &req.visual_spans, slice_n, &req.sampler, seed, &req.stops, on_logits, &mut cb);
         req.constraint = constraint_cell.into_inner();
         req.done_delim = done_delim;
+        req.visual_spans.clear();
         match res {
             Ok(_) => {
                 if !client_alive {
@@ -1577,7 +1659,6 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen>(
                 if finished {
                     let _ = req.tx.send(Ok(None));
                 } else {
-                    // Place back at tail of same-adapter group or tail of queue for fair interleaving.
                     queue.push_back(req);
                 }
             }
@@ -1590,6 +1671,7 @@ fn run_ds_quant_worker_loop<S, FSelect, FGen>(
 
 struct DsQuantReq {
     prompt: Vec<u32>,
+    visual_spans: Vec<(usize, Vec<f32>)>,
     max_new: usize,
     sampler: SamplerConfig,
     seed: u64,
@@ -1773,9 +1855,16 @@ impl DsQuantHandle {
                         Ok(())
                     }
                 },
-                |runner, prompt, max_new, sampler, seed, stops, on_logits, cb| match runner {
+                |runner, prompt, visual_spans, max_new, sampler, seed, stops, on_logits, cb| match runner {
+                    V3Runner::Single(x) if !visual_spans.is_empty() => {
+                        x.generate_with_embeds(prompt, visual_spans, max_new, sampler, seed, stops, on_logits, cb)
+                    }
                     V3Runner::Single(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                     V3Runner::Pipe(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
+                },
+                |runner, prompts, max_news, samplers, seeds, stop_lists, cbs| match runner {
+                    V3Runner::Single(x) => Some(x.generate_batch_concurrent(prompts, max_news, samplers, seeds, stop_lists, cbs)),
+                    V3Runner::Pipe(_) => None,
                 },
             );
         });
@@ -1936,10 +2025,11 @@ impl DsQuantHandle {
                         Ok(())
                     }
                 },
-                |runner, prompt, max_new, sampler, seed, stops, on_logits, cb| match runner {
+                |runner, prompt, _visual_spans, max_new, sampler, seed, stops, on_logits, cb| match runner {
                     V4Runner::Single(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                     V4Runner::Pipe(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
                 },
+                |_runner, _prompts, _max_news, _samplers, _seeds, _stop_lists, _cbs| None,
             );
         });
         let init = rrx.recv().map_err(|_| "deepseek-v4 worker exited".to_string());
@@ -2167,7 +2257,7 @@ impl DsQuantHandle {
                         Ok(())
                     }
                 },
-                |(runner, draft_runner), prompt, max_new, sampler, seed, stops, on_logits, cb| match (runner, draft_runner) {
+                |(runner, draft_runner), prompt, visual_spans, max_new, sampler, seed, stops, on_logits, cb| match (runner, draft_runner) {
                     (GemmaRunner::Single(x), Some(d)) => {
                         match speculative_generate_gemma(x, d, prompt, max_new, spec_k.max(1), sampler, seed, stops, on_logits, cb) {
                             Ok((toks, st)) => {
@@ -2178,6 +2268,12 @@ impl DsQuantHandle {
                             }
                             Err(e) => Err(e),
                         }
+                    }
+                    (GemmaRunner::Single(x), None) if !visual_spans.is_empty() => {
+                        if let Ok(mut g) = stats_sink.lock() {
+                            *g = None;
+                        }
+                        x.generate_with_embeds(prompt, visual_spans, max_new, sampler, seed, stops, on_logits, cb)
                     }
                     (GemmaRunner::Single(x), None) => {
                         if let Ok(mut g) = stats_sink.lock() {
@@ -2191,6 +2287,15 @@ impl DsQuantHandle {
                         }
                         x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb)
                     }
+                },
+                |(runner, draft_runner), prompts, max_news, samplers, seeds, stop_lists, cbs| match (runner, draft_runner) {
+                    (GemmaRunner::Single(x), None) => {
+                        if let Ok(mut g) = stats_sink.lock() {
+                            *g = None;
+                        }
+                        Some(x.generate_batch_concurrent(prompts, max_news, samplers, seeds, stop_lists, cbs))
+                    }
+                    _ => None,
                 },
             );
         });
@@ -2225,6 +2330,7 @@ impl DsQuantHandle {
     fn generate(
         &self,
         prompt: &[u32],
+        visual_spans: Vec<(usize, Vec<f32>)>,
         max_new: usize,
         sampler: &SamplerConfig,
         seed: u64,
@@ -2242,6 +2348,7 @@ impl DsQuantHandle {
             .ok_or("deepseek worker stopped")?
             .send(DsQuantReq {
                 prompt: prompt.to_vec(),
+                visual_spans,
                 max_new,
                 sampler: sampler.clone(),
                 seed,
@@ -2360,10 +2467,27 @@ impl DeepSeekServeModel {
         response_format: &ResponseFormat,
         vocab: &[String],
         adapter: Option<String>,
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, String> {
+        self.generate_with_format_adapter_and_embeds(prompt, Vec::new(), max_new, sampler, seed, stops, response_format, vocab, adapter, on_token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_format_adapter_and_embeds(
+        &self,
+        prompt: &[u32],
+        visual_spans: Vec<(usize, Vec<f32>)>,
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stops: &[u32],
+        response_format: &ResponseFormat,
+        vocab: &[String],
+        adapter: Option<String>,
         mut on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>, String> {
         match self {
-            Self::Quant(q) => q.generate(prompt, max_new, sampler, seed, stops, response_format, vocab, adapter, on_token),
+            Self::Quant(q) => q.generate(prompt, visual_spans, max_new, sampler, seed, stops, response_format, vocab, adapter, on_token),
             Self::V3Fp32(_) | Self::V4Fp32(_) | Self::GemmaFp32(_) => {
                 if let Some(a) = adapter.as_deref().filter(|a| *a != "base") {
                     return Err(format!("adapter '{a}' requires quantized/runner backend"));
@@ -2477,6 +2601,7 @@ impl DeepSeekChat {
     fn run(
         &self,
         prompt_ids: Vec<i32>,
+        visual_spans: Vec<(usize, Vec<f32>)>,
         p: &GenParams,
         think: Option<(bool, bool)>,
         response_format: &ResponseFormat,
@@ -2562,8 +2687,9 @@ impl DeepSeekChat {
             Vec::new()
         };
 
-        self.model.generate_with_format_and_adapter(
+        self.model.generate_with_format_adapter_and_embeds(
             &prompt_u32,
+            visual_spans,
             max_new,
             &sampler,
             p.seed,
@@ -2623,6 +2749,14 @@ impl DeepSeekChat {
         req: &ChatRequest,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
+        // When a VisionEncoder matching the LM hidden size is loaded and the request contains
+        // images, run GPU-accelerated SigLIP forward and splice true visual embeddings directly
+        // into the LM input stream (`inputs_embeds`) instead of text-summary injection.
+        let mut visual_spans: Vec<(usize, Vec<f32>)> = Vec::new();
+        let lm_h = self.model.hidden_size();
+        let has_images = req.messages.iter().any(|m| !m.images.is_empty());
+        let use_true_embeds = has_images
+            && self.vision.as_deref().is_some_and(|v| v.config.lm_hidden_size == lm_h);
         let prompt = build_chat_prompt(
             req,
             self.system.as_deref(),
@@ -2632,15 +2766,31 @@ impl DeepSeekChat {
             self.rag_min_score,
             &self.tmpl,
             self.default_think,
-            self.vision.as_deref(),
-            self.model.hidden_size(),
+            if use_true_embeds { None } else { self.vision.as_deref() },
+            lm_h,
         )?;
-        let ids = self.tok.encode(&prompt);
+        let mut ids = self.tok.encode(&prompt);
+        if use_true_embeds {
+            let enc = self.vision.as_deref().unwrap();
+            let mut prefix_placeholders: Vec<i32> = Vec::new();
+            for img_in in req.messages.iter().flat_map(|m| m.images.iter()) {
+                let rgb = decode_image_input(img_in)?;
+                let vis_t = enc.encode_image(&rgb)?;
+                let n_vis = vis_t.shape[0];
+                let start_idx = prefix_placeholders.len();
+                prefix_placeholders.resize(start_idx + n_vis, 0);
+                visual_spans.push((start_idx, vis_t.data));
+            }
+            if !prefix_placeholders.is_empty() {
+                prefix_placeholders.extend_from_slice(&ids);
+                ids = prefix_placeholders;
+            }
+        }
         let constrained = !matches!(req.response_format, ResponseFormat::Text);
         let req_think = req.enable_thinking.unwrap_or(self.default_think);
         let enabled = !constrained && self.tmpl.mode != ThinkMode::Off && (req_think || self.tmpl.family == TemplateFamily::Gemma4);
         let think = if !enabled { None } else { Some((req_think && self.tmpl.starts_in_think(), true)) };
-        self.run(ids, &req.params, think, &req.response_format, adapter, on_delta)
+        self.run(ids, visual_spans, &req.params, think, &req.response_format, adapter, on_delta)
     }
 
     pub fn complete_with_adapter(
@@ -2650,7 +2800,7 @@ impl DeepSeekChat {
         params: &GenParams,
         on_delta: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<ChatResult, String> {
-        self.run(self.tok.encode(prompt), params, None, &ResponseFormat::Text, adapter, on_delta)
+        self.run(self.tok.encode(prompt), Vec::new(), params, None, &ResponseFormat::Text, adapter, on_delta)
     }
 }
 

@@ -1028,6 +1028,58 @@ fn upload_rope_cos_sin_slots<B: Backend>(
     Ok((d_cos, d_sin))
 }
 
+/// Upload RoPE `(cos, sin)` tables for arbitrary per-row `positions` (used by true `B > 1` batched decode).
+fn upload_rope_cos_sin_positions_slots<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    inv_freq: &[f32],
+    attn_factor: f32,
+    positions: &[usize],
+    cos_slot: usize,
+    sin_slot: usize,
+) -> BResult<(DPtr, DPtr)> {
+    let half = inv_freq.len();
+    let n_tok = positions.len();
+    let mut cos = vec![0.0f32; n_tok * half];
+    let mut sin = vec![0.0f32; n_tok * half];
+    for (t, &p) in positions.iter().enumerate() {
+        let pos = p as f32;
+        for i in 0..half {
+            let ang = pos * inv_freq[i];
+            cos[t * half + i] = ang.cos() * attn_factor;
+            sin[t * half + i] = ang.sin() * attn_factor;
+        }
+    }
+    let d_cos = scratch.upload_slot(be, cos_slot, &cos)?;
+    let d_sin = scratch.upload_slot(be, sin_slot, &sin)?;
+    Ok((d_cos, d_sin))
+}
+
+fn hoist_gemma_rope_tables_positions<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    layer_offset: usize,
+    n_layers: usize,
+    positions: &[usize],
+) -> BResult<[Option<(DPtr, DPtr)>; 2]> {
+    let mut tables: [Option<(DPtr, DPtr)>; 2] = [None, None];
+    for local_i in 0..n_layers {
+        let gi = layer_offset + local_i;
+        let lt_idx = if cfg.is_sliding(gi) { 0 } else { 1 };
+        if tables[lt_idx].is_none() {
+            let inv_freq = cfg.layer_rope_inv_freq(gi);
+            let rope_af = cfg.layer_rope_attn_factor(gi);
+            let (cs, ss) = if lt_idx == 0 { (86, 87) } else { (88, 89) };
+            tables[lt_idx] = Some(upload_rope_cos_sin_positions_slots(be, scratch, &inv_freq, rope_af, positions, cs, ss)?);
+            if tables[0].is_some() && tables[1].is_some() {
+                break;
+            }
+        }
+    }
+    Ok(tables)
+}
+
 /// Pre-upload sliding (slots 86/87) and full (slots 88/89) RoPE `(cos, sin)` tables once per forward/backward pass.
 fn hoist_gemma_rope_tables<B: Backend>(
     be: &B,
@@ -1535,6 +1587,207 @@ fn gemma_run_layers_infer_dev<B: Backend>(
 
     if let Some(gkv) = gpu_kv {
         gkv.seq_len = total_kv;
+    }
+    Ok(d_hidden)
+}
+
+/// True multi-sequence batched GPU decode step (`B = positions.len()` concurrent sequences in ONE
+/// forward pass): all linear projections (QKV, O, dense GeGLU MLP, Gemma 4 parallel MoE, PLE) run
+/// batched across all `B` sequences (amortizing HBM weight reads by `B×`), while each sequence `b`
+/// reads/appends its own `batch_kvs[b]` at `positions[b]`.
+#[allow(clippy::too_many_arguments)]
+fn gemma_run_layers_decode_batch_dev<B: Backend>(
+    be: &B,
+    scratch: &mut DevScratch,
+    cfg: &GemmaConfig,
+    layers: &[DevGemmaLayer],
+    layer_offset: usize,
+    hidden_in: &[f32],
+    d_ple_stage: Option<DPtr>,
+    positions: &[usize],
+    lora: Option<&[GemmaLoraLayer]>,
+    dev_lora: Option<&[DevGemmaLoraLayer]>,
+    lscale: f32,
+    batch_kvs: &mut [GemmaGpuKvCache],
+) -> BResult<DPtr> {
+    let bsz = positions.len();
+    let h = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+    let eps = cfg.rms_norm_eps;
+    let modes = cfg.kv_sharing_modes();
+    let softcap_attn = cfg.attn_logit_softcapping.unwrap_or(0.0);
+
+    let d_hidden = scratch.upload_slot(be, 70, &hidden_in[..bsz * h])?;
+    let d_x_norm = scratch.slot(be, 71, bsz * h * 4)?;
+    let d_sub_out = scratch.slot(be, 72, bsz * h * 4)?;
+    let rope_tables = hoist_gemma_rope_tables_positions(be, scratch, cfg, layer_offset, layers.len(), positions)?;
+    let mut shared_kv_dev: Vec<[Option<(DPtr, DPtr)>; 2]> = vec![[None, None]; bsz];
+
+    for (local_i, layer) in layers.iter().enumerate() {
+        let gi = layer_offset + local_i;
+        let ll = lora.map(|s| &s[local_i]);
+        let dl = dev_lora.map(|s| &s[local_i]);
+        let hd = cfg.layer_head_dim(gi);
+        let nkv = cfg.layer_n_kv_heads(gi);
+        let lt_idx = if cfg.is_sliding(gi) { 0 } else { 1 };
+        let win = cfg.layer_sliding_window(gi);
+        let (d_cos, d_sin) = rope_tables[lt_idx].unwrap();
+
+        be.rmsnorm_fwd(d_hidden, layer.d_input_ln, d_x_norm, bsz, h, eps)?;
+        let d_q_raw = scratch.slot(be, 0, bsz * nh * hd * 4)?;
+        let d_q = scratch.slot(be, 1, bsz * nh * hd * 4)?;
+        forward_linear_lora_dev(
+            &layer.q_proj, be, scratch, d_x_norm, d_q_raw, bsz,
+            dl.map(|l| &l.q_proj), ll.map(|l| &l.q_proj), lscale,
+        )?;
+        be.headnorm_rope_fwd(d_q_raw, layer.d_q_norm, d_cos, d_sin, d_q, bsz, nh, hd, bsz, eps)?;
+
+        let row_bytes_kv = nkv * hd * 4;
+        let row_bytes_q = nh * hd * 4;
+        let d_ctx = scratch.slot(be, 8, bsz * row_bytes_q)?;
+
+        if modes[gi] == KvShareMode::Reuse {
+            for b in 0..bsz {
+                let (dk_b, dv_b) = shared_kv_dev[b][lt_idx].ok_or("gemma batch: missing shared KV source")?;
+                let pos = positions[b];
+                be.gemma_attn_fwd(
+                    d_q + (b * row_bytes_q) as u64, dk_b, dv_b, d_ctx + (b * row_bytes_q) as u64,
+                    0, 1, pos + 1, pos, nh, nkv, hd, cfg.attn_scale, win, softcap_attn,
+                )?;
+            }
+        } else {
+            let d_k_raw = scratch.slot(be, 4, bsz * row_bytes_kv)?;
+            let d_k_new = scratch.slot(be, 5, bsz * row_bytes_kv)?;
+            forward_linear_lora_dev(
+                layer.k_proj.as_ref().unwrap(), be, scratch, d_x_norm, d_k_raw, bsz,
+                dl.and_then(|l| l.k_proj.as_ref()), ll.and_then(|l| l.k_proj.as_ref()), lscale,
+            )?;
+            be.headnorm_rope_fwd(d_k_raw, layer.d_k_norm, d_cos, d_sin, d_k_new, bsz, nkv, hd, bsz, eps)?;
+            let d_v_raw = if let Some(ref vp) = layer.v_proj {
+                let p = scratch.slot(be, 6, bsz * row_bytes_kv)?;
+                forward_linear_lora_dev(
+                    vp, be, scratch, d_x_norm, p, bsz,
+                    dl.and_then(|l| l.v_proj.as_ref()), ll.and_then(|l| l.v_proj.as_ref()), lscale,
+                )?;
+                p
+            } else {
+                d_k_raw
+            };
+            let d_v_new = if cfg.has_v_norm {
+                let p = scratch.slot(be, 7, bsz * row_bytes_kv)?;
+                let d_ones = scratch.ones(be, hd)?;
+                be.rmsnorm_fwd(d_v_raw, d_ones, p, bsz * nkv, hd, eps)?;
+                p
+            } else {
+                d_v_raw
+            };
+            for b in 0..bsz {
+                let pos = positions[b];
+                let total_kv = pos + 1;
+                let valid_before = batch_kvs[b].seq_len.min(pos);
+                let (dk_b, dv_b) = batch_kvs[b].ensure_layer(be, local_i, total_kv, valid_before, nkv, hd)?;
+                be.copy_d2d(dk_b + (pos * row_bytes_kv) as u64, d_k_new + (b * row_bytes_kv) as u64, row_bytes_kv)?;
+                be.copy_d2d(dv_b + (pos * row_bytes_kv) as u64, d_v_new + (b * row_bytes_kv) as u64, row_bytes_kv)?;
+                if modes[gi] == KvShareMode::Store {
+                    shared_kv_dev[b][lt_idx] = Some((dk_b, dv_b));
+                }
+                be.gemma_attn_fwd(
+                    d_q + (b * row_bytes_q) as u64, dk_b, dv_b, d_ctx + (b * row_bytes_q) as u64,
+                    0, 1, total_kv, pos, nh, nkv, hd, cfg.attn_scale, win, softcap_attn,
+                )?;
+            }
+        }
+
+        forward_linear_lora_dev(
+            &layer.o_proj, be, scratch, d_ctx, d_sub_out, bsz,
+            dl.map(|l| &l.o_proj), ll.map(|l| &l.o_proj), lscale,
+        )?;
+        if cfg.has_post_norms {
+            be.gemma_rmsnorm_add_fwd(d_sub_out, layer.d_post_attn_ln, d_hidden, bsz, h, eps, 1.0)?;
+        } else {
+            be.ds_axpy(d_sub_out, d_hidden, bsz * h, 1.0)?;
+        }
+
+        let pre_ffn_ln = if layer.d_pre_ffn_ln != 0 { layer.d_pre_ffn_ln } else { layer.d_post_attn_ln };
+        be.rmsnorm_fwd(d_hidden, pre_ffn_ln, d_x_norm, bsz, h, eps)?;
+        let inter = layer.mlp.inter;
+        let d_g = scratch.slot(be, 20, bsz * inter * 4)?;
+        let no_mlp_lora = lscale == 0.0
+            || (dl.is_none_or(|l| l.gate_proj.is_none() && l.up_proj.is_none())
+                && ll.is_none_or(|l| l.gate_proj.is_none() && l.up_proj.is_none()));
+        if bsz <= 8 && no_mlp_lora {
+            if let (Some((gc, gs)), Some((uc, us))) = (layer.mlp.gate_proj.mxfp4_ptrs(), layer.mlp.up_proj.mxfp4_ptrs()) {
+                be.mxfp4_gate_up_geglu_fwd(d_x_norm, gc, gs, uc, us, d_g, bsz, inter, h)?;
+            } else {
+                let d_u = scratch.slot(be, 21, bsz * inter * 4)?;
+                layer.mlp.gate_proj.forward_lora_dev(be, scratch, d_x_norm, d_g, bsz, None, 0.0)?;
+                layer.mlp.up_proj.forward_lora_dev(be, scratch, d_x_norm, d_u, bsz, None, 0.0)?;
+                be.gemma_geglu_fwd(d_g, d_u, d_g, bsz * inter)?;
+            }
+        } else {
+            let d_u = scratch.slot(be, 21, bsz * inter * 4)?;
+            forward_linear_lora_dev(
+                &layer.mlp.gate_proj, be, scratch, d_x_norm, d_g, bsz,
+                dl.and_then(|l| l.gate_proj.as_ref()), ll.and_then(|l| l.gate_proj.as_ref()), lscale,
+            )?;
+            forward_linear_lora_dev(
+                &layer.mlp.up_proj, be, scratch, d_x_norm, d_u, bsz,
+                dl.and_then(|l| l.up_proj.as_ref()), ll.and_then(|l| l.up_proj.as_ref()), lscale,
+            )?;
+            be.gemma_geglu_fwd(d_g, d_u, d_g, bsz * inter)?;
+        }
+        forward_linear_lora_dev(
+            &layer.mlp.down_proj, be, scratch, d_g, d_sub_out, bsz,
+            dl.and_then(|l| l.down_proj.as_ref()), ll.and_then(|l| l.down_proj.as_ref()), lscale,
+        )?;
+
+        let d_ffn_out = if let Some(ref moe) = layer.moe {
+            let d_h1 = scratch.slot(be, 22, bsz * h * 4)?;
+            be.rmsnorm_fwd(d_sub_out, moe.d_post_ffn_ln_1, d_h1, bsz, h, eps)?;
+            let ne = cfg.num_experts;
+            let top_k = cfg.top_k_experts;
+            let d_r_in = scratch.slot(be, 25, bsz * h * 4)?;
+            let d_r_logits = scratch.slot(be, 26, bsz * ne * 4)?;
+            be.rmsnorm_fwd(d_hidden, moe.d_router_scale_root, d_r_in, bsz, h, eps)?;
+            let bf16_sc = scratch.ensure_bf16(be, bsz * h.max(ne) * 2)?;
+            moe.router_proj_dev.forward_dev(be, bf16_sc, d_r_in, d_r_logits, bsz)?;
+            be.rmsnorm_fwd(d_hidden, moe.d_pre_ffn_ln_2, d_x_norm, bsz, h, eps)?;
+            let r_logits: Vec<f32> = download(be, d_r_logits, bsz * ne)?;
+            let (topk_idx, topk_w) = gemma4_topk_from_logits(&r_logits, &moe.per_expert_scale, bsz, ne, top_k);
+            let d_mr = scratch.zero_slot(be, 23, bsz * h * 4)?;
+            gemma4_moe_experts_fwd_dev(be, scratch, d_x_norm, &moe.experts, &topk_idx, &topk_w, d_mr, bsz, h, top_k)?;
+            be.gemma_rmsnorm_add_fwd(d_mr, moe.d_post_ffn_ln_2, d_h1, bsz, h, eps, 1.0)?;
+            d_h1
+        } else {
+            d_sub_out
+        };
+
+        let has_ple = layer.ple.is_some() && d_ple_stage.is_some();
+        let ffn_post_scale = if has_ple { 1.0 } else { layer.layer_scalar };
+        if layer.d_post_ffn_ln != 0 {
+            be.gemma_rmsnorm_add_fwd(d_ffn_out, layer.d_post_ffn_ln, d_hidden, bsz, h, eps, ffn_post_scale)?;
+        } else {
+            be.ds_axpy(d_ffn_out, d_hidden, bsz * h, 1.0)?;
+            if ffn_post_scale != 1.0 {
+                be.ds_axpy(d_hidden, d_hidden, bsz * h, ffn_post_scale - 1.0)?;
+            }
+        }
+
+        if let (Some(lple), Some(d_ple_base)) = (&layer.ple, d_ple_stage) {
+            let pd = cfg.hidden_size_per_layer_input;
+            let d_pg = scratch.slot(be, 25, bsz * pd * 4)?;
+            let bf16_sc = scratch.ensure_bf16(be, bsz * h.max(pd) * 2)?;
+            lple.input_gate.forward_dev(be, bf16_sc, d_hidden, d_pg, bsz)?;
+            let d_pli = d_ple_base + (local_i * bsz * pd * 4) as u64;
+            be.gemma_geglu_fwd(d_pg, d_pli, d_pg, bsz * pd)?;
+            let bf16_sc = scratch.ensure_bf16(be, bsz * h.max(pd) * 2)?;
+            lple.projection.forward_dev(be, bf16_sc, d_pg, d_sub_out, bsz)?;
+            be.gemma_rmsnorm_add_fwd(d_sub_out, lple.d_post_norm, d_hidden, bsz, h, eps, layer.layer_scalar)?;
+        }
+    }
+
+    for (b, &pos) in positions.iter().enumerate() {
+        batch_kvs[b].seq_len = pos + 1;
     }
     Ok(d_hidden)
 }
@@ -3443,6 +3696,198 @@ impl<B: Backend> GemmaBackendRunner<B> {
             }
         }
         Ok(generated)
+    }
+
+    /// Multimodal generation with true embedding-level visual splicing (`inputs_embeds`):
+    /// replaces token embeddings at each `(start_idx, visual_embeds)` span directly in the GPU
+    /// hidden-state buffer before layer 0, then decodes autoregressively on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_embeds(
+        &mut self,
+        prompt: &[u32],
+        visual_spans: &[(usize, Vec<f32>)],
+        max_new: usize,
+        sampler: &SamplerConfig,
+        seed: u64,
+        stop_tokens: &[u32],
+        mut on_logits: Option<&mut dyn FnMut(&mut [f32])>,
+        mut on_token: impl FnMut(u32),
+    ) -> BResult<Vec<u32>> {
+        if prompt.is_empty() { return Err("gemma runner: empty prompt".into()); }
+        if max_new == 0 { return Ok(Vec::new()); }
+        self.be.set_device(0)?;
+        self.ensure_dev_lora()?;
+        let n_tok = prompt.len();
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let mut hidden = self.embed(prompt);
+        for (start_idx, vis) in visual_spans {
+            if vis.len() % h != 0 {
+                return Err(format!("gemma visual_embeds length {} not divisible by hidden_size {h}", vis.len()));
+            }
+            let n_vis = vis.len() / h;
+            if start_idx + n_vis > n_tok {
+                return Err(format!("gemma visual span [{start_idx}..{}) exceeds prompt len {n_tok}", start_idx + n_vis));
+            }
+            hidden[start_idx * h..(start_idx + n_vis) * h].copy_from_slice(vis);
+        }
+        self.gpu_kv.reset();
+        let d_ple_lm = match &self.ple {
+            Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, prompt, &hidden)?),
+            None => None,
+        };
+        let lscale = self.lscale();
+        let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let dev_lora_sl = if self.lora_enabled { self.dev_lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+        let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+        let d_h = gemma_run_layers_infer_dev(
+            &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+            n_tok, 0, lora_sl, dev_lora_sl, lscale, None, Some(&mut self.gpu_kv), &mut shared_kv, false,
+        )?;
+        let mut logits = gemma_head_forward_dev(
+            &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+            n_tok, true, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+        )?;
+        let mut rng = Rng::new(seed);
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut pos = prompt.len();
+        let mut generated = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            let off = logits.len() - v;
+            let last = &mut logits[off..];
+            if let Some(ref mut proc_fn) = on_logits { proc_fn(last); }
+            let next = helium_core::sample_token(last, &history, sampler, &mut rng) as u32;
+            generated.push(next);
+            history.push(next as i32);
+            on_token(next);
+            if stop_tokens.contains(&next) { break; }
+            if step + 1 < max_new {
+                logits = self.forward_with_cache_inner(&[next], None, pos, true)?;
+                pos += 1;
+            }
+        }
+        Ok(generated)
+    }
+
+    /// True multi-sequence batched GPU decode (`B` concurrent requests in ONE forward pass):
+    /// prefills each request into its own GPU KV cache, then decodes all active requests together
+    /// in batched GPU GEMMs (amortizing weight HBM reads by `B×`), retiring each sequence
+    /// immediately upon stop token, `max_new`, or client disconnect (`on_token` -> `false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_batch_concurrent(
+        &mut self,
+        prompts: &[&[u32]],
+        max_news: &[usize],
+        samplers: &[SamplerConfig],
+        seeds: &[u64],
+        stop_lists: &[&[u32]],
+        on_tokens: &mut [Box<dyn FnMut(u32) -> bool + '_>],
+    ) -> BResult<Vec<Vec<u32>>> {
+        let n_req = prompts.len();
+        if n_req == 0 {
+            return Ok(Vec::new());
+        }
+        self.be.set_device(0)?;
+        self.ensure_dev_lora()?;
+        let h = self.cfg.hidden_size;
+        let v = self.cfg.vocab_size;
+        let n_layers = self.layers.len();
+        let lscale = self.lscale();
+
+        let mut kvs: Vec<GemmaGpuKvCache> = (0..n_req).map(|_| GemmaGpuKvCache::new(n_layers)).collect();
+        let mut results: Vec<Vec<u32>> = vec![Vec::new(); n_req];
+        let mut histories: Vec<Vec<i32>> = prompts.iter().map(|p| p.iter().map(|&t| t as i32).collect()).collect();
+        let mut rngs: Vec<Rng> = seeds.iter().map(|&s| Rng::new(s)).collect();
+        let mut positions: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+        let mut last_toks: Vec<u32> = vec![0u32; n_req];
+        let mut active: Vec<usize> = Vec::with_capacity(n_req);
+
+        let run_res: BResult<()> = (|| {
+            for i in 0..n_req {
+                if prompts[i].is_empty() {
+                    return Err("gemma batch: empty prompt".into());
+                }
+                if max_news[i] == 0 {
+                    continue;
+                }
+                let hidden = self.embed(prompts[i]);
+                let d_ple_lm = match &self.ple {
+                    Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, prompts[i], &hidden)?),
+                    None => None,
+                };
+                let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                let dev_lora_sl = if self.lora_enabled { self.dev_lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                let mut shared_kv: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
+                let d_h = gemma_run_layers_infer_dev(
+                    &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+                    prompts[i].len(), 0, lora_sl, dev_lora_sl, lscale, None, Some(&mut kvs[i]), &mut shared_kv, false,
+                )?;
+                let mut logits = gemma_head_forward_dev(
+                    &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+                    prompts[i].len(), true, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+                )?;
+                let tok = helium_core::sample_token(&mut logits, &histories[i], &samplers[i], &mut rngs[i]) as u32;
+                results[i].push(tok);
+                histories[i].push(tok as i32);
+                last_toks[i] = tok;
+                let keep = on_tokens[i](tok);
+                if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                    active.push(i);
+                }
+            }
+
+            while !active.is_empty() {
+                let bsz = active.len();
+                let cur_toks: Vec<u32> = active.iter().map(|&i| last_toks[i]).collect();
+                let cur_pos: Vec<usize> = active.iter().map(|&i| positions[i]).collect();
+                let hidden = self.embed(&cur_toks);
+                let d_ple_lm = match &self.ple {
+                    Some(p) => Some(compute_ple_layer_major_dev(&self.be, &mut self.scratch, &self.cfg, p, &cur_toks, &hidden)?),
+                    None => None,
+                };
+                let lora_sl = if self.lora_enabled { self.lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                let dev_lora_sl = if self.lora_enabled { self.dev_lora.as_ref().map(|l| l.layers.as_slice()) } else { None };
+                let mut active_kvs: Vec<GemmaGpuKvCache> = Vec::with_capacity(bsz);
+                for &i in &active {
+                    active_kvs.push(std::mem::replace(&mut kvs[i], GemmaGpuKvCache::new(n_layers)));
+                }
+                let step_res = gemma_run_layers_decode_batch_dev(
+                    &self.be, &mut self.scratch, &self.cfg, &self.layers, 0, &hidden, d_ple_lm,
+                    &cur_pos, lora_sl, dev_lora_sl, lscale, &mut active_kvs,
+                );
+                for (&i, kv) in active.iter().zip(active_kvs) {
+                    kvs[i] = kv;
+                }
+                let d_h = step_res?;
+                let mut logits_all = gemma_head_forward_dev(
+                    &self.be, &mut self.scratch, d_h, self.d_norm, &self.d_lm_head,
+                    bsz, false, h, v, self.cfg.rms_norm_eps, self.cfg.final_logit_softcapping,
+                )?;
+                let mut next_active = Vec::with_capacity(bsz);
+                for (slot, &i) in active.iter().enumerate() {
+                    positions[i] += 1;
+                    let row = &mut logits_all[slot * v..(slot + 1) * v];
+                    let tok = helium_core::sample_token(row, &histories[i], &samplers[i], &mut rngs[i]) as u32;
+                    results[i].push(tok);
+                    histories[i].push(tok as i32);
+                    last_toks[i] = tok;
+                    let keep = on_tokens[i](tok);
+                    if keep && !stop_lists[i].contains(&tok) && results[i].len() < max_news[i] {
+                        next_active.push(i);
+                    } else {
+                        kvs[i].free_all(&self.be);
+                    }
+                }
+                active = next_active;
+            }
+            Ok(())
+        })();
+
+        for kv in &mut kvs {
+            kv.free_all(&self.be);
+        }
+        run_res?;
+        Ok(results)
     }
 
     pub fn sft_step(&mut self, tokens: &[u32], targets: &[i32], lr: f32, weight_decay: f32) -> BResult<f32> {
@@ -5678,6 +6123,73 @@ mod tests {
             assert_eq!(g_lora_graph, g_lora_eager, "{tag}: LoRA CUDA graph greedy mismatch vs eager");
             assert_eq!(s_lora_graph, s_lora_eager, "{tag}: LoRA CUDA graph sampled mismatch vs eager");
 
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn gemma4_true_batched_decode_and_vlm_embeds() {
+        let cfgs = [
+            ("gemma4-moe", r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"num_global_key_value_heads":1,"head_dim":32,"global_head_dim":64,"attention_k_eq_v":true,"enable_moe_block":true,"num_experts":4,"top_k_experts":2,"moe_intermediate_size":64,"final_logit_softcapping":30.0,"sliding_window":4,"layer_types":["sliding_attention","full_attention"],"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"tie_word_embeddings":true}}"#),
+            ("gemma4-ple", r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"global_head_dim":64,"attention_k_eq_v":false,"enable_moe_block":false,"num_kv_shared_layers":2,"use_double_wide_mlp":true,"hidden_size_per_layer_input":32,"vocab_size_per_layer_input":64,"final_logit_softcapping":30.0,"sliding_window":4,"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"tie_word_embeddings":true}}"#),
+        ];
+        let greedy = SamplerConfig { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0 };
+        let p0 = [1u32, 5, 9, 13];
+        let p1 = [2u32, 7, 11, 17, 23, 29];
+        let p2 = [3u32, 4, 8];
+        for (tag, js) in cfgs {
+            let cfg = GemmaConfig::from_json_str(js).unwrap();
+            let model = GemmaModel::random_tiny(cfg.clone(), 41);
+            let tmp = std::env::temp_dir().join(format!("helium_g4_batch_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            model.save_hf_dir(&tmp, true).unwrap();
+            let mut runner = GemmaBackendRunner::load_hf_dir(HostBackend::new(1), &tmp, LinearFormat::Bf16).unwrap();
+
+            // 1. Reference single-sequence greedy outputs
+            let r0 = runner.generate_with_sampler(&p0, 6, &greedy, 1, &[], None, |_| {}).unwrap();
+            let r1 = runner.generate_with_sampler(&p1, 8, &greedy, 2, &[], None, |_| {}).unwrap();
+            let r2 = runner.generate_with_sampler(&p2, 4, &greedy, 3, &[], None, |_| {}).unwrap();
+
+            // 2. True B=3 batched GPU decode with staggered prompt lengths and max_new
+            let prompts: [&[u32]; 3] = [&p0, &p1, &p2];
+            let max_news = [6usize, 8, 4];
+            let samplers = [greedy.clone(), greedy.clone(), greedy.clone()];
+            let seeds = [1u64, 2, 3];
+            let stops: [&[u32]; 3] = [&[], &[], &[]];
+            let streamed = std::cell::RefCell::new(vec![Vec::new(); 3]);
+            let mut cbs: Vec<Box<dyn FnMut(u32) -> bool>> = (0..3)
+                .map(|i| {
+                    let s = &streamed;
+                    Box::new(move |tok: u32| {
+                        s.borrow_mut()[i].push(tok);
+                        true
+                    }) as Box<dyn FnMut(u32) -> bool>
+                })
+                .collect();
+            let batched = runner.generate_batch_concurrent(&prompts, &max_news, &samplers, &seeds, &stops, &mut cbs).unwrap();
+            drop(cbs);
+            assert_eq!(batched[0], r0, "{tag}: batched seq 0 mismatch vs single-seq");
+            assert_eq!(batched[1], r1, "{tag}: batched seq 1 mismatch vs single-seq");
+            assert_eq!(batched[2], r2, "{tag}: batched seq 2 mismatch vs single-seq");
+            assert_eq!(*streamed.borrow(), batched, "{tag}: streamed callbacks must match returned tokens");
+
+            // 3. True inputs_embeds VLM splicing with real VisionEncoder projections
+            let mut vcfg = helium_core::vision::VisionConfig::tiny_fixture();
+            vcfg.lm_hidden_size = cfg.hidden_size;
+            let venc = helium_core::vision::VisionEncoder::new(vcfg, 7).unwrap();
+            let red = helium_core::vision::RgbImage::new(32, 32, vec![255, 0, 0].repeat(32 * 32)).unwrap();
+            let blue = helium_core::vision::RgbImage::new(32, 32, vec![0, 0, 255].repeat(32 * 32)).unwrap();
+            let vis_red = venc.encode_image(&red).unwrap();
+            let vis_blue = venc.encode_image(&blue).unwrap();
+            let n_vis = vis_red.shape[0];
+            let mut vprompt = vec![0u32; n_vis];
+            vprompt.extend_from_slice(&p0);
+            let out_red = runner.generate_with_embeds(&vprompt, &[(0, vis_red.data.clone())], 5, &greedy, 1, &[], None, |_| {}).unwrap();
+            let out_red_2 = runner.generate_with_embeds(&vprompt, &[(0, vis_red.data)], 5, &greedy, 1, &[], None, |_| {}).unwrap();
+            let out_blue = runner.generate_with_embeds(&vprompt, &[(0, vis_blue.data)], 5, &greedy, 1, &[], None, |_| {}).unwrap();
+            assert_eq!(out_red, out_red_2, "{tag}: VLM inputs_embeds decode must be deterministic");
+            assert_eq!(out_red.len(), 5);
+            assert_eq!(out_blue.len(), 5);
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }

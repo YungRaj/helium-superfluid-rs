@@ -35,6 +35,52 @@ __device__ __forceinline__ void mma_bf16_16816(float (&c)[4], const uint32_t (&a
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__HIP_PLATFORM_AMD__) && defined(HSF_ROCM_MFMA) && (defined(__gfx942__) || defined(__gfx950__) || defined(__gfx90a__))
+    // Native AMD CDNA3/CDNA4 MFMA (v_mfma_f32_16x16x16_bf16) path.
+    // On wave64 (64 lanes = 2 logical 32-lane sub-warps), we repack the 32-lane m16n8k16 fragments
+    // into 64-lane MFMA operands (short4 a_mfma, short4 b_mfma) per sub-warp via LDS-free shuffles,
+    // execute one 16x16x16 BF16 MFMA per sub-warp, and unpack the 4 FP32 accumulators back.
+    typedef short hsf_bf16x4 __attribute__((ext_vector_type(4)));
+    typedef float hsf_f32x4 __attribute__((ext_vector_type(4)));
+    const int lane64 = threadIdx.x & 63;
+    const int lane = lane64 & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int row_m = lane64 & 15;       // MFMA row/col index 0..15
+    const int k_grp = (lane64 >> 4) & 3; // MFMA k-block 0..3 (4 bf16s each -> 16 total)
+    const int a_reg_lo = (row_m >= 8 ? 1 : 0) + (k_grp >= 2 ? 2 : 0);
+    const int src_a0 = (row_m & 7) * 4 + (k_grp & 1) * 2;
+    const int src_a1 = src_a0 + 1;
+    const uint32_t a_w0 = __shfl_sync(0xffffffffu, a[a_reg_lo], src_a0);
+    const uint32_t a_w1 = __shfl_sync(0xffffffffu, a[a_reg_lo], src_a1);
+    const uint32_t b_src_reg = (k_grp >= 2) ? b1 : b0;
+    const int b_col = row_m & 7;
+    const int src_b0 = b_col * 4 + (k_grp & 1) * 2;
+    const int src_b1 = src_b0 + 1;
+    const uint32_t b_w0 = __shfl_sync(0xffffffffu, b_src_reg, src_b0);
+    const uint32_t b_w1 = __shfl_sync(0xffffffffu, b_src_reg, src_b1);
+    hsf_bf16x4 a_vec = {
+        static_cast<short>(a_w0 & 0xffffu), static_cast<short>(a_w0 >> 16),
+        static_cast<short>(a_w1 & 0xffffu), static_cast<short>(a_w1 >> 16),
+    };
+    hsf_bf16x4 b_vec = {
+        static_cast<short>(b_w0 & 0xffffu), static_cast<short>(b_w0 >> 16),
+        static_cast<short>(b_w1 & 0xffffu), static_cast<short>(b_w1 >> 16),
+    };
+    hsf_f32x4 zero = {0.0f, 0.0f, 0.0f, 0.0f};
+    hsf_f32x4 d = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_vec, b_vec, zero, 0, 0, 0);
+    // Unpack MFMA output D[row = 4*(l/16)+0..3, col = l%16] back to m16n8k16 layout:
+    // c[0]=D[g, 2t], c[1]=D[g, 2t+1], c[2]=D[g+8, 2t], c[3]=D[g+8, 2t+1]
+    const int sub_base = lane64 & 32;
+    const int src_d0 = sub_base + (g >> 2) * 16 + (2 * t);
+    const int src_d1 = sub_base + (g >> 2) * 16 + (2 * t + 1);
+    const int src_d2 = sub_base + ((g + 8) >> 2) * 16 + (2 * t);
+    const int src_d3 = sub_base + ((g + 8) >> 2) * 16 + (2 * t + 1);
+    const int e_lo = g & 3;
+    c[0] += __shfl(d[e_lo], src_d0, 64);
+    c[1] += __shfl(d[e_lo], src_d1, 64);
+    c[2] += __shfl(d[e_lo], src_d2, 64);
+    c[3] += __shfl(d[e_lo], src_d3, 64);
 #elif defined(__HIP_PLATFORM_AMD__)
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;

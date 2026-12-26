@@ -1440,6 +1440,154 @@ pub fn serve_deepseek_engine(addr: &str, engine: Arc<DeepSeekChat>) -> Result<()
     serve_deepseek_engine_listener(listener, engine, None)
 }
 
+struct ActiveDsReq {
+    ctx: Vec<u32>,
+    produced: usize,
+    max_new: usize,
+    sampler: SamplerConfig,
+    seed: u64,
+    iter: u64,
+    stops: Vec<u32>,
+    vocab: Vec<String>,
+    adapter: Option<String>,
+    constraint: Option<JsonConstraint>,
+    done_delim: bool,
+    tx: Sender<Result<Option<u32>, String>>,
+}
+
+/// Shared continuous-serving worker loop for DeepSeek-V3, DeepSeek-V4, and Gemma 2/3/4 runners.
+///
+/// Drains newly arrived requests between chunks, groups concurrent requests by adapter to avoid
+/// LoRA swap thrashing, interleaves unconstrained multi-client generations in `chunk_tokens`
+/// slices (resuming via the runner's prefix cache so newly arriving clients stream immediately
+/// without starving behind long generations), and drops disconnected clients immediately.
+fn run_ds_quant_worker_loop<S, FSelect, FGen>(
+    jrx: Receiver<DsQuantReq>,
+    chunk_tokens: usize,
+    state: &mut S,
+    mut select_adapter: FSelect,
+    mut run_gen: FGen,
+) where
+    FSelect: FnMut(&mut S, Option<&str>) -> Result<(), String>,
+    FGen: FnMut(
+        &mut S,
+        &[u32],
+        usize,
+        &SamplerConfig,
+        u64,
+        &[u32],
+        Option<&mut dyn FnMut(&mut [f32])>,
+        &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, String>,
+{
+    let mut queue: std::collections::VecDeque<ActiveDsReq> = std::collections::VecDeque::new();
+    let mut disconnected = false;
+    let to_active = |req: DsQuantReq| ActiveDsReq {
+        ctx: req.prompt,
+        produced: 0,
+        max_new: req.max_new,
+        sampler: req.sampler,
+        seed: req.seed,
+        iter: 0,
+        stops: req.stops,
+        vocab: req.vocab,
+        adapter: req.adapter,
+        constraint: JsonConstraint::from_response_format(&req.response_format),
+        done_delim: false,
+        tx: req.tx,
+    };
+
+    loop {
+        while queue.is_empty() {
+            match jrx.recv() {
+                Ok(req) => queue.push_back(to_active(req)),
+                Err(_) => return,
+            }
+        }
+        if !disconnected {
+            while let Ok(req) = jrx.try_recv() {
+                queue.push_back(to_active(req));
+            }
+            if let Err(TryRecvError::Disconnected) = jrx.try_recv() {
+                disconnected = true;
+            }
+        }
+        let mut req = queue.pop_front().unwrap();
+        if let Err(e) = select_adapter(state, req.adapter.as_deref()) {
+            let _ = req.tx.send(Err(e));
+            continue;
+        }
+        let left = req.max_new.saturating_sub(req.produced);
+        if left == 0 {
+            let _ = req.tx.send(Ok(None));
+            continue;
+        }
+        // When another request is waiting (or chunk_tokens > 0 and multiple clients are active),
+        // slice into `chunk_tokens` so concurrent streams interleave smoothly via the prefix cache.
+        let slice_n = if !queue.is_empty() && req.constraint.is_none() && chunk_tokens > 0 {
+            chunk_tokens.min(left)
+        } else {
+            left
+        };
+        let seed = req.seed.wrapping_add(req.iter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        req.iter += 1;
+        let constraint_cell = std::cell::RefCell::new(req.constraint.take());
+        let vocab = &req.vocab;
+        let mut mask_fn = |logits: &mut [f32]| {
+            if let Some(ref c) = *constraint_cell.borrow() {
+                c.mask_logits(vocab, logits);
+            }
+        };
+        let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
+        let mut done_delim = req.done_delim;
+        let mut client_alive = true;
+        let mut hit_stop = false;
+        let mut produced_now = Vec::new();
+        let mut cb = |tok: u32| {
+            if done_delim || !client_alive {
+                return;
+            }
+            if let Some(ref mut c) = *constraint_cell.borrow_mut() {
+                if let Some(ts) = vocab.get(tok as usize) {
+                    c.advance(ts);
+                }
+                if c.is_finished_delimited() {
+                    done_delim = true;
+                }
+            }
+            if req.stops.contains(&tok) {
+                hit_stop = true;
+            }
+            produced_now.push(tok);
+            if req.tx.send(Ok(Some(tok))).is_err() {
+                client_alive = false;
+            }
+        };
+        let res = run_gen(state, &req.ctx, slice_n, &req.sampler, seed, &req.stops, on_logits, &mut cb);
+        req.constraint = constraint_cell.into_inner();
+        req.done_delim = done_delim;
+        match res {
+            Ok(_) => {
+                if !client_alive {
+                    continue;
+                }
+                req.produced += produced_now.len();
+                req.ctx.extend_from_slice(&produced_now);
+                let finished = hit_stop || done_delim || produced_now.is_empty() || req.produced >= req.max_new;
+                if finished {
+                    let _ = req.tx.send(Ok(None));
+                } else {
+                    // Place back at tail of same-adapter group or tail of queue for fair interleaving.
+                    queue.push_back(req);
+                }
+            }
+            Err(e) => {
+                let _ = req.tx.send(Err(e));
+            }
+        }
+    }
+}
+
 struct DsQuantReq {
     prompt: Vec<u32>,
     max_new: usize,
@@ -1603,53 +1751,33 @@ impl DsQuantHandle {
                     return;
                 }
             };
-            while let Ok(req) = jrx.recv() {
-                let has_adapters = match &runner {
-                    V3Runner::Single(x) => !x.registered_adapters().is_empty(),
-                    V3Runner::Pipe(x) => !x.registered_adapters().is_empty(),
-                };
-                if has_adapters || req.adapter.is_some() {
-                    let sel = match &mut runner {
-                        V3Runner::Single(x) => x.select_lora_adapter(req.adapter.as_deref()),
-                        V3Runner::Pipe(x) => x.select_lora_adapter(req.adapter.as_deref()),
+            let ds_chunk = std::env::var("HSF_DS_BATCH_CHUNK")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if prefix_cache_mb > 0 { 16 } else { 0 });
+            run_ds_quant_worker_loop(
+                jrx,
+                ds_chunk,
+                &mut runner,
+                |runner, adp| {
+                    let has_adapters = match runner {
+                        V3Runner::Single(x) => !x.registered_adapters().is_empty(),
+                        V3Runner::Pipe(x) => !x.registered_adapters().is_empty(),
                     };
-                    if let Err(e) = sel {
-                        let _ = req.tx.send(Err(e));
-                        continue;
-                    }
-                }
-                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
-                let vocab = &req.vocab;
-                let mut mask_fn = |logits: &mut [f32]| {
-                    if let Some(ref c) = *constraint_cell.borrow() {
-                        c.mask_logits(vocab, logits);
-                    }
-                };
-                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
-                let mut done_delim = false;
-                let cb = |tok: u32| {
-                    if done_delim {
-                        return;
-                    }
-                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
-                        if let Some(ts) = vocab.get(tok as usize) {
-                            c.advance(ts);
+                    if has_adapters || adp.is_some() {
+                        match runner {
+                            V3Runner::Single(x) => x.select_lora_adapter(adp).map(|_| ()),
+                            V3Runner::Pipe(x) => x.select_lora_adapter(adp).map(|_| ()),
                         }
-                        if c.is_finished_delimited() {
-                            done_delim = true;
-                        }
+                    } else {
+                        Ok(())
                     }
-                    let _ = req.tx.send(Ok(Some(tok)));
-                };
-                let res = match &mut runner {
-                    V3Runner::Single(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
-                    V3Runner::Pipe(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
-                };
-                match res {
-                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
-                    Err(e) => { let _ = req.tx.send(Err(e)); }
-                }
-            }
+                },
+                |runner, prompt, max_new, sampler, seed, stops, on_logits, cb| match runner {
+                    V3Runner::Single(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
+                    V3Runner::Pipe(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
+                },
+            );
         });
         let init = rrx.recv().map_err(|_| "deepseek-v3 worker exited".to_string());
         let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) = match init {
@@ -1786,53 +1914,33 @@ impl DsQuantHandle {
                     return;
                 }
             };
-            while let Ok(req) = jrx.recv() {
-                let has_adapters = match &runner {
-                    V4Runner::Single(x) => !x.registered_adapters().is_empty(),
-                    V4Runner::Pipe(x) => !x.registered_adapters().is_empty(),
-                };
-                if has_adapters || req.adapter.is_some() {
-                    let sel = match &mut runner {
-                        V4Runner::Single(x) => x.select_lora_adapter(req.adapter.as_deref()),
-                        V4Runner::Pipe(x) => x.select_lora_adapter(req.adapter.as_deref()),
+            let ds_chunk = std::env::var("HSF_DS_BATCH_CHUNK")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if prefix_cache_mb > 0 { 16 } else { 0 });
+            run_ds_quant_worker_loop(
+                jrx,
+                ds_chunk,
+                &mut runner,
+                |runner, adp| {
+                    let has_adapters = match runner {
+                        V4Runner::Single(x) => !x.registered_adapters().is_empty(),
+                        V4Runner::Pipe(x) => !x.registered_adapters().is_empty(),
                     };
-                    if let Err(e) = sel {
-                        let _ = req.tx.send(Err(e));
-                        continue;
-                    }
-                }
-                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
-                let vocab = &req.vocab;
-                let mut mask_fn = |logits: &mut [f32]| {
-                    if let Some(ref c) = *constraint_cell.borrow() {
-                        c.mask_logits(vocab, logits);
-                    }
-                };
-                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
-                let mut done_delim = false;
-                let cb = |tok: u32| {
-                    if done_delim {
-                        return;
-                    }
-                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
-                        if let Some(ts) = vocab.get(tok as usize) {
-                            c.advance(ts);
+                    if has_adapters || adp.is_some() {
+                        match runner {
+                            V4Runner::Single(x) => x.select_lora_adapter(adp).map(|_| ()),
+                            V4Runner::Pipe(x) => x.select_lora_adapter(adp).map(|_| ()),
                         }
-                        if c.is_finished_delimited() {
-                            done_delim = true;
-                        }
+                    } else {
+                        Ok(())
                     }
-                    let _ = req.tx.send(Ok(Some(tok)));
-                };
-                let res = match &mut runner {
-                    V4Runner::Single(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
-                    V4Runner::Pipe(x) => x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb),
-                };
-                match res {
-                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
-                    Err(e) => { let _ = req.tx.send(Err(e)); }
-                }
-            }
+                },
+                |runner, prompt, max_new, sampler, seed, stops, on_logits, cb| match runner {
+                    V4Runner::Single(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
+                    V4Runner::Pipe(x) => x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb),
+                },
+            );
         });
         let init = rrx.recv().map_err(|_| "deepseek-v4 worker exited".to_string());
         let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) = match init {
@@ -1925,7 +2033,7 @@ impl DsQuantHandle {
                 }
             };
             let mut draft_runner: Option<GemmaBackendRunner<B>> = None;
-            let mut runner = match loaded {
+            let runner = match loaded {
                 Ok(mut r) => {
                     match &mut r {
                         GemmaRunner::Single(x) => x.set_prefix_cache_mb(prefix_cache_mb),
@@ -2036,47 +2144,32 @@ impl DsQuantHandle {
                     return;
                 }
             };
-            while let Ok(req) = jrx.recv() {
-                let has_adapters = match &runner {
-                    GemmaRunner::Single(x) => !x.registered_adapters().is_empty(),
-                    GemmaRunner::Pipe(x) => !x.registered_adapters().is_empty(),
-                };
-                if has_adapters || req.adapter.is_some() {
-                    let sel = match &mut runner {
-                        GemmaRunner::Single(x) => x.select_lora_adapter(req.adapter.as_deref()),
-                        GemmaRunner::Pipe(x) => x.select_lora_adapter(req.adapter.as_deref()),
+            let ds_chunk = std::env::var("HSF_DS_BATCH_CHUNK")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if prefix_cache_mb > 0 && draft_runner.is_none() { 16 } else { 0 });
+            let mut gstate = (runner, draft_runner);
+            run_ds_quant_worker_loop(
+                jrx,
+                ds_chunk,
+                &mut gstate,
+                |(runner, _), adp| {
+                    let has_adapters = match runner {
+                        GemmaRunner::Single(x) => !x.registered_adapters().is_empty(),
+                        GemmaRunner::Pipe(x) => !x.registered_adapters().is_empty(),
                     };
-                    if let Err(e) = sel {
-                        let _ = req.tx.send(Err(e));
-                        continue;
-                    }
-                }
-                let constraint_cell = std::cell::RefCell::new(JsonConstraint::from_response_format(&req.response_format));
-                let vocab = &req.vocab;
-                let mut mask_fn = |logits: &mut [f32]| {
-                    if let Some(ref c) = *constraint_cell.borrow() {
-                        c.mask_logits(vocab, logits);
-                    }
-                };
-                let on_logits: Option<&mut dyn FnMut(&mut [f32])> = if !vocab.is_empty() { Some(&mut mask_fn) } else { None };
-                let mut done_delim = false;
-                let cb = |tok: u32| {
-                    if done_delim {
-                        return;
-                    }
-                    if let Some(ref mut c) = *constraint_cell.borrow_mut() {
-                        if let Some(ts) = vocab.get(tok as usize) {
-                            c.advance(ts);
+                    if has_adapters || adp.is_some() {
+                        match runner {
+                            GemmaRunner::Single(x) => x.select_lora_adapter(adp).map(|_| ()),
+                            GemmaRunner::Pipe(x) => x.select_lora_adapter(adp).map(|_| ()),
                         }
-                        if c.is_finished_delimited() {
-                            done_delim = true;
-                        }
+                    } else {
+                        Ok(())
                     }
-                    let _ = req.tx.send(Ok(Some(tok)));
-                };
-                let res = match (&mut runner, &mut draft_runner) {
+                },
+                |(runner, draft_runner), prompt, max_new, sampler, seed, stops, on_logits, cb| match (runner, draft_runner) {
                     (GemmaRunner::Single(x), Some(d)) => {
-                        match speculative_generate_gemma(x, d, &req.prompt, req.max_new, spec_k.max(1), &req.sampler, req.seed, &req.stops, on_logits, cb) {
+                        match speculative_generate_gemma(x, d, prompt, max_new, spec_k.max(1), sampler, seed, stops, on_logits, cb) {
                             Ok((toks, st)) => {
                                 if let Ok(mut g) = stats_sink.lock() {
                                     *g = Some(st);
@@ -2090,20 +2183,16 @@ impl DsQuantHandle {
                         if let Ok(mut g) = stats_sink.lock() {
                             *g = None;
                         }
-                        x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb)
+                        x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb)
                     }
                     (GemmaRunner::Pipe(x), _) => {
                         if let Ok(mut g) = stats_sink.lock() {
                             *g = None;
                         }
-                        x.generate_with_prefix_cache(&req.prompt, req.max_new, &req.sampler, req.seed, &req.stops, on_logits, cb)
+                        x.generate_with_prefix_cache(prompt, max_new, sampler, seed, stops, on_logits, cb)
                     }
-                };
-                match res {
-                    Ok(_) => { let _ = req.tx.send(Ok(None)); }
-                    Err(e) => { let _ = req.tx.send(Err(e)); }
-                }
-            }
+                },
+            );
         });
         let init = rrx.recv().map_err(|_| "gemma worker exited".to_string());
         let (vocab_size, hidden_size, model_type, kv_compression, max_pos, adapters) = match init {

@@ -9,6 +9,8 @@
 #    include <cublasLt.h>
 #    define HSF_HAS_CUBLASLT 1
 #  endif
+#elif defined(HSF_USE_HIPBLASLT)
+#  define HSF_HAS_CUBLASLT 1
 #endif
 
 #if !defined(HSF_HAS_CUBLASLT)

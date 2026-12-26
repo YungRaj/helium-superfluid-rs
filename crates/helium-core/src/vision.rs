@@ -2131,6 +2131,50 @@ impl VisionConfig {
         }
     }
 
+    /// Parse `vision_config` from a HuggingFace `config.json` (Gemma 3/4, SigLIP, Qwen2.5-VL).
+    pub fn from_hf_config_json(path: &Path, lm_hidden_size: usize) -> Result<Self, String> {
+        let txt = std::fs::read_to_string(path)
+            .map_err(|e| format!("vision config: failed to read {}: {e}", path.display()))?;
+        let root = parse_json(&txt)?;
+        let vc = root.get("vision_config").unwrap_or(&root);
+        let hidden_size = vc.get("hidden_size").and_then(JsonValue::as_usize).ok_or_else(|| {
+            format!("vision config {}: missing hidden_size", path.display())
+        })?;
+        let patch_size = vc.get("patch_size").and_then(JsonValue::as_usize).unwrap_or(14);
+        let num_layers = vc.get("num_hidden_layers").and_then(JsonValue::as_usize).unwrap_or(27);
+        let num_heads = vc.get("num_attention_heads").and_then(JsonValue::as_usize).unwrap_or(16);
+        let intermediate_size = vc.get("intermediate_size").and_then(JsonValue::as_usize).unwrap_or(hidden_size * 4);
+        let spatial_merge_size = vc
+            .get("pooling_kernel_size")
+            .or_else(|| vc.get("spatial_merge_size"))
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(2)
+            .max(1);
+        let image_size = vc.get("image_size").and_then(JsonValue::as_usize).unwrap_or_else(|| {
+            // Gemma 4 vision configs omit image_size and specify patch_size + pooling_kernel_size
+            let unit = patch_size * spatial_merge_size;
+            (384 / unit).max(1) * unit
+        });
+        let layer_norm_eps = vc
+            .get("layer_norm_eps")
+            .or_else(|| vc.get("rms_norm_eps"))
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(1e-6) as f32;
+        let cfg = Self {
+            image_size,
+            patch_size,
+            hidden_size,
+            intermediate_size,
+            num_layers,
+            num_heads,
+            lm_hidden_size: lm_hidden_size.max(1),
+            spatial_merge_size,
+            layer_norm_eps,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Patch grid side length (`image_size / patch_size`).
     pub fn grid_size(&self) -> usize {
         self.image_size / self.patch_size
@@ -2761,7 +2805,7 @@ impl VisionEncoder {
         }
         let data_base = 8 + header_len as u64;
 
-        let mut read_key = |key: &str| -> Result<Option<Vec<f32>>, String> {
+        let read_key = |key: &str| -> Result<Option<Vec<f32>>, String> {
             let Some(meta) = metas.get(key) else {
                 return Ok(None);
             };
@@ -2808,6 +2852,113 @@ impl VisionEncoder {
                 other => Err(format!("vision safetensors: unsupported dtype '{other}' for {key}")),
             }
         };
+
+        Self::load_from_reader(cfg, read_key)
+    }
+
+    /// Load vision weights from a HuggingFace checkpoint directory (supports single `model.safetensors`,
+    /// sharded `model.safetensors.index.json`, and automatic `vision_config` parsing from `config.json`).
+    pub fn load_hf_dir(dir: &Path, lm_hidden_size: usize) -> Result<Self, String> {
+        let cfg_path = dir.join("config.json");
+        let cfg = if cfg_path.is_file() {
+            VisionConfig::from_hf_config_json(&cfg_path, lm_hidden_size)?
+        } else {
+            VisionConfig::gemma4_siglip(lm_hidden_size)
+        };
+        let single = dir.join("model.safetensors");
+        if single.is_file() {
+            return Self::load_safetensors(&single, cfg);
+        }
+        let idx_path = dir.join("model.safetensors.index.json");
+        if !idx_path.is_file() {
+            return Err(format!("vision load_hf_dir: neither model.safetensors nor model.safetensors.index.json found in {}", dir.display()));
+        }
+        let idx_txt = std::fs::read_to_string(&idx_path)
+            .map_err(|e| format!("vision load_hf_dir: read {}: {e}", idx_path.display()))?;
+        let idx_root = parse_json(&idx_txt)?;
+        let wm = idx_root
+            .get("weight_map")
+            .and_then(JsonValue::as_obj)
+            .ok_or_else(|| "vision load_hf_dir: missing weight_map in model.safetensors.index.json".to_string())?;
+        let mut shard_for_key: HashMap<String, String> = HashMap::new();
+        for (k, v) in wm {
+            if let Some(s) = v.as_str() {
+                shard_for_key.insert(k.clone(), s.to_string());
+            }
+        }
+        #[derive(Clone)]
+        struct ShardEntry {
+            dtype: String,
+            numel: usize,
+            start: usize,
+            end: usize,
+        }
+        struct OpenShard {
+            file: File,
+            data_base: u64,
+            metas: HashMap<String, ShardEntry>,
+        }
+        let mut open_shards: HashMap<String, OpenShard> = HashMap::new();
+        let read_key = |key: &str| -> Result<Option<Vec<f32>>, String> {
+            let Some(shard_name) = shard_for_key.get(key) else {
+                return Ok(None);
+            };
+            if !open_shards.contains_key(shard_name) {
+                let spath = dir.join(shard_name);
+                let mut file = File::open(&spath)
+                    .map_err(|e| format!("vision load_hf_dir: open {}: {e}", spath.display()))?;
+                let mut len_buf = [0u8; 8];
+                file.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+                let header_len = u64::from_le_bytes(len_buf) as usize;
+                let mut hdr_bytes = vec![0u8; header_len];
+                file.read_exact(&mut hdr_bytes).map_err(|e| e.to_string())?;
+                let hdr_str = String::from_utf8(hdr_bytes).map_err(|e| e.to_string())?;
+                let root = parse_json(&hdr_str)?;
+                let obj = root.as_obj().ok_or("vision safetensors shard header not an object")?;
+                let mut metas = HashMap::new();
+                for (name, val) in obj {
+                    if name == "__metadata__" { continue; }
+                    let dtype = val.get("dtype").and_then(JsonValue::as_str).unwrap_or("F32").to_string();
+                    let shape: Vec<usize> = val.get("shape").and_then(JsonValue::as_arr)
+                        .map(|a| a.iter().filter_map(JsonValue::as_usize).collect())
+                        .unwrap_or_default();
+                    let offsets = val.get("data_offsets").and_then(JsonValue::as_arr);
+                    let start = offsets.and_then(|o| o.first()).and_then(JsonValue::as_usize).unwrap_or(0);
+                    let end = offsets.and_then(|o| o.get(1)).and_then(JsonValue::as_usize).unwrap_or(0);
+                    metas.insert(name.clone(), ShardEntry { dtype, numel: shape.iter().product(), start, end });
+                }
+                open_shards.insert(shard_name.clone(), OpenShard { file, data_base: 8 + header_len as u64, metas });
+            }
+            let sh = open_shards.get_mut(shard_name).unwrap();
+            let Some(meta) = sh.metas.get(key) else { return Ok(None); };
+            let byte_len = meta.end - meta.start;
+            sh.file.seek(SeekFrom::Start(sh.data_base + meta.start as u64)).map_err(|e| e.to_string())?;
+            let mut raw = vec![0u8; byte_len];
+            sh.file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+            match meta.dtype.as_str() {
+                "F32" => Ok(Some(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())),
+                "BF16" => {
+                    let u16_buf: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let mut out = vec![0.0f32; meta.numel];
+                    helium_kernels::bf16_to_f32(&u16_buf, &mut out);
+                    Ok(Some(out))
+                }
+                "F16" => {
+                    let u16_buf: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let mut out = vec![0.0f32; meta.numel];
+                    helium_kernels::f16_to_f32(&u16_buf, &mut out);
+                    Ok(Some(out))
+                }
+                other => Err(format!("vision load_hf_dir: unsupported dtype '{other}' for {key}")),
+            }
+        };
+        Self::load_from_reader(cfg, read_key)
+    }
+
+    fn load_from_reader<F>(cfg: VisionConfig, mut read_key: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Option<Vec<f32>>, String>,
+    {
 
         let vision_prefixes = [
             "visual.",

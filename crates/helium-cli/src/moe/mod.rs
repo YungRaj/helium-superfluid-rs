@@ -988,6 +988,18 @@ fn load_moe_vision_encoder(
     };
     let path = PathBuf::from(&vw);
     let dim = lm_dim.max(8);
+    if path.is_dir() {
+        let enc = helium_core::vision::VisionEncoder::load_hf_dir(&path, dim)?;
+        println!(
+            "[moe] loaded vision encoder from HF dir {} (img={}px, patch={}, tokens={}, lm_dim={})",
+            path.display(),
+            enc.config.image_size,
+            enc.config.patch_size,
+            enc.config.num_visual_tokens(),
+            enc.config.lm_hidden_size
+        );
+        return Ok(Some(Arc::new(enc)));
+    }
     let candidates = [
         helium_core::vision::VisionConfig::gemma4_siglip(dim),
         helium_core::vision::VisionConfig::gemma3_siglip_896(dim),

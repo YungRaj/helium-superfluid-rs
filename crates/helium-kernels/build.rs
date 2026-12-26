@@ -302,6 +302,10 @@ fn main() {
             ("helium_decode.cu", "helium_decode.o"),
             ("helium_deepseek.cu", "helium_deepseek.o"),
         ];
+        println!("cargo:rerun-if-env-changed=HSF_USE_HIPBLASLT");
+        println!("cargo:rerun-if-env-changed=HSF_ROCM_MFMA");
+        let use_hipblaslt = env::var("HSF_USE_HIPBLASLT").as_deref() == Ok("1");
+        let use_rocm_mfma = env::var("HSF_ROCM_MFMA").as_deref() == Ok("1");
         let hip_objs: Vec<PathBuf> = std::thread::scope(|s| {
             let handles: Vec<_> = hip_units
                 .iter()
@@ -319,8 +323,14 @@ fn main() {
                             .arg("-std=c++17")
                             .arg("-fPIC")
                             .arg("-D__HIP_PLATFORM_AMD__")
-                            .arg("-DHELIUM_USE_ROCM=1")
-                            .arg("-Wno-unused-result")
+                            .arg("-DHELIUM_USE_ROCM=1");
+                        if use_hipblaslt {
+                            hcmd.arg("-DHSF_USE_HIPBLASLT=1");
+                        }
+                        if use_rocm_mfma {
+                            hcmd.arg("-DHSF_ROCM_MFMA=1");
+                        }
+                        hcmd.arg("-Wno-unused-result")
                             .arg("-Wno-pass-failed")
                             .arg("-I")
                             .arg(cpp_dir)
@@ -399,5 +409,8 @@ fn main() {
         }
         println!("cargo:rustc-link-lib=amdhip64");
         println!("cargo:rustc-link-lib=hipblas");
+        if env::var("HSF_USE_HIPBLASLT").as_deref() == Ok("1") {
+            println!("cargo:rustc-link-lib=hipblaslt");
+        }
     }
 }
